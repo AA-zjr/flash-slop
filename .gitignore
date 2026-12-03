@@ -1,0 +1,44 @@
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# macOS / OS metadata
+.DS_Store
+._*
+Thumbs.db
+
+# Third-party reference clone (separate upstream git repo)
+/fla/
+
+# Build intermediates (sources live in speed/src/; prebuilt speed/lib/*.so stays tracked)
+/speed/build/
+*.o
+*.a
+build.ninja
+.ninja_deps
+.ninja_log
+
+# Local tool scratch/memory (keep .agents/skills/ tracked)
+/.workbuddy/
+
+# Training runs, checkpoints, logs, and profiler captures
+/runs/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.ncu-rep
+*.nsys-rep
+*.qdrep
+*.sqlite
+*.log
+
+# Virtual environments
+.venv/
+venv/
+env/

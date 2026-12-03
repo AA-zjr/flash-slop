@@ -1,0 +1,207 @@
+"""Unique-owner exact grouped-softmax VJP. No quadratic global scratch.
+
+Semantic blocks are BLK tokens (last token is a landmark). Query computation
+uses QT rows and MUST NOT treat each compute-tile's last row as a landmark.
+The caller supplies contiguous Q/K/V/dO and the original forward's L and M.
+
+LANDMARK_SPLIT_TUNING=baseline restores the original launches. The default,
+optimized, uses measured SM120 BF16 B1/H20/NQ=NK16384/D64/block64 launches;
+all other devices, dtypes and geometries retain the generic launch policy.
+"""
+from __future__ import annotations
+import torch
+import os
+from contextlib import contextmanager
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+    tl = None
+
+
+if triton is not None:
+    @triton.jit
+    def _delta_kernel(O, DO, Delta, NQ: tl.constexpr, D: tl.constexpr, QT: tl.constexpr):
+        row=tl.program_id(0)*QT+tl.arange(0,QT)
+        bh=tl.program_id(1)
+        col=tl.arange(0,D)
+        offset=(bh*NQ+row[:,None])*D+col[None,:]
+        o=tl.load(O+offset).to(tl.float32)
+        do=tl.load(DO+offset).to(tl.float32)
+        tl.store(Delta+bh*NQ+row,tl.sum(o*do,1))
+
+    @triton.jit
+    def _historical_terms(q,k,v,do,m,inv_l,delta,SCALE: tl.constexpr,BLK: tl.constexpr):
+        s=tl.dot(q,tl.trans(k),allow_tf32=False)*SCALE
+        landmark=tl.arange(0,BLK)==BLK-1
+        lm=tl.max(tl.where(landmark[None,:],s,-float('inf')),1)
+        s=tl.where(landmark[None,:],-float('inf'),s)
+        cond=tl.exp(s-tl.max(s,1)[:,None])
+        cond=cond/tl.sum(cond,1)[:,None]
+        gate=tl.exp(lm-m)*inv_l
+        dp=tl.dot(do,tl.trans(v),allow_tf32=False)
+        # <dO, cond @ V> == sum(cond * (dO @ V.T)). Avoid a redundant PV GEMM.
+        avg=tl.sum(cond*dp,1)
+        p=gate[:,None]*cond
+        ds=tl.where(landmark[None,:],gate[:,None]*(avg-delta)[:,None],
+                    p*(dp-avg[:,None]))
+        return ds,p
+
+    @triton.jit
+    def _local_terms(q,k,v,do,m,inv_l,delta,rows,SCALE: tl.constexpr,BLK: tl.constexpr):
+        col=tl.arange(0,BLK)
+        # rows are offsets within the SEMANTIC block, not within the query tile.
+        effective=rows-tl.where(rows==BLK-1,1,0)
+        s=tl.dot(q,tl.trans(k),allow_tf32=False)*SCALE
+        s=tl.where(effective[:,None]>=col[None,:],s,-float('inf'))
+        p=tl.exp(s-m[:,None])*inv_l[:,None]
+        dp=tl.dot(do,tl.trans(v),allow_tf32=False)
+        return p*(dp-delta[:,None]),p
+
+    @triton.jit
+    def _dq_kernel(Q,K,V,DO,L,M,Delta,DQ,
+                   NQ:tl.constexpr,NK:tl.constexpr,D:tl.constexpr,
+                   PREFIX:tl.constexpr,BLK:tl.constexpr,QT:tl.constexpr,SCALE:tl.constexpr):
+        tl.static_assert(BLK % QT == 0)
+        pid=(tl.num_programs(0)-1)-tl.program_id(0)
+        bh=tl.program_id(1)
+        rows=pid*QT+tl.arange(0,QT)
+        dims=tl.arange(0,D)
+        cols=tl.arange(0,BLK)
+        qb=pid*QT//BLK+PREFIX
+        qoff=(bh*NQ+rows[:,None])*D+dims[None,:]
+        q=tl.load(Q+qoff)
+        do=tl.load(DO+qoff)
+        m=tl.load(M+bh*NQ+rows)
+        inv_l=1.0/tl.load(L+bh*NQ+rows)
+        delta=tl.load(Delta+bh*NQ+rows)
+        dq=tl.zeros((QT,D),tl.float32)
+        for kb in range(0,qb):
+            koff=(bh*NK+kb*BLK+cols[:,None])*D+dims[None,:]
+            k=tl.load(K+koff)
+            v=tl.load(V+koff)
+            ds,p=_historical_terms(q,k,v,do,m,inv_l,delta,SCALE,BLK)
+            dq+=tl.dot(ds.to(q.dtype),k,allow_tf32=False)
+        koff=(bh*NK+qb*BLK+cols[:,None])*D+dims[None,:]
+        k=tl.load(K+koff)
+        v=tl.load(V+koff)
+        ds,p=_local_terms(q,k,v,do,m,inv_l,delta,rows%BLK,SCALE,BLK)
+        dq+=tl.dot(ds.to(q.dtype),k,allow_tf32=False)
+        tl.store(DQ+qoff,dq*SCALE)
+
+    @triton.jit
+    def _dkdv_kernel(Q,K,V,DO,L,M,Delta,DK,DV,
+                     NQ:tl.constexpr,NK:tl.constexpr,D:tl.constexpr,
+                     PREFIX:tl.constexpr,BLK:tl.constexpr,QT:tl.constexpr,SCALE:tl.constexpr):
+        tl.static_assert(BLK % QT == 0)
+        kb=tl.program_id(0)
+        bh=tl.program_id(1)
+        cols=tl.arange(0,BLK)
+        dims=tl.arange(0,D)
+        qr=tl.arange(0,QT)
+        koff=(bh*NK+kb*BLK+cols[:,None])*D+dims[None,:]
+        k=tl.load(K+koff)
+        v=tl.load(V+koff)
+        dk=tl.zeros((BLK,D),tl.float32)
+        dv=tl.zeros((BLK,D),tl.float32)
+        if kb>=PREFIX:
+            # The query block corresponding to this KV block is local/causal.
+            for part in range(0,BLK,QT):
+                rows=(kb-PREFIX)*BLK+part+qr
+                qoff=(bh*NQ+rows[:,None])*D+dims[None,:]
+                q=tl.load(Q+qoff)
+                do=tl.load(DO+qoff)
+                m=tl.load(M+bh*NQ+rows)
+                inv_l=1.0/tl.load(L+bh*NQ+rows)
+                delta=tl.load(Delta+bh*NQ+rows)
+                ds,p=_local_terms(q,k,v,do,m,inv_l,delta,part+qr,SCALE,BLK)
+                dk+=tl.dot(tl.trans(ds.to(q.dtype)),q,allow_tf32=False)
+                dv+=tl.dot(tl.trans(p.to(q.dtype)),do,allow_tf32=False)
+        # Every strictly later query block treats this block as historical.
+        start=tl.maximum(0,(kb-PREFIX+1)*BLK)
+        for row_start in range(start,NQ,QT):
+            rows=row_start+qr
+            qoff=(bh*NQ+rows[:,None])*D+dims[None,:]
+            q=tl.load(Q+qoff)
+            do=tl.load(DO+qoff)
+            m=tl.load(M+bh*NQ+rows)
+            inv_l=1.0/tl.load(L+bh*NQ+rows)
+            delta=tl.load(Delta+bh*NQ+rows)
+            ds,p=_historical_terms(q,k,v,do,m,inv_l,delta,SCALE,BLK)
+            dk+=tl.dot(tl.trans(ds.to(q.dtype)),q,allow_tf32=False)
+            dv+=tl.dot(tl.trans(p.to(q.dtype)),do,allow_tf32=False)
+        tl.store(DK+koff,dk*SCALE)
+        tl.store(DV+koff,dv)
+
+
+_NVTX_ENABLED = os.environ.get("NSYS_NVTX", "0") == "1"
+
+@contextmanager
+def _backward_range(name):
+    if _NVTX_ENABLED:
+        torch.cuda.nvtx.range_push(name)
+    try:
+        yield
+    finally:
+        if _NVTX_ENABLED:
+            torch.cuda.nvtx.range_pop()
+
+
+def split_launch_plan(batch:int,heads:int,nq:int,nk:int,block:int,dim:int)->dict:
+    if batch<1 or heads<1 or block not in (32,64,128) or dim not in (16,32,64,128):
+        raise ValueError('Unsupported split backward geometry')
+    if nq<=0 or nq%block or nk<nq or nk%block:
+        raise ValueError('Split backward requires block-aligned queries and KV suffix')
+    return {'query_tile':32,'dq_grid':(nq//32,batch*heads),
+            'dkdv_grid':(nk//block,batch*heads),'num_warps':4 if dim<=64 else 8,
+            'num_stages':1}
+
+
+def _split_launch_configs(q,k,v,out,do,block_size):
+    """Return independent (query tile, warps, stages) for dQ and dK/dV.
+
+    Qualified on RTX 5090 with Triton 3.7.1: dQ 64/4/3, dK/dV 64/4/2.
+    The semantic block stays 64 and delta keeps its original launch.
+    """
+    mode = os.environ.get('LANDMARK_SPLIT_TUNING', 'optimized')
+    if mode not in ('baseline', 'optimized'):
+        raise ValueError('LANDMARK_SPLIT_TUNING must be baseline or optimized')
+    baseline = (32, 4 if q.shape[-1] <= 64 else 8, 1)
+    if (mode == 'optimized' and block_size == 64 and q.is_cuda
+            and q.shape == (1, 20, 16384, 64)
+            and out.shape == q.shape and do.shape == q.shape
+            and k.shape[:2] == (1, 20) and k.shape[3] == 64
+            and k.shape[2] >= 16384 and k.shape[2] % 64 == 0
+            and v.shape == k.shape
+            and all(x.dtype == torch.bfloat16
+                    and x.device == q.device and x.is_contiguous()
+                    for x in (q,k,v,out,do))
+            and torch.cuda.get_device_capability(q.device) == (12, 0)):
+        return (64, 4, 3), (64, 4, 2)
+    return baseline, baseline
+
+
+def split_backward(q,k,v,out,do,l,m,*,block_size:int,scale:float,return_delta:bool=False):
+    if triton is None:
+        raise RuntimeError('Triton is required; no reference fallback for split backward')
+    b,h,nq,d=q.shape
+    nk=k.shape[2]
+    plan=split_launch_plan(b,h,nq,nk,block_size,d)
+    dq_config, dkdv_config = _split_launch_configs(q,k,v,out,do,block_size)
+    dq,dk,dv=torch.empty_like(q),torch.empty_like(k),torch.empty_like(v)
+    delta=torch.empty_like(l)
+    with _backward_range('LANDMARK/BWD/DELTA'):
+        _delta_kernel[plan['dq_grid']](out,do,delta,nq,d,32,num_warps=4,num_stages=1)
+    meta=dict(NQ=nq,NK=nk,D=d,PREFIX=(nk-nq)//block_size,BLK=block_size,SCALE=scale)
+    with _backward_range('LANDMARK/BWD/DQ'):
+        qt, warps, stages = dq_config
+        _dq_kernel[(nq//qt,b*h)](q,k,v,do,l,m,delta,dq,QT=qt,
+                                num_warps=warps,num_stages=stages,**meta)
+    with _backward_range('LANDMARK/BWD/DKDV'):
+        qt, warps, stages = dkdv_config
+        _dkdv_kernel[plan['dkdv_grid']](q,k,v,do,l,m,delta,dk,dv,QT=qt,
+                                       num_warps=warps,num_stages=stages,**meta)
+    if return_delta:
+        return dq,dk,dv,delta
+    return dq,dk,dv
