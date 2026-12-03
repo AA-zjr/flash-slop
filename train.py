@@ -8989,57 +8989,6 @@ class GPTConfig:
     # Padded outputs are discarded, so the supervised T-d positions are unchanged.
     mtp_pad_to_multiple = int(os.environ.get("MTP_PAD_TO_MULTIPLE", "1"))
 
-    # LatentMoE was removed from the active training recipe. The implementation is
-    # left in the file for reference, but LATENT_MOE is intentionally ignored so
-    # stale launch scripts cannot accidentally re-enable the slower routed path.
-    latent_moe_requested = os.environ.get("LATENT_MOE", "0") == "1"
-    latent_moe_enabled = False
-    latent_moe_every_n = int(os.environ.get("LATENT_MOE_EVERY_N", "1"))
-    latent_moe_start_layer = int(os.environ.get("LATENT_MOE_START_LAYER", "0"))
-    latent_moe_end_layer = int(os.environ.get("LATENT_MOE_END_LAYER", str(n_layer)))
-    latent_moe_in_mtp = False
-    latent_moe_num_experts = int(os.environ.get("LATENT_MOE_NUM_EXPERTS", "16"))
-    latent_moe_top_k = int(os.environ.get("LATENT_MOE_TOP_K", "2"))
-    latent_moe_latent_dim = int(os.environ.get("LATENT_MOE_LATENT_DIM", str(max(64, n_embd // 4))))
-    latent_moe_intermediate_multiple = max(1, int(os.environ.get("LATENT_MOE_INTERMEDIATE_MULTIPLE", "256")))
-    latent_moe_default_intermediate_raw = max(64, (3 * n_embd + 3) // 4)
-    latent_moe_default_intermediate = ((latent_moe_default_intermediate_raw + latent_moe_intermediate_multiple - 1) // latent_moe_intermediate_multiple) * latent_moe_intermediate_multiple
-    latent_moe_intermediate = int(os.environ.get("LATENT_MOE_INTERMEDIATE", str(latent_moe_default_intermediate)))
-    latent_moe_shared_experts = int(os.environ.get("LATENT_MOE_SHARED_EXPERTS", "0"))
-    latent_moe_route = os.environ.get("LATENT_MOE_ROUTE", "grouped" if hasattr(torch, "_grouped_mm") else "sparse").lower()
-    latent_moe_chunk_tokens = int(os.environ.get("LATENT_MOE_CHUNK_TOKENS", "8192"))
-    latent_moe_index_chunk_tokens = int(os.environ.get("LATENT_MOE_INDEX_CHUNK_TOKENS", "512"))
-    latent_moe_activation = os.environ.get("LATENT_MOE_ACTIVATION", "silu").lower()
-    latent_moe_router_norm = os.environ.get("LATENT_MOE_ROUTER_NORM", "full").lower()
-    latent_moe_aux_loss_weight = 0.0
-    latent_moe_jitter_eps = float(os.environ.get("LATENT_MOE_JITTER_EPS", "0.0"))
-
-    # MoE has been removed from the active training recipe. Keep request flags
-    # only for checkpoint/config visibility; all MoE env vars are ignored.
-    deepseek_moe_requested = os.environ.get("DEEPSEEK_MOE", "0") == "1"
-    deepseek_moe_enabled = False
-    deepseek_moe_every_n = int(os.environ.get("DEEPSEEK_MOE_EVERY_N", "1"))
-    deepseek_moe_start_layer = int(os.environ.get("DEEPSEEK_MOE_START_LAYER", "1"))  # paper: keep first FFN dense
-    deepseek_moe_end_layer = int(os.environ.get("DEEPSEEK_MOE_END_LAYER", str(n_layer)))
-    deepseek_moe_in_mtp = os.environ.get("DEEPSEEK_MOE_IN_MTP", "0") == "1"
-    deepseek_moe_num_routed_experts = int(os.environ.get("DEEPSEEK_MOE_NUM_ROUTED_EXPERTS", "64"))
-    deepseek_moe_top_k = int(os.environ.get("DEEPSEEK_MOE_TOP_K", "1"))
-    deepseek_moe_shared_experts = int(os.environ.get("DEEPSEEK_MOE_SHARED_EXPERTS", "2"))
-    deepseek_moe_intermediate_multiple = max(1, int(os.environ.get("DEEPSEEK_MOE_INTERMEDIATE_MULTIPLE", "256")))
-    deepseek_moe_default_intermediate_raw = max(64, n_embd)  # 0.25 x standard 4d FFN by default
-    deepseek_moe_default_intermediate = ((deepseek_moe_default_intermediate_raw + deepseek_moe_intermediate_multiple - 1) // deepseek_moe_intermediate_multiple) * deepseek_moe_intermediate_multiple
-    deepseek_moe_intermediate = int(os.environ.get("DEEPSEEK_MOE_INTERMEDIATE", str(deepseek_moe_default_intermediate)))
-    deepseek_moe_route = os.environ.get("DEEPSEEK_MOE_ROUTE", "grouped" if hasattr(torch, "_grouped_mm") else "sparse").lower()
-    deepseek_moe_router_norm_topk = os.environ.get("DEEPSEEK_MOE_NORM_TOPK_PROB", "0") == "1"
-    deepseek_moe_activation = os.environ.get("DEEPSEEK_MOE_ACTIVATION", "silu").lower()
-    deepseek_moe_aux_loss_alpha = float(os.environ.get("DEEPSEEK_MOE_AUX_LOSS_ALPHA", "1e-4"))
-    deepseek_moe_device_aux_loss_alpha = float(os.environ.get("DEEPSEEK_MOE_DEVICE_AUX_LOSS_ALPHA", "0.0"))
-    deepseek_moe_num_device_groups = int(os.environ.get("DEEPSEEK_MOE_DEVICE_GROUPS", "1"))
-    deepseek_moe_jitter_eps = float(os.environ.get("DEEPSEEK_MOE_JITTER_EPS", "0.0"))
-    deepseek_moe_chunk_tokens = int(os.environ.get("DEEPSEEK_MOE_CHUNK_TOKENS", "8192"))
-    deepseek_moe_index_chunk_tokens = int(os.environ.get("DEEPSEEK_MOE_INDEX_CHUNK_TOKENS", "512"))
-    deepseek_moe_overlap_shared = os.environ.get("DEEPSEEK_MOE_OVERLAP_SHARED", "0") == "1"
-
     # Native MLA dimensions used by the periodic full-attention layers.
     mla_kv_rank = int(os.environ.get("MLA_KV_RANK", "256"))
     mla_q_rank = int(os.environ.get("MLA_Q_RANK", "256"))
@@ -9054,26 +9003,6 @@ MAX_FUSED_RMSNORM_COLS = 4096
 def _next_power_of_2(x):
     return 1 << (int(x) - 1).bit_length()
 
-
-# ===========================================================================
-# MoE kernels removed in no-MoE build. Keep explicit disabled sentinels so
-# stale/legacy config-validation branches can never fail with NameError.
-# ===========================================================================
-
-MOE_PERSISTENT_GROUPED_MM_AVAILABLE = False
-MOE_PERSISTENT_GROUPED_MM_IMPORT_ERROR = "removed in no-MoE production build"
-MOE_TOP1_FUSED_AVAILABLE = False
-MOE_TOP1_FUSED_IMPORT_ERROR = "removed in no-MoE production build"
-
-
-def grouped_swiglu_mlp_label():
-    return "removed"
-
-def moe_dispatch_label():
-    return "removed"
-
-def moe_topk_combine_label():
-    return "removed"
 
 @triton.jit
 def _rmsnorm_fwd_kernel(
@@ -11875,16 +11804,6 @@ class KimiDeltaAttention(nn.Module):
         return y, new_cache
 
 
-
-def is_deepseek_moe_layer(config, layer_idx):
-    """MoE is hard-disabled in the no-MoE recipe."""
-    return False
-
-def is_latent_moe_layer(config, layer_idx):
-    """LatentMoE is hard-disabled in the no-MoE recipe."""
-    return False
-
-
 class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
@@ -11892,8 +11811,6 @@ class Block(nn.Module):
         self.is_kda_layer = is_kimi_kda_layer(config, layer_idx)
         self.ln_1 = RMSNorm(config.n_embd, fuse_rmsnorm=bool(getattr(config, "fuse_rmsnorm", True)))
         self.attn = KimiDeltaAttention(config, layer_idx) if self.is_kda_layer else NativeMLASelfAttention(config, layer_idx=layer_idx)
-        self.is_deepseek_moe_layer = False
-        self.is_latent_moe_layer = False
         self.is_mtp_block = self.layer_idx >= int(getattr(config, "n_layer", 0))
         self.mlp_fuses_norm = (
             bool(getattr(config, "fused_mlp_enabled", True))
@@ -12436,15 +12353,13 @@ class GraphedMTPAndCutCELoss(nn.Module):
             sanity_max=self.sanity_max,
             dense_ignore_graph=True,
         )
-        latent_aux_loss = self.model.latent_moe_aux_loss()
-        loss = main_loss + self.mtp_loss_weight * mtp_loss + latent_aux_loss
+        loss = main_loss + self.mtp_loss_weight * mtp_loss
         # Only the combined loss participates in autograd.  Detached diagnostics
         # are still refreshed by every graph replay and preserve logging exactly.
         return (
             loss,
             main_loss.detach(),
             mtp_loss.detach(),
-            latent_aux_loss.detach(),
             mtp_valid_tokens.detach(),
         )
 class GPT(nn.Module):
@@ -12708,11 +12623,6 @@ class GPT(nn.Module):
             "loop_steps": loops,
             "loop_runtime_schema": _LOOP_RUNTIME_SCHEMA,
         }
-
-    def latent_moe_aux_loss(self):
-        # MoE is removed from the active recipe; keep a zero-valued hook so older
-        # training-loop accounting remains compatible.
-        return self.transformer.wte.weight.new_zeros(())
 
     def compute_mtp_dense_targets(
         self,
@@ -15146,44 +15056,6 @@ def build_checkpoint_config(config, tokenizer_name, sources):
         "mtp_checkpoint_block": bool(getattr(config, "mtp_checkpoint_block", True)),
         "mtp_pad_to_multiple": int(getattr(config, "mtp_pad_to_multiple", 1)),
         "mtp_debug_validate_idx": bool(getattr(config, "mtp_debug_validate_idx", False)),
-        "latent_moe_enabled": bool(getattr(config, "latent_moe_enabled", False)),
-        "latent_moe_requested": bool(getattr(config, "latent_moe_requested", False)),
-        "latent_moe_every_n": int(getattr(config, "latent_moe_every_n", 1)),
-        "latent_moe_start_layer": int(getattr(config, "latent_moe_start_layer", 0)),
-        "latent_moe_end_layer": int(getattr(config, "latent_moe_end_layer", getattr(config, "n_layer", 0))),
-        "latent_moe_in_mtp": bool(getattr(config, "latent_moe_in_mtp", False)),
-        "latent_moe_latent_dim": int(getattr(config, "latent_moe_latent_dim", 0)),
-        "latent_moe_intermediate_multiple": int(getattr(config, "latent_moe_intermediate_multiple", 1)),
-        "latent_moe_intermediate": int(getattr(config, "latent_moe_intermediate", 0)),
-        "latent_moe_num_experts": int(getattr(config, "latent_moe_num_experts", 0)),
-        "latent_moe_top_k": int(getattr(config, "latent_moe_top_k", 0)),
-        "latent_moe_shared_experts": int(getattr(config, "latent_moe_shared_experts", 0)),
-        "latent_moe_route": str(getattr(config, "latent_moe_route", "sparse")),
-        "latent_moe_chunk_tokens": int(getattr(config, "latent_moe_chunk_tokens", 0)),
-        "latent_moe_index_chunk_tokens": int(getattr(config, "latent_moe_index_chunk_tokens", 0)),
-        "latent_moe_activation": str(getattr(config, "latent_moe_activation", "silu")),
-        "latent_moe_router_norm": str(getattr(config, "latent_moe_router_norm", "full")),
-        "latent_moe_aux_loss_weight": float(getattr(config, "latent_moe_aux_loss_weight", 0.0)),
-        "latent_moe_jitter_eps": float(getattr(config, "latent_moe_jitter_eps", 0.0)),
-        "deepseek_moe_enabled": bool(getattr(config, "deepseek_moe_enabled", False)),
-        "deepseek_moe_requested": bool(getattr(config, "deepseek_moe_requested", False)),
-        "deepseek_moe_every_n": int(getattr(config, "deepseek_moe_every_n", 1)),
-        "deepseek_moe_start_layer": int(getattr(config, "deepseek_moe_start_layer", 1)),
-        "deepseek_moe_end_layer": int(getattr(config, "deepseek_moe_end_layer", getattr(config, "n_layer", 0))),
-        "deepseek_moe_in_mtp": bool(getattr(config, "deepseek_moe_in_mtp", False)),
-        "deepseek_moe_num_routed_experts": int(getattr(config, "deepseek_moe_num_routed_experts", 0)),
-        "deepseek_moe_top_k": int(getattr(config, "deepseek_moe_top_k", 0)),
-        "deepseek_moe_shared_experts": int(getattr(config, "deepseek_moe_shared_experts", 0)),
-        "deepseek_moe_intermediate": int(getattr(config, "deepseek_moe_intermediate", 0)),
-        "deepseek_moe_route": str(getattr(config, "deepseek_moe_route", "sparse")),
-        "deepseek_moe_router_norm_topk": bool(getattr(config, "deepseek_moe_router_norm_topk", False)),
-        "deepseek_moe_aux_loss_alpha": float(getattr(config, "deepseek_moe_aux_loss_alpha", 0.0)),
-        "deepseek_moe_device_aux_loss_alpha": float(getattr(config, "deepseek_moe_device_aux_loss_alpha", 0.0)),
-        "deepseek_moe_num_device_groups": int(getattr(config, "deepseek_moe_num_device_groups", 1)),
-        "deepseek_moe_jitter_eps": float(getattr(config, "deepseek_moe_jitter_eps", 0.0)),
-        "deepseek_moe_chunk_tokens": int(getattr(config, "deepseek_moe_chunk_tokens", 0)),
-        "deepseek_moe_index_chunk_tokens": int(getattr(config, "deepseek_moe_index_chunk_tokens", 0)),
-        "deepseek_moe_overlap_shared": bool(getattr(config, "deepseek_moe_overlap_shared", True)),
         "activation_checkpoint_mode": str(config.activation_checkpoint_mode),
         "kda_block_checkpoint": bool(getattr(config, "kda_block_checkpoint", False)),
         "kda_checkpoint_scope": str(getattr(config, "kda_checkpoint_scope", "attention")),
@@ -16917,72 +16789,6 @@ def main():
         raise RuntimeError("MTP_LOSS_WEIGHT must be >= 0")
     if int(config.mtp_pad_to_multiple) < 1:
         raise RuntimeError("MTP_PAD_TO_MULTIPLE must be >= 1")
-    if config.latent_moe_enabled:
-        if config.latent_moe_every_n <= 0:
-            raise RuntimeError("LATENT_MOE_EVERY_N must be positive")
-        if not (0 < config.latent_moe_latent_dim <= config.n_embd):
-            raise RuntimeError("LATENT_MOE_LATENT_DIM must be in (0, N_EMBD]")
-        if config.latent_moe_num_experts <= 0:
-            raise RuntimeError("LATENT_MOE_NUM_EXPERTS must be positive")
-        if not (1 <= config.latent_moe_top_k <= config.latent_moe_num_experts):
-            raise RuntimeError("LATENT_MOE_TOP_K must satisfy 1 <= top_k <= num_experts")
-        if config.latent_moe_shared_experts < 0:
-            raise RuntimeError("LATENT_MOE_SHARED_EXPERTS must be >= 0")
-        if config.latent_moe_router_norm not in ("full", "topk"):
-            raise RuntimeError("LATENT_MOE_ROUTER_NORM must be 'full' or 'topk'")
-        if config.latent_moe_route not in ("grouped", "packed_triton", "fused_top1", "indexed_bmm", "sparse", "dense_all"):
-            raise RuntimeError("LATENT_MOE_ROUTE must be 'grouped', 'packed_triton', 'fused_top1', 'indexed_bmm', 'sparse' or 'dense_all'")
-        if config.latent_moe_route == "grouped" and not hasattr(torch, "_grouped_mm"):
-            raise RuntimeError("LATENT_MOE_ROUTE=grouped requires torch._grouped_mm")
-        if config.latent_moe_route == "packed_triton" and not MOE_PERSISTENT_GROUPED_MM_AVAILABLE:
-            raise RuntimeError(f"LATENT_MOE_ROUTE=packed_triton unavailable: {MOE_PERSISTENT_GROUPED_MM_IMPORT_ERROR}")
-        if config.latent_moe_route == "fused_top1":
-            if config.latent_moe_top_k != 1:
-                raise RuntimeError("LATENT_MOE_ROUTE=fused_top1 requires LATENT_MOE_TOP_K=1")
-            if config.latent_moe_activation not in ("silu", "swish"):
-                raise RuntimeError("LATENT_MOE_ROUTE=fused_top1 currently requires LATENT_MOE_ACTIVATION=silu")
-            if not MOE_TOP1_FUSED_AVAILABLE:
-                raise RuntimeError(f"LATENT_MOE_ROUTE=fused_top1 unavailable: {MOE_TOP1_FUSED_IMPORT_ERROR}")
-        if config.latent_moe_intermediate_multiple <= 0:
-            raise RuntimeError("LATENT_MOE_INTERMEDIATE_MULTIPLE must be positive")
-        if config.latent_moe_chunk_tokens < 0:
-            raise RuntimeError("LATENT_MOE_CHUNK_TOKENS must be >= 0")
-        if config.latent_moe_index_chunk_tokens <= 0:
-            raise RuntimeError("LATENT_MOE_INDEX_CHUNK_TOKENS must be positive")
-        if config.latent_moe_aux_loss_weight < 0:
-            raise RuntimeError("LATENT_MOE_AUX_LOSS_WEIGHT must be >= 0")
-    if config.deepseek_moe_enabled:
-        if config.deepseek_moe_every_n <= 0:
-            raise RuntimeError("DEEPSEEK_MOE_EVERY_N must be positive")
-        if config.deepseek_moe_num_routed_experts <= 0:
-            raise RuntimeError("DEEPSEEK_MOE_NUM_ROUTED_EXPERTS must be positive")
-        if not (1 <= config.deepseek_moe_top_k <= config.deepseek_moe_num_routed_experts):
-            raise RuntimeError("DEEPSEEK_MOE_TOP_K must satisfy 1 <= top_k <= routed experts")
-        if config.deepseek_moe_shared_experts < 0:
-            raise RuntimeError("DEEPSEEK_MOE_SHARED_EXPERTS must be >= 0")
-        if config.deepseek_moe_intermediate <= 0:
-            raise RuntimeError("DEEPSEEK_MOE_INTERMEDIATE must be positive")
-        if config.deepseek_moe_route not in ("grouped", "packed_triton", "fused_top1", "indexed_bmm", "sparse", "dense_all"):
-            raise RuntimeError("DEEPSEEK_MOE_ROUTE must be grouped|packed_triton|fused_top1|indexed_bmm|sparse|dense_all")
-        if config.deepseek_moe_route == "grouped" and not hasattr(torch, "_grouped_mm"):
-            raise RuntimeError("DEEPSEEK_MOE_ROUTE=grouped requires torch._grouped_mm")
-        if config.deepseek_moe_route == "packed_triton" and not MOE_PERSISTENT_GROUPED_MM_AVAILABLE:
-            raise RuntimeError(f"DEEPSEEK_MOE_ROUTE=packed_triton unavailable: {MOE_PERSISTENT_GROUPED_MM_IMPORT_ERROR}")
-        if config.deepseek_moe_route == "fused_top1":
-            if config.deepseek_moe_top_k != 1:
-                raise RuntimeError("DEEPSEEK_MOE_ROUTE=fused_top1 requires DEEPSEEK_MOE_TOP_K=1")
-            if config.deepseek_moe_activation not in ("silu", "swish"):
-                raise RuntimeError("DEEPSEEK_MOE_ROUTE=fused_top1 currently requires SiLU")
-            if not MOE_TOP1_FUSED_AVAILABLE:
-                raise RuntimeError(f"DEEPSEEK_MOE_ROUTE=fused_top1 unavailable: {MOE_TOP1_FUSED_IMPORT_ERROR}")
-        if config.deepseek_moe_aux_loss_alpha < 0 or config.deepseek_moe_device_aux_loss_alpha < 0:
-            raise RuntimeError("DeepSeekMoE aux loss coefficients must be >= 0")
-        if config.deepseek_moe_num_device_groups <= 0:
-            raise RuntimeError("DEEPSEEK_MOE_DEVICE_GROUPS must be positive")
-        if config.deepseek_moe_chunk_tokens < 0:
-            raise RuntimeError("DEEPSEEK_MOE_CHUNK_TOKENS must be >= 0")
-        if config.deepseek_moe_index_chunk_tokens <= 0:
-            raise RuntimeError("DEEPSEEK_MOE_INDEX_CHUNK_TOKENS must be positive")
 
     # Core run-time knobs only.
     micro_batch_size = int(os.environ.get("MICRO_BATCH_SIZE", "2"))
@@ -17328,14 +17134,6 @@ def main():
         f"checkpoint_block={config.mtp_checkpoint_block} | pad_to_multiple={config.mtp_pad_to_multiple} | "
         f"debug_validate_idx={config.mtp_debug_validate_idx} | shared_embedding=True | shared_lm_head=True"
     )
-    latent_alpha = float(config.n_embd) / max(1.0, float(config.latent_moe_latent_dim))
-    latent_layers = sum(1 for i in range(config.n_layer) if is_latent_moe_layer(config, i))
-    deepseek_moe_layers = sum(1 for i in range(config.n_layer) if is_deepseek_moe_layer(config, i))
-    print(
-        f"✂️ MoE: disabled | "
-        f"LATENT_MOE requested={config.latent_moe_requested} ignored | "
-        f"DEEPSEEK_MOE requested={config.deepseek_moe_requested} ignored"
-    )
     print(
         f"🧱 MLA checkpoint: block={bool(getattr(config, 'mla_block_checkpoint', True))} | "
         f"MLA layers={mla_layers}"
@@ -17386,8 +17184,6 @@ def main():
           f"MLA={mla_layers * config.loop_steps} | MTP_calls=1 | depth_gradient=full | time_gradient=chunk_TBPTT")
     print(f"🧮 Tokens/Step = {tokens_per_step:,}")
     print(f"🎯 Target Steps: {max_steps}")
-    if getattr(config, "latent_moe_requested", False) or getattr(config, "deepseek_moe_requested", False):
-        print("✂️ MoE env vars were requested but are ignored in this no-MoE build.")
 
 
     if int(config.loop_steps) > 1:
@@ -17404,14 +17200,12 @@ def main():
     verify_sm120_kda_o_fp4_model(model, config)
     actual_kda = sum(1 for block in model.transformer.h if getattr(block.attn, "attention_kind", "") == "kda")
     actual_mla = sum(1 for block in model.transformer.h if getattr(block.attn, "attention_kind", "") == "native_mla")
-    actual_latent_moe = sum(1 for block in model.transformer.h if getattr(block, "is_latent_moe_layer", False))
-    actual_deepseek_moe = sum(1 for block in model.transformer.h if getattr(block, "is_deepseek_moe_layer", False))
     if (actual_kda, actual_mla) != (24, 8):
         raise RuntimeError(
             f"Production attention layout mismatch: actual KDA/MLA={actual_kda}/{actual_mla}, expected 24/8"
         )
     print(f"🧠 Actual attention layers: KDA={actual_kda} | Native-MLA={actual_mla} / {config.n_layer}")
-    print(f"🧱 Actual FFN layers: DenseMLP={config.n_layer} / {config.n_layer} | MoE=disabled")
+    print(f"🧱 Actual FFN layers: DenseMLP={config.n_layer} / {config.n_layer}")
     print(
         "🔬 Kimi Linear shape contract: "
         f"KDA q/k/v=[B,T,{config.n_head},{config.kda_head_dim}], state=[B,{config.n_head},{config.kda_head_dim},{config.kda_head_dim}] | "
@@ -18037,7 +17831,6 @@ def main():
     train_loss_accum = None
     main_loss_accum = None
     mtp_loss_accum = None
-    latent_moe_aux_loss_accum = None
     mtp_valid_tokens_accum = None
     valid_loss_tokens_accum = 0
     fim_valid_tokens_accum = 0
@@ -18100,7 +17893,7 @@ def main():
             f"output={TORCH_PROFILE_OUTPUT}"
         )
 
-    print("🚀 Training Started... | MoE disabled")
+    print("🚀 Training Started...")
     print(
         f"📊 Logging: every {log_interval} optimizer steps | "
         f"tokens/step={tokens_per_step:,} | micro_batch={micro_batch_size} | grad_accum={gradient_accumulation_steps} | "
@@ -18122,8 +17915,6 @@ def main():
         f"head_specific={config.gated_attention_head_specific}) | "
         f"mtp=enabled:{config.mtp_enabled},depth:{config.mtp_depth},weight:{config.mtp_loss_weight},"
         f"compile:{use_mtp_compile},ckpt:{config.mtp_checkpoint_block} | "
-        f"latent_moe=enabled:{config.latent_moe_enabled},layers:{latent_layers},l:{config.latent_moe_latent_dim},E:{config.latent_moe_num_experts},K:{config.latent_moe_top_k},I:{config.latent_moe_intermediate},route:{config.latent_moe_route},chunk:{config.latent_moe_chunk_tokens},aux:{config.latent_moe_aux_loss_weight} | "
-        f"deepseek_moe=enabled:{config.deepseek_moe_enabled},layers:{deepseek_moe_layers},routed:{config.deepseek_moe_num_routed_experts},K:{config.deepseek_moe_top_k},shared:{config.deepseek_moe_shared_experts},I:{config.deepseek_moe_intermediate},route:{config.deepseek_moe_route},aux:{config.deepseek_moe_aux_loss_alpha}/{config.deepseek_moe_device_aux_loss_alpha},overlap:{config.deepseek_moe_overlap_shared},grouped_mlp:{grouped_swiglu_mlp_label()},dispatch:{moe_dispatch_label()},topk_combine:{moe_topk_combine_label()} | "
         f"optimizer=Muon+Lion8bitAux | fim_loss_mode={config.fim_loss_mode} | loss_backend={config.loss_backend} | "
         f"fallback_chunk={config.lm_head_chunk_size} | pin_memory={pin_memory} | "
         f"non_blocking_transfer={non_blocking_transfer} | "
@@ -18301,8 +18092,8 @@ def main():
             # nodes alive on the legacy stream. Drop every graph-bearing local
             # before TE begins capture on its private stream.
             hidden = main_loss = mtp_loss = mtp_loss_sum = None
-            mtp_hidden = latent_moe_aux_loss = loss = None
-            loss_detached = main_loss_detached = mtp_loss_detached = latent_aux_detached = None
+            mtp_hidden = loss = None
+            loss_detached = main_loss_detached = mtp_loss_detached = None
             model._mtp_cached_tok_emb = None
             gc.collect()
             set_te_first_microbatch(False)
@@ -18459,7 +18250,6 @@ def main():
                             loss,
                             main_loss,
                             mtp_loss,
-                            latent_moe_aux_loss,
                             mtp_valid_tokens,
                         ) = mtp_cutce_graphed(X, hidden, Y)
                     timing_t5 = timing_now()
@@ -18537,14 +18327,12 @@ def main():
                         timing_t5 = timing_now()
                         if step_timing:
                             timing_accum["mtp"] += timing_t5 - timing_t4
-                    latent_moe_aux_loss = model.latent_moe_aux_loss()
-                    loss = main_loss + float(getattr(config, "mtp_loss_weight", 0.0)) * mtp_loss + latent_moe_aux_loss
+                    loss = main_loss + float(getattr(config, "mtp_loss_weight", 0.0)) * mtp_loss
 
         loss_weight = float(batch_valid_tokens)
         loss_detached = loss.detach().float() * loss_weight
         main_loss_detached = main_loss.detach().float() * loss_weight
         mtp_loss_detached = mtp_loss.detach().float() * loss_weight
-        latent_aux_detached = latent_moe_aux_loss.detach().float() * loss_weight
         if _INTEGRATED_LONG_TRAIN:
             chunk_main_loss_accum[logical_chunk_slot] = (
                 main_loss_detached if chunk_main_loss_accum[logical_chunk_slot] is None
@@ -18560,7 +18348,6 @@ def main():
         train_loss_accum = loss_detached if train_loss_accum is None else train_loss_accum + loss_detached
         main_loss_accum = main_loss_detached if main_loss_accum is None else main_loss_accum + main_loss_detached
         mtp_loss_accum = mtp_loss_detached if mtp_loss_accum is None else mtp_loss_accum + mtp_loss_detached
-        latent_moe_aux_loss_accum = latent_aux_detached if latent_moe_aux_loss_accum is None else latent_moe_aux_loss_accum + latent_aux_detached
         timing_t6 = timing_now()
         if step_timing:
             timing_accum["stats"] += timing_t6 - timing_t5
@@ -18643,7 +18430,7 @@ def main():
                     else:
                         for grad_tensor in grads_for_foreach:
                             grad_tensor.mul_(combined_scale)
-            if train_loss_accum is None or main_loss_accum is None or mtp_loss_accum is None or latent_moe_aux_loss_accum is None:
+            if train_loss_accum is None or main_loss_accum is None or mtp_loss_accum is None:
                 raise RuntimeError("R22 optimizer boundary reached without complete loss accumulators")
             mean_train_loss_device = train_loss_accum.detach().float() / float(grad_denom)
             bad_training_state = (~torch.isfinite(mean_train_loss_device)) | (~torch.isfinite(grad_norm))
@@ -18677,7 +18464,6 @@ def main():
                 mean_train_loss_device,
                 (main_loss_accum / float(grad_denom)).detach().float(),
                 (mtp_loss_accum / float(grad_denom)).detach().float(),
-                (latent_moe_aux_loss_accum / float(grad_denom)).detach().float(),
                 grad_norm.detach().float(),
                 mtp_valid_metric,
                 attn_metric,
@@ -18693,16 +18479,15 @@ def main():
             step_train_loss = float(metric_host[1].item())
             step_main_loss = float(metric_host[2].item())
             step_mtp_loss = float(metric_host[3].item())
-            step_aux_loss = float(metric_host[4].item())
-            step_grad_norm = float(metric_host[5].item())
-            step_mtp_valid_tokens_host = int(metric_host[6].item())
-            step_attn_grad = float(metric_host[7].item())
+            step_grad_norm = float(metric_host[4].item())
+            step_mtp_valid_tokens_host = int(metric_host[5].item())
+            step_attn_grad = float(metric_host[6].item())
             step_chunk_main_losses = [
-                float(metric_host[8 + i].item()) if valid else None
+                float(metric_host[7 + i].item()) if valid else None
                 for i, valid in enumerate(chunk_valid_tokens_accum)
             ]
             step_chunk_mtp_losses = [
-                float(metric_host[8 + logical_geometry.chunks + i].item()) if valid else None
+                float(metric_host[7 + logical_geometry.chunks + i].item()) if valid else None
                 for i, valid in enumerate(chunk_valid_tokens_accum)
             ]
             if step_bad_state:
@@ -18783,13 +18568,11 @@ def main():
             train_loss = step_train_loss
             train_main_loss = step_main_loss
             train_mtp_loss = step_mtp_loss
-            train_latent_moe_aux_loss = step_aux_loss
             if not math.isfinite(train_loss):
                 raise RuntimeError(f"Non-finite loss before log: {train_loss!r}")
             train_loss_accum = None
             main_loss_accum = None
             mtp_loss_accum = None
-            latent_moe_aux_loss_accum = None
             step_valid_loss_tokens = valid_loss_tokens_accum
             step_mtp_valid_tokens = step_mtp_valid_tokens_host
             step_fim_valid_tokens = fim_valid_tokens_accum
@@ -18851,7 +18634,6 @@ def main():
                     fim_stats = " | FIM worker-local"
                     token_mix_stats = " | TokMix worker-local"
                 curriculum_stats = " | " + dataset.curriculum_status_string()
-                ds_moe_stats = ""
 
                 timing_stats = ""
                 timing_breakdown = None
@@ -18880,7 +18662,6 @@ def main():
                     f"TrainLoss {train_loss:.4f} | "
                     f"MainLoss {train_main_loss:.4f} | "
                     f"MTPLoss {train_mtp_loss:.4f} | "
-                    f"Aux0 {train_latent_moe_aux_loss:.4e} | "
                     f"EMA {ema_loss:.4f} | "
                     f"LR {lr:.2e} | "
                     f"GradNorm {step_grad_norm:.2f} | "
@@ -18894,7 +18675,6 @@ def main():
                     f"{loss_tps:,.0f} loss tok/s | "
                     f"{sec_per_step:.2f}s/step | "
                     f"{mem_s}"
-                    f"{ds_moe_stats}"
                     f"{timing_stats}"
                     f"{fim_stats}"
                     f"{curriculum_stats}"
@@ -18937,7 +18717,6 @@ def main():
                     "main_loss": float(train_main_loss),
                     "mtp_loss": float(train_mtp_loss),
                     "weighted_mtp_loss": float(config.mtp_loss_weight * train_mtp_loss),
-                    "aux_loss": float(train_latent_moe_aux_loss),
                     "ema_loss": float(ema_loss),
                     "lr": float(lr),
                     "optimizer_group_lrs": {

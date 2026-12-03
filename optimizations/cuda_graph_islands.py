@@ -82,14 +82,12 @@ class GraphedMTPAndCutCELoss(nn.Module):
             sanity_max=self.sanity_max,
             dense_ignore_graph=True,
         )
-        latent_aux_loss = self.model.latent_moe_aux_loss()
-        loss = main_loss + self.mtp_loss_weight * mtp_loss + latent_aux_loss
+        loss = main_loss + self.mtp_loss_weight * mtp_loss
         # Only the combined loss participates in autograd; the detached
         # diagnostics keep logging exact across graph replays.
         return (
             loss,
             main_loss.detach(),
             mtp_loss.detach(),
-            latent_aux_loss.detach(),
             mtp_valid_tokens.detach(),
         )
