@@ -1,12 +1,41 @@
-"""Compatibility shim — implementation moved to ``train.mla.landmark.mla_unifiedmemory``.
-
-Landmark Attention and HISA now live inside the MLA package as a private
-capability layer. This module keeps the historical ``speed.landmark`` import
-path resolvable for ``train.py`` and ``tests/landmark`` without duplicating code.
-"""
-
-import sys as _sys
-
-from train.mla.landmark.mla_unified import memory as _impl
-
-_sys.modules[__name__] = _impl
+import torch
+def _retain_detached_compressed_mla_tail(
+    prefix_compressed_kv,
+    prefix_k_rope,
+    current_compressed_kv,
+    current_k_rope,
+    *,
+    max_history_tokens: int,
+):
+    """Retain compressed detached MLA history for the next logical chunk."""
+    max_history_tokens = int(max_history_tokens)
+    if max_history_tokens < 0:
+        raise ValueError("max_history_tokens must be non-negative")
+    current_compressed_kv = current_compressed_kv.detach()
+    current_k_rope = current_k_rope.detach()
+    if prefix_compressed_kv is None:
+        combined_c = current_compressed_kv
+        combined_r = current_k_rope
+    else:
+        if prefix_k_rope is None:
+            raise ValueError("compressed MLA history requires k_rope")
+        if prefix_compressed_kv.shape[:1] != current_compressed_kv.shape[:1]:
+            raise ValueError("compressed MLA history batch geometry changed")
+        if prefix_compressed_kv.shape[-1] != current_compressed_kv.shape[-1]:
+            raise ValueError("compressed MLA latent rank changed")
+        if prefix_k_rope.shape[0] != current_k_rope.shape[0] or prefix_k_rope.shape[-2:] != current_k_rope.shape[-2:]:
+            raise ValueError("compressed MLA RoPE geometry changed")
+        combined_c = torch.cat((prefix_compressed_kv.detach(), current_compressed_kv), dim=1)
+        combined_r = torch.cat((prefix_k_rope.detach(), current_k_rope), dim=1)
+    if max_history_tokens == 0:
+        return {
+            "compressed_kv": combined_c[:, :0].detach(),
+            "k_rope": combined_r[:, :0].detach(),
+        }
+    if combined_c.size(1) > max_history_tokens:
+        combined_c = combined_c[:, -max_history_tokens:]
+        combined_r = combined_r[:, -max_history_tokens:]
+    return {
+        "compressed_kv": combined_c.contiguous().detach(),
+        "k_rope": combined_r.contiguous().detach(),
+    }

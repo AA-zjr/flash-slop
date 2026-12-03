@@ -1,12 +1,31 @@
-"""Compatibility shim — implementation moved to ``train.mla.landmarkapi``.
+"""Narrow public dispatch API with no implicit backend fallback."""
 
-Landmark Attention and HISA now live inside the MLA package as a private
-capability layer. This module keeps the historical ``speed.landmark`` import
-path resolvable for ``train.py`` and ``tests/landmark`` without duplicating code.
-"""
+from __future__ import annotations
 
-import sys as _sys
+from typing import Literal, Optional
 
-from train.mla.landmark import api as _impl
+from torch import Tensor
 
-_sys.modules[__name__] = _impl
+from .reference import landmark_attention_factorized
+
+
+def exact_landmark_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    *,
+    block_size: int = 64,
+    scale: Optional[float] = None,
+    backend: Literal["reference", "triton"] = "triton",
+) -> Tensor:
+    if backend == "reference":
+        return landmark_attention_factorized(
+            q, k, v, block_size=block_size, scale=scale
+        )
+    if backend == "triton":
+        from .triton_exact import triton_landmark_attention
+
+        return triton_landmark_attention(
+            q, k, v, block_size=block_size, scale=scale
+        )
+    raise ValueError(f"unknown Landmark Attention backend: {backend!r}")

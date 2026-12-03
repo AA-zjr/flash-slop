@@ -25,17 +25,6 @@ _integrated_warnings.filterwarnings(
 
 _INTEGRATED_LONG_TRAIN = _integrated_os.environ.get("LONG_TRAIN", "0") == "1"
 
-# When run as a script, sys.path[0] is this file's directory and the name
-# ``train`` would resolve to this very file; put the repository parent first
-# so ``train`` resolves to the extracted package whose modules replace the
-# duplicated sections below.
-if __package__ in (None, ""):
-    import sys as _integrated_sys
-
-    _repo_parent = str(_IntegratedPath(__file__).resolve().parent.parent)
-    if _repo_parent not in _integrated_sys.path:
-        _integrated_sys.path.insert(0, _repo_parent)
-
 _INTEGRATED_LOCKED_OPTIMIZER_ENV = {
     "MUON_COMPILE": "0",
     "MUON_NS_DTYPE": "bf16",
@@ -146,12 +135,13 @@ def _integrated_apply_production_defaults() -> None:
             "R29_FUSED_FC1_SILU_FP4": "0",
         },
         "r29_fused": {
-            # R29 changes dataflow, not scheduling: split-gradient conv backward
-            # deletes dconv packing, and FC1 emits the rowwise FC2 NVFP4 payload
-            # directly from its Tensor-Core producer epilogue.
+            # R29 changes dataflow plus batched skinny-matrix Muon NS5:
+            # split-gradient conv backward deletes dconv packing, FC1 emits the
+            # rowwise FC2 NVFP4 payload directly from its producer epilogue, and
+            # group_size=4 batches skinny/medium matrices (min_dim<=512).
             "SM120_FP4_WGRAD_LANES": "2",
             "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
-            "R22_MUON_GROUP_SIZE": "1",
+            "R22_MUON_GROUP_SIZE": "4",
             "KDA_FUSED_CONV_PACK_BT": "16",
             "KDA_FUSED_CONV_PACK_WARPS": "1",
             "R22_FP4_WEIGHT_PREFETCH": "0",
@@ -300,9 +290,11 @@ def _integrated_apply_production_defaults() -> None:
         "LANDMARK_BACKEND": "triton",
         "LANDMARK_BWD_IMPL": "split",
         "LANDMARK_BLOCK_SIZE": "64",
+        "LANDMARK_REMOTE_ROUTE_TILE": "64",
         "HISA_ENABLED": "1",
         "HISA_BLOCK_TOP_M": "32",
-        "HISA_TOKEN_TOP_K": "1024",
+        "HISA_TOKEN_TOP_K": "0",
+        "RAW_DATA_SOURCES": "0",
         "KIMI_LINEAR": "1",
         "KDA_TO_MLA_RATIO": "3",
         "FIM_MIN_TOKENS": "512",
@@ -421,7 +413,7 @@ def _integrated_apply_production_defaults() -> None:
         "MIN_LR": "1e-5",
         "WARMUP_STEPS": "10",
         "BNB_MIN_8BIT_SIZE": "4096",
-        "R22_MUON_GROUP_MAX_MIN_DIM": "1280",
+        "R22_MUON_GROUP_MAX_MIN_DIM": "512",
         # Production default: qualification/debug audits are opt-in.
         "KDA_STRICT_AUDIT": "0",
         "KDA_RUNTIME_FILE_VERIFY": "0",
@@ -455,12 +447,13 @@ def _integrated_apply_production_defaults() -> None:
     # caller-overridable.
     caller_overrides = {
         "CODE_DATA_PATH", "WEB_DATA_PATH", "MATH_DATA_PATH", "STRUCTURED_DATA_PATH", "TOKENIZER",
-        "DATALOADER_NUM_WORKERS", "DATALOADER_PREFETCH_FACTOR",
+        "RAW_DATA_SOURCES", "DATALOADER_NUM_WORKERS", "DATALOADER_PREFETCH_FACTOR",
         "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY",
         "NSYS_CAPTURE", "NSYS_NVTX", "TORCH_PROFILE",
-        "LANDMARK_BWD_IMPL", "CUTCE_DENSE_IGNORE", "LOGICAL_CONTEXT_SIZE",
+        "LANDMARK_BWD_IMPL", "LANDMARK_REMOTE_ROUTE_TILE", "CUTCE_DENSE_IGNORE", "LOGICAL_CONTEXT_SIZE",
         "HISA_ENABLED", "HISA_BLOCK_TOP_M", "HISA_TOKEN_TOP_K",
         "KDA_LOGICAL_FUSED_CONV", "KDA_LOGICAL_A_MEMO",
+        "R22_MUON_GROUP_SIZE", "R22_MUON_GROUP_MAX_MIN_DIM",
         # FLA backend A/B knobs (TileLang vs Triton KDA dispatch)
         "FLA_TILELANG", "FLA_REQUIRE_TILELANG", "FLA_DISABLE_BACKEND_DISPATCH", "FLA_BACKEND_AB_MODE",
         # CUDA-graph experiments: side-stream wgrad lanes are incompatible with
@@ -3373,6 +3366,11 @@ from torch import nn
 _EXPECTED_TRUNK_LAYERS = 32
 _EXPECTED_KDA_QKV_LAYERS = 24
 _EXPECTED_KDA_O_LAYERS = 24
+
+
+def _model_uses_gdn2(model: nn.Module) -> bool:
+    cfg = getattr(model, "config", None)
+    return str(getattr(cfg, "kda_mixer", "kda")).lower() == "gdn2"
 _EXPECTED_HIDDEN = 1280
 _EXPECTED_KDA_O_IN = 2560
 _EXPECTED_INTERMEDIATE = 5120
@@ -4132,7 +4130,12 @@ def prefetch_sm120_fp4_weight_caches(model: nn.Module) -> int:
             SM120ReleaseKDAOFP4Linear,
         ))
     ]
-    expected = _EXPECTED_TRUNK_LAYERS + _EXPECTED_KDA_QKV_LAYERS + _EXPECTED_KDA_O_LAYERS
+    use_gdn2 = _model_uses_gdn2(model)
+    expected = (
+        _EXPECTED_TRUNK_LAYERS
+        if use_gdn2
+        else (_EXPECTED_TRUNK_LAYERS + _EXPECTED_KDA_QKV_LAYERS + _EXPECTED_KDA_O_LAYERS)
+    )
     if len(found) != expected:
         raise RuntimeError(
             f"R22 FP4 prefetch expected {expected} cache owners, found {len(found)}"
@@ -4178,14 +4181,17 @@ def audit_and_invalidate_sm120_fp4_weight_caches(model: nn.Module) -> int:
         for name, module in model.named_modules()
         if isinstance(module, SM120ReleaseKDAOFP4Linear)
     ]
+    use_gdn2 = _model_uses_gdn2(model)
+    expected_qkv = 0 if use_gdn2 else _EXPECTED_KDA_QKV_LAYERS
+    expected_o = 0 if use_gdn2 else _EXPECTED_KDA_O_LAYERS
     if len(mlp_found) != _EXPECTED_TRUNK_LAYERS:
         raise RuntimeError(
             f"Expected 32 MLP FP4 cache owners, found {len(mlp_found)}"
         )
-    if len(qkv_found) != _EXPECTED_KDA_QKV_LAYERS:
-        raise RuntimeError(f"Expected 24 qkv FP4 cache owners, found {len(qkv_found)}")
-    if len(o_found) != _EXPECTED_KDA_O_LAYERS:
-        raise RuntimeError(f"Expected 24 KDA o_proj FP4 cache owners, found {len(o_found)}")
+    if len(qkv_found) != expected_qkv:
+        raise RuntimeError(f"Expected {expected_qkv} qkv FP4 cache owners, found {len(qkv_found)}")
+    if len(o_found) != expected_o:
+        raise RuntimeError(f"Expected {expected_o} KDA o_proj FP4 cache owners, found {len(o_found)}")
     failures = []
     for name, module in mlp_found + qkv_found + o_found:
         previous = int(module._sm120_last_audited_weight_cache_builds)
@@ -4200,8 +4206,9 @@ def audit_and_invalidate_sm120_fp4_weight_caches(model: nn.Module) -> int:
             "FP4 weights must be generated exactly once per optimizer step; "
             + "; ".join(failures)
         )
-    _verify_sm120_kda_qkv_workspace(model)
-    _verify_sm120_kda_o_workspace(model)
+    if not use_gdn2:
+        _verify_sm120_kda_qkv_workspace(model)
+        _verify_sm120_kda_o_workspace(model)
     return len(mlp_found) + len(qkv_found) + len(o_found)
 
 
@@ -4225,12 +4232,15 @@ def materialize_sm120_fp4_accumulated_grads(model: nn.Module) -> int:
         for module in model.modules()
         if isinstance(module, SM120ReleaseKDAOFP4Linear)
     ]
+    use_gdn2 = _model_uses_gdn2(model)
+    expected_qkv = 0 if use_gdn2 else _EXPECTED_KDA_QKV_LAYERS
+    expected_o = 0 if use_gdn2 else _EXPECTED_KDA_O_LAYERS
     if len(mlp_found) != _EXPECTED_TRUNK_LAYERS:
         raise RuntimeError(f"Expected 32 MLP FP4 grad owners, found {len(mlp_found)}")
-    if len(qkv_found) != _EXPECTED_KDA_QKV_LAYERS:
-        raise RuntimeError(f"Expected 24 qkv FP4 grad owners, found {len(qkv_found)}")
-    if len(o_found) != _EXPECTED_KDA_O_LAYERS:
-        raise RuntimeError(f"Expected 24 KDA o_proj FP4 grad owners, found {len(o_found)}")
+    if len(qkv_found) != expected_qkv:
+        raise RuntimeError(f"Expected {expected_qkv} qkv FP4 grad owners, found {len(qkv_found)}")
+    if len(o_found) != expected_o:
+        raise RuntimeError(f"Expected {expected_o} KDA o_proj FP4 grad owners, found {len(o_found)}")
     for module in mlp_found:
         module.materialize_accumulated_parameter_grads()
     for module in qkv_found:
@@ -4427,9 +4437,10 @@ def verify_sm120_fp4_workspace_topology(model: nn.Module) -> dict[str, Any]:
             (SM120ReleaseKDAQKVFP4Linear, SM120ReleaseKDAOFP4Linear),
         )
     ]
-    if len(projection_modules) != _EXPECTED_KDA_QKV_LAYERS + _EXPECTED_KDA_O_LAYERS:
+    expected_proj = 0 if _model_uses_gdn2(model) else (_EXPECTED_KDA_QKV_LAYERS + _EXPECTED_KDA_O_LAYERS)
+    if len(projection_modules) != expected_proj:
         raise RuntimeError(
-            f"Expected 48 KDA FP4 projection workspace owners, "
+            f"Expected {expected_proj} KDA FP4 projection workspace owners, "
             f"found {len(projection_modules)}"
         )
     for module in projection_modules:
@@ -4623,8 +4634,9 @@ def verify_sm120_fp4_workspace_topology_once(model: nn.Module) -> dict[str, Any]
     if _WORKSPACE_TOPOLOGY_VERIFIED:
         return None
     report = verify_sm120_fp4_workspace_topology(model)
-    _verify_sm120_kda_qkv_workspace(model)
-    _verify_sm120_kda_o_workspace(model)
+    if not _model_uses_gdn2(model):
+        _verify_sm120_kda_qkv_workspace(model)
+        _verify_sm120_kda_o_workspace(model)
     _WORKSPACE_TOPOLOGY_VERIFIED = True
     return report
 
@@ -6607,8 +6619,10 @@ class R17PinnedHostMuon(Optimizer):
         weight_decay: float = 0.0,
         ns_steps: int = 5,
         nesterov: bool = True,
+        allow_dynamic_inventory: bool = False,
     ) -> None:
-        validate_inventory()
+        if not allow_dynamic_inventory:
+            validate_inventory()
         observed_recipe = (
             float(lr),
             float(momentum),
@@ -6647,7 +6661,37 @@ class R17PinnedHostMuon(Optimizer):
             raise RuntimeError("R17 Muon requires the frozen NS5 callable")
         self._parameters = tuple(parameters)
         self._param_names = names
-        self._specs = tuple(PRODUCTION_MUON_TENSORS)
+        self._allow_dynamic_inventory = bool(allow_dynamic_inventory)
+        if self._allow_dynamic_inventory:
+            if not self._parameters:
+                raise RuntimeError("R17 Muon dynamic inventory requires at least one parameter")
+            if len(self._parameters) != len(self._param_names):
+                raise RuntimeError("R17 Muon name count does not match parameters")
+            if len(set(self._param_names)) != len(self._param_names):
+                raise RuntimeError("R17 Muon parameter names are not unique")
+            specs: list[MuonTensorSpec] = []
+            for idx, (name, parameter) in enumerate(zip(self._param_names, self._parameters)):
+                if parameter.ndim != 2:
+                    raise RuntimeError(
+                        f"R17 Muon dynamic inventory requires 2D parameter {name}, "
+                        f"got shape={tuple(parameter.shape)}"
+                    )
+                specs.append(
+                    MuonTensorSpec(
+                        ordinal=idx,
+                        name=name,
+                        shape=(int(parameter.shape[0]), int(parameter.shape[1])),
+                    )
+                )
+            self._specs = tuple(specs)
+            self._expected_tensor_count = len(self._specs)
+            self._expected_parameter_numel = sum(spec.numel for spec in self._specs)
+            self._inventory_sha256 = inventory_sha256(self._specs)
+        else:
+            self._specs = tuple(PRODUCTION_MUON_TENSORS)
+            self._expected_tensor_count = EXPECTED_TENSOR_COUNT
+            self._expected_parameter_numel = EXPECTED_PARAMETER_NUMEL
+            self._inventory_sha256 = EXPECTED_INVENTORY_SHA256
         self._schedule_mode = os.environ.get(
             "MUON_MATRIX_SCHEDULE", "production"
         ).strip().lower()
@@ -6858,12 +6902,12 @@ class R17PinnedHostMuon(Optimizer):
         return group
 
     def _validate_parameter_inventory(self) -> None:
-        if len(self._parameters) != EXPECTED_TENSOR_COUNT:
+        if len(self._parameters) != self._expected_tensor_count:
             raise RuntimeError(
                 f"R17 Muon parameter count={len(self._parameters)}, "
-                f"expected={EXPECTED_TENSOR_COUNT}"
+                f"expected={self._expected_tensor_count}"
             )
-        if len(self._param_names) != EXPECTED_TENSOR_COUNT:
+        if len(self._param_names) != self._expected_tensor_count:
             raise RuntimeError("R17 Muon name count does not match parameters")
         total = 0
         for index, (parameter, name, spec) in enumerate(
@@ -6885,9 +6929,9 @@ class R17PinnedHostMuon(Optimizer):
                     f"{parameter.dtype} on {parameter.device}"
                 )
             total += int(parameter.numel())
-        if total != EXPECTED_PARAMETER_NUMEL:
+        if total != self._expected_parameter_numel:
             raise RuntimeError(
-                f"R17 Muon parameter numel={total}, expected={EXPECTED_PARAMETER_NUMEL}"
+                f"R17 Muon parameter numel={total}, expected={self._expected_parameter_numel}"
             )
         devices = {parameter.device for parameter in self._parameters}
         if len(devices) != 1:
@@ -6966,8 +7010,10 @@ class R17PinnedHostMuon(Optimizer):
                     f"shape={tuple(grad.shape)} dtype={grad.dtype} device={grad.device}"
                 )
             grads.append(grad)
-        if len(grads) != EXPECTED_TENSOR_COUNT:
-            raise RuntimeError("R17 Muon did not observe all 225 production gradients")
+        if len(grads) != self._expected_tensor_count:
+            raise RuntimeError(
+                f"R17 Muon did not observe all {self._expected_tensor_count} production gradients"
+            )
         return tuple(grads)
 
     @torch.no_grad()
@@ -7184,11 +7230,11 @@ class R17PinnedHostMuon(Optimizer):
         group = self.param_groups[0]
         return {
             "schema": RAW_CHECKPOINT_SCHEMA,
-            "inventory_sha256": EXPECTED_INVENTORY_SHA256,
+            "inventory_sha256": self._inventory_sha256,
             "matrix_schedule": self._schedule_mode,
             "runtime_group_size": self._group_size,
-            "tensor_count": EXPECTED_TENSOR_COUNT,
-            "parameter_numel": EXPECTED_PARAMETER_NUMEL,
+            "tensor_count": self._expected_tensor_count,
+            "parameter_numel": self._expected_parameter_numel,
             "steps": self._steps,
             "hyperparameters": {
                 key: group[key]
@@ -7225,10 +7271,10 @@ class R17PinnedHostMuon(Optimizer):
                 "R17 Muon refuses legacy/generic optimizer state; "
                 f"expected schema={RAW_CHECKPOINT_SCHEMA!r}"
             )
-        if state_dict.get("inventory_sha256") != EXPECTED_INVENTORY_SHA256:
+        if state_dict.get("inventory_sha256") != self._inventory_sha256:
             raise RuntimeError("R17 Muon raw checkpoint inventory digest mismatch")
         rows = state_dict.get("states")
-        if not isinstance(rows, list) or len(rows) != EXPECTED_TENSOR_COUNT:
+        if not isinstance(rows, list) or len(rows) != self._expected_tensor_count:
             raise RuntimeError("R17 Muon raw checkpoint state count mismatch")
         self._ensure_storage()
         assert self._host_states is not None
@@ -7829,8 +7875,7 @@ if (
     raise RuntimeError('R17 profiling environment must remain disabled/default')
 
 
-# Replaced by the package copy (AST-equivalence verified).
-from train.common import nvtx_range  # noqa: E402
+from speed.common import nvtx_range  # noqa: E402
 
 
 def nsys_profiler_start():
@@ -8448,70 +8493,86 @@ def _rope_kernel(
     stride_out_batch, stride_out_head, stride_out_dim,
     seq_len, head_dim,
     BACKWARD_FLAG: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr
+    BLOCK_SIZE: tl.constexpr,
 ):
-    pid_batch = tl.program_id(0)
-    pid_head = tl.program_id(1)
+    pid_batch = tl.program_id(0).to(tl.int64)
+    pid_head = tl.program_id(1).to(tl.int64)
     row_idx = pid_batch * stride_batch + pid_head * stride_head
     out_row_idx = pid_batch * stride_out_batch + pid_head * stride_out_head
     token_pos = pid_batch % seq_len
     off_half = tl.arange(0, BLOCK_SIZE)
     mask = off_half < (head_dim // 2)
     idx_half1, idx_half2 = off_half, off_half + (head_dim // 2)
-    
+
     q1 = tl.load(q_ptr + row_idx + idx_half1 * stride_dim, mask=mask, other=0.0).to(tl.float32)
     q2 = tl.load(q_ptr + row_idx + idx_half2 * stride_dim, mask=mask, other=0.0).to(tl.float32)
-    
+
     cos_ptr_base = cos_ptr + token_pos * (head_dim // 2)
     sin_ptr_base = sin_ptr + token_pos * (head_dim // 2)
     c = tl.load(cos_ptr_base + off_half, mask=mask, other=1.0).to(tl.float32)
     s = tl.load(sin_ptr_base + off_half, mask=mask, other=0.0).to(tl.float32)
-    
+
     if BACKWARD_FLAG:
         out1, out2 = q1 * c + q2 * s, q2 * c - q1 * s
     else:
         out1, out2 = q1 * c - q2 * s, q1 * s + q2 * c
-        
+
     tl.store(out_ptr + out_row_idx + idx_half1 * stride_out_dim, out1, mask=mask)
     tl.store(out_ptr + out_row_idx + idx_half2 * stride_out_dim, out2, mask=mask)
+
+
+def _merge_bs(x: torch.Tensor) -> torch.Tensor:
+    B, S, H, D = x.shape
+    if B == 1:
+        return x[0]
+    return x.reshape(B * S, H, D)
+
 
 class TritonRoPEFunc(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, cos, sin):
         ctx.save_for_backward(cos, sin)
         B, S, H, D = x.shape
-        x_reshaped = x.view(B*S, H, D).contiguous()
-        out = torch.empty_like(x_reshaped)
-        grid = (B * S, H)
-        _rope_kernel[grid](x_reshaped, cos, sin, out, x_reshaped.stride(0), x_reshaped.stride(1), x_reshaped.stride(2),
-                           out.stride(0), out.stride(1), out.stride(2), S, D, BACKWARD_FLAG=False, 
-                           BLOCK_SIZE=triton.next_power_of_2(D // 2))
+        x_3d = _merge_bs(x)
+        out = torch.empty((B * S, H, D), device=x.device, dtype=x.dtype)
+        block_size = triton.next_power_of_2(D // 2)
+        _rope_kernel[(B * S, H)](
+            x_3d, cos, sin, out,
+            x_3d.stride(0), x_3d.stride(1), x_3d.stride(2),
+            out.stride(0), out.stride(1), out.stride(2),
+            S, D,
+            BACKWARD_FLAG=False,
+            BLOCK_SIZE=block_size,
+            num_warps=1 if block_size <= 32 else 4,
+        )
         return out.view(B, S, H, D)
 
     @staticmethod
     def backward(ctx, grad_output):
         cos, sin = ctx.saved_tensors
         B, S, H, D = grad_output.shape
-        grad_flat = grad_output.view(B*S, H, D).contiguous()
-        grad_input = torch.empty_like(grad_flat)
-        grid = (B * S, H)
-        _rope_kernel[grid](grad_flat, cos, sin, grad_input, grad_flat.stride(0), grad_flat.stride(1), grad_flat.stride(2),
-                           grad_input.stride(0), grad_input.stride(1), grad_input.stride(2), S, D, BACKWARD_FLAG=True, 
-                           BLOCK_SIZE=triton.next_power_of_2(D // 2))
+        grad_3d = _merge_bs(grad_output)
+        grad_input = torch.empty((B * S, H, D), device=grad_output.device, dtype=grad_output.dtype)
+        block_size = triton.next_power_of_2(D // 2)
+        _rope_kernel[(B * S, H)](
+            grad_3d, cos, sin, grad_input,
+            grad_3d.stride(0), grad_3d.stride(1), grad_3d.stride(2),
+            grad_input.stride(0), grad_input.stride(1), grad_input.stride(2),
+            S, D,
+            BACKWARD_FLAG=True,
+            BLOCK_SIZE=block_size,
+            num_warps=1 if block_size <= 32 else 4,
+        )
         return grad_input.view(B, S, H, D), None, None
+
 
 def apply_rope_triton(x, cos, sin):
     return TritonRoPEFunc.apply(x, cos, sin)
 
 
-# Replaced by the package copies (AST-equivalence verified).
-from train.common import (  # noqa: E402
-    resolve_inference_dtype as _resolve_inference_dtype,
-)
-from train.common import (  # noqa: E402
+from speed.common import (  # noqa: E402
     autocast_context_for_tensor as _autocast_context_for_tensor,
-)
-from train.common import (  # noqa: E402
+    resolve_inference_dtype as _resolve_inference_dtype,
     validate_cache_capacity as _validate_cache_capacity,
 )
 
@@ -8893,6 +8954,19 @@ class GPTConfig:
         raise RuntimeError(
             f"KDA_SAFE_GATE=1 requires KDA_GATE_LOWER_BOUND in [-5,0), got {kda_gate_lower_bound}"
         )
+    kda_mixer = os.environ.get("KDA_MIXER", "kda").strip().lower()
+    if kda_mixer not in ("kda", "gdn2"):
+        raise RuntimeError(f"KDA_MIXER must be one of: kda, gdn2; got {kda_mixer!r}")
+    gdn2_head_dim = int(os.environ.get("GDN2_HEAD_DIM", "128"))
+    gdn2_expand_v = float(os.environ.get("GDN2_EXPAND_V", "1.0"))
+    gdn2_num_v_heads = int(os.environ.get("GDN2_NUM_V_HEADS", "0"))
+    gdn2_short_conv_kernel_size = int(os.environ.get("GDN2_SHORT_CONV_KERNEL", "4"))
+    gdn2_use_short_conv = os.environ.get("GDN2_USE_SHORT_CONV", "1") == "1"
+    gdn2_allow_neg_eigval = os.environ.get("GDN2_ALLOW_NEG_EIGVAL", "0") == "1"
+    gdn2_safe_gate = os.environ.get("GDN2_SAFE_GATE", "0") == "1"
+    gdn2_gate_lower_bound = float(os.environ.get("GDN2_GATE_LOWER_BOUND", "-5"))
+    gdn2_fused = os.environ.get("GDN2_FUSED", "1") == "1"
+    gdn2_fuse_in_norm = os.environ.get("GDN2_FUSE_IN_NORM", "1") == "1"
     kda_fuse_norm_gate = os.environ.get("KDA_FUSE_NORM_GATE", "1") == "1"
     kda_require_fla = KDA_REQUIRE_FLA
     kda_require_gate_beta_fusion = KDA_REQUIRE_GATE_BETA_FUSION
@@ -8924,11 +8998,11 @@ class GPTConfig:
         landmark_num_blocks = 0
     hisa_enabled = os.environ.get("HISA_ENABLED", "1") == "1"
     hisa_block_top_m = int(os.environ.get("HISA_BLOCK_TOP_M", "32"))
-    hisa_token_top_k = int(os.environ.get("HISA_TOKEN_TOP_K", "1024"))
+    hisa_token_top_k = int(os.environ.get("HISA_TOKEN_TOP_K", "0"))
     # Logical-context MLA keeps the current 16K chunk exact and sparsifies only
     # detached remote Landmark blocks.  Zero is the exact 64K oracle.
     landmark_remote_top_m = int(os.environ.get("LANDMARK_REMOTE_TOP_M", "32"))
-    landmark_remote_route_tile = int(os.environ.get("LANDMARK_REMOTE_ROUTE_TILE", "16"))
+    landmark_remote_route_tile = int(os.environ.get("LANDMARK_REMOTE_ROUTE_TILE", "64"))
     landmark_remote_route_query_chunk = int(
         os.environ.get("LANDMARK_REMOTE_ROUTE_QUERY_CHUNK", "2048")
     )
@@ -8998,6 +9072,7 @@ class GPTConfig:
 
 
 MAX_FUSED_RMSNORM_COLS = 4096
+_RMSNORM_BWD_GROUP_M = 64
 
 
 def _next_power_of_2(x):
@@ -9014,7 +9089,7 @@ def _rmsnorm_fwd_kernel(
     eps: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_cols
     row_start = row_idx * n_cols
@@ -9037,29 +9112,36 @@ def _rmsnorm_bwd_kernel(
     weight_ptr,
     rstd_ptr,
     grad_x_ptr,
-    grad_weight_ptr,
+    grad_weight_partial_ptr,
+    n_rows,
     n_cols: tl.constexpr,
+    GROUP_M: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_cols
-    row_start = row_idx * n_cols
-
-    grad_out = tl.load(grad_out_ptr + row_start + offsets, mask=mask, other=0.0).to(tl.float32)
-    x = tl.load(x_ptr + row_start + offsets, mask=mask, other=0.0).to(tl.float32)
     weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    rstd = tl.load(rstd_ptr + row_idx).to(tl.float32)
+    dw_acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
 
-    grad_norm = grad_out * weight
-    dot = tl.sum(grad_norm * x, axis=0)
-    rstd3 = rstd * rstd * rstd
+    row_begin = pid * GROUP_M
+    for r in range(0, GROUP_M):
+        row_idx = row_begin + r
+        if row_idx < n_rows:
+            row_start = row_idx * n_cols
+            grad_out = tl.load(grad_out_ptr + row_start + offsets, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + row_start + offsets, mask=mask, other=0.0).to(tl.float32)
+            rstd = tl.load(rstd_ptr + row_idx).to(tl.float32)
 
-    grad_x = rstd * grad_norm - x * rstd3 * dot / n_cols
-    grad_weight = grad_out * x * rstd
+            grad_norm = grad_out * weight
+            dot = tl.sum(grad_norm * x, axis=0)
+            rstd3 = rstd * rstd * rstd
 
-    tl.store(grad_x_ptr + row_start + offsets, grad_x, mask=mask)
-    tl.atomic_add(grad_weight_ptr + offsets, grad_weight, mask=mask)
+            grad_x = rstd * grad_norm - x * rstd3 * dot / n_cols
+            tl.store(grad_x_ptr + row_start + offsets, grad_x, mask=mask)
+            dw_acc += grad_out * x * rstd
+
+    tl.store(grad_weight_partial_ptr + pid * n_cols + offsets, dw_acc, mask=mask)
 
 
 class FusedRMSNormFunc(torch.autograd.Function):
@@ -9090,19 +9172,25 @@ class FusedRMSNormFunc(torch.autograd.Function):
         x, weight, rstd = ctx.saved_tensors
         grad_out = grad_out.contiguous()
         grad_x = torch.empty_like(x)
-        grad_weight = torch.zeros_like(weight, dtype=torch.float32)
         n_rows = x.numel() // ctx.n_cols
-        _rmsnorm_bwd_kernel[(n_rows,)](
+        n_programs = triton.cdiv(n_rows, _RMSNORM_BWD_GROUP_M)
+        grad_weight_partial = torch.empty(
+            (n_programs, ctx.n_cols), device=weight.device, dtype=torch.float32
+        )
+        _rmsnorm_bwd_kernel[(n_programs,)](
             grad_out,
             x,
             weight,
             rstd,
             grad_x,
-            grad_weight,
+            grad_weight_partial,
+            n_rows,
             ctx.n_cols,
+            GROUP_M=_RMSNORM_BWD_GROUP_M,
             BLOCK_SIZE=ctx.block_size,
         )
-        return grad_x, grad_weight.to(dtype=weight.dtype), None, None
+        grad_weight = grad_weight_partial.sum(dim=0).to(dtype=weight.dtype)
+        return grad_x, grad_weight, None, None
 
 
 @torch._dynamo.disable
@@ -10183,6 +10271,26 @@ def _validate_sparse_remote_cuda_once(*, top_m: int, route_tile: int):
     )
 
 
+def _hisa_token_prune_active(
+    hisa_enabled: bool,
+    hisa_block_top_m: int,
+    hisa_token_top_k: int,
+    landmark_block_size: int,
+) -> bool:
+    """True only when HISA fine-grained token pruning actually executes."""
+    return bool(hisa_enabled) and (
+        0 < int(hisa_token_top_k) < int(hisa_block_top_m) * (int(landmark_block_size) - 1)
+    )
+
+
+def _effective_remote_top_m(
+    hisa_enabled: bool,
+    hisa_block_top_m: int,
+    remote_top_m: int,
+) -> int:
+    return int(hisa_block_top_m) if bool(hisa_enabled) else int(remote_top_m)
+
+
 class NativeMLASelfAttention(nn.Module):
     """Native MLA attention with decoupled RoPE and joint KV latent compression.
 
@@ -10223,12 +10331,12 @@ class NativeMLASelfAttention(nn.Module):
         self.landmark_block_size = int(getattr(config, "landmark_block_size", 64))
         self.hisa_enabled = bool(getattr(config, "hisa_enabled", False))
         self.hisa_block_top_m = int(getattr(config, "hisa_block_top_m", 32))
-        self.hisa_token_top_k = int(getattr(config, "hisa_token_top_k", 1024))
+        self.hisa_token_top_k = int(getattr(config, "hisa_token_top_k", 0))
         if self.hisa_enabled:
             from speed.landmark.hisa_training import validate_hisa_config
             validate_hisa_config(config)
         self.remote_top_m = int(getattr(config, "landmark_remote_top_m", 32))
-        self.remote_route_tile = int(getattr(config, "landmark_remote_route_tile", 16))
+        self.remote_route_tile = int(getattr(config, "landmark_remote_route_tile", 64))
         self.remote_route_query_chunk = int(getattr(config, "landmark_remote_route_query_chunk", 2048))
         if self.remote_top_m not in (0, 16, 32, 64):
             raise RuntimeError("LANDMARK_REMOTE_TOP_M must be one of: 0, 16, 32, 64")
@@ -10648,12 +10756,21 @@ class NativeMLASelfAttention(nn.Module):
                 if prefix_compressed_kv.size(1) % self.landmark_block_size:
                     raise RuntimeError("sparse logical MLA history must be Landmark-block aligned")
                 num_remote_blocks = prefix_compressed_kv.size(1) // self.landmark_block_size
-                if self.remote_top_m > num_remote_blocks:
+                effective_top_m = _effective_remote_top_m(
+                    self.hisa_enabled, self.hisa_block_top_m, self.remote_top_m
+                )
+                if effective_top_m > num_remote_blocks:
                     raise RuntimeError(
-                        f"LANDMARK_REMOTE_TOP_M={self.remote_top_m} exceeds "
+                        f"effective remote top_m={effective_top_m} exceeds "
                         f"available remote blocks={num_remote_blocks}"
                     )
-                if self.hisa_enabled:
+                use_hisa_token_prune = _hisa_token_prune_active(
+                    self.hisa_enabled,
+                    self.hisa_block_top_m,
+                    self.hisa_token_top_k,
+                    self.landmark_block_size,
+                )
+                if use_hisa_token_prune:
                     from speed.landmark.hisa_training import build_hisa_routes, hisa_remote_attention
                     with torch.no_grad():
                         prefix_k, prefix_v = _expand_detached_mla_prefix_from_weight(
@@ -10685,7 +10802,7 @@ class NativeMLASelfAttention(nn.Module):
                         qk_nope_head_dim=self.qk_nope_head_dim,
                         v_head_dim=self.v_head_dim,
                         block_size=self.landmark_block_size,
-                        top_m=self.remote_top_m,
+                        top_m=effective_top_m,
                         route_tile=self.remote_route_tile,
                         query_chunk=self.remote_route_query_chunk,
                     )
@@ -11037,9 +11154,45 @@ class CausalDepthwiseShortConv1d(nn.Module):
         return y, new_cache
 
 
-# Replaced by the package copies (AST-equivalence verified against
-# train.kda.native, the KDA numerical gold standard).
-from train.kda.native import kda_log_gate, kda_recurrent_reference  # noqa: E402
+def kda_log_gate(raw_g, A_log, dt_bias=None, lower_bound=None):
+    """KDA log-space decay: -exp(A_log) * softplus(raw + bias), or safe lower-bounded sigmoid."""
+    B, T, H, D = raw_g.shape
+    g = raw_g.float()
+    if dt_bias is not None:
+        g = g + dt_bias.view(1, 1, H, D).float()
+    if lower_bound is not None:
+        return (lower_bound * torch.sigmoid(A_log.view(1, 1, H, 1).float().exp() * g)).to(raw_g.dtype)
+    return (-A_log.view(1, 1, H, 1).float().exp() * F.softplus(g)).to(raw_g.dtype)
+
+
+@torch._dynamo.disable
+def kda_recurrent_reference(q, k, v, g, beta, initial_state=None, output_final_state=False, scale=None):
+    """Exact eager KDA recurrence matching Eq. (1)."""
+    dtype = v.dtype
+    B, T, H, D = q.shape
+    if scale is None:
+        scale = D ** -0.5
+    q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6) * float(scale)
+    k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6)
+    v = v.float()
+    g = g.float()
+    beta = beta.float()
+    state = q.new_zeros(B, H, D, D) if initial_state is None else initial_state.float()
+    out = []
+    for t in range(T):
+        q_t = q[:, t]
+        k_t = k[:, t]
+        v_t = v[:, t]
+        alpha_t = g[:, t].exp()
+        beta_t = beta[:, t]
+        state = state * alpha_t[..., None]
+        pred = torch.einsum("bhkd,bhk->bhd", state, k_t)
+        delta_v = v_t - pred
+        state = state + torch.einsum("bhk,bhd->bhkd", beta_t[..., None] * k_t, delta_v)
+        out_t = torch.einsum("bhk,bhkd->bhd", q_t, state)
+        out.append(out_t)
+    out = torch.stack(out, dim=1).to(dtype)
+    return out, (state if output_final_state else None)
 
 
 
@@ -11804,14 +11957,30 @@ class KimiDeltaAttention(nn.Module):
         return y, new_cache
 
 
+from speed.gdn2 import GDN2Attention  # noqa: E402
+
+
 class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.layer_idx = int(layer_idx)
         self.is_kda_layer = is_kimi_kda_layer(config, layer_idx)
-        self.ln_1 = RMSNorm(config.n_embd, fuse_rmsnorm=bool(getattr(config, "fuse_rmsnorm", True)))
-        self.attn = KimiDeltaAttention(config, layer_idx) if self.is_kda_layer else NativeMLASelfAttention(config, layer_idx=layer_idx)
         self.is_mtp_block = self.layer_idx >= int(getattr(config, "n_layer", 0))
+        self.mixer_kind = "MLA"
+        if self.is_kda_layer and str(getattr(config, "kda_mixer", "kda")).lower() == "gdn2":
+            self.mixer_kind = "GDN2"
+            self.attn = GDN2Attention(config, layer_idx)
+        elif self.is_kda_layer:
+            self.mixer_kind = "KDA"
+            self.attn = KimiDeltaAttention(config, layer_idx)
+        else:
+            self.attn = NativeMLASelfAttention(config, layer_idx=layer_idx)
+        self.attn_fuses_norm = bool(getattr(self.attn, "fuses_in_norm", False))
+        self.ln_1 = (
+            nn.Identity()
+            if self.attn_fuses_norm
+            else RMSNorm(config.n_embd, fuse_rmsnorm=bool(getattr(config, "fuse_rmsnorm", True)))
+        )
         self.mlp_fuses_norm = (
             bool(getattr(config, "fused_mlp_enabled", True))
             and ((not self.is_mtp_block) or bool(getattr(config, "fp8_include_mtp", False)))
@@ -11839,7 +12008,7 @@ class Block(nn.Module):
             )
 
     def _profile_prefix(self):
-        kind = "KDA" if self.is_kda_layer else "MLA"
+        kind = self.mixer_kind
         if self.is_mtp_block:
             kind = "MTP_" + kind
         return f"L{self.layer_idx:02d}/{kind}"
@@ -11856,7 +12025,7 @@ class Block(nn.Module):
 
     def forward(self, x, checkpoint_attention=False, checkpoint_mlp=False):
         if checkpoint_attention and self.training:
-            if self.is_kda_layer and not self.is_mtp_block:
+            if self.mixer_kind == "KDA" and not self.is_mtp_block:
                 x = r20_exact_attention_checkpoint(
                     self._attn_residual, x, layer_idx=self.layer_idx
                 )
@@ -11878,7 +12047,7 @@ class Block(nn.Module):
 
     def forward_logical_chunk(self, x, memory=None, max_history_tokens=0):
         with nvtx_range(self._profile_prefix() + "/ATTN_LOGICAL"):
-            if self.is_kda_layer and self.training:
+            if self.mixer_kind == "KDA" and self.training:
                 # Preserve the production attention-checkpoint memory envelope.
                 # Stateful tensors are detached outputs; only attn_out participates
                 # in the current chunk's autograd graph.
@@ -11902,6 +12071,37 @@ class Block(nn.Module):
                     "conv": {"qkv": conv_qkv.detach()},
                     "recurrent_state": recurrent_state.detach(),
                 }
+            elif self.mixer_kind == "GDN2" and self.training:
+                use_conv = bool(getattr(self.attn, "use_short_conv", True))
+
+                def _logical_gdn2_checkpoint(inp):
+                    attn_out, checkpoint_memory = self.attn.forward_logical_chunk(
+                        self.ln_1(inp), memory=memory
+                    )
+                    rec_state = checkpoint_memory["recurrent_state"]
+                    if not use_conv:
+                        return attn_out, rec_state
+                    conv = checkpoint_memory.get("conv") or {}
+                    return attn_out, rec_state, conv["q"], conv["k"], conv["v"]
+
+                if use_conv:
+                    attn_out, recurrent_state, conv_q, conv_k, conv_v = activation_checkpoint(
+                        _logical_gdn2_checkpoint, x
+                    )
+                    new_memory = {
+                        "conv": {
+                            "q": conv_q.detach(),
+                            "k": conv_k.detach(),
+                            "v": conv_v.detach(),
+                        },
+                        "recurrent_state": recurrent_state.detach(),
+                    }
+                else:
+                    attn_out, recurrent_state = activation_checkpoint(_logical_gdn2_checkpoint, x)
+                    new_memory = {
+                        "conv": None,
+                        "recurrent_state": recurrent_state.detach(),
+                    }
             elif self.is_kda_layer:
                 attn_out, new_memory = self.attn.forward_logical_chunk(
                     self.ln_1(x), memory=memory
@@ -12276,8 +12476,7 @@ def compute_main_mtp_cutce_eager(
     return main_loss, mtp_loss
 
 
-# Replaced by the package copies (AST-equivalence verified).
-from train.common import (  # noqa: E402
+from speed.common import (  # noqa: E402
     flatten_state_tensors as _flatten_state_tensors,
     rebuild_state_tree as _rebuild_state_tree,
     state_tree_template as _state_tree_template,
@@ -12392,7 +12591,7 @@ class GPT(nn.Module):
         # weights with a small LM-style std before tying.
         self.apply(self._init_weights)
         for module in self.modules():
-            if getattr(module, "is_fused_mlp", False):
+            if hasattr(module, "reset_fused_parameters"):
                 module.reset_fused_parameters(self.config.init_std)
         if self.landmark_embedding is not None:
             nn.init.normal_(self.landmark_embedding, mean=0.0, std=self.config.init_std)
@@ -13077,7 +13276,7 @@ def resolve_single_token_id(tokenizer, token_text, name):
 
 
 # ===========================================================================
-# R24 Structured SBSTRUCT1 + Online Semantic FIM (inlined, no external module)
+# R24 Structured SBSTRUCT1 + Online Semantic FIM
 # ===========================================================================
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
@@ -13098,368 +13297,21 @@ import msgpack
 import numpy as np
 import torch
 
-SBSTRUCT_MAGIC = b'SBSTRUCT1\n'
-SBSTRUCT_SCHEMA = 'SBSTRUCT1'
-_SBSTRUCT_FRAME = struct.Struct('<I')
-SBSTRUCT_SPECIAL_IDS = {
-    '<|pad|>':0,'<|bos|>':1,'<|eos|>':2,'<|unk|>':3,
-    '<|fim_prefix|>':4,'<|fim_middle|>':5,'<|fim_suffix|>':6,
-    '<|repo_start|>':7,'<|repo_end|>':8,'<|file_start|>':9,'<|file_end|>':10,
-    '<|document_start|>':11,'<|document_end|>':12,
-}
-
-
-
-def _stable_u64(*parts: Any) -> int:
-    h=hashlib.blake2b(digest_size=8)
-    for p in parts:
-        h.update(str(p).encode('utf-8','surrogatepass')); h.update(b'\0')
-    return int.from_bytes(h.digest(),'little')
-
-
-def _enc(tokenizer, text: str) -> list[int]:
-    backend = getattr(tokenizer, "_tokenizer", None)
-    if backend is not None and hasattr(backend, "encode"):
-        return backend.encode(text, add_special_tokens=False).ids
-    out = tokenizer.encode(text, add_special_tokens=False)
-    ids = getattr(out, "ids", out)
-    if isinstance(ids, list) and (not ids or type(ids[0]) is int):
-        return ids
-    return [int(x) for x in ids]
-
-
-def _enc_batch(tokenizer, texts: Sequence[str]) -> list[list[int]]:
-    if not texts:
-        return []
-    backend = getattr(tokenizer, "_tokenizer", None)
-    if backend is not None and hasattr(backend, "encode_batch"):
-        return [enc.ids for enc in backend.encode_batch(list(texts), add_special_tokens=False)]
-    return [_enc(tokenizer, t) for t in texts]
-
-
-def _token_id(tokenizer, token: str) -> int:
-    if hasattr(tokenizer,'token_to_id'):
-        v=tokenizer.token_to_id(token)
-    else:
-        v=tokenizer.convert_tokens_to_ids(token)
-    if v is None or int(v) < 0:
-        raise RuntimeError(f'missing special token {token!r}')
-    return int(v)
-
-
-def validate_tokenizer_contract(tokenizer) -> dict[str,int]:
-    got={}
-    for token, expected in SBSTRUCT_SPECIAL_IDS.items():
-        tid=_token_id(tokenizer,token)
-        if tid != expected:
-            raise RuntimeError(f'structured tokenizer mismatch {token}: expected {expected}, got {tid}')
-        if _enc(tokenizer,token) != [tid]:
-            raise RuntimeError(f'structured special token is not atomic: {token}')
-        if _enc(tokenizer,'A'+token+'B') != _enc(tokenizer,'A')+[tid]+_enc(tokenizer,'B'):
-            raise RuntimeError(f'structured special token is not boundary stable: {token}')
-        got[token]=tid
-    if int(getattr(tokenizer,'bos_token_id',got['<|bos|>'])) != got['<|bos|>']:
-        raise RuntimeError('bos_token_id does not match <|bos|>')
-    if int(getattr(tokenizer,'eos_token_id',got['<|eos|>'])) != got['<|eos|>']:
-        raise RuntimeError('eos_token_id does not match <|eos|>')
-    if int(getattr(tokenizer,'pad_token_id',got['<|pad|>'])) != got['<|pad|>']:
-        raise RuntimeError('pad_token_id does not match <|pad|>')
-    return got
-
-
-@dataclass
-class TransformOutput:
-    ids: list[int]
-    labels: list[int]
-    mode: str
-    source_group: int
-    context_roles: list[str]
-
-
-class StructuredOnlineTransformer:
-    """SBSTRUCT1 -> r24 token/label sequence.
-
-    Source groups: 0=code, 1=web/academic/wiki/general, 2=math.
-    FIM gating follows r24 phase ratios; within code FIM the semantic modes are
-    capability-aware. FIM labels preserve the existing r24 full|middle_only objective.
-    """
-    def __init__(self, tokenizer, *, block_size: int, seed: int, fim_loss_mode: str,
-                 fim_score_eos: bool, phase_fim_ratios: Sequence[Sequence[float]],
-                 max_tree_paths: int=200, max_contexts: int=8):
-        self.tokenizer=tokenizer; self.block_size=int(block_size); self.seed=int(seed)
-        self.fim_loss_mode=str(fim_loss_mode).lower(); self.fim_score_eos=bool(fim_score_eos)
-        if self.fim_loss_mode not in ('full','middle_only'): raise RuntimeError('FIM_LOSS_MODE must be full|middle_only')
-        self.phase_fim_ratios=[tuple(float(x) for x in row) for row in phase_fim_ratios]
-        if len(self.phase_fim_ratios)!=3 or any(len(x)!=3 for x in self.phase_fim_ratios):
-            raise RuntimeError('structured FIM curriculum requires 3 phases x 3 source groups')
-        self.max_tree_paths=int(max_tree_paths); self.max_contexts=int(max_contexts)
-        self.sid=validate_tokenizer_contract(tokenizer)
-        self.bos=int(getattr(tokenizer,'bos_token_id',self.sid['<|bos|>']))
-        self.eos=int(getattr(tokenizer,'eos_token_id',self.sid['<|eos|>']))
-
-    @staticmethod
-    def source_group(record: Mapping[str,Any]) -> int:
-        source=str(record.get('source') or '')
-        if source=='code': return 0
-        if source.startswith('math_'): return 2
-        return 1
-
-    def _gate(self, record, data_epoch: int, phase: int) -> bool:
-        group=self.source_group(record); p=self.phase_fim_ratios[phase][group]
-        if p<=0: return False
-        x=_stable_u64(self.seed,data_epoch,int(record['sample_id']),phase,'fim-gate') / 2**64
-        return x < p
-
-    def _choose_code_mode(self, record, data_epoch: int, phase: int) -> str:
-        if not self._gate(record,data_epoch,phase): return 'causal'
-        caps=set(record.get('capabilities') or [])
-        weights=[]
-        for name,w in [('ast_fim',.20),('semantic_fim',.64),('test_aware_fim',.16)]:
-            if name in caps: weights.append((name,w))
-        if not weights:
-            return 'ordinary_fim' if 'ordinary_fim' in caps else 'causal'
-        total=sum(w for _,w in weights)
-        r=(_stable_u64(self.seed,data_epoch,int(record['sample_id']),phase,'code-mode') / 2**64)*total
-        acc=0.0
-        for name,w in weights:
-            acc+=w
-            if r < acc: return name
-        return weights[-1][0]
-
-    def _finish_labels(self, prompt: list[int], target: list[int], *, fim: bool) -> tuple[list[int],list[int]]:
-        if fim:
-            seq=[self.bos]+prompt+target+[self.eos]
-            if self.fim_loss_mode=='middle_only':
-                labels=[-1]*(1+len(prompt))+list(target)+[self.eos if self.fim_score_eos else -1]
-            else:
-                labels=list(seq); labels[0]=-1
-                if not self.fim_score_eos: labels[-1]=-1
-        else:
-            seq=[self.bos]+prompt+[self.eos]
-            labels=[-1]+list(prompt)+[self.eos]
-        if len(seq)!=len(labels): raise RuntimeError('structured seq/label alignment drift')
-        return seq,labels
-
-    def _ctx_priority(self, ctx: Mapping[str,Any], mode: str) -> tuple:
-        role=str(ctx.get('role') or 'related')
-        if mode=='test_aware_fim': role_rank=0 if role in ('test','tested_by') else 1
-        else: role_rank={'tested_by':0,'test':0,'called_by':1,'calls':2,'imports':3,'imported_by':3,'companion':4}.get(role,5)
-        return (role_rank,-float(ctx.get('score',0.0)),str(ctx.get('path','')),str(ctx.get('symbol','')))
-
-    def _contexts(self, record, mode: str) -> list[Mapping[str,Any]]:
-        ctx=list(record['structured'].get('context') or [])
-        ctx.sort(key=lambda x:self._ctx_priority(x,mode))
-        return ctx[:self.max_contexts]
-
-    def _code_prefix_ids(self, record, contexts: Sequence[Mapping[str,Any]]) -> tuple[list[int],list[str]]:
-        s=record['structured']; repo=s.get('repo') or {}; out=[];roles=[]
-        if contexts:
-            out.append(self.sid['<|repo_start|>'])
-            out += _enc(self.tokenizer,f"\nrepo={repo.get('repo_path','')}\n")
-            tree=list(repo.get('tree') or [])[:self.max_tree_paths]
-            if tree: out += _enc(self.tokenizer,'tree:\n'+'\n'.join(str(x) for x in tree)+'\n')
-            for ctx in contexts:
-                role=str(ctx.get('role') or 'related'); roles.append(role)
-                out.append(self.sid['<|file_start|>'])
-                out += _enc(self.tokenizer,f"\nrole={role}\npath={ctx.get('path','')}\nsymbol={ctx.get('symbol','')}\n")
-                out += _enc(self.tokenizer,str(ctx.get('text') or ''))
-                out.append(self.sid['<|file_end|>'])
-        return out,roles
-
-    def _target_header(self,target):
-        return [self.sid['<|file_start|>']] + _enc(self.tokenizer,f"\npath={target.get('path','')}\nsymbol={target.get('symbol','')}\n")
-
-    def _code_causal(self,record,contexts):
-        target=record['structured']['target']; prefix,roles=self._code_prefix_ids(record,contexts)
-        header=self._target_header(target); target_ids=_enc(self.tokenizer,str(target['text']))
-        tail=[self.sid['<|file_end|>']] + ([self.sid['<|repo_end|>']] if contexts else [])
-        # BOS/EOS and structural controls are never truncated. If the validated base sample
-        # lands a few tokens above the model context after online serialization, trim only
-        # causal target payload; FIM targets are never truncated.
-        payload_budget=(self.block_size+1)-2-len(prefix)-len(header)-len(tail)
-        if payload_budget < 0:
-            payload_budget=0
-        if len(target_ids)>payload_budget:
-            target_ids=target_ids[:payload_budget]
-        body=prefix+header+target_ids+tail
-        seq,lab=self._finish_labels(body,[],fim=False)
-        return TransformOutput(seq,lab,'causal',0,roles)
-
-    def _choose_span(self,record,data_epoch):
-        spans=list(record['structured']['target'].get('fim_candidates') or [])
-        if not spans: raise ValueError('structured FIM requested without span')
-        preferred={'body','statement','return_statement','assignment','expression_statement','block','compound_statement'}
-        spans.sort(key=lambda x:(0 if str(x.get('kind')) in preferred else 1,abs((int(x['end'])-int(x['start']))-512),int(x['start']),int(x['end'])))
-        top=spans[:min(8,len(spans))]
-        return top[_stable_u64(self.seed,data_epoch,int(record['sample_id']),'span')%len(top)]
-
-    def _code_span_fim(self,record,mode,contexts,span):
-        target=record['structured']['target']; text=str(target['text']);a=int(span['start']);b=int(span['end'])
-        prefix_text=text[:a]; middle_text=text[a:b]; suffix_text=text[b:]
-        ctx,roles=self._code_prefix_ids(record,contexts); header=self._target_header(target)
-        p=[self.sid['<|fim_prefix|>']]+ctx+header+_enc(self.tokenizer,prefix_text)
-        s=[self.sid['<|fim_suffix|>']]+_enc(self.tokenizer,suffix_text)+[self.sid['<|file_end|>']]
-        if contexts:s.append(self.sid['<|repo_end|>'])
-        prompt=p+s+[self.sid['<|fim_middle|>']]
-        target_ids=_enc(self.tokenizer,middle_text)
-        seq,lab=self._finish_labels(prompt,target_ids,fim=True)
-        return TransformOutput(seq,lab,mode,0,roles)
-
-    def _ordinary_fim(self,record,data_epoch):
-        target=record['structured']['target']; ids=_enc(self.tokenizer,str(target['text']));n=len(ids)
-        if n<16:return self._code_causal(record,[])
-        min_mid=4; max_mid=max(min_mid,min(n-2,int(n*.5)))
-        m=min_mid+_stable_u64(self.seed,data_epoch,int(record['sample_id']),'ordinary-len')%max(1,max_mid-min_mid+1)
-        start=_stable_u64(self.seed,data_epoch,int(record['sample_id']),'ordinary-start')%max(1,n-m+1);end=start+m
-        prompt=[self.sid['<|fim_prefix|>']]+self._target_header(target)+ids[:start]+[self.sid['<|fim_suffix|>']]+ids[end:]+[self.sid['<|file_end|>'],self.sid['<|fim_middle|>']]
-        seq,lab=self._finish_labels(prompt,ids[start:end],fim=True)
-        return TransformOutput(seq,lab,'ordinary_fim',0,[])
-
-    def _encode_code_parts(self, record, contexts: Sequence[Mapping[str, Any]], extra_texts: Sequence[str]):
-        """Batch-tokenize all code record segments in one GIL-releasing Rust call."""
-        s = record['structured']
-        repo = s.get('repo') or {}
-        target = s['target']
-        texts: list[str] = []
-        has_tree = False
-        if contexts:
-            texts.append(f"\nrepo={repo.get('repo_path','')}\n")
-            tree = list(repo.get('tree') or [])[:self.max_tree_paths]
-            if tree:
-                has_tree = True
-                texts.append('tree:\n' + '\n'.join(str(x) for x in tree) + '\n')
-            for ctx in contexts:
-                role = str(ctx.get('role') or 'related')
-                texts.append(f"\nrole={role}\npath={ctx.get('path','')}\nsymbol={ctx.get('symbol','')}\n")
-                texts.append(str(ctx.get('text') or ''))
-        texts.append(f"\npath={target.get('path','')}\nsymbol={target.get('symbol','')}\n")
-        texts.extend(extra_texts)
-
-        encoded = _enc_batch(self.tokenizer, texts)
-        cursor = 0
-        repo_header_ids: list[int] = []
-        ctx_blocks: list[list[int]] = []
-        ctx_roles: list[str] = []
-        if contexts:
-            repo_header_ids = [self.sid['<|repo_start|>']] + encoded[cursor]
-            cursor += 1
-            if has_tree:
-                repo_header_ids = repo_header_ids + encoded[cursor]
-                cursor += 1
-            f_start = self.sid['<|file_start|>']
-            f_end = self.sid['<|file_end|>']
-            for ctx in contexts:
-                ctx_roles.append(str(ctx.get('role') or 'related'))
-                hdr_ids = encoded[cursor]
-                body_ids = encoded[cursor + 1]
-                cursor += 2
-                ctx_blocks.append([f_start] + hdr_ids + body_ids + [f_end])
-        target_header_ids = [self.sid['<|file_start|>']] + encoded[cursor]
-        cursor += 1
-        extra_ids = encoded[cursor:]
-        return repo_header_ids, ctx_blocks, ctx_roles, target_header_ids, extra_ids
-
-    def _code_causal_compacted(self, record, contexts: Sequence[Mapping[str, Any]]) -> TransformOutput:
-        target = record['structured']['target']
-        repo_hdr, ctx_blocks, ctx_roles, header, (target_ids,) = self._encode_code_parts(
-            record, contexts, (str(target['text']),)
-        )
-        f_end = self.sid['<|file_end|>']
-        r_end = self.sid['<|repo_end|>']
-        # Compact contexts in O(1) without re-tokenizing if prefix+header+tail alone exceeds block_size+1.
-        prefix_len = (len(repo_hdr) + sum(len(b) for b in ctx_blocks)) if ctx_blocks else 0
-        while ctx_blocks and (2 + prefix_len + len(header) + 2) > self.block_size + 1:
-            removed = ctx_blocks.pop()
-            ctx_roles.pop()
-            prefix_len = (prefix_len - len(removed)) if ctx_blocks else 0
-        prefix: list[int] = []
-        if ctx_blocks:
-            prefix.extend(repo_hdr)
-            for blk in ctx_blocks:
-                prefix.extend(blk)
-            tail = [f_end, r_end]
-        else:
-            tail = [f_end]
-        payload_budget = max(0, (self.block_size + 1) - 2 - len(prefix) - len(header) - len(tail))
-        if len(target_ids) > payload_budget:
-            target_ids = target_ids[:payload_budget]
-        body = prefix + header + target_ids + tail
-        seq, lab = self._finish_labels(body, [], fim=False)
-        return TransformOutput(seq, lab, 'causal', 0, ctx_roles)
-
-    def _code_span_fim_compacted(self, record, mode: str, contexts: Sequence[Mapping[str, Any]], span) -> TransformOutput:
-        target = record['structured']['target']
-        text = str(target['text'])
-        a = int(span['start'])
-        b = int(span['end'])
-        repo_hdr, ctx_blocks, ctx_roles, header, (pre_ids, mid_ids, suf_ids) = self._encode_code_parts(
-            record, contexts, (text[:a], text[a:b], text[b:])
-        )
-        # Total length = BOS(1) + fim_prefix(1) + ctx + header + pre + fim_suffix(1) + suf + file_end(1) + [repo_end(1)] + fim_middle(1) + mid + EOS(1)
-        base_len = 6 + len(header) + len(pre_ids) + len(suf_ids) + len(mid_ids)
-        ctx_sum = sum(len(blk) for blk in ctx_blocks)
-        while ctx_blocks and (base_len + len(repo_hdr) + ctx_sum + 1) > self.block_size + 1:
-            removed = ctx_blocks.pop()
-            ctx_roles.pop()
-            ctx_sum -= len(removed)
-        ctx_ids: list[int] = []
-        if ctx_blocks:
-            ctx_ids.extend(repo_hdr)
-            for blk in ctx_blocks:
-                ctx_ids.extend(blk)
-        p = [self.sid['<|fim_prefix|>']] + ctx_ids + header + pre_ids
-        s = [self.sid['<|fim_suffix|>']] + suf_ids + [self.sid['<|file_end|>']]
-        if ctx_blocks:
-            s.append(self.sid['<|repo_end|>'])
-        prompt = p + s + [self.sid['<|fim_middle|>']]
-        seq, lab = self._finish_labels(prompt, mid_ids, fim=True)
-        return TransformOutput(seq, lab, mode, 0, ctx_roles)
-
-    def _document(self,record,data_epoch,phase,mode_override):
-        parts=list(record['structured']['parts']);texts=[str(x['text']) for x in parts];source=str(record['source'])
-        mode=mode_override
-        if mode is None:
-            mode='math_fim' if source.startswith('math_') and self._gate(record,data_epoch,phase) and 'math_fim' in set(record.get('capabilities') or []) else 'causal'
-        if mode=='math_fim':
-            choices=[int(x) for x in record['structured'].get('fim_candidate_indices') or []]
-            if not choices: mode='causal'
-            else:
-                idx=choices[_stable_u64(self.seed,data_epoch,int(record['sample_id']),'math-span')%len(choices)]
-                pre='\n\n'.join(texts[:idx]);mid=texts[idx];suf='\n\n'.join(texts[idx+1:])
-                pre_ids,suf_ids,mid_ids=_enc_batch(self.tokenizer,(pre,suf,mid))
-                prompt=[self.sid['<|fim_prefix|>'],self.sid['<|document_start|>']]+pre_ids+[self.sid['<|fim_suffix|>']]+suf_ids+[self.sid['<|document_end|>'],self.sid['<|fim_middle|>']]
-                seq,lab=self._finish_labels(prompt,mid_ids,fim=True)
-                return TransformOutput(seq,lab,'math_fim',2,[])
-        doc_ids=_enc(self.tokenizer,'\n\n'.join(texts))
-        payload_budget=max(0,(self.block_size+1)-4)  # BOS + DOC_START + DOC_END + EOS
-        if len(doc_ids)>payload_budget: doc_ids=doc_ids[:payload_budget]
-        body=[self.sid['<|document_start|>']]+doc_ids+[self.sid['<|document_end|>']]
-        seq,lab=self._finish_labels(body,[],fim=False)
-        return TransformOutput(seq,lab,'causal',self.source_group(record),[])
-
-    def transform(self,record:Mapping[str,Any],*,data_epoch:int,phase:int,mode_override:str|None=None) -> TransformOutput:
-        # The full dataset was already validated; keep a cheap fail-closed check in the hot path.
-        if record.get('schema')!=SBSTRUCT_SCHEMA or int(record.get('sample_id',-1))<0: raise ValueError('invalid SBSTRUCT1 record')
-        if str(record.get('source'))!='code':
-            out=self._document(record,data_epoch,phase,mode_override)
-        else:
-            mode=mode_override or self._choose_code_mode(record,data_epoch,phase)
-            if mode=='causal':
-                contexts=self._contexts(record,mode)
-                out=self._code_causal_compacted(record,contexts)
-            elif mode=='ordinary_fim':
-                out=self._ordinary_fim(record,data_epoch)
-            else:
-                span=self._choose_span(record,data_epoch); contexts=self._contexts(record,mode)
-                out=self._code_span_fim_compacted(record,mode,contexts,span)
-        if len(out.ids)>self.block_size+1:
-            # Structured render was capped at the same context length, but online control/BPE
-            # boundaries can add a few tokens. Fail closed rather than silently truncating FIM.
-            if out.mode!='causal':
-                fallback=self.transform(record,data_epoch=data_epoch,phase=phase,mode_override='causal')
-                if len(fallback.ids)<=self.block_size+1:return fallback
-            raise RuntimeError(f'structured sample {record.get("sample_id")} exceeds block_size after context compaction: {len(out.ids)}>{self.block_size+1}')
-        return out
+from speed.sbstruct_worker import (  # noqa: E402
+    SBSTRUCT_MAGIC,
+    SBSTRUCT_SCHEMA,
+    SBSTRUCT_SPECIAL_IDS,
+    SBStructSubprocessPool,
+    StructuredOnlineTransformer,
+    TransformOutput,
+    _SBSTRUCT_FRAME,
+    _enc,
+    _enc_batch,
+    _stable_u64,
+    _token_id,
+    sbstruct_worker_task,
+    validate_tokenizer_contract,
+)
 
 
 class StructuredTrainpackIndex:
@@ -13524,20 +13376,45 @@ class StructuredOnlinePacker:
     def __init__(self,tokenizer,block_size,data_root,*,micro_batch_size=1,num_workers=4,prefetch_factor=2,pin_memory=True,start_step=0,data_seed=42,
                  tokenizer_sha256=None,fim_loss_mode='full',fim_score_eos=True,curriculum_max_steps=500,curriculum_boundary_fracs=(.2,.5),
                  curriculum_fim_ratios=((.5,0,.25),(.75,0,.5),(1,0,1)),fim_debug_samples=0,logical_continuation=False):
+        self._closed=False;self._pending=deque();self._executor=None;self.index=None
+        self.documents_consumed=0;self._submit_doc=0;self._pending_phase=0
         if not bool(getattr(tokenizer,'is_fast',False)): raise RuntimeError('structured online pipeline requires fast tokenizer')
         self.tokenizer=tokenizer; self.block_size=int(block_size);self.micro_batch_size=int(micro_batch_size);self.pin_memory=bool(pin_memory);self.logical_continuation=bool(logical_continuation)
         self.data_root=str(Path(data_root).expanduser().resolve());self.index=StructuredTrainpackIndex(self.data_root,expected_tokenizer_sha256=tokenizer_sha256)
-        self.data_seed=int(data_seed);self.train_step=int(start_step);self.curriculum_max_steps=max(1,int(curriculum_max_steps));self.curriculum_boundary_fracs=tuple(float(x) for x in curriculum_boundary_fracs)
-        self.curriculum_fim_ratios=[tuple(float(x) for x in r) for r in curriculum_fim_ratios]
-        self.transformer=StructuredOnlineTransformer(tokenizer,block_size=self.block_size,seed=self.data_seed,fim_loss_mode=fim_loss_mode,fim_score_eos=fim_score_eos,phase_fim_ratios=self.curriculum_fim_ratios)
-        self.tokens=array.array('q');self.labels=array.array('q');self.tasks=array.array('q')
-        self.documents_consumed=0;self._perm_epoch=None;self._perm=None
-        self.worker_count=max(1,int(num_workers));self.prefetch_factor=max(1,int(prefetch_factor));self._executor=ThreadPoolExecutor(max_workers=self.worker_count,thread_name_prefix='sbstruct')
-        self._pending=deque();self._submit_doc=self.documents_consumed;self._pending_phase=self._curriculum_phase();self._closed=False
-        self.last_batch_build_seconds=0.0;self.batches_emitted=0;self.fim_docs=0;self.normal_docs=0;self.short_docs=0
-        self.source_tokens_total=[0,0,0];self.fim_by_source=[0,0,0];self.normal_by_source=[0,0,0];self.valid_tokens_total=0;self.total_label_tokens=0;self.fim_valid_tokens_total=0;self.normal_valid_tokens_total=0
-        self.mode_docs=Counter();self.fim_debug_samples=int(fim_debug_samples)
-        print(f'📦 SBSTRUCT1 online-FIM pipeline | records={len(self.index):,} files={len(self.index.files)} workers={self.worker_count} prefetch={self.prefetch_factor} exact_resume=1')
+        try:
+            self.data_seed=int(data_seed);self.train_step=int(start_step);self.curriculum_max_steps=max(1,int(curriculum_max_steps));self.curriculum_boundary_fracs=tuple(float(x) for x in curriculum_boundary_fracs)
+            self.curriculum_fim_ratios=[tuple(float(x) for x in r) for r in curriculum_fim_ratios]
+            self.transformer=StructuredOnlineTransformer(tokenizer,block_size=self.block_size,seed=self.data_seed,fim_loss_mode=fim_loss_mode,fim_score_eos=fim_score_eos,phase_fim_ratios=self.curriculum_fim_ratios)
+            self.tokens=array.array('q');self.labels=array.array('q');self.tasks=array.array('q')
+            self._perm_epoch=None;self._perm=None
+            self.worker_count=max(1,int(num_workers));self.prefetch_factor=max(1,int(prefetch_factor))
+            use_mp = os.environ.get('SBSTRUCT_MP_WORKERS', '1') != '0' and hasattr(tokenizer, 'backend_tokenizer')
+            self._use_mp = bool(use_mp)
+            if self._use_mp:
+                tok_json = tokenizer.backend_tokenizer.to_str()
+                file_paths = tuple(str(p) for p in self.index.files)
+                self._executor = SBStructSubprocessPool(
+                    max_workers=self.worker_count,
+                    file_paths=file_paths,
+                    tokenizer_json=tok_json,
+                    block_size=self.block_size,
+                    data_seed=self.data_seed,
+                    fim_loss_mode=fim_loss_mode,
+                    fim_score_eos=fim_score_eos,
+                    curriculum_fim_ratios=tuple(self.curriculum_fim_ratios),
+                )
+                worker_backend = 'subprocess'
+            else:
+                self._executor = ThreadPoolExecutor(max_workers=self.worker_count, thread_name_prefix='sbstruct')
+                worker_backend = 'thread'
+            self._submit_doc=self.documents_consumed;self._pending_phase=self._curriculum_phase()
+            self.last_batch_build_seconds=0.0;self.batches_emitted=0;self.fim_docs=0;self.normal_docs=0;self.short_docs=0
+            self.source_tokens_total=[0,0,0];self.fim_by_source=[0,0,0];self.normal_by_source=[0,0,0];self.valid_tokens_total=0;self.total_label_tokens=0;self.fim_valid_tokens_total=0;self.normal_valid_tokens_total=0
+            self.mode_docs=Counter();self.fim_debug_samples=int(fim_debug_samples)
+        except BaseException:
+            self.close()
+            raise
+        print(f'📦 SBSTRUCT1 online-FIM pipeline | records={len(self.index):,} files={len(self.index.files)} workers={self.worker_count} backend={worker_backend} prefetch={self.prefetch_factor} exact_resume=1')
 
     def __iter__(self):return self
     def current_train_step(self):return int(self.train_step)
@@ -13566,7 +13443,7 @@ class StructuredOnlinePacker:
     def _logical_ref(self,doc_no:int):
         n=len(self.index);epoch=int(doc_no//n);pos=int(doc_no%n);return epoch,int(self._permutation(epoch)[pos])
     def _task(self,doc_no:int,phase:int):
-        epoch,idx=self._logical_ref(doc_no);row=self.index.read(idx);out=self.transformer.transform(row,data_epoch=epoch,phase=phase);return doc_no,epoch,row,out
+        epoch,idx=self._logical_ref(doc_no);row=self.index.read(idx);out=self.transformer.transform(row,data_epoch=epoch,phase=phase);return doc_no,epoch,idx,out
     def _reset_prefetch(self):
         for _,f in self._pending:f.cancel()
         self._pending.clear();self._submit_doc=self.documents_consumed;self._pending_phase=self._curriculum_phase()
@@ -13575,13 +13452,20 @@ class StructuredOnlinePacker:
         if phase!=self._pending_phase:self._reset_prefetch();self._pending_phase=phase
         limit=self.worker_count*self.prefetch_factor
         while len(self._pending)<limit:
-            doc=self._submit_doc;f=self._executor.submit(self._task,doc,phase);self._pending.append((doc,f));self._submit_doc+=1
+            doc=self._submit_doc
+            if self._use_mp:
+                epoch,idx=self._logical_ref(doc)
+                fi,off,n=self.index.ptrs[idx]
+                f=self._executor.submit(sbstruct_worker_task,doc,epoch,idx,fi,off,n,phase)
+            else:
+                f=self._executor.submit(self._task,doc,phase)
+            self._pending.append((doc,f));self._submit_doc+=1
     def _next_record(self):
-        self._fill_prefetch();doc,f=self._pending.popleft();got_doc,epoch,row,out=f.result()
+        self._fill_prefetch();doc,f=self._pending.popleft();got_doc,epoch,idx,out=f.result()
         if got_doc!=doc or doc!=self.documents_consumed:raise RuntimeError('structured prefetch ordering drift')
-        self.documents_consumed+=1;self._fill_prefetch();return row,out
+        self.documents_consumed+=1;self._fill_prefetch();return idx,out
 
-    def _append_record(self,row,out):
+    def _append_record(self,idx,out):
         # Never split a FIM objective across a model block. If alignment would split it,
         # deterministically demote this record to causal rather than padding or corrupting FIM.
         if len(self.tokens)>=self.block_size+1:
@@ -13589,6 +13473,7 @@ class StructuredOnlinePacker:
         room=(self.block_size+1)-len(self.tokens)
         if out.mode!='causal' and len(out.ids)>room and len(self.tokens)!=0:
             n=len(self.index);epoch=(self.documents_consumed-1)//n
+            row=self.index.read(idx)
             out=self.transformer.transform(row,data_epoch=epoch,phase=self._curriculum_phase(),mode_override='causal')
         if out.labels: out.labels[0]=-1
         group=out.source_group;self.source_tokens_total[group]+=len(out.ids);self.mode_docs[out.mode]+=1
@@ -13600,7 +13485,7 @@ class StructuredOnlinePacker:
 
     def _one_sample(self):
         while len(self.tokens)<self.block_size+1:
-            row,out=self._next_record();self._append_record(row,out)
+            idx,out=self._next_record();self._append_record(idx,out)
         bs=self.block_size
         x=torch.frombuffer(memoryview(self.tokens)[:bs],dtype=torch.long).clone()
         y=torch.frombuffer(memoryview(self.labels)[1:bs+1],dtype=torch.long).clone()
@@ -13634,8 +13519,23 @@ class StructuredOnlinePacker:
         c=state.get('counters',{});self.fim_docs=int(c.get('fim_docs',0));self.normal_docs=int(c.get('normal_docs',0));self.short_docs=int(c.get('short_docs',0));self.fim_by_source=[int(x) for x in c.get('fim_by_source',[0,0,0])];self.normal_by_source=[int(x) for x in c.get('normal_by_source',[0,0,0])];self.source_tokens_total=[int(x) for x in c.get('source_tokens_total',[0,0,0])];self.valid_tokens_total=int(c.get('valid_tokens_total',0));self.total_label_tokens=int(c.get('total_label_tokens',0));self.fim_valid_tokens_total=int(c.get('fim_valid_tokens_total',0));self.normal_valid_tokens_total=int(c.get('normal_valid_tokens_total',0));self.mode_docs=Counter(c.get('mode_docs',{}));self._reset_prefetch()
         print(f'✅ SBSTRUCT1 data state restored exactly | docs={self.documents_consumed:,} buffer={len(self.tokens):,}')
     def close(self):
-        if self._closed:return
-        self._closed=True;self._reset_prefetch();self._executor.shutdown(wait=True,cancel_futures=True);self.index.close()
+        if getattr(self,'_closed',True):return
+        self._closed=True
+        pending=getattr(self,'_pending',None)
+        if pending is not None:
+            for _,f in pending:
+                try:f.cancel()
+                except Exception:pass
+            pending.clear()
+        executor=getattr(self,'_executor',None)
+        index=getattr(self,'index',None)
+        self._executor=None;self.index=None
+        try:
+            if executor is not None:
+                executor.shutdown(wait=True,cancel_futures=True)
+        finally:
+            if index is not None:
+                index.close()
     def __del__(self):
         try:self.close()
         except Exception:pass
@@ -14432,7 +14332,12 @@ def capture_sm120_fp4_training_state(model: nn.Module) -> dict[str, Any]:
             (SM120ReleaseTrunkFP4MLP, SM120ReleaseKDAQKVFP4Linear, SM120ReleaseKDAOFP4Linear),
         )
     }
-    expected_count = (_EXPECTED_TRUNK_LAYERS + _EXPECTED_KDA_QKV_LAYERS + _EXPECTED_KDA_O_LAYERS) * int(getattr(model.config, "loop_steps", 1))
+    per_loop_expected = (
+        _EXPECTED_TRUNK_LAYERS
+        if _model_uses_gdn2(model)
+        else (_EXPECTED_TRUNK_LAYERS + _EXPECTED_KDA_QKV_LAYERS + _EXPECTED_KDA_O_LAYERS)
+    )
+    expected_count = per_loop_expected * int(getattr(model.config, "loop_steps", 1))
     if len(found) != expected_count:
         raise RuntimeError(
             f"long-train FP4 checkpoint expected {expected_count} owners, found {len(found)}"
@@ -14541,10 +14446,10 @@ def _longtrain_require_te_state_export(model: nn.Module) -> None:
         )
 
 
-def _longtrain_runtime_state(step: int, optimizer) -> dict[str, Any]:
+def _longtrain_runtime_state(step: int, optimizer, *, use_gdn2: bool = False) -> dict[str, Any]:
     if _TRACKER.live:
         raise RuntimeError("cannot checkpoint with live exact-KDA memos")
-    if int(_TRACKER.optimizer_step) != int(step):
+    if not use_gdn2 and int(_TRACKER.optimizer_step) != int(step):
         raise RuntimeError(
             f"checkpoint step/tracker mismatch: step={step} tracker={_TRACKER.optimizer_step}"
         )
@@ -14553,12 +14458,14 @@ def _longtrain_runtime_state(step: int, optimizer) -> dict[str, Any]:
         raise RuntimeError(
             f"checkpoint step/Muon mismatch: step={step} muon={muon_diag.get('steps')}"
         )
-    return {
+    state = {
         "step": int(step),
-        "exact_kda_optimizer_step": int(_TRACKER.optimizer_step),
         "mlp_audit_step": int(_R20_MLP_AUDIT_STEP),
         "muon_steps": int(muon_diag["steps"]),
     }
+    if not use_gdn2:
+        state["exact_kda_optimizer_step"] = int(_TRACKER.optimizer_step)
+    return state
 
 
 def restore_longtrain_runtime_step(step: int, state: dict[str, Any] | None = None) -> None:
@@ -14967,15 +14874,15 @@ def _longtrain_runtime_signature() -> dict[str, Any]:
         "train_sha256": _sha256_file(__file__),
         "hisa_enabled": os.environ.get("HISA_ENABLED", "1") == "1",
         "hisa_block_top_m": int(os.environ.get("HISA_BLOCK_TOP_M", "32")),
-        "hisa_token_top_k": int(os.environ.get("HISA_TOKEN_TOP_K", "1024")),
+        "hisa_token_top_k": int(os.environ.get("HISA_TOKEN_TOP_K", "0")),
         "landmark_remote_top_m": int(os.environ.get("LANDMARK_REMOTE_TOP_M", "32")),
-        "landmark_remote_route_tile": int(os.environ.get("LANDMARK_REMOTE_ROUTE_TILE", "16")),
+        "landmark_remote_route_tile": int(os.environ.get("LANDMARK_REMOTE_ROUTE_TILE", "64")),
         "landmark_remote_route_query_chunk": int(os.environ.get("LANDMARK_REMOTE_ROUTE_QUERY_CHUNK", "2048")),
     }
 
 
 def build_checkpoint_config(config, tokenizer_name, sources):
-    return {
+    cfg = {
         "loop_steps": int(getattr(config, "loop_steps", 1)),
         "loop_superblock_size": 4,
         "loop_runtime_schema": _LOOP_RUNTIME_SCHEMA,
@@ -14994,11 +14901,11 @@ def build_checkpoint_config(config, tokenizer_name, sources):
         "landmark_block_size": int(getattr(config, "landmark_block_size", 64)),
         "landmark_num_blocks": int(getattr(config, "landmark_num_blocks", 0)),
         "landmark_remote_top_m": int(getattr(config, "landmark_remote_top_m", 0)),
-        "landmark_remote_route_tile": int(getattr(config, "landmark_remote_route_tile", 16)),
+        "landmark_remote_route_tile": int(getattr(config, "landmark_remote_route_tile", 64)),
         "landmark_remote_route_query_chunk": int(getattr(config, "landmark_remote_route_query_chunk", 2048)),
         "hisa_enabled": bool(getattr(config, "hisa_enabled", False)),
         "hisa_block_top_m": int(getattr(config, "hisa_block_top_m", 32)),
-        "hisa_token_top_k": int(getattr(config, "hisa_token_top_k", 1024)),
+        "hisa_token_top_k": int(getattr(config, "hisa_token_top_k", 0)),
         "n_layer": int(config.n_layer),
         "n_head": int(config.n_head),
         "n_embd": int(config.n_embd),
@@ -15082,6 +14989,19 @@ def build_checkpoint_config(config, tokenizer_name, sources):
         },
         "loss_backend": config.loss_backend,
     }
+    if str(getattr(config, "kda_mixer", "kda")).lower() == "gdn2":
+        cfg["kda_mixer"] = "gdn2"
+        cfg["gdn2_head_dim"] = int(getattr(config, "gdn2_head_dim", 128))
+        cfg["gdn2_expand_v"] = float(getattr(config, "gdn2_expand_v", 1.0))
+        cfg["gdn2_num_v_heads"] = int(getattr(config, "gdn2_num_v_heads", 0))
+        cfg["gdn2_short_conv_kernel_size"] = int(getattr(config, "gdn2_short_conv_kernel_size", 4))
+        cfg["gdn2_use_short_conv"] = bool(getattr(config, "gdn2_use_short_conv", True))
+        cfg["gdn2_allow_neg_eigval"] = bool(getattr(config, "gdn2_allow_neg_eigval", False))
+        cfg["gdn2_safe_gate"] = bool(getattr(config, "gdn2_safe_gate", False))
+        cfg["gdn2_gate_lower_bound"] = float(getattr(config, "gdn2_gate_lower_bound", -5.0))
+        cfg["gdn2_fused"] = bool(getattr(config, "gdn2_fused", True))
+        cfg["gdn2_fuse_in_norm"] = bool(getattr(config, "gdn2_fuse_in_norm", True))
+    return cfg
 
 _R29_RESUME_TRAINING_DEFAULTS = {
     "r29_split_conv_bwd": False,
@@ -15271,7 +15191,9 @@ def save_checkpoint(model, optimizer, step, path="checkpoint.pt", dataset=None, 
     if _INTEGRATED_LONG_TRAIN:
         _longtrain_require_te_state_export(raw)
         fp4_runtime = capture_sm120_fp4_training_state(raw)
-        runtime_state = _longtrain_runtime_state(int(step), optimizer)
+        runtime_state = _longtrain_runtime_state(
+            int(step), optimizer, use_gdn2=_model_uses_gdn2(raw)
+        )
     else:
         fp4_runtime = None
         runtime_state = None
@@ -15386,13 +15308,16 @@ def apply_fp8_training_if_enabled(model, config):
         if ".attn." not in fqn:
             return False
         last = str(fqn).split(".")[-1]
-        if last not in {"qkv_proj", "o_proj"}:
-            return False
         try:
             parent = _parent_module_for_fqn(model, fqn)
         except Exception:
             return False
-        return getattr(parent, "attention_kind", "") == "kda"
+        kind = getattr(parent, "attention_kind", "")
+        if kind == "kda":
+            return last in {"qkv_proj", "o_proj"}
+        if kind == "gdn2":
+            return last in {"in_proj", "q_proj", "k_proj", "v_proj", "b_proj", "w_proj", "o_proj"}
+        return False
 
     def _selected(fqn, mod):
         if not isinstance(mod, nn.Linear):
@@ -15479,6 +15404,7 @@ def build_optimizer(model, config, learning_rate, weight_decay):
     if not muon_params:
         raise RuntimeError("Fixed Muon recipe requested but no Muon-eligible 2D hidden params were found")
 
+    use_gdn2 = str(getattr(config, "kda_mixer", "kda")).lower() == "gdn2"
     muon_opt = R17PinnedHostMuon(
         muon_params,
         param_names=muon_names,
@@ -15488,6 +15414,7 @@ def build_optimizer(model, config, learning_rate, weight_decay):
         weight_decay=config.muon_weight_decay,
         ns_steps=config.muon_ns_steps,
         nesterov=config.muon_nesterov,
+        allow_dynamic_inventory=use_gdn2,
     )
     for group in muon_opt.param_groups:
         group["base_lr"] = config.muon_lr
@@ -16248,12 +16175,13 @@ def _loop_install_runtime(model):
         return 0
     if getattr(model, '_loop_runtime_installed', False):
         raise RuntimeError('Loop2 runtime cannot be installed twice')
+    use_gdn2 = _model_uses_gdn2(model)
     before = {id(p): p.numel() for p in model.parameters()}
     owners = nn.ModuleDict()
     owner_pairs = []
     for bank_index, block in enumerate(model.transformer.h):
         components = [('mlp', block.mlp)]
-        if block.is_kda_layer:
+        if getattr(block, 'mixer_kind', 'KDA' if block.is_kda_layer else 'MLA') == 'KDA':
             components += [('qkv', block.attn.qkv_proj), ('o', block.attn.o_proj)]
         for suffix, bank in components:
             if bank._quant_buffers:
@@ -16271,11 +16199,14 @@ def _loop_install_runtime(model):
     after = {id(p): p.numel() for p in model.parameters()}
     if before != after:
         raise RuntimeError('Loop2 installation changed unique model Parameters')
-    if len(owner_pairs) != 80:
-        raise RuntimeError(f'Loop2 expects 32 MLP + 24 QKV + 24 O banks, got {len(owner_pairs)}')
+    expected_banks = 32 if use_gdn2 else 80
+    if len(owner_pairs) != expected_banks:
+        bank_desc = '32 MLP' if use_gdn2 else '32 MLP + 24 QKV + 24 O'
+        raise RuntimeError(f'Loop2 expects {bank_desc} banks ({expected_banks}), got {len(owner_pairs)}')
     _loop_audit_runtime(model, check_buffers=False)
-    print('Loop2 runtime installed | stored=32 effective=64 | KDA=48 MLA=16 | '
-          'weight_banks=80 execution_owners=160 | unique_parameters_unchanged=True | '
+    linear_tag = 'GDN2' if use_gdn2 else 'KDA'
+    print(f'Loop2 runtime installed | stored=32 effective=64 | {linear_tag}=48 MLA=16 | '
+          f'weight_banks={expected_banks} execution_owners={expected_banks * 2} | unique_parameters_unchanged=True | '
           'shared_weight_cache=True shared_grad_accumulator=True')
     return len(owners)
 
@@ -16831,7 +16762,7 @@ def main():
             raise RuntimeError("Logical-context history must be Landmark-block aligned")
 
         remote_top_m = int(getattr(config, "landmark_remote_top_m", 0))
-        remote_route_tile = int(getattr(config, "landmark_remote_route_tile", 16))
+        remote_route_tile = int(getattr(config, "landmark_remote_route_tile", 64))
         remote_route_query_chunk = int(getattr(config, "landmark_remote_route_query_chunk", 2048))
         if remote_top_m not in (0, 16, 32, 64):
             raise RuntimeError("LANDMARK_REMOTE_TOP_M must be one of: 0, 16, 32, 64")
@@ -16857,16 +16788,19 @@ def main():
                 raise RuntimeError("Sparse remote Landmark is not qualified with FP8_ENABLED=1")
             if bool(config.hisa_enabled):
                 validate_hisa_config(config)
+            effective_top_m = _effective_remote_top_m(
+                config.hisa_enabled, config.hisa_block_top_m, remote_top_m
+            )
             first_remote_blocks = int(config.block_size) // int(config.landmark_block_size)
-            if remote_top_m > first_remote_blocks:
+            if effective_top_m > first_remote_blocks:
                 raise RuntimeError(
-                    f"LANDMARK_REMOTE_TOP_M={remote_top_m} exceeds the first remote prefix "
+                    f"effective remote top_m={effective_top_m} exceeds the first remote prefix "
                     f"capacity of {first_remote_blocks} blocks"
                 )
             if not str(device).startswith("cuda"):
                 raise RuntimeError("Sparse remote Landmark requires DEVICE=cuda")
             _validate_sparse_remote_cuda_once(
-                top_m=remote_top_m, route_tile=remote_route_tile
+                top_m=effective_top_m, route_tile=remote_route_tile
             )
     if config.fp8_enabled:
         main_linear_rows = int(micro_batch_size) * int(config.block_size)
@@ -17164,8 +17098,8 @@ def main():
         f"wgrad_lanes={_WGRAD_LANES} | weight_prefetch={int(_R22_FP4_WEIGHT_PREFETCH)} | "
         f"conv_bwd={'split-dqdkdv/no-dconv' if _R29_SPLIT_CONV_BWD else f'legacy-pack-BT{_BWD_BT}/W{_BWD_WARPS}'} | "
         f"fc1_producer={'dot_scaled+bf16+silu+fp4' if _R29_FUSED_FC1_SILU_FP4 else 'legacy-cublas+quant'} | "
-        f"muon_schedule={os.environ.get('MUON_MATRIX_SCHEDULE', 'production')}/group={R22_MUON_GROUP_SIZE} | "
-        "speculative_prefetch/grouped_muon/BT32=off"
+        f"muon_schedule={os.environ.get('MUON_MATRIX_SCHEDULE', 'production')}/group={R22_MUON_GROUP_SIZE}(max_min_dim={R22_MUON_GROUP_MAX_MIN_DIM}) | "
+        f"grouped_muon={'on' if R22_MUON_GROUP_SIZE > 1 else 'off'} | speculative_prefetch/BT32=off"
     )
     print(
         f"🧬 Fusion islands: MLP={config.fused_mlp_enabled}:{config.fused_mlp_backend} | "
@@ -17191,36 +17125,59 @@ def main():
         if os.environ.get("LOOP_SELFTEST_ONLY", "0") == "1":
             print("Loop2 self-test-only run finished; no dataset or training checkpoint touched.")
             return
+    use_gdn2 = str(getattr(config, "kda_mixer", "kda")).lower() == "gdn2"
     model = GPT(config).to(device=device, dtype=model_dtype)
-    install_sm120_kda_qkv_fp4(model, config)
-    install_sm120_kda_o_fp4(model, config)
-    configure_r20_exact_mla8_model(model, config)
+    if not use_gdn2:
+        install_sm120_kda_qkv_fp4(model, config)
+        install_sm120_kda_o_fp4(model, config)
+        configure_r20_exact_mla8_model(model, config)
     verify_sm120_trunk_fp4_model(model, config)
-    verify_sm120_kda_qkv_fp4_model(model, config)
-    verify_sm120_kda_o_fp4_model(model, config)
+    if not use_gdn2:
+        verify_sm120_kda_qkv_fp4_model(model, config)
+        verify_sm120_kda_o_fp4_model(model, config)
     actual_kda = sum(1 for block in model.transformer.h if getattr(block.attn, "attention_kind", "") == "kda")
+    actual_gdn2 = sum(1 for block in model.transformer.h if getattr(block.attn, "attention_kind", "") == "gdn2")
     actual_mla = sum(1 for block in model.transformer.h if getattr(block.attn, "attention_kind", "") == "native_mla")
-    if (actual_kda, actual_mla) != (24, 8):
+    actual_linear = actual_gdn2 if use_gdn2 else actual_kda
+    linear_label = "GDN2" if use_gdn2 else "KDA"
+    if (actual_linear, actual_mla) != (24, 8):
         raise RuntimeError(
-            f"Production attention layout mismatch: actual KDA/MLA={actual_kda}/{actual_mla}, expected 24/8"
+            f"Production attention layout mismatch: actual {linear_label}/MLA={actual_linear}/{actual_mla}, expected 24/8"
         )
-    print(f"🧠 Actual attention layers: KDA={actual_kda} | Native-MLA={actual_mla} / {config.n_layer}")
+    print(f"🧠 Actual attention layers: {linear_label}={actual_linear} | Native-MLA={actual_mla} / {config.n_layer}")
     print(f"🧱 Actual FFN layers: DenseMLP={config.n_layer} / {config.n_layer}")
-    print(
-        "🔬 Kimi Linear shape contract: "
-        f"KDA q/k/v=[B,T,{config.n_head},{config.kda_head_dim}], state=[B,{config.n_head},{config.kda_head_dim},{config.kda_head_dim}] | "
-        f"MLA q=[B,T,{config.n_head},{config.mla_qk_nope_head_dim + config.mla_qk_rope_head_dim}], "
-        f"compressed_kv=[B,T,{config.mla_kv_rank}], "
-        f"k_extra=[B,T,1,{config.mla_qk_rope_head_dim}], "
-        f"v=[B,T,{config.n_head},{config.mla_v_head_dim}], NoPE={config.mla_use_nope}, "
-        f"SDPA_G1_gate={'[B,T,H,Dv]' if config.gated_attention_granularity == 'elementwise' and config.gated_attention_head_specific else '[broadcast]'} "
-        f"fused_into_query_side_projection=True"
-    )
+    if use_gdn2:
+        gdn2_v_dim = int(config.gdn2_head_dim * config.gdn2_expand_v)
+        gdn2_v_heads = int(config.gdn2_num_v_heads or config.n_head)
+        print(
+            "🔬 Kimi Linear shape contract: "
+            f"GDN2 q/k=[B,T,{config.n_head},{config.gdn2_head_dim}], v=[B,T,{gdn2_v_heads},{gdn2_v_dim}], "
+            f"state=[B,{gdn2_v_heads},{config.gdn2_head_dim},{gdn2_v_dim}], fused={config.gdn2_fused}, "
+            f"fuse_in_norm={config.gdn2_fuse_in_norm} | "
+            f"MLA q=[B,T,{config.n_head},{config.mla_qk_nope_head_dim + config.mla_qk_rope_head_dim}], "
+            f"compressed_kv=[B,T,{config.mla_kv_rank}], "
+            f"k_extra=[B,T,1,{config.mla_qk_rope_head_dim}], "
+            f"v=[B,T,{config.n_head},{config.mla_v_head_dim}], NoPE={config.mla_use_nope}, "
+            f"SDPA_G1_gate={'[B,T,H,Dv]' if config.gated_attention_granularity == 'elementwise' and config.gated_attention_head_specific else '[broadcast]'} "
+            f"fused_into_query_side_projection=True"
+        )
+    else:
+        print(
+            "🔬 Kimi Linear shape contract: "
+            f"KDA q/k/v=[B,T,{config.n_head},{config.kda_head_dim}], state=[B,{config.n_head},{config.kda_head_dim},{config.kda_head_dim}] | "
+            f"MLA q=[B,T,{config.n_head},{config.mla_qk_nope_head_dim + config.mla_qk_rope_head_dim}], "
+            f"compressed_kv=[B,T,{config.mla_kv_rank}], "
+            f"k_extra=[B,T,1,{config.mla_qk_rope_head_dim}], "
+            f"v=[B,T,{config.n_head},{config.mla_v_head_dim}], NoPE={config.mla_use_nope}, "
+            f"SDPA_G1_gate={'[B,T,H,Dv]' if config.gated_attention_granularity == 'elementwise' and config.gated_attention_head_specific else '[broadcast]'} "
+            f"fused_into_query_side_projection=True"
+        )
 
     model = apply_fp8_training_if_enabled(model, config)
-    configure_r20_exact_mla8_model(model, config)
-    verify_sm120_kda_qkv_fp4_model(model, config)
-    verify_sm120_kda_o_fp4_model(model, config)
+    if not use_gdn2:
+        configure_r20_exact_mla8_model(model, config)
+        verify_sm120_kda_qkv_fp4_model(model, config)
+        verify_sm120_kda_o_fp4_model(model, config)
     _loop_install_runtime(model)
     if os.environ.get('SM120_FP4_MODEL_CONSTRUCTION_ONLY', '0') == '1':
         print('SM120 FP4 R17 exact-full post-FP8 model-construction smoke passed')
@@ -17245,27 +17202,45 @@ def main():
 
     from speed.runtime_contracts import production_parameter_bounds
     n_params = sum(p.numel() for p in model.parameters())
-    contract_low, contract_high = production_parameter_bounds(
-        model.transformer.wte.num_embeddings,
-        model.transformer.wte.embedding_dim,
-        model.lm_head.weight is model.transformer.wte.weight,
-    )
-    if not (contract_low <= n_params <= contract_high):
-        raise RuntimeError(
-            f"Production parameter-count contract failed: {n_params:,} is outside "
-            f"[{contract_low:,}, {contract_high:,}]"
+    if not use_gdn2:
+        contract_low, contract_high = production_parameter_bounds(
+            model.transformer.wte.num_embeddings,
+            model.transformer.wte.embedding_dim,
+            model.lm_head.weight is model.transformer.wte.weight,
         )
-    remote_backend_tag = (
-        "exact"
-        if int(getattr(config, "landmark_remote_top_m", 0)) == 0
-        else (
-            f"sparse_top{int(config.landmark_remote_top_m)}_"
+        if not (contract_low <= n_params <= contract_high):
+            raise RuntimeError(
+                f"Production parameter-count contract failed: {n_params:,} is outside "
+                f"[{contract_low:,}, {contract_high:,}]"
+            )
+    else:
+        print(
+            f"📏 GDN2 parameter count: {n_params:,} "
+            "(KDA production_parameter_bounds bypassed for KDA_MIXER=gdn2)"
+        )
+    hisa_prune_active = _hisa_token_prune_active(
+        config.hisa_enabled,
+        config.hisa_block_top_m,
+        config.hisa_token_top_k,
+        config.landmark_block_size,
+    )
+    effective_remote_top_m = _effective_remote_top_m(
+        config.hisa_enabled,
+        config.hisa_block_top_m,
+        int(getattr(config, "landmark_remote_top_m", 0)),
+    )
+    if int(getattr(config, "landmark_remote_top_m", 0)) == 0:
+        remote_backend_tag = "exact"
+    elif hisa_prune_active:
+        remote_backend_tag = (
+            f"hisa_blocks{config.hisa_block_top_m}_tokens{config.hisa_token_top_k}_"
+            f"tile{config.landmark_remote_route_tile}"
+        )
+    else:
+        remote_backend_tag = (
+            f"sparse_top{effective_remote_top_m}_"
             f"tile{int(config.landmark_remote_route_tile)}"
         )
-    )
-    if config.hisa_enabled:
-        remote_backend_tag = (f"hisa_blocks{config.hisa_block_top_m}_tokens{config.hisa_token_top_k}_"
-                              f"tile{config.landmark_remote_route_tile}")
     print("Performance backends | landmark_bwd=" + os.environ.get("LANDMARK_BWD_IMPL", "split")
           + f" | landmark_remote={remote_backend_tag}"
           + f" | cutce_dense_ignore={CUTCE_DENSE_IGNORE} | filter_eps={CUTCE_FILTER_EPS}"
@@ -17560,9 +17535,9 @@ def main():
         f"prefix={fim_token_ids['prefix']} middle={fim_token_ids['middle']} suffix={fim_token_ids['suffix']}"
     )
 
-    # Raw multi-source mode is the default data plane; set RAW_DATA_SOURCES=0
-    # to require the SBSTRUCT1 structured loader.
-    raw_data_env = os.environ.get("RAW_DATA_SOURCES", "1").strip()
+    # SBSTRUCT1 structured loader is the default data plane; set RAW_DATA_SOURCES=1
+    # explicitly to use legacy raw multi-source mode.
+    raw_data_env = os.environ.get("RAW_DATA_SOURCES", "0").strip()
     raw_mode = raw_data_env not in ("0", "false", "False")
     structured_data_path = str(Path(os.environ.get(
         "STRUCTURED_DATA_PATH", "/home/zjr1236/data/pretrain_semantic_structured_1b"
@@ -17776,7 +17751,7 @@ def main():
 
     previous_data_counters = dataset_counters(dataset) if _INTEGRATED_LONG_TRAIN else None
     hisa_stats = None
-    if _INTEGRATED_LONG_TRAIN and config.hisa_enabled:
+    if _INTEGRATED_LONG_TRAIN and hisa_prune_active:
         from speed.landmark.hisa_training import get_hisa_runtime_stats
 
         hisa_stats = get_hisa_runtime_stats
@@ -18368,7 +18343,8 @@ def main():
             # detached remote memory now so optimizer/metric work does not carry
             # several GiB of stale K/V unnecessarily.
             logical_train_state = None
-        assert_fla_tilelang_dispatch_once()
+        if not use_gdn2:
+            assert_fla_tilelang_dispatch_once()
         timing_t7 = timing_now()
         if step_timing:
             timing_accum["backward"] += timing_t7 - timing_t6
@@ -18381,7 +18357,8 @@ def main():
             materialize_sm120_fp4_accumulated_grads(model)
             verify_sm120_fp4_workspace_topology_once(model)
             audit_r20_mlp_checkpoint_state(model)
-            audit_r20_exact_mla8_optimizer_step()
+            if not use_gdn2:
+                audit_r20_exact_mla8_optimizer_step()
             grad_denom = max(1, valid_loss_tokens_accum)
             inv_grad_denom = 1.0 / float(grad_denom)
             will_log_this_step = ((step + 1) % log_interval == 0)
