@@ -2417,6 +2417,16 @@ def run_e2e_anatomy(
             res["runtime_counters"]["hisa_router"] = get_hisa_router_stats(reset=False)
         except Exception:
             pass
+        try:
+            from speed.mlp import get_fused_mlp_stats
+            res["runtime_counters"]["fused_mlp"] = get_fused_mlp_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from fla.ops.kda.gate import get_kda_gate_bwd_stats
+            res["runtime_counters"]["kda_gate_bwd"] = get_kda_gate_bwd_stats(reset=False)
+        except Exception:
+            pass
 
     except Exception as exc:
         res["status"] = "error"

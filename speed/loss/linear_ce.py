@@ -22,6 +22,7 @@ from .backends import (
     cutce_call_kwargs,
     dense_ignore_linear_cross_entropy,
     fused_chunked_linear_cross_entropy,
+    fused_chunked_main_mtp_linear_cross_entropy,
     get_fused_chunked_ce_stats,
     linear_cross_entropy,
 )
@@ -48,7 +49,9 @@ def safe_chunked_linear_cross_entropy(
     targets_flat = targets.reshape(-1)
     valid_count = (targets_flat != ignore_index).sum().clamp_min(1)
 
-    total_loss = hidden_flat.new_zeros(())
+    # Accumulate chunk sums in FP32: at T=8192, V=65536 the running sum reaches
+    # ~90,900 where BF16 has 1 ULP = 512 (~0.0625-0.14 drift in mean loss).
+    total_loss = torch.zeros((), device=hidden_flat.device, dtype=torch.float32)
     n_tokens = hidden_flat.size(0)
     chunk_size = max(1, int(chunk_size))
 
@@ -60,12 +63,12 @@ def safe_chunked_linear_cross_entropy(
             targets_flat[start:end],
             ignore_index=ignore_index,
             reduction="sum",
-        )
+        ).float()
 
     if reduction == "sum":
         return total_loss
     if reduction == "mean":
-        return total_loss / valid_count.to(total_loss.dtype)
+        return total_loss / valid_count.to(torch.float32)
     raise RuntimeError(
         f"Unsupported chunked CE reduction={reduction!r}; expected 'mean' or 'sum'"
     )
@@ -349,25 +352,16 @@ def compute_main_mtp_cutce_eager(
     active_backend = _LOSS_BACKEND_STATE["active"] or loss_backend
     if active_backend == "fused_chunked" and USE_FUSED_CHUNKED_CE:
         req_triton = FUSED_CHUNKED_CE_REQUIRE_TRITON and main_hidden_ce.is_cuda
-        main_loss = fused_chunked_linear_cross_entropy(
+        return fused_chunked_main_mtp_linear_cross_entropy(
             main_hidden_ce,
-            weight_ce,
             main_targets_flat,
-            ignore_index=ignore_index,
-            reduction="mean",
-            chunk_size=FUSED_CHUNKED_CE_CHUNK_SIZE,
-            require_triton=req_triton,
-        )
-        mtp_loss = fused_chunked_linear_cross_entropy(
             mtp_hidden_ce,
-            weight_ce,
             mtp_targets_flat,
+            weight_ce,
             ignore_index=ignore_index,
-            reduction="mean",
             chunk_size=FUSED_CHUNKED_CE_CHUNK_SIZE,
             require_triton=req_triton,
         )
-        return main_loss, mtp_loss
     if active_backend != "cut" or not USE_CUT_CE:
         raise RuntimeError(
             "CUTCE_FUSE_MAIN_MTP=1 requires the validated CutCE or fused_chunked backend; "

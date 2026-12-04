@@ -102,6 +102,13 @@ class Block(nn.Module):
         with nvtx_range(self._profile_prefix() + "/ATTN"):
             return x + self.attn(self.ln_1(x))
 
+    def _run_mlp(self, h):
+        from speed.mlp import can_fuse_silu_mlp, fused_silu_mlp
+
+        if not self.mlp_fuses_norm and can_fuse_silu_mlp(self.mlp):
+            return fused_silu_mlp(h, self.mlp[0].weight, self.mlp[2].weight)
+        return self.mlp(h)
+
     def _mlp_residual(self, x, attn_delta=None):
         with nvtx_range(self._profile_prefix() + "/MLP"):
             if attn_delta is not None:
@@ -111,11 +118,11 @@ class Block(nn.Module):
                     and self.ln_2.can_fuse_residual_add(x, attn_delta)
                 ):
                     x_sum, h = self.ln_2.forward_add(x, attn_delta)
-                    return x_sum + self.mlp(h)
+                    return x_sum + self._run_mlp(h)
                 x = x + attn_delta
             if self.mlp_fuses_norm:
                 return x + self.mlp(x)
-            return x + self.mlp(self.ln_2(x))
+            return x + self._run_mlp(self.ln_2(x))
 
     def _should_checkpoint_fp8_mlp(self, x):
         if not (self._fp8_enabled and self.training and not self.is_mtp_block):

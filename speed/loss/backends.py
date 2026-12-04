@@ -17,6 +17,7 @@ from .fused_chunked_ce import (
     TRITON_AVAILABLE as _FUSED_CHUNKED_CE_TRITON_AVAILABLE,
     TRITON_IMPORT_ERROR as _FUSED_CHUNKED_CE_TRITON_ERROR,
     fused_chunked_linear_cross_entropy,
+    fused_chunked_main_mtp_linear_cross_entropy,
     get_fused_chunked_ce_stats,
 )
 

@@ -41,6 +41,7 @@ _FUSED_CHUNKED_CE_STATS: dict[str, Any] = {
     "triton_fwd_hits": 0,
     "triton_fwd_bwd_hits": 0,
     "triton_bwd_lse_hits": 0,
+    "main_mtp_fused_hits": 0,
     "torch_fallback_hits": 0,
     "last_fallback_reason": None,
 }
@@ -52,12 +53,32 @@ def get_fused_chunked_ce_stats(reset: bool = False) -> dict[str, Any]:
         _FUSED_CHUNKED_CE_STATS["triton_fwd_hits"] = 0
         _FUSED_CHUNKED_CE_STATS["triton_fwd_bwd_hits"] = 0
         _FUSED_CHUNKED_CE_STATS["triton_bwd_lse_hits"] = 0
+        _FUSED_CHUNKED_CE_STATS["main_mtp_fused_hits"] = 0
         _FUSED_CHUNKED_CE_STATS["torch_fallback_hits"] = 0
         _FUSED_CHUNKED_CE_STATS["last_fallback_reason"] = None
     return stats
 
 
 if TRITON_AVAILABLE:
+
+    @triton.jit
+    def _combine_scaled_dw_inplace_kernel(
+        dw1_ptr,
+        dw2_ptr,
+        s1_ptr,
+        s2_ptr,
+        n_elements,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """In-place dw1 = s1 * dw1 + s2 * dw2 in FP32 with zero host sync."""
+        offs = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_elements
+        s1 = tl.load(s1_ptr).to(tl.float32)
+        s2 = tl.load(s2_ptr).to(tl.float32)
+        v1 = tl.load(dw1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        v2 = tl.load(dw2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        out = v1 * s1 + v2 * s2
+        tl.store(dw1_ptr + offs, out, mask=mask)
 
     @triton.jit
     def _fused_ce_inplace_kernel(
@@ -396,6 +417,50 @@ def _scale_fp16_striped(
     return out
 
 
+def _scale_grad_inplace_or_cast(
+    grad: torch.Tensor,
+    scale_fp32: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Scale private saved grad tensor in-place when safe (eliminates 160 MiB temp alloc)."""
+    if grad.dtype == torch.float16:
+        return _scale_fp16_striped(grad, scale_fp32, out_dtype)
+    if grad.dtype == out_dtype:
+        grad.mul_(scale_fp32.to(grad.dtype))
+        return grad
+    return (grad * scale_fp32.to(grad.dtype)).to(out_dtype)
+
+
+def _combine_scaled_dw_inplace(
+    dw1: torch.Tensor,
+    dw2: torch.Tensor,
+    s1_fp32: torch.Tensor,
+    s2_fp32: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Combine s1 * dw1 + s2 * dw2 in a single pass (eliminates 2 muls + 1 add_ + 320 MiB temp)."""
+    s1_f = s1_fp32.to(device=dw1.device, dtype=torch.float32)
+    s2_f = s2_fp32.to(device=dw1.device, dtype=torch.float32)
+    if TRITON_AVAILABLE and dw1.is_cuda and dw1.dtype == out_dtype and dw1.is_contiguous() and dw2.is_contiguous():
+        n_elem = dw1.numel()
+        _combine_scaled_dw_inplace_kernel[(triton.cdiv(n_elem, 1024),)](
+            dw1,
+            dw2,
+            s1_f,
+            s2_f,
+            n_elem,
+            BLOCK_SIZE=1024,
+            num_warps=4,
+        )
+        return dw1
+    out = torch.empty(dw1.shape, device=dw1.device, dtype=out_dtype)
+    rows = dw1.size(0)
+    for start in range(0, rows, 8192):
+        end = min(start + 8192, rows)
+        out[start:end].copy_(dw1[start:end].float() * s1_f + dw2[start:end].float() * s2_f)
+    return out
+
+
 class _FusedChunkedLinearCEFunction(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -590,22 +655,11 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
             eff_scale = grad_out.to(torch.float32) * inv_denom
             dh_out = None
             if need_dh and d_hidden is not None:
-                if d_hidden.dtype == torch.float32:
-                    dh_out = d_hidden * eff_scale
-                elif d_hidden.dtype == torch.float16:
-                    # Avoid FP16 subnormal underflow and full-tensor FP32 spikes
-                    dh_out = _scale_fp16_striped(d_hidden, eff_scale, ctx.hidden_dtype)
-                else:
-                    dh_out = (d_hidden * eff_scale.to(d_hidden.dtype)).to(ctx.hidden_dtype)
+                dh_out = _scale_grad_inplace_or_cast(d_hidden, eff_scale, ctx.hidden_dtype)
             dw_out = None
             if need_dw and d_weight is not None:
                 dw_scale = eff_scale * ctx.dw_unscale
-                if d_weight.dtype == torch.float32:
-                    dw_out = (d_weight * dw_scale).to(ctx.weight_dtype)
-                elif d_weight.dtype == torch.float16:
-                    dw_out = _scale_fp16_striped(d_weight, dw_scale, ctx.weight_dtype)
-                else:
-                    dw_out = (d_weight * dw_scale.to(d_weight.dtype)).to(ctx.weight_dtype)
+                dw_out = _scale_grad_inplace_or_cast(d_weight, dw_scale, ctx.weight_dtype)
             return dh_out, dw_out, None, None, None, None, None
 
         # reduction == "none": 1-pass chunked backward using saved FP32 LSE
@@ -729,3 +783,229 @@ def fused_chunked_linear_cross_entropy(
     if reduction == "none":
         return out.reshape(orig_shape)
     return out
+
+
+def _run_inline_mean_head(
+    h_flat: torch.Tensor,
+    t_flat: torch.Tensor,
+    w_mat: torch.Tensor,
+    w_t: torch.Tensor,
+    logits_buf: torch.Tensor,
+    loss_chunk_buf: torch.Tensor,
+    h_safe_buf: torch.Tensor | None,
+    zero_scalar: torch.Tensor | None,
+    *,
+    ignore_index: int,
+    chunk_cap: int,
+    need_dh: bool,
+    need_dw: bool,
+    require_triton: bool,
+):
+    N, D = h_flat.shape
+    V = w_mat.shape[0]
+    compute_dtype = h_flat.dtype
+    inline_bwd = need_dh or need_dw
+    valid_all = (t_flat != ignore_index) & (t_flat >= 0) & (t_flat < V)
+    d_hidden = (
+        torch.empty((N, D), device=h_flat.device, dtype=compute_dtype)
+        if need_dh
+        else None
+    )
+    n_chunks = (N + chunk_cap - 1) // chunk_cap
+    dw_alpha = (1.0 / n_chunks) if compute_dtype == torch.float16 else 1.0
+    d_weight = (
+        torch.empty((V, D), device=h_flat.device, dtype=compute_dtype)
+        if need_dw
+        else None
+    )
+    total_loss = torch.zeros((), device=h_flat.device, dtype=torch.float32)
+
+    for start in range(0, N, chunk_cap):
+        end = min(start + chunk_cap, N)
+        m = end - start
+        h_c = h_flat[start:end]
+        t_c = t_flat[start:end]
+        logits_c = logits_buf[:m]
+        loss_c = loss_chunk_buf[:m]
+        if h_safe_buf is not None and zero_scalar is not None and need_dw:
+            h_gemm = h_safe_buf[:m]
+            torch.where(valid_all[start:end, None], h_c, zero_scalar, out=h_gemm)
+        else:
+            h_gemm = h_c
+
+        torch.mm(h_gemm, w_t, out=logits_c)
+        _run_ce_inplace(
+            logits_c,
+            t_c,
+            loss_c,
+            None,
+            ignore_index,
+            compute_grad=inline_bwd,
+            store_lse=False,
+            require_triton=require_triton,
+        )
+        total_loss.add_(loss_c.sum())
+        if inline_bwd:
+            if d_hidden is not None:
+                torch.mm(logits_c, w_mat, out=d_hidden[start:end])
+            if d_weight is not None:
+                _accumulate_dw_chunk(
+                    d_weight,
+                    logits_c,
+                    h_gemm,
+                    is_first=(start == 0),
+                    dw_alpha=dw_alpha,
+                )
+
+    valid_count = valid_all.sum().clamp_min(1).to(torch.float32)
+    inv_denom = torch.reciprocal(valid_count)
+    loss_out = total_loss * inv_denom
+    dw_unscale = float(n_chunks) if compute_dtype == torch.float16 else 1.0
+    return loss_out, d_hidden, d_weight, inv_denom, dw_unscale
+
+
+class _FusedChunkedMainMTPCEFunction(torch.autograd.Function):
+    """Joint Main + MTP fused chunked linear CE sharing one logits scratchpad and
+    combining dw_main/dw_mtp in a single in-place Triton pass during backward.
+
+    Preserves the exact `(main_loss, mtp_loss)` return contract while eliminating
+    two 160 MiB temporary dw allocations and one 480 MiB AccumulateGrad add_ pass.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        main_hidden: torch.Tensor,
+        mtp_hidden: torch.Tensor,
+        weight: torch.Tensor,
+        main_targets: torch.Tensor,
+        mtp_targets: torch.Tensor,
+        ignore_index: int,
+        chunk_size: int,
+        require_triton: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        compute_dtype = main_hidden.dtype
+        if compute_dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            raise TypeError(f"Unsupported hidden dtype={compute_dtype}")
+        N1, D = main_hidden.shape
+        N2, D2 = mtp_hidden.shape
+        V, Dw = weight.shape
+        if D != Dw or D2 != Dw or main_targets.numel() != N1 or mtp_targets.numel() != N2:
+            raise ValueError("Main/MTP shape mismatch in fused_chunked_main_mtp_linear_cross_entropy")
+
+        h1 = main_hidden.contiguous()
+        h2 = (
+            mtp_hidden.contiguous()
+            if mtp_hidden.dtype == compute_dtype
+            else mtp_hidden.to(compute_dtype).contiguous()
+        )
+        w_mat = (
+            weight.contiguous()
+            if weight.dtype == compute_dtype
+            else weight.to(compute_dtype).contiguous()
+        )
+        t1 = main_targets.contiguous()
+        t2 = mtp_targets.contiguous()
+        if t1.dtype not in (torch.int64, torch.int32):
+            t1 = t1.to(torch.int64)
+        if t2.dtype not in (torch.int64, torch.int32):
+            t2 = t2.to(torch.int64)
+
+        need_dh1 = bool(ctx.needs_input_grad[0])
+        need_dh2 = bool(ctx.needs_input_grad[1])
+        need_dw = bool(ctx.needs_input_grad[2])
+
+        chunk_cap = min(max(N1, N2), max(1, int(chunk_size)))
+        logits_buf = torch.empty((chunk_cap, V), device=h1.device, dtype=compute_dtype)
+        loss_chunk_buf = torch.empty((chunk_cap,), device=h1.device, dtype=torch.float32)
+        h_safe_buf = (
+            torch.empty((chunk_cap, D), device=h1.device, dtype=compute_dtype)
+            if need_dw
+            else None
+        )
+        zero_scalar = (
+            torch.zeros((), device=h1.device, dtype=compute_dtype)
+            if h_safe_buf is not None
+            else None
+        )
+        w_t = w_mat.t()
+
+        l1, dh1, dw1, inv1, unscale1 = _run_inline_mean_head(
+            h1, t1, w_mat, w_t, logits_buf, loss_chunk_buf, h_safe_buf, zero_scalar,
+            ignore_index=ignore_index, chunk_cap=min(N1, chunk_cap),
+            need_dh=need_dh1, need_dw=need_dw, require_triton=require_triton,
+        )
+        l2, dh2, dw2, inv2, unscale2 = _run_inline_mean_head(
+            h2, t2, w_mat, w_t, logits_buf, loss_chunk_buf, h_safe_buf, zero_scalar,
+            ignore_index=ignore_index, chunk_cap=min(N2, chunk_cap),
+            need_dh=need_dh2, need_dw=need_dw, require_triton=require_triton,
+        )
+        del logits_buf, loss_chunk_buf, h_safe_buf
+
+        ctx.save_for_backward(dh1, dw1, inv1, dh2, dw2, inv2)
+        ctx.h1_dtype = main_hidden.dtype
+        ctx.h2_dtype = mtp_hidden.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.unscale1 = unscale1
+        ctx.unscale2 = unscale2
+        _FUSED_CHUNKED_CE_STATS["main_mtp_fused_hits"] += 1
+        return l1, l2
+
+    @staticmethod
+    def backward(ctx, grad_main: torch.Tensor | None, grad_mtp: torch.Tensor | None):
+        dh1, dw1, inv1, dh2, dw2, inv2 = ctx.saved_tensors
+        need_dh1 = bool(ctx.needs_input_grad[0])
+        need_dh2 = bool(ctx.needs_input_grad[1])
+        need_dw = bool(ctx.needs_input_grad[2])
+
+        eff1 = None if grad_main is None else (grad_main.to(torch.float32) * inv1)
+        eff2 = None if grad_mtp is None else (grad_mtp.to(torch.float32) * inv2)
+
+        dh1_out = (
+            _scale_grad_inplace_or_cast(dh1, eff1, ctx.h1_dtype)
+            if (need_dh1 and dh1 is not None and eff1 is not None)
+            else None
+        )
+        dh2_out = (
+            _scale_grad_inplace_or_cast(dh2, eff2, ctx.h2_dtype)
+            if (need_dh2 and dh2 is not None and eff2 is not None)
+            else None
+        )
+
+        dw_out = None
+        if need_dw:
+            if eff1 is not None and eff2 is not None and dw1 is not None and dw2 is not None:
+                dw_out = _combine_scaled_dw_inplace(
+                    dw1, dw2, eff1 * ctx.unscale1, eff2 * ctx.unscale2, ctx.w_dtype
+                )
+            elif eff1 is not None and dw1 is not None:
+                dw_out = _scale_grad_inplace_or_cast(dw1, eff1 * ctx.unscale1, ctx.w_dtype)
+            elif eff2 is not None and dw2 is not None:
+                dw_out = _scale_grad_inplace_or_cast(dw2, eff2 * ctx.unscale2, ctx.w_dtype)
+
+        return dh1_out, dh2_out, dw_out, None, None, None, None, None
+
+
+def fused_chunked_main_mtp_linear_cross_entropy(
+    main_hidden: torch.Tensor,
+    main_targets: torch.Tensor,
+    mtp_hidden: torch.Tensor,
+    mtp_targets: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    ignore_index: int = -1,
+    chunk_size: int = 1024,
+    require_triton: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    D = main_hidden.size(-1)
+    return _FusedChunkedMainMTPCEFunction.apply(
+        main_hidden.reshape(-1, D),
+        mtp_hidden.reshape(-1, D),
+        weight,
+        main_targets.reshape(-1),
+        mtp_targets.reshape(-1),
+        int(ignore_index),
+        int(chunk_size),
+        bool(require_triton),
+    )

@@ -207,6 +207,26 @@ def test_gate0_triton_spill_free_config_contracts() -> None:
         forbidden=[],
         required=["def _add_rmsnorm_fwd_kernel", "def _add_rmsnorm_bwd_kernel", "def fused_add_rmsnorm"],
     )
+    _check_file_has_no_legacy_patterns(
+        "speed/overlays/fla/fla/ops/gdn2/chunk_fwd.py",
+        forbidden=[],
+        required=["lower_bound=lower_bound,"],
+    )
+    _check_file_has_no_legacy_patterns(
+        "speed/overlays/fla/fla/ops/kda/gate.py",
+        forbidden=["torch.cuda.get_device_capability(g.device) != (12, 0)", "T in (16383, 16384)"],
+        required=["dbias_partial", "get_kda_gate_bwd_stats"],
+    )
+    _check_file_has_no_legacy_patterns(
+        "speed/overlays/fla/fla/ops/gdn2/chunk_bwd.py",
+        forbidden=["torch.cuda.get_device_capability(g_org.device) == (12, 0)", "g_org.shape[1] in (16383, 16384)"],
+        required=["chunk_size in (16, 32, 64, 128)"],
+    )
+    _check_file_has_no_legacy_patterns(
+        "speed/mlp/fused_silu_mlp.py",
+        forbidden=[],
+        required=["def _silu_fwd_kernel", "def _silu_bwd_recompute_a_kernel", "def get_fused_mlp_stats"],
+    )
     print("[Gate 0] PASS: All spill-free config & fusion contracts verified across overlay + bundled fla/")
 
 
@@ -342,6 +362,111 @@ def test_gate0_gdn2_split_linear_and_g_up_cpu_parity() -> None:
     st = get_gdn2_frontend_stats()
     assert st["split_linear_hits"] == 1 and st["g_up_2d_addmm_hits"] == 1 and st["split_linear_fallback_hits"] == 0, f"Bad frontend stats: {st}"
     print("[Gate 0] PASS: _FusedSplitLinearFunc + GDN2 fused frontend (g_up 2D addmm) CPU parity")
+
+
+def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
+    """CPU Gate 0 parity for L2-tiled FusedSiLUMLP & Main+MTP fused_chunked CE."""
+    from speed.loss.fused_chunked_ce import (
+        fused_chunked_linear_cross_entropy,
+        fused_chunked_main_mtp_linear_cross_entropy,
+        get_fused_chunked_ce_stats,
+    )
+    from speed.mlp import FusedSiLUMLPFunc, fused_silu_mlp, get_fused_mlp_stats
+    from speed.model.block import Block
+
+    torch.manual_seed(123)
+    # 1. FusedSiLUMLP multi-chunk CPU parity (force chunk_t < M to test accumulation!)
+    x0 = torch.randn(2, 19, 64, dtype=torch.float32)
+    w1_0 = torch.randn(256, 64, dtype=torch.float32) * 0.1
+    w2_0 = torch.randn(64, 256, dtype=torch.float32) * 0.1
+    go = torch.randn_like(x0)
+
+    # Golden eager PyTorch Sequential(Linear, SiLU, Linear)
+    xr, w1r, w2r = [t.clone().requires_grad_(True) for t in (x0, w1_0, w2_0)]
+    yr = F.linear(F.silu(F.linear(xr, w1r)), w2r)
+    yr.backward(go)
+
+    # Patch target chunk bytes briefly so multi-chunk path runs on tiny CPU tensor
+    mlp_mod = sys.modules["speed.mlp.fused_silu_mlp"]
+    old_fwd_cap = mlp_mod._TARGET_FWD_CHUNK_BYTES
+    old_bwd_cap = mlp_mod._TARGET_BWD_CHUNK_BYTES
+    try:
+        mlp_mod._TARGET_FWD_CHUNK_BYTES = 1
+        mlp_mod._TARGET_BWD_CHUNK_BYTES = 1
+        get_fused_mlp_stats(reset=True)
+        xt, w1t, w2t = [t.clone().requires_grad_(True) for t in (x0, w1_0, w2_0)]
+        yt = fused_silu_mlp(xt, w1t, w2t)
+        yt.backward(go)
+        assert_tensor_close(yr, yt, name="fused_mlp.cpu.fwd", max_rel_l2=1e-5, min_cos=0.999999)
+        assert_tensor_close(xr.grad, xt.grad, name="fused_mlp.cpu.dx", max_rel_l2=1e-5, min_cos=0.999999)
+        assert_tensor_close(w1r.grad, w1t.grad, name="fused_mlp.cpu.dw1", max_rel_l2=1e-5, min_cos=0.999999)
+        assert_tensor_close(w2r.grad, w2t.grad, name="fused_mlp.cpu.dw2", max_rel_l2=1e-5, min_cos=0.999999)
+        # Multi-chunk case: 300 rows > 256 min chunk => 2 chunks
+        xb = torch.randn(1, 300, 32, dtype=torch.float32)
+        wb1 = torch.randn(128, 32, dtype=torch.float32) * 0.1
+        wb2 = torch.randn(32, 128, dtype=torch.float32) * 0.1
+        gob = torch.randn_like(xb)
+        xbr, wb1r, wb2r = [t.clone().requires_grad_(True) for t in (xb, wb1, wb2)]
+        ybr = F.linear(F.silu(F.linear(xbr, wb1r)), wb2r)
+        ybr.backward(gob)
+        xbt, wb1t, wb2t = [t.clone().requires_grad_(True) for t in (xb, wb1, wb2)]
+        ybt = fused_silu_mlp(xbt, wb1t, wb2t)
+        ybt.backward(gob)
+        assert_tensor_close(ybr, ybt, name="fused_mlp.cpu_2chunk.fwd", max_rel_l2=1e-5, min_cos=0.999999)
+        assert_tensor_close(xbr.grad, xbt.grad, name="fused_mlp.cpu_2chunk.dx", max_rel_l2=1e-5, min_cos=0.999999)
+        assert_tensor_close(wb1r.grad, wb1t.grad, name="fused_mlp.cpu_2chunk.dw1", max_rel_l2=1e-5, min_cos=0.999999)
+        assert_tensor_close(wb2r.grad, wb2t.grad, name="fused_mlp.cpu_2chunk.dw2", max_rel_l2=1e-5, min_cos=0.999999)
+        st = get_fused_mlp_stats()
+        assert st["fwd_hits"] == 2 and st["bwd_hits"] == 2
+    finally:
+        mlp_mod._TARGET_FWD_CHUNK_BYTES = old_fwd_cap
+        mlp_mod._TARGET_BWD_CHUNK_BYTES = old_bwd_cap
+
+    # 1b. safe_chunked_linear_cross_entropy must accumulate in FP32 so BF16 large-T
+    #     sums (~90k where BF16 ULP=512) do not drift by ~0.06-0.14 in mean loss.
+    from speed.loss.linear_ce import safe_chunked_linear_cross_entropy
+    lm_bf16 = torch.nn.Linear(16, 256, bias=False, dtype=torch.bfloat16)
+    h_bf16 = torch.randn(1, 2048, 16, dtype=torch.bfloat16)
+    y_bf16 = torch.randint(0, 256, (1, 2048))
+    ref_fp32_loss = F.cross_entropy(
+        F.linear(h_bf16.reshape(-1, 16), lm_bf16.weight).float(), y_bf16.reshape(-1)
+    )
+    chunk_loss = safe_chunked_linear_cross_entropy(lm_bf16, h_bf16, y_bf16, chunk_size=128)
+    assert chunk_loss.dtype == torch.float32, f"Expected FP32 scalar loss, got {chunk_loss.dtype}"
+    assert_tensor_close(ref_fp32_loss, chunk_loss, name="safe_chunked_ce.bf16_fp32_accum", max_rel_l2=2e-3, min_cos=0.9999)
+
+    # 2. Main + MTP fused_chunked CE CPU parity (with ignore_index & NaN-poisoned ignored rows)
+    N, D, V = 37, 32, 128
+    h1_0 = torch.randn(N, D, dtype=torch.float32)
+    h2_0 = torch.randn(N, D, dtype=torch.float32)
+    w_0 = torch.randn(V, D, dtype=torch.float32) * 0.1
+    t1 = torch.randint(0, V, (N,))
+    t2 = torch.randint(0, V, (N,))
+    t1[0::7] = -1
+    t2[1::5] = -1
+    h1_0[t1 == -1] = float("nan")
+    h2_0[t2 == -1] = float("nan")
+
+    # Separate golden reference
+    h1r, h2r, wr = [t.clone().requires_grad_(True) for t in (h1_0, h2_0, w_0)]
+    l1r = fused_chunked_linear_cross_entropy(h1r, wr, t1, ignore_index=-1, chunk_size=16)
+    l2r = fused_chunked_linear_cross_entropy(h2r, wr, t2, ignore_index=-1, chunk_size=16)
+    (l1r + 0.3 * l2r).backward()
+
+    # Joint Main + MTP
+    get_fused_chunked_ce_stats(reset=True)
+    h1t, h2t, wt = [t.clone().requires_grad_(True) for t in (h1_0, h2_0, w_0)]
+    l1t, l2t = fused_chunked_main_mtp_linear_cross_entropy(h1t, t1, h2t, t2, wt, ignore_index=-1, chunk_size=16)
+    (l1t + 0.3 * l2t).backward()
+
+    assert_tensor_close(l1r, l1t, name="main_mtp_ce.l1", max_rel_l2=1e-5, min_cos=0.999999)
+    assert_tensor_close(l2r, l2t, name="main_mtp_ce.l2", max_rel_l2=1e-5, min_cos=0.999999)
+    assert_tensor_close(h1r.grad, h1t.grad, name="main_mtp_ce.dh1", max_rel_l2=1e-5, min_cos=0.999999)
+    assert_tensor_close(h2r.grad, h2t.grad, name="main_mtp_ce.dh2", max_rel_l2=1e-5, min_cos=0.999999)
+    assert_tensor_close(wr.grad, wt.grad, name="main_mtp_ce.dw", max_rel_l2=1e-5, min_cos=0.999999)
+    cst = get_fused_chunked_ce_stats()
+    assert cst["main_mtp_fused_hits"] == 1
+    print("[Gate 0] PASS: FusedSiLUMLP (1-chunk & multi-chunk) + Main+MTP fused CE CPU parity")
 
 
 # ---------------------------------------------------------------------------
@@ -615,6 +740,129 @@ def test_gate1_gpu_rope_packed_and_hisa_router_parity() -> None:
     print("[Gate 1] PASS: RoPE packed (D=16/32) parity & HISA router fused-vs-2stage bit-exact mask")
 
 
+def test_gate1_gpu_wave2_mlp_ce_and_gdn2_gate_bwd_parity() -> None:
+    if not torch.cuda.is_available():
+        print("[Gate 1] SKIP (no CUDA): Wave 2 FusedSiLUMLP, Main+MTP CE, kda_gate_cumsum_bwd_d128")
+        return
+    from speed.loss.fused_chunked_ce import (
+        fused_chunked_linear_cross_entropy,
+        fused_chunked_main_mtp_linear_cross_entropy,
+        get_fused_chunked_ce_stats,
+    )
+    from speed.mlp import fused_silu_mlp, get_fused_mlp_stats
+    from speed.overlays.fla.fla.ops.kda.gate import (
+        get_kda_gate_bwd_stats,
+        kda_gate_bwd,
+        kda_gate_cumsum_bwd_d128,
+    )
+    from fla.ops.utils import chunk_local_cumsum
+
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    tol = 2.5e-2 if dtype == torch.bfloat16 else 8e-3
+    torch.manual_seed(141)
+
+    # 1. FusedSiLUMLP on production-like asymmetric shape (T=5120 -> fwd=2 chunks [4096+1024], bwd=3 chunks [2048+2048+1024])
+    poison_cuda_allocator()
+    get_fused_mlp_stats(reset=True)
+    x0 = torch.randn((1, 5120, 1280), device="cuda", dtype=dtype) * 0.5
+    w1_0 = torch.randn((5120, 1280), device="cuda", dtype=dtype) * 0.02
+    w2_0 = torch.randn((1280, 5120), device="cuda", dtype=dtype) * 0.02
+    go = torch.randn_like(x0)
+
+    xr, w1r, w2r = [t.clone().requires_grad_(True) for t in (x0, w1_0, w2_0)]
+    yr = F.linear(F.silu(F.linear(xr, w1r)), w2r)
+    yr.backward(go)
+
+    xt, w1t, w2t = [t.clone().requires_grad_(True) for t in (x0, w1_0, w2_0)]
+    yt = fused_silu_mlp(xt, w1t, w2t)
+    yt.backward(go)
+
+    assert_tensor_close(yr, yt, name="fused_mlp.gpu.fwd", max_rel_l2=tol)
+    assert_tensor_close(xr.grad, xt.grad, name="fused_mlp.gpu.dx", max_rel_l2=tol)
+    assert_tensor_close(w1r.grad, w1t.grad, name="fused_mlp.gpu.dw1", max_rel_l2=tol)
+    assert_tensor_close(w2r.grad, w2t.grad, name="fused_mlp.gpu.dw2", max_rel_l2=tol)
+    mst = get_fused_mlp_stats()
+    assert mst["fwd_hits"] == 1 and mst["bwd_hits"] == 1 and mst["triton_fwd_hits"] == 2 and mst["triton_bwd_hits"] == 3, f"Bad MLP stats: {mst}"
+
+    # 2. Main + MTP joint fused_chunked CE (NaN-poisoned ignored rows, shared dw combine)
+    poison_cuda_allocator()
+    get_fused_chunked_ce_stats(reset=True)
+    N, D, V = 2048, 1280, 4096
+    h1_0 = torch.randn((N, D), device="cuda", dtype=dtype) * 0.2
+    h2_0 = torch.randn((N, D), device="cuda", dtype=dtype) * 0.2
+    w_0 = torch.randn((V, D), device="cuda", dtype=dtype) * 0.02
+    t1 = torch.randint(0, V, (N,), device="cuda")
+    t2 = torch.randint(0, V, (N,), device="cuda")
+    t1[0::13] = -1
+    t2[3::11] = -1
+    h1_0[t1 == -1] = float("nan")
+    h2_0[t2 == -1] = float("nan")
+
+    h1r, h2r, wr = [t.clone().requires_grad_(True) for t in (h1_0, h2_0, w_0)]
+    l1r = fused_chunked_linear_cross_entropy(h1r, wr, t1, ignore_index=-1, chunk_size=1024, require_triton=True)
+    l2r = fused_chunked_linear_cross_entropy(h2r, wr, t2, ignore_index=-1, chunk_size=1024, require_triton=True)
+    (l1r + 0.25 * l2r).backward()
+
+    h1t, h2t, wt = [t.clone().requires_grad_(True) for t in (h1_0, h2_0, w_0)]
+    l1t, l2t = fused_chunked_main_mtp_linear_cross_entropy(
+        h1t, t1, h2t, t2, wt, ignore_index=-1, chunk_size=1024, require_triton=True
+    )
+    (l1t + 0.25 * l2t).backward()
+
+    assert_tensor_close(l1r, l1t, name="main_mtp_ce.gpu.l1", max_rel_l2=tol)
+    assert_tensor_close(l2r, l2t, name="main_mtp_ce.gpu.l2", max_rel_l2=tol)
+    assert_tensor_close(h1r.grad, h1t.grad, name="main_mtp_ce.gpu.dh1", max_rel_l2=tol)
+    assert_tensor_close(h2r.grad, h2t.grad, name="main_mtp_ce.gpu.dh2", max_rel_l2=tol)
+    assert_tensor_close(wr.grad, wt.grad, name="main_mtp_ce.gpu.dw", max_rel_l2=tol)
+    cst = get_fused_chunked_ce_stats()
+    assert cst["main_mtp_fused_hits"] == 1 and cst["torch_fallback_hits"] == 0
+
+    # 3. kda_gate_cumsum_bwd_d128 (any B, non-multiple T, lower_bound=-5.0 & None, fused dbias)
+    for B, T, H, D, lb in ((1, 8192, 20, 128, -5.0), (2, 197, 8, 128, -5.0), (1, 256, 4, 64, None)):
+        poison_cuda_allocator()
+        get_kda_gate_bwd_stats(reset=True)
+        g0 = torch.randn((B, T, H, D), device="cuda", dtype=dtype)
+        A0 = torch.randn((H,), device="cuda", dtype=torch.float32) * 0.5
+        b0 = torch.randn((H * D,), device="cuda", dtype=torch.float32) * 0.1
+        dyg0 = torch.randn((B, T, H, D), device="cuda", dtype=torch.float32)
+
+        # Reference unfused path: chunk_local_cumsum(reverse=True) + kda_gate_bwd
+        dyg_ref = chunk_local_cumsum(dyg0, chunk_size=64, reverse=True)
+        dg_ref, dA_ref, db_ref = kda_gate_bwd(g0, A0, b0, dyg_ref, lower_bound=lb)
+
+        # Fused path
+        dg_tst, dA_tst, db_tst = kda_gate_cumsum_bwd_d128(g0, A0, b0, dyg0, chunk_size=64, lower_bound=lb)
+
+        tag = f"gate_cumsum_bwd.B{B}_T{T}_H{H}_D{D}_lb{lb}"
+        assert_tensor_close(dg_ref, dg_tst, name=f"{tag}.dg", max_rel_l2=tol)
+        assert_tensor_close(dA_ref, dA_tst, name=f"{tag}.dA", max_rel_l2=tol)
+        assert_tensor_close(db_ref, db_tst, name=f"{tag}.dbias", max_rel_l2=tol)
+        gst = get_kda_gate_bwd_stats()
+        assert gst["fused_cumsum_bwd_hits"] == 1
+
+    # 4. chunk_gdn2_bwd_intra must NOT mutate input dg in-place (autotune-safe)
+    from fla.ops.gdn2.chunk_intra import chunk_gdn2_bwd_intra
+    Bg, Tg, Hg, Kg, BTg = 1, 256, 4, 128, 64
+    qg = torch.randn((Bg, Tg, Hg, Kg), device="cuda", dtype=dtype)
+    kg = torch.randn((Bg, Tg, Hg, Kg), device="cuda", dtype=dtype)
+    gg = -torch.rand((Bg, Tg, Hg, Kg), device="cuda", dtype=torch.float32) * 0.5
+    bg = torch.sigmoid(torch.randn((Bg, Tg, Hg, Kg), device="cuda", dtype=dtype))
+    dAqk_g = torch.randn((Bg, Tg, Hg, BTg), device="cuda", dtype=torch.float32)
+    dAkk_g = torch.randn((Bg, Tg, Hg, BTg), device="cuda", dtype=torch.float32)
+    dq_g = torch.randn((Bg, Tg, Hg, Kg), device="cuda", dtype=torch.float32)
+    dk_g = torch.randn((Bg, Tg, Hg, Kg), device="cuda", dtype=torch.float32)
+    db_g = torch.randn((Bg, Tg, Hg, Kg), device="cuda", dtype=torch.float32)
+    dg_g = torch.randn((Bg, Tg, Hg, Kg), device="cuda", dtype=torch.float32)
+    dg_snap = dg_g.clone()
+    _, _, _, dg_out = chunk_gdn2_bwd_intra(
+        q=qg, k=kg, g=gg, b=bg, dAqk=dAqk_g, dAkk=dAkk_g,
+        dq=dq_g, dk=dk_g, db=db_g, dg=dg_g, safe_gate=True, lower_bound=-5.0,
+    )
+    assert torch.equal(dg_g, dg_snap), "chunk_gdn2_bwd_intra mutated input dg in-place!"
+    assert dg_out.data_ptr() != dg_g.data_ptr(), "dg_out must not alias input dg"
+    print("[Gate 1] PASS: Wave 2 FusedSiLUMLP, Main+MTP CE, kda_gate_cumsum_bwd_d128 & bwd_intra parity")
+
+
 # ---------------------------------------------------------------------------
 # Gate 3: Structural Kernel Launch Reduction & Zero-Spill Cache Verification
 # ---------------------------------------------------------------------------
@@ -742,12 +990,16 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
         "_qkv_conv_dx_bwd_kernel",
         "_rope_packed_kernel",
         "_fused_candidate_topk_packed",
+        "_silu_fwd_kernel",
+        "_silu_bwd_recompute_a_kernel",
+        "_combine_scaled_dw_inplace_kernel",
+        "kda_gate_cumsum_bwd_d128_kernel",
     }
     for row in cache_rows:
         sym = row.get("symbol", "")
         if sym in target_syms:
             checked[sym] = max(checked.get(sym, 0), int(row.get("n_spills", 0)))
-            if sym in ("_bw_sigmoid_fwd_kernel", "_bw_sigmoid_bwd_kernel", "_rope_packed_kernel"):
+            if sym in ("_bw_sigmoid_fwd_kernel", "_bw_sigmoid_bwd_kernel", "_rope_packed_kernel", "_silu_fwd_kernel", "_silu_bwd_recompute_a_kernel", "_combine_scaled_dw_inplace_kernel"):
                 assert int(row.get("n_regs", 999)) <= 64, f"{sym} regs too high: {row}"
             assert int(row.get("n_spills", 0)) == 0, f"Register spill detected in {sym}: {row}"
     print(
@@ -762,9 +1014,11 @@ if __name__ == "__main__":
     test_gate0_triton_spill_free_config_contracts()
     test_gate0_block_state_dict_and_native_isolation()
     test_gate0_gdn2_split_linear_and_g_up_cpu_parity()
+    test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity()
     test_gate1_gpu_fused_add_rmsnorm_parity()
     test_gate1_gpu_fused_gate_linear_bwd_parity()
     test_gate1_gpu_gdn2_fused_gates_and_conv_bwd_parity()
     test_gate1_gpu_rope_packed_and_hisa_router_parity()
+    test_gate1_gpu_wave2_mlp_ce_and_gdn2_gate_bwd_parity()
     test_gate3_gpu_kernel_ledger_and_zero_spills()
     print("ALL TESTS PASSED")

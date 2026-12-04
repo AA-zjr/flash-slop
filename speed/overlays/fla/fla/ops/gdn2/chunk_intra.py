@@ -865,6 +865,8 @@ def chunk_gdn2_bwd_intra(
     dq2 = torch.empty_like(q)
     dk2 = torch.empty_like(k)
     db2 = torch.empty_like(b)
+    # Keep dg2 distinct from dg: chunk_gdn2_bwd_kernel_intra uses @fla_cache_autotune,
+    # so mutating dg in-place without restore_value would accumulate across autotune trials.
     dg2 = torch.empty_like(dg, dtype=torch.float32)
 
     grid = (NK * NC * NT, B * H)

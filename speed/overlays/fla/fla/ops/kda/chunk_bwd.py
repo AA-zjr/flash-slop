@@ -628,11 +628,25 @@ def chunk_kda_bwd(
         dk = dk.view(*dk.shape[:2], H, G, dk.shape[-1]).sum(dim=3)
 
     dA, dbias = None, None
-    if KDA_FUSED_GATE_CUMSUM_BWD_D128 and cu_seqlens is None and chunk_indices is None:
-        if not use_gate_in_kernel:
-            raise RuntimeError(
-                "KDA_FUSED_GATE_CUMSUM_BWD_D128 requires use_gate_in_kernel=True"
-            )
+    if KDA_FUSED_GATE_CUMSUM_BWD_D128 and cu_seqlens is None and chunk_indices is None and not use_gate_in_kernel:
+        raise RuntimeError(
+            "KDA_FUSED_GATE_CUMSUM_BWD_D128 requires use_gate_in_kernel=True"
+        )
+    _can_fused_gate_cumsum = (
+        KDA_FUSED_GATE_CUMSUM_BWD_D128
+        and use_gate_in_kernel
+        and cu_seqlens is None
+        and chunk_indices is None
+        and chunk_size in (16, 32, 64, 128)
+        and g_org is not None
+        and g_org.ndim == 4
+        and A_log is not None
+        and (dt_bias is None or dt_bias.numel() == g_org.shape[2] * g_org.shape[3])
+        and g_org.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and dg.dtype == torch.float32
+        and g_org.is_cuda
+    )
+    if _can_fused_gate_cumsum:
         dg, dA, dbias = kda_gate_cumsum_bwd_d128(
             g=g_org,
             A_log=A_log,

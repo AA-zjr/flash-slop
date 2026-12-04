@@ -253,6 +253,20 @@ def kda_gate_fwd(
     return yg
 
 
+_KDA_GATE_BWD_STATS: dict[str, int] = {
+    "fused_cumsum_bwd_hits": 0,
+    "unfused_fallback_hits": 0,
+}
+
+
+def get_kda_gate_bwd_stats(reset: bool = False) -> dict[str, int]:
+    stats = dict(_KDA_GATE_BWD_STATS)
+    if reset:
+        for k in _KDA_GATE_BWD_STATS:
+            _KDA_GATE_BWD_STATS[k] = 0
+    return stats
+
+
 @dispatch('kda')
 def kda_gate_bwd(
     g: torch.Tensor,
@@ -291,6 +305,7 @@ def kda_gate_bwd(
     dbias = dg.view(-1, H * K).sum(0, dtype=torch.float32).to(dt_bias) if dt_bias is not None else None
     dg = dg.view_as(g).type_as(g)
     dA = dA.sum(0).view_as(A_log).type_as(A_log)
+    _KDA_GATE_BWD_STATS["unfused_fallback_hits"] += 1
 
     return dg, dA, dbias
 
@@ -309,19 +324,20 @@ if KDA_FUSED_GATE_CUMSUM_BWD_D128_WARPS not in (4, 8):
 
 @triton.heuristics({
     "USE_LOWER_BOUND": lambda args: args["lower_bound"] is not None,
+    "HAS_BIAS": lambda args: args["dt_bias"] is not None,
 })
 @fla_cache_autotune(
     configs=[
         triton.Config(
             {"BS": KDA_FUSED_GATE_CUMSUM_BWD_D128_BS},
             num_warps=KDA_FUSED_GATE_CUMSUM_BWD_D128_WARPS,
-            num_stages=2,
+            num_stages=2 if check_shared_mem("ada") else 1,
         )
     ],
     key=["H", "D", "BT"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT"])
 def kda_gate_cumsum_bwd_d128_kernel(
     g,
     A_log,
@@ -329,25 +345,33 @@ def kda_gate_cumsum_bwd_d128_kernel(
     dyg,
     dg,
     dA_partial,
+    dbias_partial,
     lower_bound,
     T,
     H: tl.constexpr,
     D: tl.constexpr,
     BT: tl.constexpr,
     BS: tl.constexpr,
-    NT: tl.constexpr,
+    NS: tl.constexpr,
+    NT,
     USE_LOWER_BOUND: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
 ):
-    """Fuse reverse chunk-cumsum with raw-gate backward for fixed D128 KDA."""
-    i_s = tl.program_id(0)
+    """Fuse reverse chunk-cumsum + raw-gate backward + chunk dbias/dA partials.
+
+    Eliminates 4 separate HBM passes (chunk_local_cumsum + kda_gate_bwd +
+    FP32->BF16 type_as + full-tensor dbias sum) across all CUDA architectures.
+    """
+    i_s = tl.program_id(0).to(tl.int64)
     i_t = tl.program_id(1).to(tl.int64)
-    i_bh = tl.program_id(2)
+    i_bh = tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
 
     o_t = i_t * BT + tl.arange(0, BT)
     o_d = i_s * BS + tl.arange(0, BS)
     m_t = o_t < T
-    m = m_t[:, None] & (o_d[None, :] < D)
+    m_d = o_d < D
+    m = m_t[:, None] & m_d[None, :]
     base = (i_b * T * H + i_h) * D
     offsets = base + o_t[:, None] * (H * D) + o_d[None, :]
 
@@ -355,21 +379,22 @@ def kda_gate_cumsum_bwd_d128_kernel(
     b_dyg = tl.cumsum(b_dyg, axis=0, reverse=True)
 
     b_g = tl.load(g + offsets, mask=m, other=0.0).to(tl.float32)
-    b_bias = tl.load(
-        dt_bias + i_h * D + o_d,
-        mask=o_d < D,
-        other=0.0,
-    ).to(tl.float32)
-    b_g += b_bias[None, :]
+    if HAS_BIAS:
+        b_bias = tl.load(
+            dt_bias + i_h * D + o_d,
+            mask=m_d,
+            other=0.0,
+        ).to(tl.float32)
+        b_g += b_bias[None, :]
 
     b_A_log = tl.load(A_log + i_h).to(tl.float32)
     if not USE_LOWER_BOUND:
         b_A = -exp(b_A_log)
         b_yg = b_A * softplus(b_g)
-        # Match the upstream multiplication order; reassociation changes rare BF16
-        # boundary cases on sm_120.
+        # Match upstream multiplication order for BF16 boundary stability.
         b_dg = b_A * (b_dyg * tl.sigmoid(b_g))
-        b_dA = tl.sum(tl.sum(b_dyg * b_yg, axis=1), axis=0)
+        b_dg = tl.where(m, b_dg, 0.0)
+        b_dA = tl.sum(tl.sum(tl.where(m, b_dyg * b_yg, 0.0), axis=1), axis=0)
     else:
         b_A = exp(b_A_log)
         b_inner = b_A * b_g
@@ -377,58 +402,65 @@ def kda_gate_cumsum_bwd_d128_kernel(
         b_dsig = b_sig * (1.0 - b_sig)
         b_d_inner_term = b_dyg * (lower_bound * b_dsig)
         b_dg = b_d_inner_term * b_A
+        b_dg = tl.where(m, b_dg, 0.0)
         b_dA = tl.sum(tl.sum(b_dg * b_g, axis=1), axis=0)
 
     tl.store(dg + offsets, b_dg.to(dg.dtype.element_ty), mask=m)
     tl.store(
-        dA_partial + (i_s * NT + i_t) * H + i_h,
+        dA_partial + ((i_b * NS + i_s) * NT + i_t) * H + i_h,
         b_dA,
     )
+    if HAS_BIAS:
+        b_dbias = tl.sum(b_dg, axis=0)
+        tl.store(
+            dbias_partial + ((i_b * NT + i_t) * H + i_h) * D + o_d,
+            b_dbias,
+            mask=m_d,
+        )
 
 
 @input_guard
 def kda_gate_cumsum_bwd_d128(
     g: torch.Tensor,
     A_log: torch.Tensor,
-    dt_bias: torch.Tensor,
+    dt_bias: torch.Tensor | None,
     dyg: torch.Tensor,
     chunk_size: int,
     lower_bound: float | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fixed-shape, opt-in fused reverse-cumsum + gate backward for SM120."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Fused reverse chunk-cumsum + raw-gate backward + chunk dbias/dA reduction."""
     if g.ndim != 4:
         raise ValueError(f"Expected raw gate [B,T,H,D], got shape={tuple(g.shape)}")
     B, T, H, D = g.shape
     if not (
-        B == 1
-        and T in (16383, 16384)
-        and H == 20
-        and D == 128
-        and chunk_size == 64
+        chunk_size in (16, 32, 64, 128)
         and tuple(dyg.shape) == tuple(g.shape)
-        and dt_bias is not None
-        and dt_bias.numel() == H * D
+        and (dt_bias is None or dt_bias.numel() == H * D)
     ):
         raise ValueError(
-            "KDA_FUSED_GATE_CUMSUM_BWD_D128 is restricted to the fixed "
-            "B1/T16383-or-16384/H20/D128/chunk64 path with dt_bias."
+            "kda_gate_cumsum_bwd_d128 requires chunk_size in (16,32,64,128), "
+            f"matching dyg shape, and dt_bias.numel()==H*D; got g={tuple(g.shape)}, "
+            f"dyg={tuple(dyg.shape)}, chunk_size={chunk_size}."
         )
-    if not g.is_cuda or torch.cuda.get_device_capability(g.device) != (12, 0):
-        raise RuntimeError(
-            "KDA_FUSED_GATE_CUMSUM_BWD_D128 is restricted to CUDA capability 12.0."
-        )
-    if g.dtype != torch.bfloat16 or dyg.dtype != torch.float32:
+    if not g.is_cuda:
+        raise RuntimeError("kda_gate_cumsum_bwd_d128 requires CUDA tensors.")
+    if g.dtype not in (torch.bfloat16, torch.float16, torch.float32) or dyg.dtype != torch.float32:
         raise TypeError(
-            "KDA_FUSED_GATE_CUMSUM_BWD_D128 requires BF16 raw gates and FP32 "
+            "kda_gate_cumsum_bwd_d128 requires BF16/FP16/FP32 raw gates and FP32 "
             f"pre-cumsum gradients, got {g.dtype} and {dyg.dtype}."
         )
 
-    BT = chunk_size
+    BT = int(chunk_size)
     NT = triton.cdiv(T, BT)
     BS = KDA_FUSED_GATE_CUMSUM_BWD_D128_BS
     NS = triton.cdiv(D, BS)
     dg = torch.empty_like(g)
-    dA_partial = A_log.new_empty(NS, NT, H, dtype=torch.float32)
+    dA_partial = A_log.new_empty((B, NS, NT, H), dtype=torch.float32)
+    dbias_partial = (
+        dt_bias.new_empty((B * NT, H * D), dtype=torch.float32)
+        if dt_bias is not None
+        else None
+    )
     grid = (NS, NT, B * H)
     kda_gate_cumsum_bwd_d128_kernel[grid](
         g=g,
@@ -437,15 +469,22 @@ def kda_gate_cumsum_bwd_d128(
         dyg=dyg,
         dg=dg,
         dA_partial=dA_partial,
+        dbias_partial=dbias_partial,
         lower_bound=lower_bound,
         T=T,
         H=H,
         D=D,
         BT=BT,
+        NS=NS,
         NT=NT,
     )
-    dA = dA_partial.sum((0, 1)).view_as(A_log).type_as(A_log)
-    dbias = dg.view(-1, H * D).sum(0, dtype=torch.float32).to(dt_bias)
+    dA = dA_partial.sum((0, 1, 2)).view_as(A_log).type_as(A_log)
+    dbias = (
+        dbias_partial.sum(0).view_as(dt_bias).to(dt_bias)
+        if dbias_partial is not None
+        else None
+    )
+    _KDA_GATE_BWD_STATS["fused_cumsum_bwd_hits"] += 1
     return dg, dA, dbias
 
 
