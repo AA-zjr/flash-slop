@@ -289,6 +289,88 @@ if triton is not None:
         tl.store(Mask + bh * sm_bh + qi * sm_q + tl.arange(0, M * BLK // 8), packed)
 
 
+    @triton.jit
+    def _candidate_block_score_tiled_kernel(
+        Q,
+        K,
+        Blocks,
+        CandScores,
+        sq_bh,
+        sq_q,
+        sk_bh,
+        sk_t,
+        sb_bh,
+        sb_q,
+        sc_bh,
+        sc_q,
+        NQ: tl.constexpr,
+        M: tl.constexpr,
+        BLK: tl.constexpr,
+        D: tl.constexpr,
+        BLOCKS_PER_CTA: tl.constexpr,
+        SCALE: tl.constexpr,
+    ):
+        """De-fused Stage 2a: score BLOCKS_PER_CTA candidate blocks per CTA into L2."""
+        q_linear = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        bh = q_linear // NQ
+        qi = q_linear - bh * NQ
+        dims = tl.arange(0, D)
+        rows = tl.arange(0, BLK)
+        q = tl.load(Q + bh * sq_bh + qi * sq_q + dims).to(tl.float32)
+        bh_k_base = bh.to(tl.int64) * sk_bh
+        bh_b_base = bh * sb_bh + qi * sb_q
+        bh_c_base = bh * sc_bh + qi * sc_q
+        for j in range(BLOCKS_PER_CTA):
+            rank = pid_m * BLOCKS_PER_CTA + j
+            if rank < M:
+                base = tl.load(Blocks + bh_b_base + rank).to(tl.int64) * BLK
+                keys = tl.load(
+                    K + bh_k_base + (base + rows[:, None]) * sk_t + dims[None, :],
+                ).to(tl.float32)
+                s = tl.sum(keys * q[None, :], axis=1) * SCALE
+                s = tl.where(rows == BLK - 1, -float("inf"), s)
+                tl.store(CandScores + bh_c_base + rank * BLK + rows, s)
+
+
+    @triton.jit
+    def _candidate_scores_topk_pack_kernel(
+        CandScores,
+        Mask,
+        sc_bh,
+        sc_q,
+        sm_bh,
+        sm_q,
+        NQ: tl.constexpr,
+        TOPK: tl.constexpr,
+        M: tl.constexpr,
+        BLK: tl.constexpr,
+        BISECT: tl.constexpr,
+    ):
+        """De-fused Stage 2b: bisect L2-resident candidate scores and bit-pack Mask."""
+        q_linear = tl.program_id(0)
+        bh = q_linear // NQ
+        qi = q_linear - bh * NQ
+        offs = tl.arange(0, M * BLK)
+        flat = tl.load(CandScores + bh * sc_bh + qi * sc_q + offs).to(tl.float32)
+        lo = tl.min(tl.where(flat > -float("inf"), flat, float("inf")), axis=0)
+        hi = tl.max(flat, axis=0)
+        for _ in tl.static_range(BISECT):
+            mid = 0.5 * (lo + hi)
+            mid = tl.where(mid <= lo, hi, mid)
+            cnt = tl.sum((flat >= mid).to(tl.int32), axis=0)
+            lo = tl.where(cnt >= TOPK, mid, lo)
+            hi = tl.where(cnt >= TOPK, hi, mid)
+        finite = flat > -float("inf")
+        gt = (flat > lo) & finite
+        eq = (flat == lo) & finite
+        eq_rank = tl.cumsum(eq.to(tl.int32), axis=0) - eq.to(tl.int32)
+        sel = (gt | (eq & (eq_rank < TOPK - tl.sum(gt.to(tl.int32), axis=0)))).to(tl.uint8)
+        bits = tl.reshape(sel, (M * BLK // 8, 8)).to(tl.int32)
+        packed = tl.sum(bits * (1 << tl.arange(0, 8))[None, :], axis=1).to(tl.uint8)
+        tl.store(Mask + bh * sm_bh + qi * sm_q + tl.arange(0, M * BLK // 8), packed)
+
+
 def triton_hisa_available() -> bool:
     return triton is not None
 

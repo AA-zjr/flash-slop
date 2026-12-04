@@ -72,8 +72,10 @@ if triton is not None:
         BLOCK_DMODEL: tl.constexpr,
         N_PREFIX_Q: tl.constexpr,
     ):
-        start_m = (tl.num_programs(0) - 1) - tl.program_id(0)
-        off_hz = tl.program_id(1)
+        launch_idx = tl.program_id(1) * tl.num_programs(0) + tl.program_id(0)
+        off_hz = launch_idx % tl.num_programs(1)
+        rank = launch_idx // tl.num_programs(1)
+        start_m = (tl.num_programs(0) - 1) - rank
 
         BLOCK_M: tl.constexpr = BLOCK
         BLOCK_N: tl.constexpr = BLOCK
@@ -179,8 +181,10 @@ if triton is not None:
         BLOCK_M: tl.constexpr,
         D_HEAD: tl.constexpr,
     ):
-        start_m = (tl.num_programs(0) - 1) - tl.program_id(0)
-        off_hz = tl.program_id(1)
+        launch_idx = tl.program_id(1) * tl.num_programs(0) + tl.program_id(0)
+        off_hz = launch_idx % tl.num_programs(1)
+        rank = launch_idx // tl.num_programs(1)
+        start_m = (tl.num_programs(0) - 1) - rank
         off_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
         off_d = tl.arange(0, D_HEAD)
         off_o = off_hz * soh + off_m[:, None] * som + off_d[None, :] * sod

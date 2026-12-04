@@ -1,0 +1,231 @@
+from __future__ import annotations
+
+import contextlib
+import os
+from typing import Any, Callable
+
+# ===========================================================================
+# Optional NVIDIA Transformer Engine backend & encapsulated FP8 runtime state
+#   - fused RMSNorm in BF16/FP16
+#   - TE Linear / LayerNormMLP / LayerNormLinear modules under TE FP8 autocast
+# ===========================================================================
+USE_TE: bool = False
+TE_IMPORT_ERROR: str | None = None
+TE_VERSION: str | None = None
+te: Any = None
+TEFormat: Any = None
+TEDelayedScaling: Any = None
+TEFloat8CurrentScaling: Any = None
+TEMXFP8BlockScaling: Any = None
+_te_in_fp8_activation_recompute_phase: Callable[[], bool] | None = None
+TE_RMSNORM_BACKEND: str = os.environ.get("RMSNORM_BACKEND", "auto").lower()
+
+try:
+    import transformer_engine.pytorch as _te_mod
+    from transformer_engine.common.recipe import Format as _TEFormat
+    from transformer_engine.common.recipe import DelayedScaling as _TEDelayedScaling
+
+    te = _te_mod
+    TEFormat = _TEFormat
+    TEDelayedScaling = _TEDelayedScaling
+    try:
+        from transformer_engine.common.recipe import (
+            Float8CurrentScaling as _TEFloat8CurrentScaling,
+        )
+
+        TEFloat8CurrentScaling = _TEFloat8CurrentScaling
+    except Exception:
+        TEFloat8CurrentScaling = None
+    try:
+        from transformer_engine.common.recipe import (
+            MXFP8BlockScaling as _TEMXFP8BlockScaling,
+        )
+
+        TEMXFP8BlockScaling = _TEMXFP8BlockScaling
+    except Exception:
+        TEMXFP8BlockScaling = None
+    try:
+        from transformer_engine.pytorch.distributed import (
+            in_fp8_activation_recompute_phase as _te_in_fp8_recompute_fn,
+        )
+
+        _te_in_fp8_activation_recompute_phase = _te_in_fp8_recompute_fn
+    except Exception:
+        _te_in_fp8_activation_recompute_phase = None
+    try:
+        from importlib.metadata import version as _package_version
+
+        TE_VERSION = _package_version("transformer-engine")
+    except Exception:
+        TE_VERSION = "unknown"
+    USE_TE = True
+    print(f"✅ NVIDIA Transformer Engine detected: version={TE_VERSION}.")
+except Exception as _exc:
+    te = None
+    TEFormat = None
+    TEDelayedScaling = None
+    TEFloat8CurrentScaling = None
+    TEMXFP8BlockScaling = None
+    _te_in_fp8_activation_recompute_phase = None
+    USE_TE = False
+    TE_IMPORT_ERROR = repr(_exc)
+    print(f"⚠️ NVIDIA Transformer Engine unavailable: {TE_IMPORT_ERROR}")
+
+
+# Encapsulated mutable FP8 runtime state (always access via getters/setters).
+_fp8_runtime_enabled: bool = False
+_fp8_recipe_object: Any = None
+_fp8_cache_weights: bool = True
+_te_first_microbatch: bool | None = None
+_te_microbatch_is_first: bool | None = None
+_first_microbatch_listeners: list[Callable[[bool | None], None]] = []
+
+
+def is_fp8_runtime_enabled() -> bool:
+    """Return True iff Transformer Engine is available and FP8 runtime is active."""
+    return bool(USE_TE and _fp8_runtime_enabled)
+
+
+def get_fp8_recipe() -> Any:
+    """Return the active TE FP8 recipe object, or None when inactive."""
+    return _fp8_recipe_object
+
+
+def get_fp8_cache_weights() -> bool:
+    """Return whether FP8 weight caching across microbatches is enabled."""
+    return bool(_fp8_cache_weights)
+
+
+def get_te_first_microbatch() -> bool | None:
+    """Return the current effective is_first_microbatch flag for TE modules."""
+    return _te_first_microbatch
+
+
+def get_te_root_first_microbatch() -> bool | None:
+    """Return the root microbatch flag before loop-pass overrides."""
+    return _te_microbatch_is_first
+
+
+def register_first_microbatch_listener(listener: Callable[[bool | None], None]) -> None:
+    """Register a callback invoked whenever effective is_first_microbatch changes."""
+    if listener not in _first_microbatch_listeners:
+        _first_microbatch_listeners.append(listener)
+
+
+def _notify_first_microbatch_listeners(value: bool | None) -> None:
+    for listener in tuple(_first_microbatch_listeners):
+        listener(value)
+
+
+def set_te_first_microbatch(is_first: bool | None, *, update_root: bool = True) -> None:
+    """Tell TE modules whether quantized weights may be reused across microbatches."""
+    global _te_first_microbatch, _te_microbatch_is_first
+    if update_root:
+        _te_microbatch_is_first = bool(is_first)
+    if _fp8_runtime_enabled and _fp8_cache_weights:
+        _te_first_microbatch = bool(is_first)
+    else:
+        _te_first_microbatch = None
+    _notify_first_microbatch_listeners(_te_first_microbatch)
+
+
+def configure_fp8_runtime(
+    *,
+    enabled: bool,
+    recipe: Any = None,
+    cache_weights: bool = True,
+) -> None:
+    """Configure encapsulated TE FP8 runtime state (fail-closed if TE unavailable)."""
+    global _fp8_runtime_enabled, _fp8_recipe_object, _fp8_cache_weights, _te_first_microbatch
+    if enabled and not USE_TE:
+        raise RuntimeError(
+            f"Cannot enable TE FP8 runtime without Transformer Engine: {TE_IMPORT_ERROR}"
+        )
+    _fp8_runtime_enabled = bool(enabled)
+    _fp8_recipe_object = recipe if enabled else None
+    _fp8_cache_weights = bool(cache_weights)
+    if enabled:
+        set_te_first_microbatch(True)
+    else:
+        _te_first_microbatch = None
+        _notify_first_microbatch_listeners(None)
+
+
+def reset_fp8_runtime_state() -> None:
+    """Reset all encapsulated TE FP8 runtime state to initial defaults."""
+    global _fp8_runtime_enabled, _fp8_recipe_object, _fp8_cache_weights
+    global _te_first_microbatch, _te_microbatch_is_first
+    _fp8_runtime_enabled = False
+    _fp8_recipe_object = None
+    _fp8_cache_weights = True
+    _te_first_microbatch = None
+    _te_microbatch_is_first = None
+    _notify_first_microbatch_listeners(None)
+
+
+def te_fp8_autocast_context():
+    """Version-compatible TE quantization autocast context."""
+    if not (USE_TE and _fp8_runtime_enabled):
+        return contextlib.nullcontext()
+    if hasattr(te, "autocast"):
+        return te.autocast(enabled=True, recipe=_fp8_recipe_object)
+    return te.fp8_autocast(enabled=True, fp8_recipe=_fp8_recipe_object)
+
+
+def in_te_fp8_recompute_phase() -> bool:
+    """Return True if currently inside TE FP8 activation checkpoint recompute."""
+    if not (USE_TE and _fp8_runtime_enabled):
+        return False
+    if _te_in_fp8_activation_recompute_phase is None:
+        return False
+    return bool(_te_in_fp8_activation_recompute_phase())
+
+
+def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
+    """Construct and normalize a Transformer Engine FP8 scaling recipe."""
+    if not USE_TE or TEFormat is None or TEDelayedScaling is None:
+        raise RuntimeError(
+            "Cannot build TE FP8 recipe because NVIDIA Transformer Engine is unavailable: "
+            f"{TE_IMPORT_ERROR}"
+        )
+
+    recipe_name = str(getattr(config, "fp8_recipe", "delayed")).lower()
+    format_name = str(getattr(config, "fp8_format", "hybrid")).lower()
+    if format_name in ("hybrid", "e4m3_e5m2"):
+        fp8_format = TEFormat.HYBRID
+    elif format_name in ("e4m3", "e4m3_only"):
+        fp8_format = TEFormat.E4M3
+    else:
+        raise RuntimeError("TE_FP8_FORMAT must be one of: hybrid, e4m3")
+
+    if recipe_name in ("delayed", "delayed_scaling", "hybrid", "tensorwise"):
+        return TEDelayedScaling(
+            margin=int(getattr(config, "fp8_margin", 0)),
+            fp8_format=fp8_format,
+            amax_history_len=max(1, int(getattr(config, "fp8_amax_history_len", 16))),
+            amax_compute_algo=str(getattr(config, "fp8_amax_compute_algo", "max")),
+        ), "delayed"
+    if recipe_name in ("current", "current_scaling", "rowwise", "rowwise_with_gw_hp"):
+        if TEFloat8CurrentScaling is None:
+            if os.environ.get("TE_REQUIRE_CURRENT_SCALING", "0") == "1":
+                raise RuntimeError(
+                    "This Transformer Engine build does not provide Float8CurrentScaling"
+                )
+            print(
+                "⚠️ TE Float8CurrentScaling unavailable in this TE build; "
+                "falling back to TEDelayedScaling (set TE_REQUIRE_CURRENT_SCALING=1 to fail closed)."
+            )
+            return TEDelayedScaling(
+                margin=int(getattr(config, "fp8_margin", 0)),
+                fp8_format=fp8_format,
+                amax_history_len=max(1, int(getattr(config, "fp8_amax_history_len", 16))),
+                amax_compute_algo=str(getattr(config, "fp8_amax_compute_algo", "max")),
+            ), "delayed"
+        return TEFloat8CurrentScaling(fp8_format=fp8_format), "current"
+    if recipe_name in ("mxfp8", "mx", "block32"):
+        if TEMXFP8BlockScaling is None:
+            raise RuntimeError(
+                "This Transformer Engine build does not provide MXFP8BlockScaling"
+            )
+        return TEMXFP8BlockScaling(fp8_format=TEFormat.E4M3), "mxfp8"
+    raise RuntimeError("TE_FP8_RECIPE must be one of: delayed, current, mxfp8")

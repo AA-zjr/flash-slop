@@ -1,0 +1,54 @@
+"""Training runtime package (bootstrap, validation, compile/graph, long-train, profiling).
+
+IMPORTANT: This package ``__init__.py`` and ``speed/runtime/bootstrap.py`` are
+strictly Python-stdlib-only at import time so ``train.py`` can call
+``prepare_runtime()`` before importing ``torch`` or any GPU/accelerator package.
+"""
+
+from __future__ import annotations
+
+from .bootstrap import (
+    FORBIDDEN_RUNTIME_ENV,
+    LOCKED_MTP_ENV,
+    LOCKED_OPTIMIZER_ENV,
+    REPO_ROOT,
+    acquire_gpu_lock,
+    apply_production_defaults,
+    bootstrap_package_paths,
+    is_long_train,
+    prepare_run_controls,
+    prepare_runtime,
+    resolve_default_structured_data_path,
+    resolve_default_tokenizer_path,
+    suppress_pynvml_deprecation_warning,
+    verify_local_runtime_files,
+)
+
+RUNTIME_SOURCE_FILES: tuple[str, ...] = (
+    "speed/runtime/__init__.py",
+    "speed/runtime/bootstrap.py",
+    "speed/runtime/compile_graph.py",
+    "speed/runtime/longtrain.py",
+    "speed/runtime/profiling.py",
+    "speed/runtime/r20_audit.py",
+    "speed/runtime/step_ops.py",
+    "speed/runtime/validation.py",
+)
+
+__all__ = [
+    "FORBIDDEN_RUNTIME_ENV",
+    "LOCKED_MTP_ENV",
+    "LOCKED_OPTIMIZER_ENV",
+    "REPO_ROOT",
+    "RUNTIME_SOURCE_FILES",
+    "acquire_gpu_lock",
+    "apply_production_defaults",
+    "bootstrap_package_paths",
+    "is_long_train",
+    "prepare_run_controls",
+    "prepare_runtime",
+    "resolve_default_structured_data_path",
+    "resolve_default_tokenizer_path",
+    "suppress_pynvml_deprecation_warning",
+    "verify_local_runtime_files",
+]

@@ -100,7 +100,7 @@ class _ReplayScope:
 
 def checkpoint_replay_contexts():
     """Return independent original/replay contexts; disabled mode is native."""
-    enabled = os.environ.get('KDA_REPLAY_REUSE', '0')
+    enabled = os.environ.get('KDA_REPLAY_REUSE', '1')
     if enabled not in ('0', '1'):
         raise ValueError('KDA_REPLAY_REUSE must be 0 or 1')
     if enabled == '0':

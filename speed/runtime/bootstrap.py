@@ -1,0 +1,734 @@
+"""Stdlib-only production runtime bootstrap (MUST run before importing torch/speed.*).
+
+Populates fixed production environment defaults, optionally verifies bundled
+runtime files, prepends local overlay paths onto ``sys.path``, acquires the
+exclusive local GPU lock, and resolves short-run vs long-train controls.
+"""
+
+from __future__ import annotations
+
+import atexit
+import fcntl
+import hashlib
+import importlib.metadata as importlib_metadata
+import json
+import os
+import sys
+import warnings
+from pathlib import Path
+
+LONG_TRAIN: bool = os.environ.get("LONG_TRAIN", "0") == "1"
+REPO_ROOT: Path = Path(__file__).resolve().parents[2]
+
+
+def _search_roots(repo_root: Path | None = None) -> list[Path]:
+    """Return deduplicated [cwd, repo_root] search roots."""
+    roots: list[Path] = []
+    for base in (Path.cwd(), repo_root or REPO_ROOT):
+        try:
+            resolved = base.expanduser().resolve()
+        except OSError:
+            resolved = base
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def resolve_default_tokenizer_path(repo_root: Path | None = None) -> str:
+    """Resolve TOKENIZER env var or discover tokenizer_64k/tokenizer.json in cwd / repo root."""
+    env_val = os.environ.get("TOKENIZER", "").strip()
+    if env_val:
+        return env_val
+    rel_candidates = (
+        Path("tokenizer_64k/tokenizer.json"),
+        Path("data/tokenizer_64k/tokenizer.json"),
+        Path("tokenizer.json"),
+        Path("data/tokenizer.json"),
+        Path("tokenizer_64k"),
+        Path("data/tokenizer_64k"),
+    )
+    for root in _search_roots(repo_root):
+        for rel in rel_candidates:
+            cand = root / rel
+            if cand.is_file() or (cand.is_dir() and (cand / "tokenizer.json").is_file()):
+                return str(cand)
+    legacy = Path("/home/zjr1236/data/tokenizer_64k/tokenizer.json")
+    if legacy.is_file():
+        return str(legacy)
+    return str((Path.cwd() / "data" / "tokenizer_64k" / "tokenizer.json").resolve())
+
+
+def resolve_default_structured_data_path(repo_root: Path | None = None) -> str:
+    """Resolve STRUCTURED_DATA_PATH env var or discover SBSTRUCT1 dataset in cwd / repo root."""
+    env_val = os.environ.get("STRUCTURED_DATA_PATH", "").strip()
+    if env_val:
+        return env_val
+    rel_candidates = (
+        Path("pretrain_semantic_structured_1b"),
+        Path("data/pretrain_semantic_structured_1b"),
+        Path("data/sbstruct"),
+        Path("sbstruct"),
+        Path("data/250b-clean-pretrain"),
+        Path("250b-clean-pretrain"),
+        Path("data"),
+    )
+    # First pass: prefer directories that already contain a validated SBSTRUCT1 report or .trainpack
+    for root in _search_roots(repo_root):
+        for rel in rel_candidates:
+            cand = root / rel
+            if not cand.is_dir():
+                continue
+            if (cand / "processing_report.json").is_file() or any(cand.glob("*.trainpack")):
+                return str(cand)
+    # Second pass: accept any existing named SBSTRUCT1 directory (excluding generic ./data)
+    for root in _search_roots(repo_root):
+        for rel in rel_candidates[:-1]:
+            cand = root / rel
+            if cand.is_dir():
+                return str(cand)
+    legacy = Path("/home/zjr1236/data/pretrain_semantic_structured_1b")
+    if legacy.is_dir():
+        return str(legacy)
+    return str((Path.cwd() / "data" / "pretrain_semantic_structured_1b").resolve())
+
+LOCKED_OPTIMIZER_ENV: dict[str, str] = {
+    "MUON_COMPILE": "0",
+    "MUON_NS_DTYPE": "bf16",
+    "MUON_LR": "0.01",
+    "MUON_MOMENTUM": "0.95",
+    "MUON_NS_STEPS": "5",
+    "MUON_NESTEROV": "1",
+    "MUON_WEIGHT_DECAY": "0.0",
+    "MUON_AUX_WEIGHT_DECAY": "0.0",
+    "LEARNING_RATE": "1e-4",
+    "MIN_LR": "1e-5",
+    "WARMUP_STEPS": "10",
+    "BNB_MIN_8BIT_SIZE": "4096",
+}
+
+LOCKED_MTP_ENV: dict[str, str] = {
+    "MTP_FP8_AB_MODE": "0",
+    "FP8_INCLUDE_MTP": "1",
+    "MTP_PAD_TO_MULTIPLE": "16384",
+}
+
+FORBIDDEN_RUNTIME_ENV: set[str] = {
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_NO_CUDA_MEMORY_CACHING",
+    "CUDA_LAUNCH_BLOCKING",
+    "CUDA_DEVICE_MAX_CONNECTIONS",
+    "NVIDIA_TF32_OVERRIDE",
+    "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE",
+    "CUBLAS_WORKSPACE_CONFIG",
+}
+
+_GPU_LOCK_FD: int | None = None
+
+
+def is_long_train() -> bool:
+    """Return whether the process is running in LONG_TRAIN=1 mode."""
+    return bool(LONG_TRAIN)
+
+
+def suppress_pynvml_deprecation_warning() -> None:
+    """Suppress PyTorch's legacy pynvml FutureWarning to keep production logs clean."""
+    warnings.filterwarnings(
+        "ignore",
+        message=r"The pynvml package is deprecated\..*",
+        category=FutureWarning,
+        module=r"torch\.cuda.*",
+    )
+
+
+def apply_production_defaults(root: Path | None = None) -> None:
+    """Apply fixed production recipe defaults before any GPU/operator package imports."""
+    resolved_root = Path(root).resolve() if root is not None else REPO_ROOT
+    speed = resolved_root / "speed"
+
+    mode = os.environ.get("KDA_MODE", "r29_fused")
+    os.environ["KDA_MODE"] = mode
+    if mode == "wgrad2_muon":
+        print(
+            "⚠️ R29.1 train.py is running under legacy KDA_MODE=wgrad2_muon; "
+            "the R29 split-conv and fused-FC1 kernels are disabled in this mode. "
+            "Use the full R29.1 train.sh (KDA_MODE=r29_fused) for the new operators."
+        )
+
+    mode_profiles: dict[str, dict[str, str]] = {
+        "baseline": {
+            "SM120_FP4_WGRAD_LANES": "1",
+            "MUON_MATRIX_SCHEDULE": "production",
+            "R22_MUON_GROUP_SIZE": "1",
+            "KDA_FUSED_CONV_PACK_BT": "16",
+            "KDA_FUSED_CONV_PACK_WARPS": "1",
+            "R22_FP4_WEIGHT_PREFETCH": "0",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
+            "R29_SPLIT_CONV_BWD": "0",
+            "R29_FUSED_FC1_SILU_FP4": "0",
+        },
+        "wgrad2": {
+            "SM120_FP4_WGRAD_LANES": "2",
+            "MUON_MATRIX_SCHEDULE": "production",
+            "R22_MUON_GROUP_SIZE": "1",
+            "KDA_FUSED_CONV_PACK_BT": "16",
+            "KDA_FUSED_CONV_PACK_WARPS": "1",
+            "R22_FP4_WEIGHT_PREFETCH": "0",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
+            "R29_SPLIT_CONV_BWD": "0",
+            "R29_FUSED_FC1_SILU_FP4": "0",
+        },
+        "wgrad2_muon": {
+            "SM120_FP4_WGRAD_LANES": "2",
+            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
+            "R22_MUON_GROUP_SIZE": "1",
+            "KDA_FUSED_CONV_PACK_BT": "16",
+            "KDA_FUSED_CONV_PACK_WARPS": "1",
+            "R22_FP4_WEIGHT_PREFETCH": "0",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
+            "R29_SPLIT_CONV_BWD": "0",
+            "R29_FUSED_FC1_SILU_FP4": "0",
+        },
+        "r27_positive": {
+            "SM120_FP4_WGRAD_LANES": "2",
+            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
+            "R22_MUON_GROUP_SIZE": "1",
+            "KDA_FUSED_CONV_PACK_BT": "16",
+            "KDA_FUSED_CONV_PACK_WARPS": "1",
+            "R22_FP4_WEIGHT_PREFETCH": "0",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
+            "R29_SPLIT_CONV_BWD": "0",
+            "R29_FUSED_FC1_SILU_FP4": "0",
+        },
+        "r28_positive": {
+            "SM120_FP4_WGRAD_LANES": "2",
+            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
+            "R22_MUON_GROUP_SIZE": "1",
+            "KDA_FUSED_CONV_PACK_BT": "16",
+            "KDA_FUSED_CONV_PACK_WARPS": "1",
+            "R22_FP4_WEIGHT_PREFETCH": "0",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
+            "R29_SPLIT_CONV_BWD": "0",
+            "R29_FUSED_FC1_SILU_FP4": "0",
+        },
+        "r29_fused": {
+            "SM120_FP4_WGRAD_LANES": "2",
+            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
+            "R22_MUON_GROUP_SIZE": "4",
+            "KDA_FUSED_CONV_PACK_BT": "32",
+            "KDA_FUSED_CONV_PACK_WARPS": "4",
+            "R22_FP4_WEIGHT_PREFETCH": "1",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "1",
+            "R29_SPLIT_CONV_BWD": "1",
+            "R29_FUSED_FC1_SILU_FP4": "1",
+        },
+        "r29_ab_legacy_conv": {
+            "SM120_FP4_WGRAD_LANES": "2",
+            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
+            "R22_MUON_GROUP_SIZE": "1",
+            "KDA_FUSED_CONV_PACK_BT": "16",
+            "KDA_FUSED_CONV_PACK_WARPS": "1",
+            "R22_FP4_WEIGHT_PREFETCH": "0",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
+            "R29_SPLIT_CONV_BWD": "0",
+            "R29_FUSED_FC1_SILU_FP4": "1",
+        },
+        "r29_ab_legacy_fc1": {
+            "SM120_FP4_WGRAD_LANES": "2",
+            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
+            "R22_MUON_GROUP_SIZE": "1",
+            "KDA_FUSED_CONV_PACK_BT": "16",
+            "KDA_FUSED_CONV_PACK_WARPS": "1",
+            "R22_FP4_WEIGHT_PREFETCH": "0",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
+            "R29_SPLIT_CONV_BWD": "1",
+            "R29_FUSED_FC1_SILU_FP4": "0",
+        },
+        "memory_perf": {
+            "SM120_FP4_WGRAD_LANES": "2",
+            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
+            "R22_MUON_GROUP_SIZE": "1",
+            "KDA_FUSED_CONV_PACK_BT": "16",
+            "KDA_FUSED_CONV_PACK_WARPS": "1",
+            "R22_FP4_WEIGHT_PREFETCH": "0",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
+            "R29_SPLIT_CONV_BWD": "0",
+            "R29_FUSED_FC1_SILU_FP4": "0",
+        },
+        "extreme": {
+            "SM120_FP4_WGRAD_LANES": "2",
+            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
+            "R22_MUON_GROUP_SIZE": "4",
+            "KDA_FUSED_CONV_PACK_BT": "32",
+            "KDA_FUSED_CONV_PACK_WARPS": "4",
+            "R22_FP4_WEIGHT_PREFETCH": "1",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
+            "R29_SPLIT_CONV_BWD": "0",
+            "R29_FUSED_FC1_SILU_FP4": "0",
+        },
+        "extreme_accum": {
+            "SM120_FP4_WGRAD_LANES": "2",
+            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
+            "R22_MUON_GROUP_SIZE": "4",
+            "KDA_FUSED_CONV_PACK_BT": "32",
+            "KDA_FUSED_CONV_PACK_WARPS": "4",
+            "R22_FP4_WEIGHT_PREFETCH": "1",
+            "R22_FP4_WGRAD_GEMM_ACCUM": "1",
+            "R29_SPLIT_CONV_BWD": "0",
+            "R29_FUSED_FC1_SILU_FP4": "0",
+        },
+    }
+    if mode not in mode_profiles:
+        raise RuntimeError(
+            "KDA_MODE must be baseline|wgrad2|wgrad2_muon|r27_positive|r28_positive|r29_fused|r29_ab_legacy_conv|r29_ab_legacy_fc1|memory_perf|extreme|extreme_accum; "
+            f"got {mode!r}"
+        )
+
+    fp8_env_raw = os.environ.get("FP8_ENABLED")
+    sm120_env_raw = os.environ.get("SM120_FP4_ENABLED")
+    if fp8_env_raw is not None:
+        fp8_default_on = fp8_env_raw == "1"
+    elif sm120_env_raw is not None:
+        fp8_default_on = sm120_env_raw != "1"
+    else:
+        fp8_default_on = True
+
+    fixed: dict[str, str] = {
+        "KDA_GPU_IS_EXCLUSIVE": "1",
+        "CUDA_VISIBLE_DEVICES": "0",
+        "CUDA_GRAPH_MODEL": "0",
+        "MICRO_BATCH_SIZE": "1",
+        "GRAD_ACCUM_STEPS": "64",
+        "BLOCK_SIZE": "16384",
+        "LOGICAL_CONTEXT_SIZE": "65536",
+        "N_LAYER": "32",
+        "N_EMBD": "1280",
+        "N_HEAD": "20",
+        "KDA_HEAD_DIM": "128",
+        "VOCAB_SIZE": "65536",
+        "SM120_FP4_SHARED_GRAD_SCRATCH": "1",
+        "SM120_FP4_SHARED_RECOMPUTE_FC2": "1",
+        "SM120_FP4_MANUAL_GRAD_ACCUMULATION": "1",
+        "SM120_FP4_PARALLEL_WGRAD": "1",
+        "SM120_FP4_KDA_QKV": "1",
+        "SM120_FP4_KDA_O": "1",
+        "R26_EPHEMERAL_MLP_Q_LN": "1",
+        "R26_EPHEMERAL_MLP_FC2_INPUT": "1",
+        "R26_RECOMPUTE_KDA_O_INPUT": "0",
+        "R28_KDA_O_WGRAD_ONLY": "1",
+        "R28_MLA_MLP_OUTER_CHECKPOINT": "0",
+        "R29_SPLIT_CONV_BWD": "0",
+        "R29_FUSED_FC1_SILU_FP4": "0",
+        "SM120_SPLIT_CONV_EXTENSION_DIR": str(speed / "lib"),
+        "R26_KDA_MEMO_RECOMPUTE_LAYERS": "",
+        "R27_PACK_KDA_TRI_MEMO": "1",
+        "CHECKPOINT_USE_REENTRANT": "0",
+        "CHECKPOINT_PRESERVE_RNG_STATE": "0",
+        "CHECKPOINT_DETERMINISM_CHECK": "none",
+        "KDA_CHECKPOINT_SCOPE_EXPERIMENT": "attention",
+        "KDA_CHECKPOINT_SCOPE": "attention",
+        "KDA_BLOCK_CHECKPOINT": "1",
+        "KDA_BLOCK_CHECKPOINT_STRIDE": "1",
+        "KDA_BLOCK_CHECKPOINT_OFFSET": "0",
+        "KDA_STRIDED_UNCHECKPOINTED": "1",
+        "SM120_FP4_MTP_CHECKPOINT_SCOPE": "off",
+        "MTP_CHECKPOINT_SCOPE_EXPERIMENT": "off",
+        "MTP_CHECKPOINT_BLOCK": "0",
+        "MTP_ENABLED": "1",
+        "MTP_DEPTH": "1",
+        "MTP_LOSS_WEIGHT": "0.1",
+        "MTP_FP8_AB_MODE": "0",
+        "FP8_INCLUDE_MTP": "1",
+        "MTP_PAD_TO_MULTIPLE": "16384",
+        "MTP_COMPILE": "0",
+        "INIT_STD": "0.02",
+        "VOCAB_SIZE_MULTIPLE": "128",
+        "MTP_CHAIN_MASK": "1",
+        "MTP_BOUNDARY_MASK": "1",
+        "MLA_USE_NOPE": "1",
+        "MLA_KV_RANK": "256",
+        "MLA_Q_RANK": "256",
+        "MLA_QK_NOPE_HEAD_DIM": "48",
+        "MLA_QK_ROPE_HEAD_DIM": "16",
+        "MLA_V_HEAD_DIM": "64",
+        "MLA_BLOCK_CHECKPOINT": "0",
+        "MLA_ATTENTION_BACKEND": "flash",
+        "LANDMARK_ATTENTION": "1",
+        "LANDMARK_BACKEND": "triton",
+        "LANDMARK_BWD_IMPL": "split",
+        "LANDMARK_BLOCK_SIZE": "64",
+        "LANDMARK_REMOTE_ROUTE_TILE": "64",
+        "HISA_ENABLED": "1",
+        "HISA_BLOCK_TOP_M": "32",
+        "HISA_TOKEN_TOP_K": "0",
+        "RAW_DATA_SOURCES": "0",
+        "KIMI_LINEAR": "1",
+        "KDA_TO_MLA_RATIO": "3",
+        "FIM_MIN_TOKENS": "512",
+        "FIM_MIDDLE_MIN_FRAC": "0.10",
+        "FIM_MIDDLE_MAX_FRAC": "0.40",
+        "FIM_PREFIX_TOKEN": "<|fim_prefix|>",
+        "FIM_SUFFIX_TOKEN": "<|fim_suffix|>",
+        "FIM_MIDDLE_TOKEN": "<|fim_middle|>",
+        "FIM_LOSS_MODE": "full",
+        "FIM_DEBUG_SAMPLES": "0",
+        "DATALOADER_NUM_WORKERS": "4",
+        "DATALOADER_PREFETCH_FACTOR": "4",
+        "DATALOADER_PERSISTENT_WORKERS": "1",
+        "PIN_MEMORY": "1",
+        "NON_BLOCKING_TRANSFER": "1",
+        "DEVICE": "cuda",
+        "TOKENIZER": resolve_default_tokenizer_path(resolved_root),
+        "TOKENIZER_USE_FAST": "1",
+        "KDA_SHORT_CONV_KERNEL": "4",
+        "KDA_USE_CAUSAL_CONV1D": "1",
+        "KDA_USE_FLA": "1",
+        "KDA_CONV_BACKEND": "dao",
+        "KDA_CHUNK_SIZE": "64",
+        "KDA_FUSE_GATE_BETA": "1",
+        "KDA_SAFE_GATE": "1",
+        "KDA_GATE_LOWER_BOUND": "-5",
+        "KDA_PRECISION": "auto",
+        "KDA_QKV_PRECISION": "",
+        "KDA_O_PRECISION": "",
+        "KDA_GATE_PROJ_PRECISION": "bf16",
+        "KDA_COMPUTE_DTYPE": "bf16",
+        "KDA_GATE_DTYPE": "fp32",
+        "KDA_STATE_DTYPE": "fp32",
+        "KDA_NORM_DTYPE": "fp32",
+        "KDA_MIXER": "gdn2",
+        "GDN2_FUSED": "1",
+        "GDN2_FUSE_IN_NORM": "1",
+        "GDN2_SAFE_GATE": "1",
+        "GDN2_GATE_LOWER_BOUND": "-5",
+        "GDN2_REQUIRE_FLA": "1",
+        "GDN2_DECAY_PRECISION": "bf16",
+        "GDN2_BW_PRECISION": "fp8",
+        "GDN2_OUT_GATE_PRECISION": "fp8",
+        "GDN2_CHECKPOINT_EXCLUDE_O_PROJ": "auto",
+        "GDN2_DISABLE_INTERNAL_RECOMPUTE": "auto",
+        "MLA_QKV_A_PRECISION": "bf16",
+        "MLA_RECOMPUTE_PREFIX": "auto",
+        "FP8_REQUIRE_FULL_COVERAGE": "0",
+        "KDA_REPLAY_REUSE": "1",
+        "KDA_FUSE_NORM_GATE": "1",
+        "KDA_NORM_GATE_BWD_SPLIT_REDUCTION": "1",
+        "KDA_NORM_GATE_BWD_HIERARCHICAL": "1",
+        "KDA_DISABLE_INTERNAL_RECOMPUTE": "1",
+        "KDA_REQUIRE_DISABLE_RECOMPUTE": "1",
+        "KDA_DELTA_FORCE_BV": "16",
+        "KDA_REQUIRE_DELTA_BV16": "1",
+        "KDA_RTX5090_STATIC": "1",
+        "KDA_REQUIRE_RTX5090_POLICY": "1",
+        "KDA_REQUIRE_RTX5090_STATIC": "0",
+        "KDA_D128_OPERATOR_AB_MODE": "1",
+        "KDA_DELTA_BWD_D128_STAGES": "2",
+        "KDA_GLA_FWD_D128_EMPTY_OUTPUT": "1",
+        "KDA_FUSED_GATE_CUMSUM_BWD_D128": "1",
+        "KDA_FUSED_GATE_CUMSUM_BWD_D128_BS": "32",
+        "KDA_FUSED_GATE_CUMSUM_BWD_D128_WARPS": "4",
+        "KDA_INTRA_BWD_D128_BK": "64",
+        "KDA_TILELANG_WY_D128_BK": "32",
+        "KDA_TILELANG_WY_D128_BV": "64",
+        "KDA_TILELANG_WY_D128_WARPS": "8",
+        "KDA_DELTA_FWD_D128_WARPS": "4",
+        "KDA_FUSED_CONV_L2NORM_D128": "1",
+        "KDA_REQUIRE_FUSED_CONV_L2NORM_D128": "1",
+        "KDA_LOGICAL_FUSED_CONV": "1",
+        "KDA_LOGICAL_A_MEMO": "0",
+        "KDA_D128_HISTORICAL_SOURCE_AB_MODE": "0",
+        "FLA_TILELANG": "1",
+        "FLA_REQUIRE_TILELANG": "1",
+        "FLA_USE_TMA": "0",
+        "FLA_DISABLE_BACKEND_DISPATCH": "0",
+        "FLA_BACKEND_AB_MODE": "0",
+        "FLA_BACKEND_LOG": "1",
+        "KDA_REQUIRE_FLA": "1",
+        "KDA_REQUIRE_GATE_BETA_FUSION": "1",
+        "FLA_REQUIRE_VERSION": "0.5.1",
+        "CUTCE_BLOCKMAX_AB_MODE": "1",
+        "CUTCE_SM120_BLOCKMAX_PREFILTER": "1",
+        "CUTCE_FUSION_AB_MODE": "0",
+        "CUTCE_REQUIRE_SM120_STATIC": "1",
+        "CUTCE_REQUIRED_SM120_TUNING_ID": "rtx5090-b16384-v128256-d1280-bf16-v2",
+        "CUTCE_FUSE_MAIN_MTP": "1",
+        "CUTCE_DENSE_IGNORE": "1",
+        "CUTCE_IMPL": "cce",
+        "CUTCE_FILTER_EPS": "high",
+        "LOSS_BACKEND": "cut",
+        "LOSS_REQUIRE_BACKEND": "1",
+        "LOSS_VALIDATION_ATOL": "0.05",
+        "LOSS_VALIDATION_RTOL": "0.01",
+        "LOSS_SANITY_MAX": "50.0",
+        "FLASH_ATTN_SM120_AB_MODE": "1",
+        "FLASH_ATTN_REQUIRE_SM120_TUNE": "1",
+        "FP8_ENABLED": "1" if fp8_default_on else "0",
+        "SM120_FP4_ENABLED": "0" if fp8_default_on else "1",
+        "FP8_MLP_CHECKPOINT": "auto",
+        "TE_FP8_RECIPE": "current",
+        "TE_FP8_FORMAT": "hybrid",
+        "TE_FP8_MARGIN": "0",
+        "TE_FP8_AMAX_HISTORY_LEN": "16",
+        "TE_FP8_AMAX_COMPUTE_ALGO": "max",
+        "TE_FP8_CACHE_WEIGHTS": "1",
+        "FP8_SCOPE": "mlp_mla_kda_qkv_o",
+        "RMSNORM_BACKEND": "te",
+        "FUSE_RMSNORM": "1",
+        "FUSED_MLP": "1",
+        "FUSED_MLP_BACKEND": "te",
+        "GATED_ATTENTION": "1",
+        "GATED_ATTENTION_GRANULARITY": "headwise",
+        "GATED_ATTENTION_HEAD_SPECIFIC": "1",
+        "GATED_ATTENTION_ACTIVATION": "sigmoid",
+        "MLA_FUSE_QKV_ROPE_PACK": "1",
+        "MLA_FUSE_GATE_O_PROJ": "0" if fp8_default_on else "1",
+        "USE_TORCH_COMPILE": "0",
+        "COMPILE_DENSE_MLP": "0",
+        "COMPILE_TE_ATTENTION_LINEARS": "0",
+        "NVTE_TORCH_COMPILE": "0",
+        "MUON_COMPILE": "0",
+        "MUON_NS_DTYPE": "bf16",
+        "MUON_LR": "0.01",
+        "MUON_MOMENTUM": "0.95",
+        "MUON_NS_STEPS": "5",
+        "MUON_NESTEROV": "1",
+        "MUON_WEIGHT_DECAY": "0.0",
+        "MUON_AUX_WEIGHT_DECAY": "0.0",
+        "LEARNING_RATE": "1e-4",
+        "MIN_LR": "1e-5",
+        "WARMUP_STEPS": "10",
+        "BNB_MIN_8BIT_SIZE": "4096",
+        "R22_MUON_GROUP_MAX_MIN_DIM": "1280",
+        "KDA_STRICT_AUDIT": "0",
+        "KDA_RUNTIME_FILE_VERIFY": "0",
+        "R22_STEP_WALL_SYNC": "0",
+        "NSYS_CAPTURE": "0",
+        "NSYS_NVTX": "0",
+        "TORCH_PROFILE": "0",
+        "MTP_DEBUG_VALIDATE_IDX": "0",
+        "MODEL_DTYPE": "bf16",
+        "SEED": "1234",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "SM120_NVFP4_EXTENSION_DIR": str(speed / "lib"),
+        "KDA_D128_OVERLAY": str(speed / "overlays" / "fla"),
+        "CUTCE_BLOCKMAX_OVERLAY": str(speed / "overlays" / "cutce"),
+        "FLASH_ATTN_SM120_OVERLAY": str(speed / "overlays" / "flash"),
+    }
+    fixed.update(LOCKED_OPTIMIZER_ENV)
+    fixed.update(LOCKED_MTP_ENV)
+    fixed.update(mode_profiles[mode])
+
+    fixed.setdefault("CODE_DATA_PATH", str((Path.cwd() / "data" / "code").resolve()))
+    fixed.setdefault("WEB_DATA_PATH", str((Path.cwd() / "data" / "web").resolve()))
+    fixed.setdefault("MATH_DATA_PATH", str((Path.cwd() / "data" / "math").resolve()))
+    fixed.setdefault("STRUCTURED_DATA_PATH", resolve_default_structured_data_path(resolved_root))
+
+    caller_overrides = {
+        "CODE_DATA_PATH", "WEB_DATA_PATH", "MATH_DATA_PATH", "STRUCTURED_DATA_PATH", "TOKENIZER",
+        "RAW_DATA_SOURCES", "DATALOADER_NUM_WORKERS", "DATALOADER_PREFETCH_FACTOR",
+        "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY",
+        "NSYS_CAPTURE", "NSYS_NVTX", "TORCH_PROFILE",
+        "LANDMARK_BWD_IMPL", "LANDMARK_REMOTE_ROUTE_TILE", "CUTCE_DENSE_IGNORE", "LOGICAL_CONTEXT_SIZE",
+        "HISA_ENABLED", "HISA_BLOCK_TOP_M", "HISA_TOKEN_TOP_K",
+        "GDN2_SAFE_GATE", "GDN2_GATE_LOWER_BOUND", "GDN2_REQUIRE_FLA",
+        "KDA_LOGICAL_FUSED_CONV", "KDA_LOGICAL_A_MEMO",
+        "R22_MUON_GROUP_SIZE", "R22_MUON_GROUP_MAX_MIN_DIM",
+        "FLA_TILELANG", "FLA_REQUIRE_TILELANG", "FLA_DISABLE_BACKEND_DISPATCH", "FLA_BACKEND_AB_MODE",
+        "SM120_FP4_PARALLEL_WGRAD", "CUDA_GRAPH_MODEL",
+        "FP8_ENABLED", "FP8_SCOPE", "FP8_INCLUDE_MTP", "FP8_MLP_CHECKPOINT",
+        "FP8_REQUIRE_FULL_COVERAGE", "MLA_QKV_A_PRECISION", "MLA_RECOMPUTE_PREFIX",
+        "TE_FP8_RECIPE", "TE_FP8_FORMAT", "TE_FP8_MARGIN", "TE_FP8_AMAX_HISTORY_LEN",
+        "TE_FP8_AMAX_COMPUTE_ALGO", "TE_FP8_CACHE_WEIGHTS", "SM120_FP4_ENABLED",
+        "MLA_FUSE_GATE_O_PROJ", "R22_FP4_WEIGHT_PREFETCH", "R22_FP4_WGRAD_GEMM_ACCUM",
+        "KDA_FUSED_CONV_PACK_BT", "KDA_FUSED_CONV_PACK_WARPS", "MUON_COMPILE",
+        "KDA_MIXER", "GDN2_FUSED", "GDN2_FUSE_IN_NORM",
+        "GDN2_DECAY_PRECISION", "GDN2_BW_PRECISION", "GDN2_OUT_GATE_PRECISION",
+        "GDN2_CHECKPOINT_EXCLUDE_O_PROJ", "GDN2_DISABLE_INTERNAL_RECOMPUTE",
+        "KDA_PRECISION", "KDA_QKV_PRECISION", "KDA_O_PRECISION", "KDA_GATE_PROJ_PRECISION",
+        "KDA_COMPUTE_DTYPE", "KDA_GATE_DTYPE", "KDA_STATE_DTYPE", "KDA_NORM_DTYPE",
+        "SM120_FP4_KDA_QKV", "SM120_FP4_KDA_O",
+    }
+    for name, value in fixed.items():
+        if name in caller_overrides:
+            os.environ.setdefault(name, str(value))
+        else:
+            os.environ[name] = str(value)
+
+    if LONG_TRAIN:
+        os.environ.setdefault("FRESH_RUN", "0")
+        os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "1")
+    else:
+        os.environ.setdefault("FRESH_RUN", "1")
+        os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "0")
+
+
+def verify_local_runtime_files(root: Path | None = None) -> None:
+    """Fail closed if a bundled kernel/overlay changed after packaging."""
+    resolved_root = Path(root).resolve() if root is not None else REPO_ROOT
+    manifest_path = resolved_root / "runtime_manifest.json"
+    if not manifest_path.is_file():
+        raise RuntimeError(f"R24 runtime manifest is missing: {manifest_path}")
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    files = payload.get("files", {})
+    if not isinstance(files, dict) or not files:
+        raise RuntimeError("R24 runtime manifest contains no files")
+    failures = []
+    for relative, expected in sorted(files.items()):
+        path = resolved_root / relative
+        if not path.is_file():
+            failures.append(f"missing:{relative}")
+            continue
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if digest != expected:
+            failures.append(f"sha256:{relative}:{digest}!={expected}")
+    if failures:
+        raise RuntimeError("R24 bundled runtime integrity failed: " + "; ".join(failures))
+
+
+def bootstrap_package_paths(root: Path | None = None) -> None:
+    """Install package-local overlays without requiring PYTHONPATH shell plumbing."""
+    resolved_root = Path(root).resolve() if root is not None else REPO_ROOT
+    speed = resolved_root / "speed"
+    source_site = os.environ.get("SOURCE_SITE", "").strip()
+    if not source_site:
+        try:
+            source_site = str(Path(importlib_metadata.distribution("fla-core").locate_file("")).resolve())
+            os.environ["SOURCE_SITE"] = source_site
+        except Exception:
+            source_site = ""
+
+    desired = [
+        speed / "overlays" / "fla",
+        speed / "overlays" / "cutce",
+        speed / "overlays" / "flash",
+        speed / "lib",
+    ]
+    if source_site:
+        desired.append(Path(source_site))
+    for path in reversed(desired):
+        raw = str(path)
+        if raw not in sys.path:
+            sys.path.insert(0, raw)
+
+    os.environ.setdefault(
+        "FLASH_ATTN_SM120_REQUIRED_MARKER", str(speed / "overlays" / "flash")
+    )
+    os.environ.setdefault("FLASH_ATTN_SM120_FWD64_CONFIG", "m64n64")
+    os.environ.setdefault("FLASH_ATTN_SM120_BWD64_CONFIG", "m128n64_qreg")
+
+
+def acquire_gpu_lock() -> None:
+    """Acquire one local process lock; no inherited fd/watchdog/provenance handoff."""
+    global _GPU_LOCK_FD
+    if os.environ.get("KDA_DISABLE_GPU_LOCK", "0") == "1":
+        print("R24 GPU lock disabled by KDA_DISABLE_GPU_LOCK=1")
+        return
+
+    lock_path = os.environ.get("KDA_GPU_LOCK_FILE", "/tmp/kda-sm120-exclusive-gpu0.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        raise RuntimeError(
+            f"GPU lock is already held: {lock_path}. "
+            "Use KDA_DISABLE_GPU_LOCK=1 only when exclusivity is managed externally."
+        ) from exc
+
+    _GPU_LOCK_FD = fd
+
+    def _release() -> None:
+        global _GPU_LOCK_FD
+        if _GPU_LOCK_FD is None:
+            return
+        try:
+            fcntl.flock(_GPU_LOCK_FD, fcntl.LOCK_UN)
+        finally:
+            os.close(_GPU_LOCK_FD)
+            _GPU_LOCK_FD = None
+
+    atexit.register(_release)
+    print(f"R24 GPU lock acquired | {lock_path}")
+
+
+def prepare_run_controls() -> None:
+    """Resolve current run controls without any legacy launcher contract."""
+    for name in ("CODE_DATA_PATH", "WEB_DATA_PATH", "MATH_DATA_PATH"):
+        value = os.environ.get(name, "").strip()
+        if not value:
+            raise RuntimeError(f"Training requires {name}")
+
+    removed = []
+    for name in FORBIDDEN_RUNTIME_ENV:
+        if name in os.environ:
+            removed.append(name)
+            os.environ.pop(name, None)
+    if removed:
+        print("R24 ignored stale CUDA debug overrides: " + ", ".join(sorted(removed)))
+
+    os.environ["KDA_DISABLE_INTERNAL_RECOMPUTE"] = "0"
+    os.environ["KDA_REQUIRE_DISABLE_RECOMPUTE"] = "0"
+    os.environ["MTP_CHECKPOINT_BLOCK"] = "0"
+
+    if LONG_TRAIN:
+        total_steps = int(os.environ.get("LONG_TRAIN_TOTAL_STEPS", "500"))
+        if total_steps <= 0:
+            raise RuntimeError("LONG_TRAIN_TOTAL_STEPS must be > 0")
+        checkpoint_interval = int(
+            os.environ.get("LONG_TRAIN_CHECKPOINT_INTERVAL", "50")
+        )
+        if checkpoint_interval <= 0:
+            raise RuntimeError("LONG_TRAIN_CHECKPOINT_INTERVAL must be > 0")
+        checkpoint_path = os.environ.get("LONG_TRAIN_CHECKPOINT_PATH", "").strip()
+        if not checkpoint_path:
+            raise RuntimeError("LONG_TRAIN_CHECKPOINT_PATH must be set for long training")
+
+        os.environ["MAX_STEPS"] = str(total_steps)
+        os.environ["CHECKPOINT_INTERVAL"] = str(checkpoint_interval)
+        os.environ["SAVE_FINAL_CHECKPOINT"] = "1"
+        os.environ["FRESH_RUN"] = "0"
+        os.environ["CHECKPOINT_PATH"] = checkpoint_path
+        os.environ["FINAL_CHECKPOINT_PATH"] = os.environ.get(
+            "LONG_TRAIN_FINAL_CHECKPOINT_PATH", checkpoint_path + ".final"
+        )
+        warmstart = os.environ.get("LONG_TRAIN_MODEL_WARMSTART", "").strip()
+        if warmstart:
+            os.environ["MODEL_WARMSTART"] = warmstart
+        print(
+            "R28 no-replay long-train | "
+            f"steps={total_steps} checkpoint_interval={checkpoint_interval} "
+            f"checkpoint={checkpoint_path}"
+        )
+    else:
+        max_steps = int(os.environ.get("MAX_STEPS", "6"))
+        if max_steps <= 0:
+            raise RuntimeError("MAX_STEPS must be > 0")
+        os.environ["MAX_STEPS"] = str(max_steps)
+        os.environ.setdefault("CHECKPOINT_INTERVAL", "1000000")
+        os.environ.setdefault("FRESH_RUN", "1")
+        os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "0")
+        print(f"R28 short run | steps={max_steps}")
+
+
+def prepare_runtime(entry_file: Path | str | None = None) -> Path:
+    """Execute full production startup bootstrap before importing torch/speed.*."""
+    global LONG_TRAIN, REPO_ROOT
+    suppress_pynvml_deprecation_warning()
+    LONG_TRAIN = os.environ.get("LONG_TRAIN", "0") == "1"
+    if entry_file is not None:
+        entry_path = Path(entry_file).resolve()
+        REPO_ROOT = entry_path.parent
+    else:
+        entry_path = None
+        REPO_ROOT = Path(__file__).resolve().parents[2]
+
+    apply_production_defaults(REPO_ROOT)
+    if os.environ.get("KDA_RUNTIME_FILE_VERIFY", "0") == "1":
+        verify_local_runtime_files(REPO_ROOT)
+    bootstrap_package_paths(REPO_ROOT)
+    acquire_gpu_lock()
+    prepare_run_controls()
+    if entry_path is not None:
+        print(f"R28 source | {entry_path}")
+    return REPO_ROOT

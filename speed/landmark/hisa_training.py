@@ -39,10 +39,20 @@ def _hisa_merge_fwd_kernel(
 
     for rank in range(0, TOPM):
         # Bit-packed selection: one byte holds 8 candidates of the route tile.
-        byte = tl.load(Selected + packed_base + (rank * BLK + cols) // 8)
-        selected = ((byte >> ((rank * BLK + cols) % 8)) & 1) != 0
-        selected = selected & ~is_landmark
-        active = tl.sum(selected.to(tl.int32), axis=0) > 0
+        if BLK == 64:
+            mask_u64 = tl.load(
+                Selected.to(tl.pointer_type(tl.uint64))
+                + (bh * num_tiles + tile) * TOPM
+                + rank
+            )
+            mask_real = mask_u64 & 0x7FFFFFFFFFFFFFFF
+            active = mask_real != 0
+            selected = ((mask_real >> cols.to(tl.uint64)) & 1) != 0
+        else:
+            byte = tl.load(Selected + packed_base + (rank * BLK + cols) // 8)
+            selected = ((byte >> ((rank * BLK + cols) % 8)) & 1) != 0
+            selected = selected & ~is_landmark
+            active = tl.sum(selected.to(tl.int32), axis=0) > 0
         if active:
             block_id = tl.load(Routes + (bh * num_tiles + tile) * TOPM + rank)
             koff = (bh * NP + block_id * BLK + cols[:, None]) * D + dims[None, :]
@@ -109,10 +119,20 @@ def _hisa_dq_kernel(
 
     for rank in range(0, TOPM):
         # Bit-packed selection: one byte holds 8 candidates of the route tile.
-        byte = tl.load(Selected + packed_base + (rank * BLK + cols) // 8)
-        selected = ((byte >> ((rank * BLK + cols) % 8)) & 1) != 0
-        selected = selected & ~is_landmark
-        active = tl.sum(selected.to(tl.int32), axis=0) > 0
+        if BLK == 64:
+            mask_u64 = tl.load(
+                Selected.to(tl.pointer_type(tl.uint64))
+                + (bh * num_tiles + tile) * TOPM
+                + rank
+            )
+            mask_real = mask_u64 & 0x7FFFFFFFFFFFFFFF
+            active = mask_real != 0
+            selected = ((mask_real >> cols.to(tl.uint64)) & 1) != 0
+        else:
+            byte = tl.load(Selected + packed_base + (rank * BLK + cols) // 8)
+            selected = ((byte >> ((rank * BLK + cols) % 8)) & 1) != 0
+            selected = selected & ~is_landmark
+            active = tl.sum(selected.to(tl.int32), axis=0) > 0
         if active:
             block_id = tl.load(Routes + (bh * num_tiles + tile) * TOPM + rank)
             koff = (bh * NP + block_id * BLK + cols[:, None]) * D + dims[None, :]
@@ -160,21 +180,47 @@ def validate_hisa_config(config):
         raise RuntimeError("HISA coarse block budget must be 16,32,64 and fit first prefix")
     if not 0 <= config.hisa_token_top_k <= config.hisa_block_top_m * 63:
         raise RuntimeError("HISA selected real-token budget must be in [0, block_top_m * 63]")
-    if config.fp8_enabled or os.environ.get("LANDMARK_BWD_IMPL", "split").lower() != "split":
-        raise RuntimeError("HISA requires FP16/BF16 and split backward")
+    if os.environ.get("LANDMARK_BWD_IMPL", "split").lower() != "split":
+        raise RuntimeError("HISA requires split backward")
     if os.environ.get("USE_TORCH_COMPILE","0") == "1" or os.environ.get("CUDA_GRAPH_MODEL","0") == "1":
         raise RuntimeError("HISA logical state requires eager execution")
 
 @torch.no_grad()
-def build_hisa_routes(q, prefix_k, *, block_size=64, block_top_m=32, token_top_k=1024, route_tile=64, query_chunk=128):
+def build_hisa_routes(
+    q,
+    prefix_k=None,
+    *,
+    block_size=64,
+    block_top_m=32,
+    token_top_k=1024,
+    route_tile=64,
+    query_chunk=128,
+    prefix_compressed_kv=None,
+    prefix_k_rope=None,
+    kv_b_weight=None,
+    qk_nope_head_dim=None,
+    v_head_dim=None,
+):
     from .mla_unified.router import build_routes
     if route_tile not in (16,32,64) or q.size(2) % route_tile:
         raise ValueError("HISA route tile must divide queries")
     if query_chunk <= 0: raise ValueError("HISA query chunk must be positive")
     if not 0 < token_top_k <= block_top_m * (block_size - 1):
         raise ValueError("HISA budget must count real tokens only")
-    result = build_routes(q, prefix_k, block_size=block_size, block_top_m=block_top_m,
-        token_top_k=token_top_k, route_tile=route_tile, query_chunk=query_chunk)
+    result = build_routes(
+        q,
+        prefix_k,
+        block_size=block_size,
+        block_top_m=block_top_m,
+        token_top_k=token_top_k,
+        route_tile=route_tile,
+        query_chunk=query_chunk,
+        prefix_compressed_kv=prefix_compressed_kv,
+        prefix_k_rope=prefix_k_rope,
+        kv_b_weight=kv_b_weight,
+        qk_nope_head_dim=qk_nope_head_dim,
+        v_head_dim=v_head_dim,
+    )
     _STATS.update(route_calls=_STATS["route_calls"]+1,block_top_m=block_top_m,token_top_k=token_top_k,route_tile=route_tile)
     return result
 
@@ -205,7 +251,7 @@ class _HISARemoteAttention(torch.autograd.Function):
             BLOCK=block_size,BLOCK_DMODEL=D,N_PREFIX_Q=0,num_warps=4,num_stages=2)
         _hisa_merge_fwd_kernel[(T//route_tile,B*H)](q,pk,pv,routes,selected,out,l,m,
             NQ=T,NP=pk.size(2),D=D,BLK=block_size,ROUTE_TILE=route_tile,TOPM=topm,SCALE=float(scale),
-            num_warps=4 if route_tile<=32 else 8,num_stages=3 if route_tile==16 else 1)
+            num_warps=4 if route_tile<=32 else 8,num_stages=3 if route_tile==16 else 2)
         ctx.recompute_prefix = prefix_latent is not None
         if ctx.recompute_prefix:
             history = (prefix_latent.detach(), prefix_rope.detach(), prefix_weight.detach())
@@ -234,7 +280,7 @@ class _HISARemoteAttention(torch.autograd.Function):
         _hisa_dq_kernel[(q.size(2)//ctx.route_tile,q.size(0)*q.size(1))](
             q,pk,pv,routes,selected,delta,do,l,m,dq,NQ=q.size(2),NP=pk.size(2),D=q.size(-1),
             BLK=ctx.block_size,ROUTE_TILE=ctx.route_tile,TOPM=routes.size(-1),SCALE=ctx.scale,
-            num_warps=4 if ctx.route_tile<=32 else 8,num_stages=2 if ctx.route_tile==16 else 1)
+            num_warps=4 if ctx.route_tile<=32 else 8,num_stages=2)
         _STATS["backward_calls"]+=1
         return dq,dk,dv,None,None,None,None,None,None,None,None,None,None
 

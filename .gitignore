@@ -26,7 +26,8 @@ build.ninja
 # Local tool scratch/memory (keep .agents/skills/ tracked)
 /.workbuddy/
 
-# Training runs, checkpoints, logs, and profiler captures
+# Training runs, local streamed datasets, checkpoints, logs, and profiler captures
+/data/
 /runs/
 *.pt
 *.pth

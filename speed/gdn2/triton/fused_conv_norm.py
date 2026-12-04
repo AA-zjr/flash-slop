@@ -6,6 +6,26 @@ import triton
 import triton.language as tl
 
 
+_FUSED_CONV_NORM_STATS = {"fwd_hits": 0, "bwd_hits": 0}
+
+
+def get_fused_conv_norm_stats(reset: bool = False) -> dict[str, int]:
+    stats = dict(_FUSED_CONV_NORM_STATS)
+    if reset:
+        _FUSED_CONV_NORM_STATS["fwd_hits"] = 0
+        _FUSED_CONV_NORM_STATS["bwd_hits"] = 0
+    return stats
+
+
+def _in_checkpoint_replay_scope() -> bool:
+    try:
+        from fla.ops.kda import replay_cache
+        active = getattr(replay_cache, "_ACTIVE_REPLAY", None)
+        return active is not None and active.get() is not None
+    except Exception:
+        return False
+
+
 @triton.jit(do_not_specialize=["T", "NT", "stride_xb", "stride_xt", "stride_pb", "stride_pt"])
 def _qkv_conv_silu_l2norm_fwd_kernel(
     x_ptr, pre_ptr, w_ptr, b_ptr, q_ptr, k_ptr, v_ptr,
@@ -73,20 +93,21 @@ def _qkv_conv_silu_l2norm_fwd_kernel(
         tl.store(v_ptr + off, u.to(v_ptr.dtype.element_ty), mask=m_td)
 
 
-@triton.jit(do_not_specialize=["T", "NT", "stride_xb", "stride_xt", "stride_pb", "stride_pt"])
-def _qkv_conv_silu_l2norm_bwd_kernel(
+@triton.jit(do_not_specialize=["T", "NT", "N_GROUPS", "stride_xb", "stride_xt", "stride_pb", "stride_pt"])
+def _qkv_silu_l2norm_dpre_bwd_kernel(
     x_ptr, pre_ptr, w_ptr, b_ptr, dq_ptr, dk_ptr, dv_ptr,
-    dx_ptr, dw_ptr, db_ptr,
+    dpre_ptr, dw_partial_ptr, db_partial_ptr,
     stride_xb, stride_xt, stride_pb, stride_pt,
-    T, NT,
+    T, NT, N_GROUPS,
     C: tl.constexpr, H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
-    W: tl.constexpr, K_STEPS: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr, EPS: tl.constexpr,
+    W: tl.constexpr, W_PAD: tl.constexpr, G: tl.constexpr,
+    BT: tl.constexpr, BD: tl.constexpr, EPS: tl.constexpr,
     HAS_PREFIX: tl.constexpr, HAS_BIAS: tl.constexpr,
     HAS_DX: tl.constexpr, HAS_DW: tl.constexpr, HAS_DB: tl.constexpr,
 ):
-    pid_bt = tl.program_id(0).to(tl.int64)
+    pid_bg = tl.program_id(0).to(tl.int64)
     i_sh = tl.program_id(1).to(tl.int64)
-    i_b, i_t = pid_bt // NT, pid_bt % NT
+    i_b, i_g = pid_bg // N_GROUPS, pid_bg % N_GROUPS
 
     is_q = (i_sh < H).to(tl.int64)
     is_k = ((i_sh >= H) & (i_sh < 2 * H)).to(tl.int64)
@@ -95,9 +116,7 @@ def _qkv_conv_silu_l2norm_bwd_kernel(
     d_cur = (1 - is_v) * K + is_v * V
     ch_base = is_q * (i_h * K) + is_k * (H * K + i_h * K) + is_v * (2 * H * K + i_h * V)
 
-    o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
     o_d = tl.arange(0, BD).to(tl.int64)
-    m_t = o_t < T
     m_d = o_d < d_cur
     i_c = ch_base + o_d
 
@@ -107,60 +126,64 @@ def _qkv_conv_silu_l2norm_bwd_kernel(
         tl.load(b_ptr + i_c, mask=m_d, other=0.0).to(tl.float32)
         if HAS_BIAS else tl.zeros([BD], dtype=tl.float32)
     )
-    dx_acc = tl.zeros([BT, BD], dtype=tl.float32)
 
-    for k in tl.static_range(K_STEPS):
-        tk = o_t + k
-        m_tk = tk < T
-        m_tkd = m_tk[:, None] & m_d[None, :]
+    db_acc = tl.zeros([BD], dtype=tl.float32)
+    dw_acc = tl.zeros([W_PAD, BD], dtype=tl.float32)
+    o_w = tl.arange(0, W_PAD).to(tl.int64)
 
-        z = tl.zeros([BT, BD], dtype=tl.float32) + bias_v[None, :]
-        for tap in tl.static_range(W):
-            src_t = tk - (W - 1 - tap)
-            xv = tl.load(
-                x_base + src_t[:, None] * stride_xt + i_c[None, :],
-                mask=(m_tk & (src_t >= 0))[:, None] & m_d[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            if HAS_PREFIX:
-                p_t = src_t + (W - 1)
-                xv = xv + tl.load(
-                    pre_base + p_t[:, None] * stride_pt + i_c[None, :],
-                    mask=(m_tk & (src_t < 0))[:, None] & m_d[None, :],
+    for g_step in range(G):
+        i_t = i_g * G + g_step
+        if i_t < NT:
+            o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
+            m_t = o_t < T
+            m_td = m_t[:, None] & m_d[None, :]
+
+            z = tl.zeros([BT, BD], dtype=tl.float32) + bias_v[None, :]
+            for tap in tl.static_range(W):
+                src_t = o_t - (W - 1 - tap)
+                xv = tl.load(
+                    x_base + src_t[:, None] * stride_xt + i_c[None, :],
+                    mask=(m_t & (src_t >= 0))[:, None] & m_d[None, :],
                     other=0.0,
                 ).to(tl.float32)
-            wv = tl.load(w_ptr + i_c * W + tap, mask=m_d, other=0.0).to(tl.float32)
-            z = z + xv * wv[None, :]
+                if HAS_PREFIX:
+                    p_t = src_t + (W - 1)
+                    xv = xv + tl.load(
+                        pre_base + p_t[:, None] * stride_pt + i_c[None, :],
+                        mask=(m_t & (src_t < 0))[:, None] & m_d[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                wv = tl.load(w_ptr + i_c * W + tap, mask=m_d, other=0.0).to(tl.float32)
+                z = z + xv * wv[None, :]
 
-        sig = tl.sigmoid(z)
-        u = tl.where(m_tkd, z * sig, 0.0)
-        dsilu = sig * (1.0 + z * (1.0 - sig))
+            sig = tl.sigmoid(z)
+            u = tl.where(m_td, z * sig, 0.0)
+            dsilu = sig * (1.0 + z * (1.0 - sig))
 
-        if i_sh < H:
-            off = (i_b * T + tk[:, None]) * (H * K) + i_h * K + o_d[None, :]
-            dy = tl.load(dq_ptr + off, mask=m_tkd, other=0.0).to(tl.float32)
-        elif i_sh < 2 * H:
-            off = (i_b * T + tk[:, None]) * (H * K) + i_h * K + o_d[None, :]
-            dy = tl.load(dk_ptr + off, mask=m_tkd, other=0.0).to(tl.float32)
-        else:
-            off = (i_b * T + tk[:, None]) * (HV * V) + i_h * V + o_d[None, :]
-            dy = tl.load(dv_ptr + off, mask=m_tkd, other=0.0).to(tl.float32)
+            if i_sh < H:
+                off = (i_b * T + o_t[:, None]) * (H * K) + i_h * K + o_d[None, :]
+                dy = tl.load(dq_ptr + off, mask=m_td, other=0.0).to(tl.float32)
+            elif i_sh < 2 * H:
+                off = (i_b * T + o_t[:, None]) * (H * K) + i_h * K + o_d[None, :]
+                dy = tl.load(dk_ptr + off, mask=m_td, other=0.0).to(tl.float32)
+            else:
+                off = (i_b * T + o_t[:, None]) * (HV * V) + i_h * V + o_d[None, :]
+                dy = tl.load(dv_ptr + off, mask=m_td, other=0.0).to(tl.float32)
 
-        if i_sh < 2 * H:
-            rstd = tl.rsqrt(tl.sum(u * u, axis=1) + EPS)
-            dot = tl.sum(dy * u, axis=1)
-            du = rstd[:, None] * dy - u * (rstd * rstd * rstd * dot)[:, None]
-        else:
-            du = dy
+            if i_sh < 2 * H:
+                rstd = tl.rsqrt(tl.sum(u * u, axis=1) + EPS)
+                dot = tl.sum(dy * u, axis=1)
+                du = rstd[:, None] * dy - u * (rstd * rstd * rstd * dot)[:, None]
+            else:
+                du = dy
 
-        dpre = tl.where(m_tkd, du * dsilu, 0.0)
-        if HAS_DX:
-            w_dx = tl.load(w_ptr + i_c * W + (W - 1 - k), mask=m_d, other=0.0).to(tl.float32)
-            dx_acc = dx_acc + dpre * w_dx[None, :]
+            dpre = tl.where(m_td, du * dsilu, 0.0)
+            if HAS_DX:
+                dpre_off = (i_b * T + o_t[:, None]) * C + i_c[None, :]
+                tl.store(dpre_ptr + dpre_off, dpre, mask=m_td)
 
-        if k == 0:
             if HAS_DB:
-                tl.atomic_add(db_ptr + i_c, tl.sum(dpre, axis=0), mask=m_d)
+                db_acc = db_acc + tl.sum(dpre, axis=0)
             if HAS_DW:
                 for tap in tl.static_range(W):
                     src_t = o_t - (W - 1 - tap)
@@ -176,11 +199,45 @@ def _qkv_conv_silu_l2norm_bwd_kernel(
                             mask=(m_t & (src_t < 0))[:, None] & m_d[None, :],
                             other=0.0,
                         ).to(tl.float32)
-                    tl.atomic_add(dw_ptr + i_c * W + tap, tl.sum(dpre * xv, axis=0), mask=m_d)
+                    partial_tap = tl.sum(dpre * xv, axis=0)
+                    dw_acc = dw_acc + tl.where(o_w[:, None] == tap, partial_tap[None, :], 0.0)
 
-    if HAS_DX:
-        dx_off = (i_b * T + o_t[:, None]) * C + i_c[None, :]
-        tl.store(dx_ptr + dx_off, dx_acc.to(dx_ptr.dtype.element_ty), mask=m_t[:, None] & m_d[None, :])
+    if HAS_DB:
+        tl.store(db_partial_ptr + pid_bg * C + i_c, db_acc, mask=m_d)
+    if HAS_DW:
+        dw_off = (pid_bg * C + i_c[None, :]) * W + o_w[:, None]
+        tl.store(dw_partial_ptr + dw_off, dw_acc, mask=(o_w < W)[:, None] & m_d[None, :])
+
+
+@triton.jit(do_not_specialize=["T", "NT"])
+def _qkv_conv_dx_bwd_kernel(
+    dpre_ptr, w_ptr, dx_ptr,
+    T, NT,
+    C: tl.constexpr, W: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr,
+):
+    pid_bt = tl.program_id(0).to(tl.int64)
+    pid_c = tl.program_id(1).to(tl.int64)
+    i_b, i_t = pid_bt // NT, pid_bt % NT
+
+    o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
+    i_c = pid_c * BD + tl.arange(0, BD).to(tl.int64)
+    m_t = o_t < T
+    m_c = i_c < C
+
+    dx_acc = tl.zeros([BT, BD], dtype=tl.float32)
+    for k in tl.static_range(W):
+        tk = o_t + k
+        m_tk = tk < T
+        dpre_v = tl.load(
+            dpre_ptr + (i_b * T + tk[:, None]) * C + i_c[None, :],
+            mask=m_tk[:, None] & m_c[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        w_v = tl.load(w_ptr + i_c * W + (W - 1 - k), mask=m_c, other=0.0).to(tl.float32)
+        dx_acc = dx_acc + dpre_v * w_v[None, :]
+
+    dx_off = (i_b * T + o_t[:, None]) * C + i_c[None, :]
+    tl.store(dx_ptr + dx_off, dx_acc.to(dx_ptr.dtype.element_ty), mask=m_t[:, None] & m_c[None, :])
 
 
 class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
@@ -212,7 +269,9 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                 f"got shape={tuple(prefix.shape)}, device={prefix.device}, requires_grad={prefix.requires_grad}"
             )
 
-        if x.stride(-1) != 1 or (torch.is_grad_enabled() and not x.is_contiguous()):
+        if x.stride(-1) != 1 or (
+            torch.is_grad_enabled() and not x.is_contiguous() and not _in_checkpoint_replay_scope()
+        ):
             x = x.contiguous()
         weight = weight.contiguous()
         bias = None if bias is None else bias.contiguous()
@@ -243,6 +302,7 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                     HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
                     num_warps=4,
                 )
+            _FUSED_CONV_NORM_STATS["fwd_hits"] += 1
 
         ctx.save_for_backward(x, weight, bias, prefix)
         ctx.meta = (num_heads, num_v_heads, head_k_dim, head_v_dim, eps, has_prefix)
@@ -271,33 +331,56 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
         dk = torch.zeros((B, T, num_heads, head_k_dim), device=x.device, dtype=x.dtype) if dk is None else dk.contiguous()
         dv = torch.zeros((B, T, num_v_heads, head_v_dim), device=x.device, dtype=x.dtype) if dv is None else dv.contiguous()
 
-        bt = 1 if T == 1 else 64
+        bt = 1 if T == 1 else 32
         bd = max(16, triton.next_power_of_2(max(head_k_dim, head_v_dim)))
         nt = triton.cdiv(T, bt)
+        g_tiles = 1 if nt <= 2 else 4
+        n_groups = triton.cdiv(nt, g_tiles)
+        total_groups = B * n_groups
+        w_pad = triton.next_power_of_2(W)
         pre_arg = x if prefix is None else prefix
 
-        dx = torch.empty((B, T, C), device=x.device, dtype=x.dtype) if need_dx else None
-        dw_f = torch.zeros((C, W), device=x.device, dtype=torch.float32) if need_dw else None
-        db_f = torch.zeros((C,), device=x.device, dtype=torch.float32) if need_db else None
-        dummy_f32 = None if (dw_f is not None and db_f is not None) else torch.empty(0, device=x.device, dtype=torch.float32)
+        dpre = torch.empty((B, T, C), device=x.device, dtype=torch.float32) if need_dx else None
+        dw_partial = torch.empty((total_groups, C, W), device=x.device, dtype=torch.float32) if need_dw else None
+        db_partial = torch.empty((total_groups, C), device=x.device, dtype=torch.float32) if need_db else None
+        dummy_f32 = (
+            None
+            if (dpre is not None and dw_partial is not None and db_partial is not None)
+            else torch.empty(0, device=x.device, dtype=torch.float32)
+        )
 
         with torch.cuda.device(x.device):
-            _qkv_conv_silu_l2norm_bwd_kernel[(B * nt, 2 * num_heads + num_v_heads)](
+            _qkv_silu_l2norm_dpre_bwd_kernel[(total_groups, 2 * num_heads + num_v_heads)](
                 x, pre_arg, weight, weight if bias is None else bias, dq, dk, dv,
-                x if dx is None else dx,
-                dummy_f32 if dw_f is None else dw_f,
-                dummy_f32 if db_f is None else db_f,
+                dummy_f32 if dpre is None else dpre,
+                dummy_f32 if dw_partial is None else dw_partial,
+                dummy_f32 if db_partial is None else db_partial,
                 x.stride(0), x.stride(1), pre_arg.stride(0), pre_arg.stride(1),
-                T, nt,
+                T, nt, n_groups,
                 C=C, H=num_heads, HV=num_v_heads, K=head_k_dim, V=head_v_dim,
-                W=W, K_STEPS=W if need_dx else 1, BT=bt, BD=bd, EPS=eps,
+                W=W, W_PAD=w_pad, G=g_tiles, BT=bt, BD=bd, EPS=eps,
                 HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
                 HAS_DX=need_dx, HAS_DW=need_dw, HAS_DB=need_db,
-                num_warps=4 if bt * bd <= 4096 else 8,
+                num_warps=4,
             )
 
-        dweight = None if dw_f is None else dw_f.to(weight.dtype)
-        dbias = None if db_f is None else db_f.to(bias.dtype)
+            dx = None
+            if need_dx:
+                dx = torch.empty((B, T, C), device=x.device, dtype=x.dtype)
+                bt_dx = 1 if T == 1 else 32
+                bd_dx = 128
+                nt_dx = triton.cdiv(T, bt_dx)
+                _qkv_conv_dx_bwd_kernel[(B * nt_dx, triton.cdiv(C, bd_dx))](
+                    dpre, weight, dx,
+                    T, nt_dx,
+                    C=C, W=W, BT=bt_dx, BD=bd_dx,
+                    num_warps=4,
+                )
+                del dpre
+
+        _FUSED_CONV_NORM_STATS["bwd_hits"] += 1
+        dweight = None if dw_partial is None else dw_partial.sum(dim=0).to(weight.dtype)
+        dbias = None if db_partial is None else db_partial.sum(dim=0).to(bias.dtype)
         return dx, dweight, dbias, None, None, None, None, None, None
 
 

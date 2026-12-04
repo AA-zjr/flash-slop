@@ -1,0 +1,357 @@
+"""Optimizer-boundary gradient clipping, single-D2H metric packet, and step logging."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import torch
+
+from speed.common import nvtx_range
+from speed.optim import prefetch_r17_muon_h2d
+from speed.runtime.longtrain import append_longtrain_metric
+from speed.runtime.profiling import StepTimingTracker
+from speed.training_metrics import dataset_counters, dataset_step_counts
+
+_ATTN_GRAD_NAME_PATTERNS = (
+    "attn.qkv_a_proj",
+    "attn.q_b_proj",
+    "attn.kv_b_proj",
+    "attn.o_proj",
+    "attn.qkv_proj",
+    "attn.qkv_conv1d",
+    "attn.fgb_proj",
+    "attn.f_b_proj",
+    "attn.g_b_proj",
+)
+
+
+def clip_and_scale_gradients(
+    model: Any,
+    *,
+    grad_denom: int,
+    device: str,
+    will_log_this_step: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Compute global/attention L2 grad norms and apply fused clip+scale in-place."""
+    inv_grad_denom = 1.0 / float(grad_denom)
+    grad_groups: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+    grad_group_names: dict[tuple[torch.device, torch.dtype], list[str]] = {}
+    for name, p in model.named_parameters():
+        if p.grad is not None:
+            key = (p.grad.device, p.grad.dtype)
+            grad_groups.setdefault(key, []).append(p.grad)
+            grad_group_names.setdefault(key, []).append(name)
+
+    with nvtx_range("TRAIN/GRAD_CLIP_PREP"):
+        all_norms: list[torch.Tensor] = []
+        attn_norms: list[torch.Tensor] = []
+        for key, grads_for_foreach in grad_groups.items():
+            if hasattr(torch, "_foreach_norm"):
+                group_norms = torch._foreach_norm(grads_for_foreach, 2)
+            else:
+                group_norms = tuple(
+                    torch.linalg.vector_norm(g.detach().float())
+                    for g in grads_for_foreach
+                )
+            for p_name, g_norm in zip(grad_group_names[key], group_norms):
+                n_fp32 = g_norm.detach().float()
+                all_norms.append(n_fp32)
+                if will_log_this_step and any(pat in p_name for pat in _ATTN_GRAD_NAME_PATTERNS):
+                    attn_norms.append(n_fp32)
+        if all_norms:
+            grad_norm = torch.linalg.vector_norm(torch.stack(all_norms)) * inv_grad_denom
+        else:
+            grad_norm = torch.zeros((), device=device, dtype=torch.float32)
+        native_mla_grad_norm = (
+            torch.linalg.vector_norm(torch.stack(attn_norms)) * inv_grad_denom
+            if (will_log_this_step and attn_norms)
+            else None
+        )
+        clip_coef = torch.clamp(1.0 / (grad_norm + 1e-6), max=1.0)
+        combined_scale = clip_coef * inv_grad_denom
+        for grads_for_foreach in grad_groups.values():
+            if hasattr(torch, "_foreach_mul_"):
+                torch._foreach_mul_(grads_for_foreach, combined_scale)
+            else:
+                for grad_tensor in grads_for_foreach:
+                    grad_tensor.mul_(combined_scale)
+    return grad_norm, native_mla_grad_norm
+
+
+def sync_step_metric_packet(
+    *,
+    train_loss_accum: torch.Tensor | None,
+    main_loss_accum: torch.Tensor | None,
+    mtp_loss_accum: torch.Tensor | None,
+    mtp_valid_tokens_accum: torch.Tensor | None,
+    grad_norm: torch.Tensor,
+    native_mla_grad_norm: torch.Tensor | None,
+    grad_denom: int,
+    chunk_valid_tokens_accum: list[int],
+    chunk_main_loss_accum: list[torch.Tensor | None],
+    chunk_mtp_loss_accum: list[torch.Tensor | None],
+    logical_chunks: int,
+    optimizer: Any,
+    device: str,
+) -> dict[str, Any]:
+    """Pack all per-step scalars into one D2H transfer, prefetch Muon H2D, and verify finiteness."""
+    if train_loss_accum is None or main_loss_accum is None or mtp_loss_accum is None:
+        raise RuntimeError("R22 optimizer boundary reached without complete loss accumulators")
+    mean_train_loss_device = train_loss_accum.detach().float() / float(grad_denom)
+    bad_training_state = (~torch.isfinite(mean_train_loss_device)) | (~torch.isfinite(grad_norm))
+    zero_metric = grad_norm.detach().new_zeros((), dtype=torch.float32)
+    attn_metric = (
+        native_mla_grad_norm.detach().float()
+        if native_mla_grad_norm is not None
+        else zero_metric
+    )
+    mtp_valid_metric = (
+        mtp_valid_tokens_accum.detach().float()
+        if mtp_valid_tokens_accum is not None
+        else zero_metric
+    )
+    chunk_main_metrics = []
+    chunk_mtp_metrics = []
+    for valid, chunk_main, chunk_mtp in zip(
+        chunk_valid_tokens_accum, chunk_main_loss_accum, chunk_mtp_loss_accum
+    ):
+        if valid and (chunk_main is None or chunk_mtp is None):
+            raise RuntimeError("logical chunk has valid tokens but no loss accumulator")
+        chunk_main_metrics.append(
+            (chunk_main / float(valid)).detach().float() if valid else zero_metric
+        )
+        chunk_mtp_metrics.append(
+            (chunk_mtp / float(valid)).detach().float() if valid else zero_metric
+        )
+
+    metric_packet = torch.stack((
+        bad_training_state.to(torch.float32),
+        mean_train_loss_device,
+        (main_loss_accum / float(grad_denom)).detach().float(),
+        (mtp_loss_accum / float(grad_denom)).detach().float(),
+        grad_norm.detach().float(),
+        mtp_valid_metric,
+        attn_metric,
+        *chunk_main_metrics,
+        *chunk_mtp_metrics,
+    ))
+    if device == "cuda":
+        prefetch_r17_muon_h2d(optimizer)
+    metric_host = metric_packet.cpu()
+    step_bad_state = bool(metric_host[0].item())
+    step_train_loss = float(metric_host[1].item())
+    step_main_loss = float(metric_host[2].item())
+    step_mtp_loss = float(metric_host[3].item())
+    step_grad_norm = float(metric_host[4].item())
+    step_mtp_valid_tokens = int(metric_host[5].item())
+    step_attn_grad = float(metric_host[6].item())
+    step_chunk_main_losses = [
+        float(metric_host[7 + i].item()) if valid else None
+        for i, valid in enumerate(chunk_valid_tokens_accum)
+    ]
+    step_chunk_mtp_losses = [
+        float(metric_host[7 + logical_chunks + i].item()) if valid else None
+        for i, valid in enumerate(chunk_valid_tokens_accum)
+    ]
+    if step_bad_state:
+        raise RuntimeError(
+            "Non-finite training state before optimizer step: "
+            f"loss={step_train_loss!r} grad_norm={step_grad_norm!r}. "
+            "Optimizer update was not applied."
+        )
+    return {
+        "train_loss": step_train_loss,
+        "main_loss": step_main_loss,
+        "mtp_loss": step_mtp_loss,
+        "grad_norm": step_grad_norm,
+        "mtp_valid_tokens": step_mtp_valid_tokens,
+        "attn_grad": step_attn_grad,
+        "chunk_main_losses": step_chunk_main_losses,
+        "chunk_mtp_losses": step_chunk_mtp_losses,
+    }
+
+
+def log_step_interval(
+    *,
+    step: int,
+    max_steps: int,
+    train_loss: float,
+    train_main_loss: float,
+    train_mtp_loss: float,
+    ema_loss: float,
+    lr: float,
+    step_grad_norm: float,
+    step_attn_grad: float,
+    step_valid_loss_tokens: int,
+    loss_token_ratio: float,
+    step_mtp_valid_tokens: int,
+    step_fim_valid_tokens: int,
+    step_normal_valid_tokens: int,
+    opt_steps_since_log: int,
+    loss_tokens_since_log: int,
+    last_log_time: float,
+    tokens_per_step: int,
+    device: str,
+    dataset: Any,
+    use_stateless_data_pipeline: bool,
+    dataloader_num_workers: int,
+    timing_tracker: StepTimingTracker,
+) -> tuple[dict[str, Any], float]:
+    """Print periodic console status line, reset CUDA peak stats/timing, return (interval_metrics, new_last_log_time)."""
+    if device == "cuda":
+        torch.cuda.synchronize()
+    now = time.time()
+    dt = now - last_log_time
+    tokens_processed = tokens_per_step * opt_steps_since_log
+    tps = tokens_processed / (dt + 1e-6)
+    loss_tps = loss_tokens_since_log / (dt + 1e-6)
+    sec_per_step = dt / max(1, opt_steps_since_log)
+
+    driver_free_gib = None
+    driver_used_gib = None
+    if device == "cuda":
+        mem_alloc = torch.cuda.memory_allocated() / 1024**3
+        mem_reserved = torch.cuda.memory_reserved() / 1024**3
+        max_mem_alloc = torch.cuda.max_memory_allocated() / 1024**3
+        max_mem_reserved = torch.cuda.max_memory_reserved() / 1024**3
+        driver_free_b, driver_total_b = torch.cuda.mem_get_info()
+        driver_free_gib = driver_free_b / 1024**3
+        driver_total_gib = driver_total_b / 1024**3
+        driver_used_gib = driver_total_gib - driver_free_gib
+        mem_s = (
+            f"Mem {mem_alloc:.1f}/{mem_reserved:.1f}GB | "
+            f"Peak {max_mem_alloc:.1f}GB | PeakRes {max_mem_reserved:.1f}GB | "
+            f"GPUUsed {driver_used_gib:.1f}/{driver_total_gib:.1f}GB | "
+            f"GPUFree {driver_free_gib:.1f}GB"
+        )
+    else:
+        mem_s = "Mem n/a"
+
+    if use_stateless_data_pipeline or dataloader_num_workers == 0:
+        fim_stats = f" | FIM {dataset.fim_docs}/{dataset.fim_docs + dataset.normal_docs}"
+        token_mix_stats = " | " + dataset.source_token_mix_string()
+    else:
+        fim_stats = " | FIM worker-local"
+        token_mix_stats = " | TokMix worker-local"
+    curriculum_stats = " | " + dataset.curriculum_status_string()
+
+    timing_stats, timing_breakdown = timing_tracker.format_and_reset(opt_steps_since_log)
+
+    print(
+        f"Step {step}/{max_steps} | "
+        f"TrainLoss {train_loss:.4f} | "
+        f"MainLoss {train_main_loss:.4f} | "
+        f"MTPLoss {train_mtp_loss:.4f} | "
+        f"EMA {ema_loss:.4f} | "
+        f"LR {lr:.2e} | "
+        f"GradNorm {step_grad_norm:.2f} | "
+        f"AttnGrad {step_attn_grad:.3e} | "
+        f"ValidTok {step_valid_loss_tokens:,} | "
+        f"LossTokRatio {loss_token_ratio:.2%} | "
+        f"MTPValid {step_mtp_valid_tokens:,} | "
+        f"FIMValid {step_fim_valid_tokens:,} | "
+        f"NormalValid {step_normal_valid_tokens:,} | "
+        f"{tps:,.0f} raw tok/s | "
+        f"{loss_tps:,.0f} loss tok/s | "
+        f"{sec_per_step:.2f}s/step | "
+        f"{mem_s}"
+        f"{timing_stats}"
+        f"{fim_stats}"
+        f"{curriculum_stats}"
+        f"{token_mix_stats}"
+    )
+
+    interval_metrics: dict[str, Any] = {
+        "steps": int(opt_steps_since_log),
+        "elapsed_seconds": float(dt),
+        "seconds_per_step": float(sec_per_step),
+        "raw_tokens_per_second": float(tps),
+        "valid_loss_tokens_per_second": float(loss_tps),
+        "driver_free_gib": float(driver_free_gib) if driver_free_gib is not None else None,
+        "driver_used_gib": float(driver_used_gib) if driver_used_gib is not None else None,
+    }
+    if timing_breakdown is not None:
+        interval_metrics["timing_seconds_per_step"] = timing_breakdown
+
+    new_last_log_time = time.time()
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    return interval_metrics, new_last_log_time
+
+
+def log_longtrain_optimizer_step(
+    *,
+    step: int,
+    max_steps: int,
+    config: Any,
+    optimizer: Any,
+    lr: float,
+    train_loss: float,
+    train_main_loss: float,
+    train_mtp_loss: float,
+    ema_loss: float,
+    step_grad_norm: float,
+    step_attn_grad: float,
+    just_logged: bool,
+    tokens_per_step: int,
+    step_valid_loss_tokens: int,
+    step_mtp_valid_tokens: int,
+    step_fim_valid_tokens: int,
+    step_normal_valid_tokens: int,
+    loss_token_ratio: float,
+    curriculum_phase_used: int,
+    fim_ratios_used: Any,
+    step_chunks: Any,
+    dataset: Any,
+    previous_data_counters: dict[str, Any] | None,
+    hisa_stats: Any,
+    memory_report: dict[str, Any],
+    interval_metrics: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Verify dataset step token count and append optimizer_step JSONL metric record."""
+    assert previous_data_counters is not None
+    current_data_counters = dataset_counters(dataset)
+    data_counts = dataset_step_counts(previous_data_counters, current_data_counters)
+    if data_counts["valid_loss_tokens"] != step_valid_loss_tokens:
+        raise RuntimeError("logged dataset valid tokens disagree with optimizer step")
+    append_longtrain_metric({
+        "event": "optimizer_step",
+        "step": int(step),
+        "max_steps": int(max_steps),
+        "train_loss": float(train_loss),
+        "main_loss": float(train_main_loss),
+        "mtp_loss": float(train_mtp_loss),
+        "weighted_mtp_loss": float(config.mtp_loss_weight * train_mtp_loss),
+        "ema_loss": float(ema_loss),
+        "lr": float(lr),
+        "optimizer_group_lrs": {
+            name: [float(group["lr"]) for group in opt.param_groups]
+            for name, opt in optimizer.named_optimizers
+        },
+        "grad_norm": float(step_grad_norm),
+        "attn_grad": float(step_attn_grad) if just_logged else None,
+        "raw_tokens": int(tokens_per_step),
+        "valid_loss_tokens": int(step_valid_loss_tokens),
+        "mtp_valid_tokens": int(step_mtp_valid_tokens),
+        "fim_valid_tokens": int(step_fim_valid_tokens),
+        "normal_valid_tokens": int(step_normal_valid_tokens),
+        "loss_token_ratio": float(loss_token_ratio),
+        "cumulative_raw_tokens": int(step * tokens_per_step),
+        "cumulative_valid_loss_tokens": int(current_data_counters["valid_loss_tokens"]),
+        "curriculum_phase_used": int(curriculum_phase_used),
+        "fim_ratios_used": {
+            name: float(value)
+            for name, value in zip(("code", "web", "math"), fim_ratios_used)
+        },
+        "logical_chunks": step_chunks,
+        "data_step": data_counts,
+        "data_total": current_data_counters,
+        "hisa_calls": hisa_stats(reset=True) if hisa_stats is not None else None,
+        "current_allocated_gib": float(memory_report["current_allocated_gib"]),
+        "current_reserved_gib": float(memory_report["current_reserved_gib"]),
+        "peak_allocated_gib": float(memory_report["peak_allocated_gib"]),
+        "peak_reserved_gib": float(memory_report["peak_reserved_gib"]),
+        "interval": interval_metrics,
+    })
+    return current_data_counters

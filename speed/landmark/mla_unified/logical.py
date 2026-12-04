@@ -30,13 +30,13 @@ def _logical(x:Tensor,wa:Tensor,wq:Tensor,wkv:Tensor,wo:Tensor,nq:Tensor,nkv:Ten
 def _logical_fake(x,wa,wq,wkv,wo,nq,nkv,pc,pr,heads,route_tile,topm,tokenk,query_chunk,eps,splits):
     _history_check(x,pc,pr,nq.numel(),heads,route_tile,topm,tokenk,query_chunk)
     base=_forward_fake(x,wa,wq,wkv,wo,nq,nkv,None,None,None,None,heads,route_tile,eps,splits)
-    b,t,_=x.shape;p=pc.size(1)
-    return base+[torch.empty((b,heads,p,QK_DIM),device=x.device,dtype=x.dtype) for _ in range(2)]+[
+    b,t,_=x.shape
+    return base+[
         torch.empty((b,heads,t//route_tile,topm),device=x.device,dtype=torch.int32),
         torch.empty((b,heads,t//route_tile,topm*QK_DIM//8),device=x.device,dtype=torch.uint8)]
 
 def _setup(ctx,inputs,output):
-    ctx.save_for_backward(*inputs[:7],*output[1:])
+    ctx.save_for_backward(*inputs[:7],*output[1:],inputs[7].detach(),inputs[8].detach())
     ctx.meta=inputs[9:]
     ctx.mark_non_differentiable(*output[1:])
     ctx.set_materialize_grads(False)
@@ -45,7 +45,10 @@ def _bwd(ctx,grad_outputs):
     if grad_outputs[0] is None:return (None,)*16
     h,tile,topm,tokenk,query_chunk,eps,splits=ctx.meta
     s=ctx.saved_tensors
-    grads=_backward(grad_outputs[0],list(s[:19]),*s[19:23],h,tile,splits)
+    routes,selected,pc,pr=s[19],s[20],s[21],s[22]
+    from ..mla_prefix import expand_mla_prefix
+    pk,pv=expand_mla_prefix(pc,pr,s[3],n_head=h,qk_nope_head_dim=QK_DIM-pr.size(-1),v_head_dim=QK_DIM)
+    grads=_backward(grad_outputs[0],list(s[:19]),pk,pv,routes,selected,h,tile,splits)
     return (*grads,*([None]*9))
 
 _logical.register_autograd(_bwd,setup_context=_setup)

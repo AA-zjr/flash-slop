@@ -7,11 +7,26 @@ token mask directly (LSB-first, M*BLK//8 bytes per route tile).
 import torch
 import triton
 from ..triton_hisa import (
-    _fused_candidate_topk_packed, _mean_pool_blocks_kernel,
-    _block_score_kernel, _block_score_tc_kernel, _validate_inputs)
+    _candidate_block_score_tiled_kernel, _candidate_scores_topk_pack_kernel,
+    _mean_pool_blocks_kernel, _block_score_kernel, _block_score_tc_kernel,
+    _validate_inputs)
 
 @torch.no_grad()
-def build_routes(q,prefix_k,*,block_size=64,block_top_m=32,token_top_k=1024,route_tile=64,query_chunk=128):
+def build_routes(q,prefix_k=None,*,block_size=64,block_top_m=32,token_top_k=1024,route_tile=64,query_chunk=128,
+                 prefix_compressed_kv=None,prefix_k_rope=None,kv_b_weight=None,
+                 qk_nope_head_dim=None,v_head_dim=None):
+    latent_args=(prefix_compressed_kv,prefix_k_rope,kv_b_weight,qk_nope_head_dim,v_head_dim)
+    has_latent=all(x is not None for x in latent_args)
+    if any(x is not None for x in latent_args) and not has_latent:
+        raise ValueError("latent HISA routing requires prefix_compressed_kv, prefix_k_rope, "
+                         "kv_b_weight, qk_nope_head_dim and v_head_dim together")
+    if prefix_k is None:
+        if not has_latent:
+            raise ValueError("router requires either prefix_k or latent prefix arguments")
+        from ..mla_prefix import expand_mla_k_only
+        prefix_k=expand_mla_k_only(
+            prefix_compressed_kv.detach(),prefix_k_rope.detach(),kv_b_weight.detach(),
+            n_head=q.size(1),qk_nope_head_dim=qk_nope_head_dim,v_head_dim=v_head_dim)
     b,h,t,d,nb=_validate_inputs(q,prefix_k,block_size=block_size,
         block_top_m=block_top_m,token_top_k=token_top_k)
     if d not in (16,32,64,128) or block_size%8 or block_size&(block_size-1) \
@@ -28,9 +43,19 @@ def build_routes(q,prefix_k,*,block_size=64,block_top_m=32,token_top_k=1024,rout
     scale=d**-0.5; block_d=triton.next_power_of_2(d)
     routers=q[:,:,::route_tile,:].detach()
     kv=prefix_k.detach().contiguous().view(bh,-1,d)
-    pooled=torch.empty((bh,nb,d),device=q.device,dtype=q.dtype)
-    _mean_pool_blocks_kernel[(bh*nb,)](kv,pooled,*kv.stride(),*pooled.stride(),
-        NUM_BLOCKS=nb,BLOCK_SIZE=block_size,D_HEAD=d,BLOCK_D=block_d,num_warps=4)
+    if has_latent:
+        from ..mla_prefix import expand_mla_k_only
+        r=prefix_compressed_kv.size(-1); d_rope=prefix_k_rope.size(-1)
+        pooled_c=prefix_compressed_kv.detach().reshape(b,nb,block_size,r).float().mean(dim=2).to(q.dtype)
+        pooled_r=prefix_k_rope.detach().reshape(b,nb,block_size,1,d_rope).float().mean(dim=2).to(q.dtype)
+        pooled=expand_mla_k_only(
+            pooled_c,pooled_r,kv_b_weight.detach(),
+            n_head=h,qk_nope_head_dim=qk_nope_head_dim,v_head_dim=v_head_dim,
+        ).contiguous().view(bh,nb,d)
+    else:
+        pooled=torch.empty((bh,nb,d),device=q.device,dtype=q.dtype)
+        _mean_pool_blocks_kernel[(bh*nb,)](kv,pooled,*kv.stride(),*pooled.stride(),
+            NUM_BLOCKS=nb,BLOCK_SIZE=block_size,D_HEAD=d,BLOCK_D=block_d,num_warps=4)
     route_parts=[]; mask_parts=[]
     for start in range(0,nr,chunk):
         nq=min(chunk,nr-start)
@@ -50,11 +75,26 @@ def build_routes(q,prefix_k,*,block_size=64,block_top_m=32,token_top_k=1024,rout
                 NUM_QUERIES=nq,NUM_BLOCKS=nb,D_HEAD=d,BLOCK_D=block_d,BLOCK_M=bm,num_warps=4)
         ids=torch.topk(bs,block_top_m,dim=-1,largest=True,sorted=True).indices
         mask=torch.empty((bh,nq,block_top_m*block_size//8),device=q.device,dtype=torch.uint8)
-        _fused_candidate_topk_packed[(bh*nq,)](qv,kv,ids,mask,
-            qv.stride(0),qv.stride(1),kv.stride(0),kv.stride(1),
-            ids.stride(0),ids.stride(1),mask.stride(0),mask.stride(1),
-            NQ=nq,TOPK=token_top_k,M=block_top_m,BLK=block_size,D=d,
-            SCALE=scale,BISECT=28,num_warps=4)
+        sub_chunk=min(nq,256)
+        blocks_per_cta=min(4,block_top_m)
+        cand_scores=torch.empty((bh,sub_chunk,block_top_m*block_size),device=q.device,dtype=torch.float32)
+        for sub_start in range(0,nq,sub_chunk):
+            sub_nq=min(sub_chunk,nq-sub_start)
+            qv_sub=qv[:,sub_start:sub_start+sub_nq,:]
+            ids_sub=ids[:,sub_start:sub_start+sub_nq,:]
+            mask_sub=mask[:,sub_start:sub_start+sub_nq,:]
+            cs_sub=cand_scores[:,:sub_nq,:]
+            _candidate_block_score_tiled_kernel[(bh*sub_nq,triton.cdiv(block_top_m,blocks_per_cta))](
+                qv_sub,kv,ids_sub,cs_sub,
+                qv_sub.stride(0),qv_sub.stride(1),kv.stride(0),kv.stride(1),
+                ids_sub.stride(0),ids_sub.stride(1),cs_sub.stride(0),cs_sub.stride(1),
+                NQ=sub_nq,M=block_top_m,BLK=block_size,D=d,
+                BLOCKS_PER_CTA=blocks_per_cta,SCALE=scale,num_warps=2)
+            _candidate_scores_topk_pack_kernel[(bh*sub_nq,)](
+                cs_sub,mask_sub,
+                cs_sub.stride(0),cs_sub.stride(1),mask_sub.stride(0),mask_sub.stride(1),
+                NQ=sub_nq,TOPK=token_top_k,M=block_top_m,BLK=block_size,
+                BISECT=25,num_warps=4)
         route_parts.append(ids.view(b,h,nq,block_top_m).to(torch.int32))
         mask_parts.append(mask.view(b,h,nq,block_top_m*block_size//8))
     if len(route_parts)==1:

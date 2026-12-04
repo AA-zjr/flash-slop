@@ -27,21 +27,23 @@ def forward_impl(x,wa,wq,wkv,wo,nq,nkv,pk,pv,routes,selected,heads,route_tile,ep
         del expanded
         from .router import build_routes as build_hisa_routes
         routes,selected=build_hisa_routes(q,pk,block_top_m=topm,token_top_k=tokenk,
-            route_tile=route_tile,query_chunk=query_chunk)
+            route_tile=route_tile,query_chunk=query_chunk,
+            prefix_compressed_kv=pc,prefix_k_rope=pr,kv_b_weight=wkv,
+            qk_nope_head_dim=QK_DIM-pr.size(-1),v_head_dim=QK_DIM)
     o=torch.empty_like(q);l=torch.empty((b*h,t),device=x.device,dtype=torch.float32);maxima=torch.empty_like(l)
     ex._fwd_kernel[(t//QK_DIM,b*h,1)](q,k,v,QK_DIM**-0.5,o,*q.stride(),*k.stride(),*v.stride(),*o.stride(),
-        l,maxima,b,h,t,t,BLOCK=QK_DIM,BLOCK_DMODEL=QK_DIM,N_PREFIX_Q=0,num_warps=4,num_stages=3 if (b,h,t)==(1,20,16384) else 2)
+        l,maxima,b,h,t,t,BLOCK=QK_DIM,BLOCK_DMODEL=QK_DIM,N_PREFIX_Q=0,num_warps=4,num_stages=2)
     if pk is not None:
         from ..hisa_training import _hisa_merge_fwd_kernel
         _hisa_merge_fwd_kernel[(t//route_tile,b*h)](q,pk,pv,routes,selected,o,l,maxima,
             NQ=t,NP=pk.size(2),D=QK_DIM,BLK=QK_DIM,ROUTE_TILE=route_tile,TOPM=routes.size(-1),SCALE=QK_DIM**-0.5,
-            num_warps=4 if route_tile<=32 else 8,num_stages=1)
+            num_warps=4 if route_tile<=32 else 8,num_stages=2)
     gated=torch.empty((m,h*QK_DIM),device=x.device,dtype=x.dtype)
     sig=torch.empty((m,h),device=x.device,dtype=x.dtype)
     pw.gate_fwd[(triton.cdiv(q.numel(),1024),)](o,a,gated,sig,q.numel(),h,t,r,length,1024)
     y=torch.mm(gated,wo.t()).view(b,t,c)
     outputs=[y,a,qn,kn,rs,q,k,v,o,l,maxima,gated,sig]
-    return outputs if history is None else outputs+[pk,pv,routes,selected]
+    return outputs if history is None else outputs+[routes,selected]
 
 def backward_impl(dy,saved,pk,pv,routes,selected,heads,route_tile,splits):
     x,wa,wq,wkv,wo,nq,nkv,a,qn,kn,rs,q,k,v,o,l,maxima,gated,sig=saved
@@ -57,9 +59,9 @@ def backward_impl(dy,saved,pk,pv,routes,selected,heads,route_tile,splits):
     dk,dv=dkdv((q,k,v,do,l,maxima,delta),splits=splits)
     if pk is not None:
         from ..hisa_training import _hisa_dq_kernel
-        _hisa_dq_kernel[(t//route_tile,b*h)](q,pk,pv,routes,selected,o,do,l,maxima,dq,
+        _hisa_dq_kernel[(t//route_tile,b*h)](q,pk,pv,routes,selected,delta,do,l,maxima,dq,
             NQ=t,NP=pk.size(2),D=d,BLK=QK_DIM,ROUTE_TILE=route_tile,TOPM=routes.size(-1),SCALE=d**-0.5,
-            num_warps=4 if route_tile<=32 else 8,num_stages=1)
+            num_warps=4 if route_tile<=32 else 8,num_stages=2)
     del gg,do,delta
     gq=torch.empty((m,h*QK_DIM),device=x.device,dtype=x.dtype)
     gkv=torch.empty((m,h*112),device=x.device,dtype=x.dtype)

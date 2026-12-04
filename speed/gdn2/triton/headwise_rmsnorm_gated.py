@@ -26,6 +26,40 @@ MAX_FUSED_NORM_GATE_COLS = 1024
 
 
 @triton.jit
+def _headwise_rmsnorm_gate_fwd_tiled_kernel(
+    x_ptr,
+    gate_ptr,
+    weight_ptr,
+    out_ptr,
+    rstd_ptr,
+    n_rows,
+    n_cols: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(tl.int64)
+    cols = tl.arange(0, BLOCK_COLS).to(tl.int64)
+    mask_r = rows < n_rows
+    mask_c = cols < n_cols
+    mask = mask_r[:, None] & mask_c[None, :]
+    offsets = rows[:, None] * n_cols + cols[None, :]
+
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(gate_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + cols, mask=mask_c, other=0.0).to(tl.float32)[None, :]
+
+    variance = tl.sum(x * x, axis=1) / n_cols
+    rstd = tl.rsqrt(variance + eps)
+    gate_sigmoid = 1.0 / (1.0 + tl.exp(-gate))
+    out = x * rstd[:, None] * weight * gate_sigmoid
+
+    tl.store(out_ptr + offsets, out, mask=mask)
+    tl.store(rstd_ptr + rows, rstd, mask=mask_r)
+
+
+@triton.jit
 def _headwise_rmsnorm_gate_fwd_kernel(
     x_ptr,
     gate_ptr,
@@ -237,15 +271,19 @@ class FusedHeadwiseRMSNormGatedFunc(torch.autograd.Function):
         n_cols = x.size(-1)
         n_rows = x.numel() // n_cols
         rstd = torch.empty(n_rows, device=x.device, dtype=torch.float32)
-        _headwise_rmsnorm_gate_fwd_kernel[(n_rows,)](
+        block_rows = 16 if n_rows >= 16 else 1
+        _headwise_rmsnorm_gate_fwd_tiled_kernel[(triton.cdiv(n_rows, block_rows),)](
             x,
             gate,
             weight,
             out,
             rstd,
+            n_rows,
             n_cols,
             float(eps),
-            BLOCK_SIZE=block_size,
+            BLOCK_ROWS=block_rows,
+            BLOCK_COLS=block_size,
+            num_warps=4,
         )
         ctx.save_for_backward(x, gate, weight, rstd)
         ctx.n_cols = int(n_cols)
@@ -262,7 +300,7 @@ class FusedHeadwiseRMSNormGatedFunc(torch.autograd.Function):
         n_rows = x.numel() // ctx.n_cols
         if KDA_NORM_GATE_BWD_SPLIT_REDUCTION:
             if KDA_NORM_GATE_BWD_HIERARCHICAL:
-                block_rows = 16
+                block_rows = 32
                 n_partials = triton.cdiv(n_rows, block_rows)
                 partial_weight = torch.empty(
                     (n_partials, ctx.n_cols),
@@ -282,7 +320,7 @@ class FusedHeadwiseRMSNormGatedFunc(torch.autograd.Function):
                     ctx.n_cols,
                     BLOCK_ROWS=block_rows,
                     BLOCK_COLS=ctx.block_size,
-                    num_warps=8,
+                    num_warps=4,
                 )
                 reduce_rows = 256
                 reduce_cols = 32

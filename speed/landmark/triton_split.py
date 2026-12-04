@@ -64,8 +64,10 @@ if triton is not None:
                    NQ:tl.constexpr,NK:tl.constexpr,D:tl.constexpr,
                    PREFIX:tl.constexpr,BLK:tl.constexpr,QT:tl.constexpr,SCALE:tl.constexpr):
         tl.static_assert(BLK % QT == 0)
-        pid=(tl.num_programs(0)-1)-tl.program_id(0)
-        bh=tl.program_id(1)
+        launch_idx = tl.program_id(1) * tl.num_programs(0) + tl.program_id(0)
+        bh = launch_idx % tl.num_programs(1)
+        rank = launch_idx // tl.num_programs(1)
+        pid = (tl.num_programs(0) - 1) - rank
         rows=pid*QT+tl.arange(0,QT)
         dims=tl.arange(0,D)
         cols=tl.arange(0,BLK)
@@ -95,8 +97,10 @@ if triton is not None:
                      NQ:tl.constexpr,NK:tl.constexpr,D:tl.constexpr,
                      PREFIX:tl.constexpr,BLK:tl.constexpr,QT:tl.constexpr,SCALE:tl.constexpr):
         tl.static_assert(BLK % QT == 0)
-        kb=tl.program_id(0)
-        bh=tl.program_id(1)
+        launch_idx = tl.program_id(1) * tl.num_programs(0) + tl.program_id(0)
+        bh = launch_idx % tl.num_programs(1)
+        rank = launch_idx // tl.num_programs(1)
+        kb = rank
         cols=tl.arange(0,BLK)
         dims=tl.arange(0,D)
         qr=tl.arange(0,QT)
@@ -169,16 +173,18 @@ def _split_launch_configs(q,k,v,out,do,block_size):
         raise ValueError('LANDMARK_SPLIT_TUNING must be baseline or optimized')
     baseline = (32, 4 if q.shape[-1] <= 64 else 8, 1)
     if (mode == 'optimized' and block_size == 64 and q.is_cuda
-            and q.shape == (1, 20, 16384, 64)
-            and out.shape == q.shape and do.shape == q.shape
-            and k.shape[:2] == (1, 20) and k.shape[3] == 64
-            and k.shape[2] >= 16384 and k.shape[2] % 64 == 0
+            and q.shape[-1] == 64 and q.shape[2] >= 64 and q.shape[2] % 64 == 0
+            and k.shape[:2] == q.shape[:2] and k.shape[3] == 64
+            and k.shape[2] >= q.shape[2] and k.shape[2] % 64 == 0
             and v.shape == k.shape
-            and all(x.dtype == torch.bfloat16
+            and out.shape == q.shape and do.shape == q.shape
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and all(x.dtype == q.dtype
                     and x.device == q.device and x.is_contiguous()
                     for x in (q,k,v,out,do))
-            and torch.cuda.get_device_capability(q.device) == (12, 0)):
-        return (64, 4, 3), (64, 4, 2)
+            and torch.cuda.get_device_capability(q.device)[0] >= 8):
+        cap_major = torch.cuda.get_device_capability(q.device)[0]
+        return (64, 4, 3 if cap_major >= 9 else 2), (64, 8, 2)
     return baseline, baseline
 
 

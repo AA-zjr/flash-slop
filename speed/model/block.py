@@ -1,0 +1,242 @@
+"""Pure-native Transformer block supporting KDA, GDN-2, and Native MLA mixers."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+
+from speed.common import nvtx_range
+from speed.gdn2.native import GDN2Attention
+from speed.kda.memo import logical_kda_activation_checkpoint, r20_exact_attention_checkpoint
+from speed.kda.native import KimiDeltaAttention, is_kimi_kda_layer
+from speed.loop2 import activation_checkpoint
+from speed.mla.native import NativeMLASelfAttention
+from speed.rmsnorm.native import NativeRMSNorm
+
+
+class Block(nn.Module):
+    def __init__(self, config, layer_idx):
+        super().__init__()
+        self.layer_idx = int(layer_idx)
+        self.is_kda_layer = is_kimi_kda_layer(config, layer_idx)
+        self.is_mtp_block = self.layer_idx >= int(getattr(config, "n_layer", 0))
+        self._uses_sm120_fp4 = bool(getattr(config, "sm120_fp4_enabled", True)) and not bool(
+            getattr(config, "fp8_enabled", False)
+        )
+        self._fp8_mlp_checkpoint_policy = str(getattr(config, "fp8_mlp_checkpoint", "auto")).lower()
+        self._fp8_enabled = bool(getattr(config, "fp8_enabled", False))
+        self._loop_steps = int(getattr(config, "loop_steps", 1))
+        self._activation_checkpoint_mode = str(
+            getattr(config, "activation_checkpoint_mode", "block")
+        ).lower()
+        self._kda_block_checkpoint = bool(getattr(config, "kda_block_checkpoint", True))
+        self._kda_block_checkpoint_stride = max(
+            1, int(getattr(config, "kda_block_checkpoint_stride", 1))
+        )
+        self._kda_block_checkpoint_offset = (
+            int(getattr(config, "kda_block_checkpoint_offset", 0))
+            % self._kda_block_checkpoint_stride
+        )
+        self._kda_ordinal = (
+            sum(1 for i in range(self.layer_idx) if is_kimi_kda_layer(config, i))
+            if self.is_kda_layer and not self.is_mtp_block
+            else -1
+        )
+        self._gdn2_ckpt_exclude_o_policy = str(
+            getattr(config, "gdn2_checkpoint_exclude_o_proj", "auto")
+        ).lower()
+
+        self.mixer_kind = "MLA"
+        if self.is_kda_layer and str(getattr(config, "kda_mixer", "kda")).lower() == "gdn2":
+            self.mixer_kind = "GDN2"
+            self.attn = GDN2Attention(config, layer_idx)
+        elif self.is_kda_layer:
+            self.mixer_kind = "KDA"
+            self.attn = KimiDeltaAttention(config, layer_idx)
+        else:
+            self.attn = NativeMLASelfAttention(config, layer_idx=layer_idx)
+
+        fuse_rmsnorm = bool(getattr(config, "fuse_rmsnorm", True))
+        self.attn_fuses_norm = False
+        self.ln_1 = NativeRMSNorm(config.n_embd, fuse_rmsnorm=fuse_rmsnorm)
+        self.mlp_fuses_norm = False
+        self.ln_2 = NativeRMSNorm(config.n_embd, fuse_rmsnorm=fuse_rmsnorm)
+        self.mlp = nn.Sequential(
+            nn.Linear(config.n_embd, 4 * config.n_embd, bias=False),
+            nn.SiLU(),
+            nn.Linear(4 * config.n_embd, config.n_embd, bias=False),
+        )
+
+    def _should_checkpoint_linear_attn(self) -> bool:
+        if not (self.training and self.is_kda_layer and not self.is_mtp_block):
+            return False
+        if self._activation_checkpoint_mode in ("off", "none", "false", "0"):
+            return False
+        if not self._kda_block_checkpoint:
+            return False
+        if self._kda_block_checkpoint_stride > 1 and self._kda_ordinal >= 0:
+            return (self._kda_ordinal % self._kda_block_checkpoint_stride) == self._kda_block_checkpoint_offset
+        return True
+
+    def _should_exclude_gdn2_o_proj_from_ckpt(self, x: torch.Tensor) -> bool:
+        p = self._gdn2_ckpt_exclude_o_policy
+        if p in ("1", "true", "yes"):
+            return True
+        if p in ("0", "false", "no"):
+            return False
+        if p != "auto":
+            raise RuntimeError(f"GDN2_CHECKPOINT_EXCLUDE_O_PROJ must be auto|0|1, got {p!r}")
+        if x.is_cuda and torch.cuda.is_available():
+            total_mem = torch.cuda.get_device_properties(x.device).total_memory
+            if total_mem >= (40 << 30):
+                return True
+        return bool(self._fp8_enabled and self._loop_steps <= 1)
+
+    def _profile_prefix(self):
+        kind = self.mixer_kind
+        if self.is_mtp_block:
+            kind = "MTP_" + kind
+        return f"L{self.layer_idx:02d}/{kind}"
+
+    def _attn_residual(self, x):
+        with nvtx_range(self._profile_prefix() + "/ATTN"):
+            return x + self.attn(self.ln_1(x))
+
+    def _mlp_residual(self, x):
+        with nvtx_range(self._profile_prefix() + "/MLP"):
+            if self.mlp_fuses_norm:
+                return x + self.mlp(x)
+            return x + self.mlp(self.ln_2(x))
+
+    def _should_checkpoint_fp8_mlp(self, x):
+        if not (self._fp8_enabled and self.training and not self.is_mtp_block):
+            return False
+        policy = self._fp8_mlp_checkpoint_policy
+        if policy == "1":
+            return True
+        if policy == "auto" and x.is_cuda:
+            return torch.cuda.get_device_properties(x.device).total_memory < (40 << 30)
+        return False
+
+    def forward(self, x, checkpoint_attention=False, checkpoint_mlp=False):
+        if checkpoint_attention and self.training:
+            if self.mixer_kind == "KDA" and not self.is_mtp_block and self._uses_sm120_fp4:
+                x = r20_exact_attention_checkpoint(
+                    self._attn_residual, x, layer_idx=self.layer_idx
+                )
+            else:
+                x = activation_checkpoint(self._attn_residual, x)
+        else:
+            x = self._attn_residual(x)
+
+        if checkpoint_mlp and self.training:
+            if self.is_kda_layer or self.is_mtp_block:
+                raise RuntimeError("R20 MLP checkpoint scope escaped trunk MLA")
+            from speed.runtime.r20_audit import r20_mla_mlp_checkpoint
+
+            x = r20_mla_mlp_checkpoint(
+                activation_checkpoint,
+                self._mlp_residual,
+                x,
+                layer_idx=self.layer_idx,
+            )
+        elif self._should_checkpoint_fp8_mlp(x):
+            x = activation_checkpoint(self._mlp_residual, x)
+        else:
+            x = self._mlp_residual(x)
+        return x
+
+    def forward_logical_chunk(self, x, memory=None, max_history_tokens=0):
+        with nvtx_range(self._profile_prefix() + "/ATTN_LOGICAL"):
+            ckpt_linear = self._should_checkpoint_linear_attn()
+            if self.mixer_kind == "KDA" and ckpt_linear:
+                def _logical_kda_checkpoint(inp):
+                    attn_out, checkpoint_memory = self.attn.forward_logical_chunk(
+                        self.ln_1(inp), memory=memory
+                    )
+                    conv_qkv = checkpoint_memory.get("conv", {}).get("qkv")
+                    if conv_qkv is None:
+                        raise RuntimeError("logical KDA checkpoint did not return qkv conv state")
+                    return (
+                        attn_out,
+                        checkpoint_memory["recurrent_state"],
+                        conv_qkv,
+                    )
+
+                attn_out, recurrent_state, conv_qkv = logical_kda_activation_checkpoint(
+                    _logical_kda_checkpoint, x
+                )
+                new_memory = {
+                    "conv": {"qkv": conv_qkv.detach()},
+                    "recurrent_state": recurrent_state.detach(),
+                }
+            elif self.mixer_kind == "GDN2" and ckpt_linear:
+                use_conv = bool(getattr(self.attn, "use_short_conv", True))
+                exclude_o = self._should_exclude_gdn2_o_proj_from_ckpt(x)
+
+                def _logical_gdn2_checkpoint(inp):
+                    if exclude_o:
+                        out_t, checkpoint_memory = self.attn.forward_pre_o_logical_chunk(
+                            self.ln_1(inp), memory=memory
+                        )
+                    else:
+                        out_t, checkpoint_memory = self.attn.forward_logical_chunk(
+                            self.ln_1(inp), memory=memory
+                        )
+                    rec_state = checkpoint_memory["recurrent_state"]
+                    if not use_conv:
+                        return out_t, rec_state
+                    conv = checkpoint_memory.get("conv") or {}
+                    return out_t, rec_state, conv["q"], conv["k"], conv["v"]
+
+                if use_conv:
+                    out_t, recurrent_state, conv_q, conv_k, conv_v = activation_checkpoint(
+                        _logical_gdn2_checkpoint, x
+                    )
+                    new_memory = {
+                        "conv": {
+                            "q": conv_q.detach(),
+                            "k": conv_k.detach(),
+                            "v": conv_v.detach(),
+                        },
+                        "recurrent_state": recurrent_state.detach(),
+                    }
+                else:
+                    out_t, recurrent_state = activation_checkpoint(_logical_gdn2_checkpoint, x)
+                    new_memory = {
+                        "conv": None,
+                        "recurrent_state": recurrent_state.detach(),
+                    }
+                attn_out = self.attn.o_proj(out_t) if exclude_o else out_t
+            elif self.is_kda_layer:
+                attn_out, new_memory = self.attn.forward_logical_chunk(
+                    self.ln_1(x), memory=memory
+                )
+            else:
+                attn_out, new_memory = self.attn.forward_logical_chunk(
+                    self.ln_1(x),
+                    memory=memory,
+                    max_history_tokens=max_history_tokens,
+                )
+        x = x + attn_out
+        if self._should_checkpoint_fp8_mlp(x):
+            x = activation_checkpoint(self._mlp_residual, x)
+        else:
+            x = self._mlp_residual(x)
+        return x, new_memory
+
+    def forward_prefill(self, x, max_cache_len=None, cache_dtype=None):
+        attn_out, cache = self.attn.forward_prefill(
+            self.ln_1(x),
+            max_cache_len=max_cache_len,
+            cache_dtype=cache_dtype,
+        )
+        x = x + attn_out
+        x = self._mlp_residual(x)
+        return x, cache
+
+    def decode_step(self, x, cache=None):
+        attn_out, cache = self.attn.decode_step(self.ln_1(x), cache=cache)
+        x = x + attn_out
+        x = self._mlp_residual(x)
+        return x, cache
