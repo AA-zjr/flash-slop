@@ -1177,24 +1177,64 @@ def _auto_e2e_preset(gpu: GpuSpec) -> dict[str, Any]:
 class _SimpleGPUMuonAdamW:
     """Portable Muon (batched NS5) + AdamW composite optimizer for non-SM120 GPUs."""
 
-    def __init__(self, torch_mod, muon_params, aux_params, *, lr: float = 1e-3, muon_lr: float = 0.01, group_size: int = 4):
+    def __init__(
+        self,
+        torch_mod,
+        muon_params,
+        aux_params,
+        *,
+        lr: float = 1e-3,
+        muon_lr: float = 0.01,
+        group_size: int = 4,
+        group_max_min_dim: int | None = None,
+    ):
+        from speed.optim.muon_offload import R22_MUON_GROUP_MAX_MIN_DIM, muon_group_size_for_shape
+
         self.torch = torch_mod
         self.muon_params = list(muon_params)
         self.aux_params = list(aux_params)
         self.lr = lr
         self.muon_lr = muon_lr
         self.group_size = max(1, int(group_size))
+        self.group_max_min_dim = int(
+            R22_MUON_GROUP_MAX_MIN_DIM if group_max_min_dim is None else group_max_min_dim
+        )
         self.momentum = 0.95
         self.bufs: dict[int, Any] = {}
         self.aux_opt = torch_mod.optim.AdamW(self.aux_params, lr=lr, betas=(0.9, 0.95), weight_decay=0.0) if self.aux_params else None
-        # Pre-group Muon params by (shape, dtype)
+        # Pre-group Muon params by (shape, dtype), honoring R22_MUON_GROUP_MAX_MIN_DIM
+        # so large 1280-wide matrices run single-matrix addmm instead of slower baddbmm.
         buckets: dict[tuple[tuple[int, ...], Any], list[Any]] = {}
         for p in self.muon_params:
             buckets.setdefault((tuple(p.shape), p.dtype), []).append(p)
         self.groups: list[list[Any]] = []
-        for plist in buckets.values():
-            for i in range(0, len(plist), self.group_size):
-                self.groups.append(plist[i : i + self.group_size])
+        self._batched_groups = 0
+        self._single_groups = 0
+        self._max_batched_min_dim = 0
+        for (shape, _dt), plist in buckets.items():
+            eff_gs = muon_group_size_for_shape(
+                shape, group_size=self.group_size, max_min_dim=self.group_max_min_dim
+            )
+            for i in range(0, len(plist), eff_gs):
+                grp = plist[i : i + eff_gs]
+                self.groups.append(grp)
+                if len(grp) > 1:
+                    self._batched_groups += 1
+                    self._max_batched_min_dim = max(
+                        self._max_batched_min_dim, min(int(shape[0]), int(shape[1]))
+                    )
+                else:
+                    self._single_groups += 1
+
+    def get_stats(self) -> dict[str, int]:
+        return {
+            "group_size": self.group_size,
+            "group_max_min_dim": self.group_max_min_dim,
+            "group_count": len(self.groups),
+            "batched_groups": self._batched_groups,
+            "single_groups": self._single_groups,
+            "max_batched_min_dim": self._max_batched_min_dim,
+        }
 
     def zero_grad(self, set_to_none: bool = True):
         for p in self.muon_params:
@@ -2215,13 +2255,39 @@ def run_e2e_anatomy(
                 for ci in range(n_c)
             ]
 
-        # 32-layer projection when profiled with fewer layers (clearly labeled!)
-        if cfg.n_layer != 32:
+        # 32-layer projection when profiled with fewer layers (clearly labeled!).
+        # Account accurately for where LM-head backward executes:
+        # - `fused_chunked` computes LM-head backward inline inside `loss_ce_fwd`, so
+        #   `trunk_bwd_net_ms` is 100% trunk backward (`fixed_loss_bwd_est = 0.0`).
+        # - Other backends (e.g. `cut`, `chunked`) run LM-head backward inside
+        #   `trunk_bwd_net_ms`; refine with CUPTI `_cce_backward_kernel` once available.
+        def _compute_projected_32l(cupti_info: dict[str, Any] | None = None) -> dict[str, Any]:
+            if cfg.n_layer == 32:
+                return {"is_projected": False, "source_layers": 32}
             s32 = 32.0 / max(1, cfg.n_layer)
-            scaled_trunk_fwd = (phases_ms.get("linear_attn_fwd", 0.0) + phases_ms.get("mla_attn_fwd", 0.0) + phases_ms.get("mlp_fwd", 0.0)) * s32
+            scaled_trunk_fwd = (
+                phases_ms.get("linear_attn_fwd", 0.0)
+                + phases_ms.get("mla_attn_fwd", 0.0)
+                + phases_ms.get("mlp_fwd", 0.0)
+            ) * s32
             scaled_recomp = recompute_total_ms * s32
-            # Scale trunk bwd proportionally (minus ~fixed LM-head bwd approximation)
-            fixed_loss_bwd_est = phases_ms.get("loss_ce_fwd", 0.0) * 1.5
+            active_loss = ""
+            try:
+                active_loss = str(get_loss_backend_state().get("active") or "")
+            except Exception:
+                active_loss = str(res["config"].get("loss_backend") or "")
+            if active_loss == "fused_chunked":
+                fixed_loss_bwd_est = 0.0
+            else:
+                measured_cce_bwd = 0.0
+                if cupti_info:
+                    for tk in cupti_info.get("top_kernels", []):
+                        if "_cce_backward_kernel" in str(tk.get("name", "")):
+                            measured_cce_bwd += float(tk.get("total_ms", 0.0))
+                if measured_cce_bwd > 0.0:
+                    fixed_loss_bwd_est = min(trunk_bwd_net_ms, measured_cce_bwd)
+                else:
+                    fixed_loss_bwd_est = min(trunk_bwd_net_ms, phases_ms.get("loss_ce_fwd", 0.0) * 1.5)
             scaled_bwd_net = max(0.0, trunk_bwd_net_ms - fixed_loss_bwd_est) * s32 + fixed_loss_bwd_est
             scaled_opt = phases_ms.get("optimizer_step", 0.0) * s32
             fixed_parts = (
@@ -2232,16 +2298,17 @@ def run_e2e_anatomy(
                 + phases_ms.get("grad_clip_scale", 0.0) * (0.5 + 0.5 * s32)
             )
             proj_step_ms = scaled_trunk_fwd + scaled_recomp + scaled_bwd_net + scaled_opt + fixed_parts
-            res["projected_32l"] = {
+            return {
                 "is_projected": True,
                 "source_layers": cfg.n_layer,
                 "scale_factor": round(s32, 2),
+                "fixed_loss_bwd_est_ms": round(fixed_loss_bwd_est, 2),
                 "projected_step_ms": round(proj_step_ms, 2),
                 "projected_model_tok_per_s": round(total_model_tokens / max(1e-6, proj_step_ms * 1e-3), 1),
                 "projected_real_tok_per_s": round(total_real_tokens / max(1e-6, proj_step_ms * 1e-3), 1),
             }
-        else:
-            res["projected_32l"] = {"is_projected": False, "source_layers": 32}
+
+        res["projected_32l"] = _compute_projected_32l(None)
 
         if data_wait_ms_samples:
             n_st = max(1, len(step_totals_ms))
@@ -2298,6 +2365,7 @@ def run_e2e_anatomy(
                     torch_mod.cuda.synchronize()
                 wall_ms = (time.perf_counter() - t0) * 1000.0
                 res["cupti"] = _parse_cupti_profiler(prof, wall_ms=wall_ms)
+                res["projected_32l"] = _compute_projected_32l(res["cupti"])
                 if trace_out:
                     prof.export_chrome_trace(trace_out)
                     res["cupti"]["trace_out"] = trace_out
@@ -2317,6 +2385,36 @@ def run_e2e_anatomy(
             pass
         try:
             res["runtime_counters"]["loss"] = get_loss_backend_state()
+        except Exception:
+            pass
+        try:
+            from speed.rmsnorm.triton_kernel import get_rmsnorm_fusion_stats
+            res["runtime_counters"]["rmsnorm"] = get_rmsnorm_fusion_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.mla.gating import get_fused_gate_stats
+            res["runtime_counters"]["mla_gate"] = get_fused_gate_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            if hasattr(optimizer, "get_stats"):
+                res["runtime_counters"]["muon"] = optimizer.get_stats()
+        except Exception:
+            pass
+        try:
+            from speed.gdn2.triton.frontend_fusion import get_gdn2_frontend_stats
+            res["runtime_counters"]["gdn2_frontend"] = get_gdn2_frontend_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.mla.rope import get_rope_stats
+            res["runtime_counters"]["rope"] = get_rope_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.landmark.mla_unified.router import get_hisa_router_stats
+            res["runtime_counters"]["hisa_router"] = get_hisa_router_stats(reset=False)
         except Exception:
             pass
 
@@ -2803,11 +2901,11 @@ def run_kda_rmsnorm_rope_suite(
                 kda_require_gate_beta_fusion=False,
                 kda_require_disable_recompute=False,
                 kda_disable_internal_recompute=False,
-                kda_precision="bf16",
-                kda_qkv_precision="bf16",
-                kda_o_precision="bf16",
-                kda_gate_proj_precision="bf16",
-                kda_compute_dtype="bf16",
+                kda_precision="fp32" if dtype == torch_mod.float16 else "bf16",
+                kda_qkv_precision="fp32" if dtype == torch_mod.float16 else "bf16",
+                kda_o_precision="fp32" if dtype == torch_mod.float16 else "bf16",
+                kda_gate_proj_precision="fp32" if dtype == torch_mod.float16 else "bf16",
+                kda_compute_dtype="fp32" if dtype == torch_mod.float16 else "bf16",
                 kda_gate_dtype="fp32",
                 kda_state_dtype="fp32",
                 kda_norm_dtype="fp32",
@@ -3342,7 +3440,13 @@ def run_loss_mtp_suite(
         r_fc_mtp = bench("loss.main_plus_mtp.fused_chunked_fb", _fc_main_mtp, est_flops=2.0 * flops_ce_fb, setup_each=_clr)
         results["benchmarks"].append(r_fc_mtp)
 
-        if use_cutce:
+        cc_major = torch_mod.cuda.get_device_capability()[0] if torch_mod.cuda.is_available() else 0
+        if use_cutce and cc_major < 8:
+            results["notes"] = results.get("notes", []) + [
+                f"CutCE skipped on CC {torch_mod.cuda.get_device_capability()} (< 8.0 Ampere): "
+                "CutCE requires Ampere+ and its atomic_cas spin-lock deadlocks Turing sm_75."
+            ]
+        elif use_cutce:
             reset_loss_backend_state()
             _clr()
             cut_loss = compute_lm_loss_eager(mock_model, h_main, y_main, loss_backend="cut", ignore_index=-1)
@@ -3409,13 +3513,17 @@ def run_optimizer_suite(
     dtype,
 ) -> dict[str, Any]:
     """Benchmark Muon single vs batched NS5 (group=1 vs 4) + pinned PCIe overlap pipeline."""
+    from speed.optim.muon_offload import R22_MUON_GROUP_MAX_MIN_DIM, muon_group_size_for_shape
+
     results: dict[str, Any] = {
         "status": "ok",
         "muon_ns_dtype": os.environ.get("MUON_NS_DTYPE", "unset"),
         "muon_compile": os.environ.get("MUON_COMPILE", "0"),
+        "group_max_min_dim": int(R22_MUON_GROUP_MAX_MIN_DIM),
         "benchmarks": [],
         "parity": [],
         "speedups": {},
+        "policy_groups": {},
         "errors": [],
     }
 
@@ -3451,46 +3559,66 @@ def run_optimizer_suite(
                 r_g4 = bench(f"muon.ns5.{sname}.group{G}_batched", lambda b=batched: batched_zeropower_via_newtonschulz5(b, steps=5, out_dtype=dtype), est_flops=flops_group, est_bytes=bytes_group)
                 results["benchmarks"].extend([r_g1, r_g4])
                 results["speedups"][f"ns5_{sname}_g4_vs_g1_x"] = round(r_g1["median_ms"] / max(1e-6, r_g4["median_ms"]), 3)
+                results["policy_groups"][sname] = muon_group_size_for_shape((M, N), group_size=G)
             del mats, batched
 
-        # Pinned-Host Muon offload overlap simulation: sequential vs dual-stream H2D/NS5/D2H
+        # Pinned-Host Muon offload overlap simulation: sequential vs 3-stream (H2D/NS5/D2H)
+        # Uses dedicated h2d_stream + d2h_stream + 3 ring slots so H2D(i+1), NS5(i), and
+        # D2H(i-1) genuinely overlap without serializing on a shared copy_stream.
         n_groups = 4
         G_off = 4
         M_off, N_off = 4 * D, D  # 5120x1280 MLP matrices (biggest PCIe mover)
+        n_slots = 3
         elem_sz = torch_mod.empty((), dtype=dtype).element_size()
         host_bufs = [torch_mod.randn((G_off, M_off, N_off), dtype=dtype, pin_memory=True) for _ in range(n_groups)]
-        dev_slots = [torch_mod.empty((G_off, M_off, N_off), device="cuda", dtype=dtype) for _ in range(2)]
-        copy_stream = torch_mod.cuda.Stream()
+        dev_slots = [torch_mod.empty((G_off, M_off, N_off), device="cuda", dtype=dtype) for _ in range(n_slots)]
+        h2d_stream = torch_mod.cuda.Stream()
+        d2h_stream = torch_mod.cuda.Stream()
         comp_stream = torch_mod.cuda.current_stream()
         total_pcie_bytes = n_groups * 2 * G_off * M_off * N_off * elem_sz
         total_ns_flops = float(n_groups * G_off) * 5.0 * (4.0 * (D ** 2) * (4 * D) + 2.0 * (D ** 3))
+        use_single_ns5 = muon_group_size_for_shape((M_off, N_off), group_size=G_off) == 1
+
+        def _run_ns5_slot(slot_tensor):
+            if use_single_ns5:
+                for gi in range(G_off):
+                    slot_tensor[gi].copy_(zeropower_via_newtonschulz5(slot_tensor[gi], steps=5, out_dtype=dtype))
+            else:
+                slot_tensor.copy_(batched_zeropower_via_newtonschulz5(slot_tensor, steps=5, out_dtype=dtype))
 
         def _offload_seq():
             with torch_mod.no_grad():
                 for i in range(n_groups):
                     dev_slots[0].copy_(host_bufs[i], non_blocking=True)
-                    out = batched_zeropower_via_newtonschulz5(dev_slots[0], steps=5, out_dtype=dtype)
-                    host_bufs[i].copy_(out, non_blocking=True)
+                    _run_ns5_slot(dev_slots[0])
+                    host_bufs[i].copy_(dev_slots[0], non_blocking=True)
 
         def _offload_pipelined():
             with torch_mod.no_grad():
                 h2d_done = [torch_mod.cuda.Event() for _ in range(n_groups)]
                 comp_done = [torch_mod.cuda.Event() for _ in range(n_groups)]
+                d2h_done = [torch_mod.cuda.Event() for _ in range(n_groups)]
+                with torch_mod.cuda.stream(h2d_stream):
+                    dev_slots[0].copy_(host_bufs[0], non_blocking=True)
+                    h2d_done[0].record(h2d_stream)
                 for i in range(n_groups):
-                    slot = dev_slots[i % 2]
-                    with torch_mod.cuda.stream(copy_stream):
-                        if i >= 2:
-                            copy_stream.wait_event(comp_done[i - 2])
-                        slot.copy_(host_bufs[i], non_blocking=True)
-                        h2d_done[i].record(copy_stream)
+                    if i + 1 < n_groups:
+                        nxt = i + 1
+                        with torch_mod.cuda.stream(h2d_stream):
+                            if nxt >= n_slots:
+                                h2d_stream.wait_event(d2h_done[nxt - n_slots])
+                            dev_slots[nxt % n_slots].copy_(host_bufs[nxt], non_blocking=True)
+                            h2d_done[nxt].record(h2d_stream)
+                    slot = dev_slots[i % n_slots]
                     comp_stream.wait_event(h2d_done[i])
-                    out = batched_zeropower_via_newtonschulz5(slot, steps=5, out_dtype=dtype)
-                    slot.copy_(out)
+                    _run_ns5_slot(slot)
                     comp_done[i].record(comp_stream)
-                    with torch_mod.cuda.stream(copy_stream):
-                        copy_stream.wait_event(comp_done[i])
+                    with torch_mod.cuda.stream(d2h_stream):
+                        d2h_stream.wait_event(comp_done[i])
                         host_bufs[i].copy_(slot, non_blocking=True)
-                comp_stream.wait_stream(copy_stream)
+                        d2h_done[i].record(d2h_stream)
+                comp_stream.wait_stream(h2d_stream)
+                comp_stream.wait_stream(d2h_stream)
 
         r_seq = bench("muon.pcie_offload.4x(4x5120x1280).sequential", _offload_seq, est_bytes=total_pcie_bytes, est_flops=total_ns_flops)
         r_pipe = bench("muon.pcie_offload.4x(4x5120x1280).dual_stream_overlap", _offload_pipelined, est_bytes=total_pcie_bytes, est_flops=total_ns_flops)

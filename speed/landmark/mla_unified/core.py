@@ -32,7 +32,9 @@ def forward_impl(x,wa,wq,wkv,wo,nq,nkv,pk,pv,routes,selected,heads,route_tile,ep
             qk_nope_head_dim=QK_DIM-pr.size(-1),v_head_dim=QK_DIM)
     o=torch.empty_like(q);l=torch.empty((b*h,t),device=x.device,dtype=torch.float32);maxima=torch.empty_like(l)
     ex._fwd_kernel[(t//QK_DIM,b*h,1)](q,k,v,QK_DIM**-0.5,o,*q.stride(),*k.stride(),*v.stride(),*o.stride(),
-        l,maxima,b,h,t,t,BLOCK=QK_DIM,BLOCK_DMODEL=QK_DIM,N_PREFIX_Q=0,num_warps=4,num_stages=2)
+        l,maxima,b,h,t,t,BLOCK=QK_DIM,BLOCK_DMODEL=QK_DIM,N_PREFIX_Q=0,
+        num_warps=4 if QK_DIM<=64 else 8,
+        num_stages=2 if torch.cuda.get_device_capability(q.device)[0]>=8 else 1)
     if pk is not None:
         from ..hisa_training import _hisa_merge_fwd_kernel
         _hisa_merge_fwd_kernel[(t//route_tile,b*h)](q,pk,pv,routes,selected,o,l,maxima,

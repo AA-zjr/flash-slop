@@ -8,8 +8,22 @@ import torch
 import triton
 from ..triton_hisa import (
     _candidate_block_score_tiled_kernel, _candidate_scores_topk_pack_kernel,
+    _fused_candidate_topk_packed,
     _mean_pool_blocks_kernel, _block_score_kernel, _block_score_tc_kernel,
     _validate_inputs)
+
+_HISA_ROUTER_STATS: dict[str, int] = {
+    "fused_cand_hits": 0,
+    "tiled_2stage_cand_hits": 0,
+}
+
+
+def get_hisa_router_stats(reset: bool = False) -> dict[str, int]:
+    stats = dict(_HISA_ROUTER_STATS)
+    if reset:
+        for k in _HISA_ROUTER_STATS:
+            _HISA_ROUTER_STATS[k] = 0
+    return stats
 
 @torch.no_grad()
 def build_routes(q,prefix_k=None,*,block_size=64,block_top_m=32,token_top_k=1024,route_tile=64,query_chunk=128,
@@ -75,26 +89,38 @@ def build_routes(q,prefix_k=None,*,block_size=64,block_top_m=32,token_top_k=1024
                 NUM_QUERIES=nq,NUM_BLOCKS=nb,D_HEAD=d,BLOCK_D=block_d,BLOCK_M=bm,num_warps=4)
         ids=torch.topk(bs,block_top_m,dim=-1,largest=True,sorted=True).indices
         mask=torch.empty((bh,nq,block_top_m*block_size//8),device=q.device,dtype=torch.uint8)
-        sub_chunk=min(nq,256)
-        blocks_per_cta=min(4,block_top_m)
-        cand_scores=torch.empty((bh,sub_chunk,block_top_m*block_size),device=q.device,dtype=torch.float32)
-        for sub_start in range(0,nq,sub_chunk):
-            sub_nq=min(sub_chunk,nq-sub_start)
-            qv_sub=qv[:,sub_start:sub_start+sub_nq,:]
-            ids_sub=ids[:,sub_start:sub_start+sub_nq,:]
-            mask_sub=mask[:,sub_start:sub_start+sub_nq,:]
-            cs_sub=cand_scores[:,:sub_nq,:]
-            _candidate_block_score_tiled_kernel[(bh*sub_nq,triton.cdiv(block_top_m,blocks_per_cta))](
-                qv_sub,kv,ids_sub,cs_sub,
-                qv_sub.stride(0),qv_sub.stride(1),kv.stride(0),kv.stride(1),
-                ids_sub.stride(0),ids_sub.stride(1),cs_sub.stride(0),cs_sub.stride(1),
-                NQ=sub_nq,M=block_top_m,BLK=block_size,D=d,
-                BLOCKS_PER_CTA=blocks_per_cta,SCALE=scale,num_warps=2)
-            _candidate_scores_topk_pack_kernel[(bh*sub_nq,)](
-                cs_sub,mask_sub,
-                cs_sub.stride(0),cs_sub.stride(1),mask_sub.stride(0),mask_sub.stride(1),
-                NQ=sub_nq,TOPK=token_top_k,M=block_top_m,BLK=block_size,
-                BISECT=25,num_warps=4)
+        if block_top_m * block_size <= 2048:
+            # In-register fused score + bisect + bit-pack (56 regs, 0 spills, 75% occ,
+            # ~2.2x faster than 2-stage and avoids cand_scores HBM allocation).
+            _fused_candidate_topk_packed[(bh*nq,)](
+                qv,kv,ids,mask,
+                qv.stride(0),qv.stride(1),kv.stride(0),kv.stride(1),
+                ids.stride(0),ids.stride(1),mask.stride(0),mask.stride(1),
+                NQ=nq,TOPK=token_top_k,M=block_top_m,BLK=block_size,D=d,
+                SCALE=scale,BISECT=25,num_warps=4)
+            _HISA_ROUTER_STATS["fused_cand_hits"] += 1
+        else:
+            sub_chunk=min(nq,256)
+            blocks_per_cta=min(4,block_top_m)
+            cand_scores=torch.empty((bh,sub_chunk,block_top_m*block_size),device=q.device,dtype=torch.float32)
+            for sub_start in range(0,nq,sub_chunk):
+                sub_nq=min(sub_chunk,nq-sub_start)
+                qv_sub=qv[:,sub_start:sub_start+sub_nq,:]
+                ids_sub=ids[:,sub_start:sub_start+sub_nq,:]
+                mask_sub=mask[:,sub_start:sub_start+sub_nq,:]
+                cs_sub=cand_scores[:,:sub_nq,:]
+                _candidate_block_score_tiled_kernel[(bh*sub_nq,triton.cdiv(block_top_m,blocks_per_cta))](
+                    qv_sub,kv,ids_sub,cs_sub,
+                    qv_sub.stride(0),qv_sub.stride(1),kv.stride(0),kv.stride(1),
+                    ids_sub.stride(0),ids_sub.stride(1),cs_sub.stride(0),cs_sub.stride(1),
+                    NQ=sub_nq,M=block_top_m,BLK=block_size,D=d,
+                    BLOCKS_PER_CTA=blocks_per_cta,SCALE=scale,num_warps=2)
+                _candidate_scores_topk_pack_kernel[(bh*sub_nq,)](
+                    cs_sub,mask_sub,
+                    cs_sub.stride(0),cs_sub.stride(1),mask_sub.stride(0),mask_sub.stride(1),
+                    NQ=sub_nq,TOPK=token_top_k,M=block_top_m,BLK=block_size,
+                    BISECT=25,num_warps=4)
+            _HISA_ROUTER_STATS["tiled_2stage_cand_hits"] += 1
         route_parts.append(ids.view(b,h,nq,block_top_m).to(torch.int32))
         mask_parts.append(mask.view(b,h,nq,block_top_m*block_size//8))
     if len(route_parts)==1:

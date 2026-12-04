@@ -507,8 +507,8 @@ class _SparseRemoteLogicalLandmarkAttention(torch.autograd.Function):
             BLOCK=block_size,
             BLOCK_DMODEL=D,
             N_PREFIX_Q=0,
-            num_warps=4,
-            num_stages=2,
+            num_warps=4 if D <= 64 else 8,
+            num_stages=2 if torch.cuda.get_device_capability(q.device)[0] >= 8 else 1,
         )
         _remote_sparse_merge_fwd_kernel[(NQ // route_tile, B * H)](
             q,

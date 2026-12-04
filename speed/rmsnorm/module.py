@@ -7,7 +7,12 @@ import torch
 import torch.nn as nn
 
 from .native import NativeRMSNorm, rmsnorm_ref
-from .triton_kernel import MAX_FUSED_RMSNORM_COLS, fused_rmsnorm
+from .triton_kernel import (
+    MAX_FUSED_RMSNORM_COLS,
+    can_fuse_add_rmsnorm,
+    fused_add_rmsnorm,
+    fused_rmsnorm,
+)
 
 # Kept in module globals so speed/landmark/mla_unified/adapter.py can inspect
 # getattr(norm.forward, "__globals__", {}).get("TE_RMSNORM_BACKEND").
@@ -52,6 +57,20 @@ if USE_TE_RMSNORM:
                 and self.weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
             )
 
+        def can_fuse_residual_add(self, residual: torch.Tensor, delta: torch.Tensor) -> bool:
+            return (
+                self.fuse_rmsnorm
+                and TE_RMSNORM_BACKEND != "eager"
+                and residual.size(-1) == self.dim
+                and can_fuse_add_rmsnorm(residual, delta, self.weight)
+            )
+
+        def forward_add(self, residual: torch.Tensor, delta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            if self.can_fuse_residual_add(residual, delta):
+                return fused_add_rmsnorm(residual, delta, self.weight, self.eps)
+            x_sum = residual + delta
+            return x_sum, self.forward(x_sum)
+
         def forward(self, x):
             if self.fuse_rmsnorm and TE_RMSNORM_BACKEND in ("te", "auto") and x.is_cuda:
                 return super().forward(x)
@@ -82,6 +101,20 @@ else:
                 and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
                 and self.weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
             )
+
+        def can_fuse_residual_add(self, residual: torch.Tensor, delta: torch.Tensor) -> bool:
+            return (
+                self.fuse_rmsnorm
+                and TE_RMSNORM_BACKEND != "eager"
+                and residual.size(-1) == self.dim
+                and can_fuse_add_rmsnorm(residual, delta, self.weight)
+            )
+
+        def forward_add(self, residual: torch.Tensor, delta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            if self.can_fuse_residual_add(residual, delta):
+                return fused_add_rmsnorm(residual, delta, self.weight, self.eps)
+            x_sum = residual + delta
+            return x_sum, self.forward(x_sum)
 
         def forward(self, x):
             if self._can_use_fused(x):

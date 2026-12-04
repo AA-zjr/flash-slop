@@ -63,6 +63,20 @@ except ImportError as _exc:
 # Pure gate config & math helpers are imported from .native; below is the
 # Triton Fusion Island B (FusedGateLinearFunc) optimization.
 
+_FUSED_GATE_STATS: dict[str, int] = {
+    "fwd_hits": 0,
+    "bwd_triton_hits": 0,
+    "bwd_fallback_hits": 0,
+}
+
+
+def get_fused_gate_stats(reset: bool = False) -> dict[str, int]:
+    stats = dict(_FUSED_GATE_STATS)
+    if reset:
+        for k in _FUSED_GATE_STATS:
+            _FUSED_GATE_STATS[k] = 0
+    return stats
+
 
 def _gate_kind(granularity: str, head_specific: bool) -> int:
     if granularity == "headwise":
@@ -119,9 +133,9 @@ def _fused_gate_linear_fwd_kernel(
             mask=(offs_m[:, None] < M) & (kk[None, :] < K),
             other=0.0,
         ).to(tl.float32)
-        sig = 1.0 / (1.0 + tl.exp(-raw))
+        sig = tl.sigmoid(raw)
         gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
-        a = (y * gate).to(tl.bfloat16)
+        a = (y * gate).to(y_ptr.dtype.element_ty)
         w = tl.load(
             weight_ptr + offs_n[None, :] * K + kk[:, None],
             mask=(offs_n[None, :] < N) & (kk[:, None] < K),
@@ -133,9 +147,85 @@ def _fused_gate_linear_fwd_kernel(
         acc += bias[None, :]
     tl.store(
         out_ptr + offs_m[:, None] * N + offs_n[None, :],
-        acc,
+        acc.to(out_ptr.dtype.element_ty),
         mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
     )
+
+
+@triton.jit(do_not_specialize=["M"])
+def _fused_gate_bwd_kernel(
+    y_ptr,
+    grad_gated_ptr,
+    gate_ptr,
+    gated_out_ptr,
+    grad_y_out_ptr,
+    grad_gate_out_ptr,
+    M,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    GATE_KIND: tl.constexpr,
+    NS_SIGMOID: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Single-pass fused gate backward: emits gated=y*gate, grad_y=grad_gated*gate,
+    and per-head/element grad_gate without materializing intermediate [M, H*D] tensors.
+    """
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    dims = tl.arange(0, BLOCK_D)
+    m_r = rows < M
+    m_d = dims < D
+    m_rd = m_r[:, None] & m_d[None, :]
+
+    K = H * D
+    base_off = rows.to(tl.int64)[:, None] * K + pid_h * D + dims[None, :]
+    y = tl.load(y_ptr + base_off, mask=m_rd, other=0.0).to(tl.float32)
+    gg = tl.load(grad_gated_ptr + base_off, mask=m_rd, other=0.0).to(tl.float32)
+
+    if GATE_KIND == 0:
+        raw = tl.load(gate_ptr + rows.to(tl.int64) * H + pid_h, mask=m_r, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = (0.5 + 0.5 * sig if NS_SIGMOID else sig)[:, None]
+        deriv = ((0.5 if NS_SIGMOID else 1.0) * sig * (1.0 - sig))[:, None]
+    elif GATE_KIND == 1:
+        raw = tl.load(gate_ptr + rows.to(tl.int64), mask=m_r, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = (0.5 + 0.5 * sig if NS_SIGMOID else sig)[:, None]
+        deriv = ((0.5 if NS_SIGMOID else 1.0) * sig * (1.0 - sig))[:, None]
+    elif GATE_KIND == 2:
+        raw = tl.load(gate_ptr + base_off, mask=m_rd, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
+        deriv = (0.5 if NS_SIGMOID else 1.0) * sig * (1.0 - sig)
+    else:
+        raw = tl.load(
+            gate_ptr + rows.to(tl.int64)[:, None] * D + dims[None, :], mask=m_rd, other=0.0
+        ).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
+        deriv = (0.5 if NS_SIGMOID else 1.0) * sig * (1.0 - sig)
+
+    gated = y * gate
+    grad_y = gg * gate
+    tl.store(gated_out_ptr + base_off, gated.to(gated_out_ptr.dtype.element_ty), mask=m_rd)
+    tl.store(grad_y_out_ptr + base_off, grad_y.to(grad_y_out_ptr.dtype.element_ty), mask=m_rd)
+
+    raw_g = tl.where(m_rd, gg * y * deriv, 0.0)
+    if GATE_KIND == 0 or GATE_KIND == 1:
+        g_head = tl.sum(raw_g, axis=1)
+        tl.store(
+            grad_gate_out_ptr + rows.to(tl.int64) * H + pid_h,
+            g_head.to(grad_gate_out_ptr.dtype.element_ty),
+            mask=m_r,
+        )
+    else:
+        tl.store(
+            grad_gate_out_ptr + base_off,
+            raw_g.to(grad_gate_out_ptr.dtype.element_ty),
+            mask=m_rd,
+        )
 
 
 def _expand_gate_torch(gate_score, M, H, D, kind, activation, dtype):
@@ -195,6 +285,7 @@ class FusedGateLinearFunc(torch.autograd.Function):
             BLOCK_K=BK,
             num_warps=4,
         )
+        _FUSED_GATE_STATS["fwd_hits"] += 1
         ctx.save_for_backward(y, gate_score, weight)
         ctx.bias_present = bias is not None
         ctx.meta = (B, T, H, D, int(gate_kind), str(activation))
@@ -206,21 +297,66 @@ class FusedGateLinearFunc(torch.autograd.Function):
         B, T, H, D, kind, activation = ctx.meta
         M, K = B * T, H * D
         go = grad_out.reshape(M, -1).contiguous()
-        y2 = y.reshape(M, K)
-        gate, deriv = _expand_gate_torch(gate_score, M, H, D, kind, activation, y.dtype)
-        gated = y2 * gate
+        y2 = y.reshape(M, K).contiguous()
         grad_gated = torch.matmul(go, weight)
-        grad_y = (grad_gated * gate).view_as(y)
-        raw_grad_expanded = grad_gated * y2 * deriv
-        if kind == 0:
-            grad_gate = raw_grad_expanded.view(M, H, D).sum(dim=-1, keepdim=True)
-        elif kind == 1:
-            grad_gate = raw_grad_expanded.sum(dim=-1, keepdim=True).view(M, 1, 1)
-        elif kind == 2:
-            grad_gate = raw_grad_expanded.view(M, H, D)
+
+        block_d = 1 << (D - 1).bit_length()
+        if _HAS_TRITON and y.is_cuda and 0 < D <= 256 and M > 0:
+            gated = torch.empty((M, K), device=y.device, dtype=y.dtype)
+            grad_y2 = torch.empty((M, K), device=y.device, dtype=y.dtype)
+            if kind == 0:
+                grad_gate_buf = torch.empty((M, H), device=y.device, dtype=gate_score.dtype)
+            elif kind == 1:
+                grad_gate_buf = torch.empty((M, H), device=y.device, dtype=torch.float32)
+            elif kind == 2:
+                grad_gate_buf = torch.empty((M, K), device=y.device, dtype=gate_score.dtype)
+            else:
+                grad_gate_buf = torch.empty((M, H, D), device=y.device, dtype=torch.float32)
+
+            block_m = 8 if block_d <= 128 else 4
+            grid = (triton.cdiv(M, block_m), H)
+            _fused_gate_bwd_kernel[grid](
+                y2,
+                grad_gated,
+                gate_score.contiguous(),
+                gated,
+                grad_y2,
+                grad_gate_buf,
+                M,
+                H=H,
+                D=D,
+                GATE_KIND=int(kind),
+                NS_SIGMOID=(str(activation) == "ns_sigmoid"),
+                BLOCK_M=block_m,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+            _FUSED_GATE_STATS["bwd_triton_hits"] += 1
+            grad_y = grad_y2.view_as(y)
+            if kind == 0:
+                grad_gate = grad_gate_buf.view_as(gate_score)
+            elif kind == 1:
+                grad_gate = grad_gate_buf.sum(dim=-1, keepdim=True).view_as(gate_score).to(dtype=gate_score.dtype)
+            elif kind == 2:
+                grad_gate = grad_gate_buf.view_as(gate_score)
+            else:
+                grad_gate = grad_gate_buf.sum(dim=1, keepdim=True).view_as(gate_score).to(dtype=gate_score.dtype)
         else:
-            grad_gate = raw_grad_expanded.view(M, H, D).sum(dim=1, keepdim=True)
-        grad_gate = grad_gate.view_as(gate_score).to(dtype=gate_score.dtype)
+            _FUSED_GATE_STATS["bwd_fallback_hits"] += 1
+            gate, deriv = _expand_gate_torch(gate_score, M, H, D, kind, activation, y.dtype)
+            gated = y2 * gate
+            grad_y = (grad_gated * gate).view_as(y)
+            raw_grad_expanded = grad_gated * y2 * deriv
+            if kind == 0:
+                grad_gate = raw_grad_expanded.view(M, H, D).sum(dim=-1, keepdim=True)
+            elif kind == 1:
+                grad_gate = raw_grad_expanded.sum(dim=-1, keepdim=True).view(M, 1, 1)
+            elif kind == 2:
+                grad_gate = raw_grad_expanded.view(M, H, D)
+            else:
+                grad_gate = raw_grad_expanded.view(M, H, D).sum(dim=1, keepdim=True)
+            grad_gate = grad_gate.view_as(gate_score).to(dtype=gate_score.dtype)
+
         grad_weight = torch.matmul(go.transpose(0, 1), gated).to(dtype=weight.dtype)
         grad_bias = go.sum(dim=0).to(dtype=grad_out.dtype) if ctx.bias_present else None
         return grad_y, grad_gate, grad_weight, grad_bias, None, None, None, None

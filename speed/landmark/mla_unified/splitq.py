@@ -59,7 +59,7 @@ def _reduce_splitq(PK,PV,DK,DV,N:tl.constexpr,SPLITS:tl.constexpr,SCALE:tl.const
         k+=tl.load(PK+s*N+i,i<N,other=0);v+=tl.load(PV+s*N+i,i<N,other=0)
     tl.store(DK+i,k*SCALE,i<N);tl.store(DV+i,v,i<N)
 
-def dkdv(c,*,splits=2,qt=64,block=64,warps=4,stages=2,reverse=False,outputs=None,partial=None,scale=None):
+def dkdv(c,*,splits=2,qt=64,block=64,warps=8,stages=2,reverse=False,outputs=None,partial=None,scale=None):
     q,k,v,do,l,m,delta=c;b,h,nq,d=q.shape;nk=k.size(2)
     if splits not in (1,2,4) or qt not in (32,64) or block not in (32,64,128) or block%qt:
         raise ValueError("unsupported split/tile")

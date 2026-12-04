@@ -102,8 +102,17 @@ class Block(nn.Module):
         with nvtx_range(self._profile_prefix() + "/ATTN"):
             return x + self.attn(self.ln_1(x))
 
-    def _mlp_residual(self, x):
+    def _mlp_residual(self, x, attn_delta=None):
         with nvtx_range(self._profile_prefix() + "/MLP"):
+            if attn_delta is not None:
+                if (
+                    not self.mlp_fuses_norm
+                    and hasattr(self.ln_2, "forward_add")
+                    and self.ln_2.can_fuse_residual_add(x, attn_delta)
+                ):
+                    x_sum, h = self.ln_2.forward_add(x, attn_delta)
+                    return x_sum + self.mlp(h)
+                x = x + attn_delta
             if self.mlp_fuses_norm:
                 return x + self.mlp(x)
             return x + self.mlp(self.ln_2(x))
@@ -126,10 +135,14 @@ class Block(nn.Module):
                 )
             else:
                 x = activation_checkpoint(self._attn_residual, x)
+            attn_out = None
         else:
-            x = self._attn_residual(x)
+            with nvtx_range(self._profile_prefix() + "/ATTN"):
+                attn_out = self.attn(self.ln_1(x))
 
         if checkpoint_mlp and self.training:
+            if attn_out is not None:
+                x = x + attn_out
             if self.is_kda_layer or self.is_mtp_block:
                 raise RuntimeError("R20 MLP checkpoint scope escaped trunk MLA")
             from speed.runtime.r20_audit import r20_mla_mlp_checkpoint
@@ -141,9 +154,11 @@ class Block(nn.Module):
                 layer_idx=self.layer_idx,
             )
         elif self._should_checkpoint_fp8_mlp(x):
+            if attn_out is not None:
+                x = x + attn_out
             x = activation_checkpoint(self._mlp_residual, x)
         else:
-            x = self._mlp_residual(x)
+            x = self._mlp_residual(x, attn_out)
         return x
 
     def forward_logical_chunk(self, x, memory=None, max_history_tokens=0):
@@ -218,11 +233,11 @@ class Block(nn.Module):
                     memory=memory,
                     max_history_tokens=max_history_tokens,
                 )
-        x = x + attn_out
         if self._should_checkpoint_fp8_mlp(x):
+            x = x + attn_out
             x = activation_checkpoint(self._mlp_residual, x)
         else:
-            x = self._mlp_residual(x)
+            x = self._mlp_residual(x, attn_out)
         return x, new_memory
 
     def forward_prefill(self, x, max_cache_len=None, cache_dtype=None):
@@ -231,12 +246,10 @@ class Block(nn.Module):
             max_cache_len=max_cache_len,
             cache_dtype=cache_dtype,
         )
-        x = x + attn_out
-        x = self._mlp_residual(x)
+        x = self._mlp_residual(x, attn_out)
         return x, cache
 
     def decode_step(self, x, cache=None):
         attn_out, cache = self.attn.decode_step(self.ln_1(x), cache=cache)
-        x = x + attn_out
-        x = self._mlp_residual(x)
+        x = self._mlp_residual(x, attn_out)
         return x, cache

@@ -44,7 +44,7 @@ if KDA_DELTA_FORCE_BV not in (0, 8, 16, 32, 64):
 KDA_DELTA_BV_LIST = (
     [KDA_DELTA_FORCE_BV]
     if KDA_DELTA_FORCE_BV
-    else ([32, 64] if check_shared_mem('ada') else [32])
+    else ([16, 32] if check_shared_mem('ada') else [16])
 )
 KDA_DELTA_FWD_D128_WARPS = int(os.environ.get("KDA_DELTA_FWD_D128_WARPS", "0"))
 if KDA_DELTA_FWD_D128_WARPS not in (0, 2, 4):
@@ -55,15 +55,41 @@ KDA_DELTA_FWD_WARPS = (
     else ([2] if KDA_RTX5090_STATIC else GATED_DELTA_RULE_FWD_H_NUM_WARPS)
 )
 KDA_DELTA_FWD_STAGES = [2] if KDA_RTX5090_STATIC else (
-    [2, 3, 4] if check_shared_mem('ampere') else [2, 1]
+    [2, 3] if IS_NVIDIA_HOPPER else ([1, 2] if check_shared_mem('ada') else [1])
 )
 KDA_DELTA_BWD_WARPS = [4] if KDA_RTX5090_STATIC else [2, 4]
 KDA_DELTA_BWD_D128_STAGES = int(os.environ.get("KDA_DELTA_BWD_D128_STAGES", "0"))
 if KDA_DELTA_BWD_D128_STAGES not in (0, 1, 2):
     raise RuntimeError("KDA_DELTA_BWD_D128_STAGES must be one of: 0, 1, 2")
 KDA_DELTA_BWD_STAGES = [KDA_DELTA_BWD_D128_STAGES] if KDA_DELTA_BWD_D128_STAGES else ([1] if KDA_RTX5090_STATIC else (
-    [2, 3, 4] if check_shared_mem('ampere') else [1]
+    [2, 3] if IS_NVIDIA_HOPPER else ([1, 2] if check_shared_mem('ada') else [1])
 ))
+
+
+def _delta_h_configs(
+    bv_list: list[int],
+    warps: list[int],
+    stages: list[int],
+    *,
+    is_bwd: bool,
+) -> list[triton.Config]:
+    forced = bool(KDA_RTX5090_STATIC or KDA_DELTA_FORCE_BV)
+    cfgs = []
+    for nw in warps:
+        for st in stages:
+            for bv in bv_list:
+                if not forced:
+                    # K=128 state holds 2x[64, BV] FP32 accumulators; BV>=32 at 2 warps
+                    # overflows 255 regs (96-2030 spills). Keep BV=16 for 2-warp paths
+                    # (including Blackwell fwd_h) and require >=4 warps for BV>=32.
+                    if bv >= 32 and nw < 4:
+                        continue
+                    if is_bwd and bv >= 32 and st > 1 and not IS_NVIDIA_HOPPER:
+                        continue
+                cfgs.append(triton.Config({'BV': bv}, num_warps=nw, num_stages=st))
+    return cfgs or [
+        triton.Config({'BV': bv_list[0]}, num_warps=warps[0], num_stages=stages[0])
+    ]
 RTX5090_STATIC_TUNING_ID = "rtx5090-kda-b1-t16384-h20-d128-c64-v1"
 
 
@@ -76,12 +102,9 @@ RTX5090_STATIC_TUNING_ID = "rtx5090-kda-b1-t16384-h20-d128-c64-v1"
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in KDA_DELTA_FWD_WARPS
-        for num_stages in KDA_DELTA_FWD_STAGES
-        for BV in KDA_DELTA_BV_LIST
-    ],
+    configs=_delta_h_configs(
+        KDA_DELTA_BV_LIST, KDA_DELTA_FWD_WARPS, KDA_DELTA_FWD_STAGES, is_bwd=False
+    ),
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )
@@ -385,12 +408,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in KDA_DELTA_BWD_WARPS
-        for num_stages in KDA_DELTA_BWD_STAGES
-        for BV in KDA_DELTA_BV_LIST
-    ],
+    configs=_delta_h_configs(
+        KDA_DELTA_BV_LIST, KDA_DELTA_BWD_WARPS, KDA_DELTA_BWD_STAGES, is_bwd=True
+    ),
     key=['H', 'HV', 'K', 'V', 'BT', 'BV', 'USE_G', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,
 )

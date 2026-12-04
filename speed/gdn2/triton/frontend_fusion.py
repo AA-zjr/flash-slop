@@ -35,6 +35,114 @@ _UNFUSED_SUBMODULES = (
 )
 
 
+_GDN2_FRONTEND_STATS: dict[str, int] = {
+    "split_linear_hits": 0,
+    "split_linear_fallback_hits": 0,
+    "g_up_2d_addmm_hits": 0,
+}
+
+
+def get_gdn2_frontend_stats(reset: bool = False) -> dict[str, int]:
+    stats = dict(_GDN2_FRONTEND_STATS)
+    if reset:
+        for k in _GDN2_FRONTEND_STATS:
+            _GDN2_FRONTEND_STATS[k] = 0
+    return stats
+
+
+class _FusedSplitLinearFunc(torch.autograd.Function):
+    """Linear projection (no bias) fused with output split along the last dim.
+
+    Forward runs a single concatenated GEMM (identical to ``F.linear(x, W).split(...)``),
+    while backward computes ``dx`` via ``mm`` + in-place ``addmm_`` and writes each
+    ``dW`` block directly into ``dW[start:end]`` via ``torch.mm(..., out=...)``.
+    This eliminates ``SplitWithSizesBackward0``'s ``CatArrayBatchedCopy`` (~25 ms / 8L,
+    ~204 MiB peak temp buffer per GDN-2 layer) without changing forward semantics or
+    ``state_dict`` layout.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        split_sizes: tuple[int, ...],
+    ):
+        ctx.set_materialize_grads(False)
+        orig_shape = x.shape
+        in_features = orig_shape[-1]
+        out_features = weight.shape[0]
+
+        run_dtype = x.dtype
+        if x.is_cuda and torch.is_autocast_enabled("cuda"):
+            run_dtype = torch.get_autocast_dtype("cuda")
+        x_2d = x.reshape(-1, in_features)
+        if x_2d.dtype != run_dtype:
+            x_2d = x_2d.to(run_dtype)
+        w_run = weight if weight.dtype == run_dtype else weight.to(run_dtype)
+
+        proj = torch.mm(x_2d, w_run.t()).view(*orig_shape[:-1], out_features)
+        ctx.save_for_backward(x_2d, w_run)
+        ctx.orig_shape = orig_shape
+        ctx.x_dtype = x.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.split_sizes = split_sizes
+        _GDN2_FRONTEND_STATS["split_linear_hits"] += 1
+        return proj.split(split_sizes, dim=-1)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        x_2d, w_run = ctx.saved_tensors
+        split_sizes = ctx.split_sizes
+        need_dx = ctx.needs_input_grad[0]
+        need_dw = ctx.needs_input_grad[1]
+        if not (need_dx or need_dw):
+            return None, None, None
+
+        run_dtype = w_run.dtype
+        dx_2d = None
+        dW = torch.empty_like(w_run) if need_dw else None
+
+        offset = 0
+        for size, dy in zip(split_sizes, grad_outputs):
+            end = offset + size
+            if dy is None:
+                if dW is not None:
+                    dW[offset:end].zero_()
+                offset = end
+                continue
+
+            dy_2d = dy.reshape(-1, size)
+            if dy_2d.dtype != run_dtype:
+                dy_2d = dy_2d.to(run_dtype)
+
+            if need_dx:
+                w_slice = w_run[offset:end]
+                if dx_2d is None:
+                    dx_2d = torch.mm(dy_2d, w_slice)
+                else:
+                    dx_2d.addmm_(dy_2d, w_slice, beta=1.0, alpha=1.0)
+
+            if dW is not None:
+                torch.mm(dy_2d.t(), x_2d, out=dW[offset:end])
+
+            offset = end
+
+        if need_dx:
+            if dx_2d is None:
+                dx = torch.zeros(ctx.orig_shape, device=x_2d.device, dtype=ctx.x_dtype)
+            else:
+                dx = dx_2d.view(ctx.orig_shape)
+                if dx.dtype != ctx.x_dtype:
+                    dx = dx.to(ctx.x_dtype)
+        else:
+            dx = None
+
+        if dW is not None and dW.dtype != ctx.w_dtype:
+            dW = dW.to(ctx.w_dtype)
+        return dx, dW, None
+
+
 def _in_checkpoint_replay_scope() -> bool:
     try:
         from fla.ops.kda import replay_cache
@@ -58,19 +166,28 @@ def fused_gdn2_project(
     split_bw = bool(getattr(self, "_split_bw_from_in_proj", False))
     needs_norm_out = split_decay or split_bw
 
-    if getattr(self, "fuses_in_norm", False) and needs_norm_out:
-        proj, x_norm = self.in_proj(x)
-    else:
-        proj = self.in_proj(x)
-        x_norm = x
-
     split_sizes = [2 * kd + vd]
     if not split_decay:
         split_sizes.append(hv)
     if not split_bw:
         split_sizes.extend([kd, vd])
     split_sizes.append(hv)
-    parts = list(proj.split(split_sizes, dim=-1))
+
+    if (
+        not getattr(self, "fuses_in_norm", False)
+        and type(self.in_proj) is nn.Linear
+        and self.in_proj.bias is None
+    ):
+        x_norm = x
+        parts = list(_FusedSplitLinearFunc.apply(x, self.in_proj.weight, tuple(split_sizes)))
+    else:
+        _GDN2_FRONTEND_STATS["split_linear_fallback_hits"] += 1
+        if getattr(self, "fuses_in_norm", False) and needs_norm_out:
+            proj, x_norm = self.in_proj(x)
+        else:
+            proj = self.in_proj(x)
+            x_norm = x
+        parts = list(proj.split(split_sizes, dim=-1))
     cursor = 0
     qkv_raw = parts[cursor]
     cursor += 1

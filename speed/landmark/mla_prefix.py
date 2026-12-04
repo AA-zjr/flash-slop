@@ -177,6 +177,7 @@ def expand_mla_prefix(prefix_compressed_kv, prefix_k_rope, kv_b_weight, *,
         w_heads = kv_b_weight.contiguous().view(H, D_nope + D_v, R)
         k_out = torch.empty((B, H, P, D_v), device=c2d.device, dtype=c2d.dtype)
         v_out = torch.empty_like(k_out)
+        cc_major = torch.cuda.get_device_capability(c2d.device)[0]
         _fused_expand_mla_prefix_tc_kernel[(triton.cdiv(P, 64), B * H)](
             c2d,
             kr2d,
@@ -187,9 +188,9 @@ def expand_mla_prefix(prefix_compressed_kv, prefix_k_rope, kv_b_weight, *,
             H=H,
             R=R,
             BLOCK_P=64,
-            BK=64,
+            BK=64 if cc_major >= 8 else 32,
             num_warps=4,
-            num_stages=2,
+            num_stages=2 if cc_major >= 8 else 1,
         )
         return k_out, v_out
     kv = F.linear(prefix_compressed_kv, kv_b_weight)
@@ -254,6 +255,7 @@ def expand_mla_k_only(prefix_compressed_kv, prefix_k_rope, kv_b_weight, *,
         kr2d = prefix_k_rope.contiguous().view(B * P, D_rope)
         w_heads = kv_b_weight.contiguous().view(H, D_nope + D_v, R)
         k_out = torch.empty((B, H, P, D_nope + D_rope), device=c2d.device, dtype=c2d.dtype)
+        cc_major = torch.cuda.get_device_capability(c2d.device)[0]
         _fused_expand_mla_k_only_tc_kernel[(triton.cdiv(P, 64), B * H)](
             c2d,
             kr2d,
@@ -263,9 +265,9 @@ def expand_mla_k_only(prefix_compressed_kv, prefix_k_rope, kv_b_weight, *,
             H=H,
             R=R,
             BLOCK_P=64,
-            BK=64,
+            BK=64 if cc_major >= 8 else 32,
             num_warps=4,
-            num_stages=2,
+            num_stages=2 if cc_major >= 8 else 1,
         )
         return k_out
     w_k = kv_b_weight.contiguous().view(H, D_nope + D_v, R)[:, :D_nope, :].reshape(H * D_nope, R)

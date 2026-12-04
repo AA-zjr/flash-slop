@@ -6,6 +6,17 @@ import triton
 import triton.language as tl
 
 
+_FUSED_BW_SIGMOID_STATS: dict[str, int] = {"fwd_hits": 0, "bwd_hits": 0}
+
+
+def get_fused_bw_sigmoid_stats(reset: bool = False) -> dict[str, int]:
+    stats = dict(_FUSED_BW_SIGMOID_STATS)
+    if reset:
+        _FUSED_BW_SIGMOID_STATS["fwd_hits"] = 0
+        _FUSED_BW_SIGMOID_STATS["bwd_hits"] = 0
+    return stats
+
+
 @triton.jit(do_not_specialize=["T", "N_ROWS", "sb0", "sb1", "sw0", "sw1"])
 def _bw_sigmoid_fwd_kernel(
     b_in, w_in, b_out, w_out,
@@ -15,10 +26,10 @@ def _bw_sigmoid_fwd_kernel(
     B_SCALE: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr,
 ):
     row_start = tl.program_id(0).to(tl.int64) * BLOCK_T
-    rows = row_start + tl.arange(0, BLOCK_T).to(tl.int64)
+    rows = row_start + tl.arange(0, BLOCK_T)
     m_r = rows < N_ROWS
-    col_start = tl.program_id(1).to(tl.int64) * BLOCK_D
-    cols = col_start + tl.arange(0, BLOCK_D).to(tl.int64)
+    col_start = tl.program_id(1) * BLOCK_D
+    cols = col_start + tl.arange(0, BLOCK_D)
     i_b, i_t = rows // T, rows % T
 
     if col_start < KD:
@@ -54,10 +65,10 @@ def _bw_sigmoid_bwd_kernel(
     INV_B_SCALE: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr,
 ):
     row_start = tl.program_id(0).to(tl.int64) * BLOCK_T
-    rows = row_start + tl.arange(0, BLOCK_T).to(tl.int64)
+    rows = row_start + tl.arange(0, BLOCK_T)
     m_r = rows < N_ROWS
-    col_start = tl.program_id(1).to(tl.int64) * BLOCK_D
-    cols = col_start + tl.arange(0, BLOCK_D).to(tl.int64)
+    col_start = tl.program_id(1) * BLOCK_D
+    cols = col_start + tl.arange(0, BLOCK_D)
 
     if col_start < KD:
         is_b = cols < KD
@@ -107,8 +118,10 @@ class _FusedBWSigmoidFunc(torch.autograd.Function):
         w_out = torch.empty((B, T, vd), device=w_logits.device, dtype=out_dtype)
         n_rows = B * T
         if n_rows > 0 and kd + vd > 0:
-            block_t = 32
-            block_d = 256
+            # 8x128 / 128 threads = 8 elems/thread (~32 regs, 0 spills, 100% SM120 occ)
+            # instead of 32x256 (64 elems/thread -> 254 regs, 16.7% SM120 occ).
+            block_t = 8
+            block_d = 128
             grid = (triton.cdiv(n_rows, block_t), triton.cdiv(kd + vd, block_d))
             with torch.cuda.device(b_logits.device):
                 _bw_sigmoid_fwd_kernel[grid](
@@ -118,6 +131,7 @@ class _FusedBWSigmoidFunc(torch.autograd.Function):
                     T, n_rows, KD=kd, VD=vd, B_SCALE=b_scale,
                     BLOCK_T=block_t, BLOCK_D=block_d, num_warps=4,
                 )
+            _FUSED_BW_SIGMOID_STATS["fwd_hits"] += 1
         ctx.save_for_backward(b_out, w_out)
         ctx.meta = (b_scale, b_logits.dtype, w_logits.dtype)
         return b_out, w_out
@@ -136,8 +150,8 @@ class _FusedBWSigmoidFunc(torch.autograd.Function):
         dw_in = torch.empty((B, T, vd), device=w_out.device, dtype=w_in_dtype)
         n_rows = B * T
         if n_rows > 0 and kd + vd > 0:
-            block_t = 32
-            block_d = 256
+            block_t = 8
+            block_d = 128
             grid = (triton.cdiv(n_rows, block_t), triton.cdiv(kd + vd, block_d))
             inv_b_scale = 0.0 if b_scale == 0.0 else 1.0 / b_scale
             with torch.cuda.device(b_out.device):
@@ -146,6 +160,7 @@ class _FusedBWSigmoidFunc(torch.autograd.Function):
                     n_rows, KD=kd, VD=vd, INV_B_SCALE=inv_b_scale,
                     BLOCK_T=block_t, BLOCK_D=block_d, num_warps=4,
                 )
+            _FUSED_BW_SIGMOID_STATS["bwd_hits"] += 1
         return db_in, dw_in, None, None
 
 

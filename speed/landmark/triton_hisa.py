@@ -255,11 +255,12 @@ if triton is not None:
         rows = tl.arange(0, BLK)
         ri = tl.arange(0, M)
         q = tl.load(Q + bh * sq_bh + qi * sq_q + dims).to(tl.float32)
+        bh_k_base = bh.to(tl.int64) * sk_bh
         tile = tl.full((M, BLK), -float("inf"), tl.float32)
         for i in tl.static_range(M):
             base = tl.load(Blocks + bh * sb_bh + qi * sb_q + i).to(tl.int64) * BLK
             keys = tl.load(
-                K + bh * sk_bh + (base + rows[:, None]) * sk_t + dims[None, :],
+                K + bh_k_base + (base + rows[:, None]) * sk_t + dims[None, :],
             ).to(tl.float32)
             s = tl.sum(keys * q[None, :], axis=1) * SCALE
             s = tl.where(rows == BLK - 1, -float("inf"), s)

@@ -248,7 +248,9 @@ class _HISARemoteAttention(torch.autograd.Function):
         l=torch.empty((B*H,T),device=q.device,dtype=torch.float32); m=torch.empty_like(l)
         exact._fwd_kernel[(T//block_size,B*H,1)](q,k,v,float(scale),out,
             *q.stride(),*k.stride(),*v.stride(),*out.stride(),l,m,B,H,T,T,
-            BLOCK=block_size,BLOCK_DMODEL=D,N_PREFIX_Q=0,num_warps=4,num_stages=2)
+            BLOCK=block_size,BLOCK_DMODEL=D,N_PREFIX_Q=0,
+            num_warps=4 if D<=64 else 8,
+            num_stages=2 if torch.cuda.get_device_capability(q.device)[0]>=8 else 1)
         _hisa_merge_fwd_kernel[(T//route_tile,B*H)](q,pk,pv,routes,selected,out,l,m,
             NQ=T,NP=pk.size(2),D=D,BLK=block_size,ROUTE_TILE=route_tile,TOPM=topm,SCALE=float(scale),
             num_warps=4 if route_tile<=32 else 8,num_stages=3 if route_tile==16 else 2)

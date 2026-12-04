@@ -372,6 +372,7 @@ class _FusedLandmarkAttention(torch.autograd.Function):
         l = torch.empty((batch * heads, query_length), device=q.device, dtype=torch.float32)
         m = torch.empty_like(l)
         num_warps = 4 if dim <= 64 else 8
+        num_stages = 2 if torch.cuda.get_device_capability(q.device)[0] >= 8 else 1
         _fwd_kernel[grid](
             q,
             k,
@@ -392,7 +393,7 @@ class _FusedLandmarkAttention(torch.autograd.Function):
             BLOCK_DMODEL=dim,
             N_PREFIX_Q=n_prefix_q,
             num_warps=num_warps,
-            num_stages=2,
+            num_stages=num_stages,
         )
         ctx.save_for_backward(q, k, v, out, l, m)
         ctx.grid = grid

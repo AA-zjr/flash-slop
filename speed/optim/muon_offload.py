@@ -50,6 +50,26 @@ if R22_MUON_GROUP_MAX_MIN_DIM < 1:
     raise RuntimeError("R22_MUON_GROUP_MAX_MIN_DIM must be >= 1")
 
 
+def muon_group_size_for_shape(
+    shape: Sequence[int],
+    *,
+    group_size: int | None = None,
+    max_min_dim: int | None = None,
+) -> int:
+    """Single source of truth for Muon batched-NS5 grouping threshold.
+
+    Batched `baddbmm` accelerates skinny matrices (`min(shape) <= 640`, up to
+    6.2x on 256x1280 and 1.25x on 548x1280) where launch/occupancy overhead
+    dominates, but regresses -30%..-37% on large `1280`-wide matrices due to
+    strided-batched GEMM fallback and mandatory `baddbmm` DtoD copies.
+    """
+    eff_group = int(R22_MUON_GROUP_SIZE if group_size is None else group_size)
+    eff_max_min_dim = int(R22_MUON_GROUP_MAX_MIN_DIM if max_min_dim is None else max_min_dim)
+    if eff_group <= 1 or len(shape) < 2:
+        return 1
+    return eff_group if min(int(shape[0]), int(shape[1])) <= eff_max_min_dim else 1
+
+
 class R17PinnedHostMuon(Optimizer):
     """Fail-closed production Muon whose momentum is never GPU-resident at rest."""
 
@@ -202,10 +222,12 @@ class R17PinnedHostMuon(Optimizer):
         groups: list[tuple[int, ...]] = []
         for shape in shape_order:
             indices = by_shape[shape]
-            # Large 1280-wide NS5 GEMMs already have enough work to occupy SM120.
-            # Batch only skinny/medium matrices where launch/occupancy dominates.
-            shape_group_size = (
-                self._group_size if min(shape) <= R22_MUON_GROUP_MAX_MIN_DIM else 1
+            # Large 1280-wide NS5 GEMMs already saturate SMs and avoid batched
+            # `baddbmm` DtoD copy overhead; batch only skinny/medium shapes.
+            shape_group_size = muon_group_size_for_shape(
+                shape,
+                group_size=self._group_size,
+                max_min_dim=R22_MUON_GROUP_MAX_MIN_DIM,
             )
             for start in range(0, len(indices), shape_group_size):
                 group = tuple(indices[start : start + shape_group_size])
@@ -713,6 +735,11 @@ class R17PinnedHostMuon(Optimizer):
         self._require_runtime_recipe()
         self._ensure_storage()
         assert self._host_states is not None and self._slabs is not None
+        batched_min_dims = [
+            min(self._specs[group[0]].shape)
+            for group in self._groups
+            if len(group) > 1
+        ]
         return {
             "schema": RAW_CHECKPOINT_SCHEMA,
             "tensor_count": len(self._parameters),
@@ -728,6 +755,9 @@ class R17PinnedHostMuon(Optimizer):
             "group_size": self._group_size,
             "group_max_min_dim": int(R22_MUON_GROUP_MAX_MIN_DIM),
             "group_count": len(self._groups),
+            "batched_group_count": len(batched_min_dims),
+            "single_group_count": len(self._groups) - len(batched_min_dims),
+            "max_batched_min_dim": max(batched_min_dims, default=0),
             "pending_d2h": self._pending_d2h,
             "steps": self._steps,
             "checkpoint_prepares": self._checkpoint_prepares,

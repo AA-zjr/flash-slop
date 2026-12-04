@@ -322,7 +322,19 @@ class GDN2Attention(nn.Module):
 
     def _finish_pre_o(self, o, gate, x_size):
         if self.fused and gate.ndim == 3:
-            gate = self.g_up(gate).view(x_size[0], x_size[1], self.num_v_heads, self.head_v_dim)
+            g_up = self.g_up
+            if type(g_up) is nn.Linear and g_up.bias is not None:
+                # 2D F.linear dispatches to aten::addmm (cuBLASLt fused bias epilogue),
+                # avoiding a separate 3D broadcast aten::add_ pass (~10.3 ms / 8L).
+                from .triton.frontend_fusion import _GDN2_FRONTEND_STATS
+
+                _GDN2_FRONTEND_STATS["g_up_2d_addmm_hits"] += 1
+                gate_2d = gate.reshape(-1, gate.shape[-1])
+                gate = F.linear(gate_2d, g_up.weight, g_up.bias).view(
+                    x_size[0], x_size[1], self.num_v_heads, self.head_v_dim
+                )
+            else:
+                gate = g_up(gate).view(x_size[0], x_size[1], self.num_v_heads, self.head_v_dim)
         o = self.o_norm(o, gate)
         return o.reshape(x_size[0], x_size[1], self.value_dim)
 

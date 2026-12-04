@@ -116,9 +116,9 @@ def _qkv_silu_l2norm_dpre_bwd_kernel(
     d_cur = (1 - is_v) * K + is_v * V
     ch_base = is_q * (i_h * K) + is_k * (H * K + i_h * K) + is_v * (2 * H * K + i_h * V)
 
-    o_d = tl.arange(0, BD).to(tl.int64)
+    o_d = tl.arange(0, BD)
     m_d = o_d < d_cur
-    i_c = ch_base + o_d
+    i_c = ch_base.to(tl.int32) + o_d
 
     x_base = x_ptr + i_b * stride_xb
     pre_base = pre_ptr + i_b * stride_pb
@@ -129,12 +129,12 @@ def _qkv_silu_l2norm_dpre_bwd_kernel(
 
     db_acc = tl.zeros([BD], dtype=tl.float32)
     dw_acc = tl.zeros([W_PAD, BD], dtype=tl.float32)
-    o_w = tl.arange(0, W_PAD).to(tl.int64)
+    o_w = tl.arange(0, W_PAD)
 
     for g_step in range(G):
         i_t = i_g * G + g_step
         if i_t < NT:
-            o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
+            o_t = i_t * BT + tl.arange(0, BT)
             m_t = o_t < T
             m_td = m_t[:, None] & m_d[None, :]
 
@@ -142,14 +142,14 @@ def _qkv_silu_l2norm_dpre_bwd_kernel(
             for tap in tl.static_range(W):
                 src_t = o_t - (W - 1 - tap)
                 xv = tl.load(
-                    x_base + src_t[:, None] * stride_xt + i_c[None, :],
+                    x_base + src_t.to(tl.int64)[:, None] * stride_xt + i_c[None, :],
                     mask=(m_t & (src_t >= 0))[:, None] & m_d[None, :],
                     other=0.0,
                 ).to(tl.float32)
                 if HAS_PREFIX:
                     p_t = src_t + (W - 1)
                     xv = xv + tl.load(
-                        pre_base + p_t[:, None] * stride_pt + i_c[None, :],
+                        pre_base + p_t.to(tl.int64)[:, None] * stride_pt + i_c[None, :],
                         mask=(m_t & (src_t < 0))[:, None] & m_d[None, :],
                         other=0.0,
                     ).to(tl.float32)
@@ -158,16 +158,18 @@ def _qkv_silu_l2norm_dpre_bwd_kernel(
 
             sig = tl.sigmoid(z)
             u = tl.where(m_td, z * sig, 0.0)
+            # Compute dsilu and release z before loading dy to curb live register peak.
             dsilu = sig * (1.0 + z * (1.0 - sig))
 
+            row_off = i_b * T + o_t.to(tl.int64)
             if i_sh < H:
-                off = (i_b * T + o_t[:, None]) * (H * K) + i_h * K + o_d[None, :]
+                off = row_off[:, None] * (H * K) + i_h * K + o_d[None, :]
                 dy = tl.load(dq_ptr + off, mask=m_td, other=0.0).to(tl.float32)
             elif i_sh < 2 * H:
-                off = (i_b * T + o_t[:, None]) * (H * K) + i_h * K + o_d[None, :]
+                off = row_off[:, None] * (H * K) + i_h * K + o_d[None, :]
                 dy = tl.load(dk_ptr + off, mask=m_td, other=0.0).to(tl.float32)
             else:
-                off = (i_b * T + o_t[:, None]) * (HV * V) + i_h * V + o_d[None, :]
+                off = row_off[:, None] * (HV * V) + i_h * V + o_d[None, :]
                 dy = tl.load(dv_ptr + off, mask=m_td, other=0.0).to(tl.float32)
 
             if i_sh < 2 * H:
@@ -179,7 +181,7 @@ def _qkv_silu_l2norm_dpre_bwd_kernel(
 
             dpre = tl.where(m_td, du * dsilu, 0.0)
             if HAS_DX:
-                dpre_off = (i_b * T + o_t[:, None]) * C + i_c[None, :]
+                dpre_off = row_off[:, None] * C + i_c[None, :]
                 tl.store(dpre_ptr + dpre_off, dpre, mask=m_td)
 
             if HAS_DB:
@@ -188,14 +190,14 @@ def _qkv_silu_l2norm_dpre_bwd_kernel(
                 for tap in tl.static_range(W):
                     src_t = o_t - (W - 1 - tap)
                     xv = tl.load(
-                        x_base + src_t[:, None] * stride_xt + i_c[None, :],
+                        x_base + src_t.to(tl.int64)[:, None] * stride_xt + i_c[None, :],
                         mask=(m_t & (src_t >= 0))[:, None] & m_d[None, :],
                         other=0.0,
                     ).to(tl.float32)
                     if HAS_PREFIX:
                         p_t = src_t + (W - 1)
                         xv = xv + tl.load(
-                            pre_base + p_t[:, None] * stride_pt + i_c[None, :],
+                            pre_base + p_t.to(tl.int64)[:, None] * stride_pt + i_c[None, :],
                             mask=(m_t & (src_t < 0))[:, None] & m_d[None, :],
                             other=0.0,
                         ).to(tl.float32)
@@ -216,11 +218,11 @@ def _qkv_conv_dx_bwd_kernel(
     C: tl.constexpr, W: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr,
 ):
     pid_bt = tl.program_id(0).to(tl.int64)
-    pid_c = tl.program_id(1).to(tl.int64)
+    pid_c = tl.program_id(1)
     i_b, i_t = pid_bt // NT, pid_bt % NT
 
-    o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
-    i_c = pid_c * BD + tl.arange(0, BD).to(tl.int64)
+    o_t = i_t * BT + tl.arange(0, BT)
+    i_c = pid_c * BD + tl.arange(0, BD)
     m_t = o_t < T
     m_c = i_c < C
 
@@ -229,14 +231,14 @@ def _qkv_conv_dx_bwd_kernel(
         tk = o_t + k
         m_tk = tk < T
         dpre_v = tl.load(
-            dpre_ptr + (i_b * T + tk[:, None]) * C + i_c[None, :],
+            dpre_ptr + (i_b * T + tk.to(tl.int64)[:, None]) * C + i_c[None, :],
             mask=m_tk[:, None] & m_c[None, :],
             other=0.0,
         ).to(tl.float32)
         w_v = tl.load(w_ptr + i_c * W + (W - 1 - k), mask=m_c, other=0.0).to(tl.float32)
         dx_acc = dx_acc + dpre_v * w_v[None, :]
 
-    dx_off = (i_b * T + o_t[:, None]) * C + i_c[None, :]
+    dx_off = (i_b * T + o_t.to(tl.int64)[:, None]) * C + i_c[None, :]
     tl.store(dx_ptr + dx_off, dx_acc.to(dx_ptr.dtype.element_ty), mask=m_t[:, None] & m_c[None, :])
 
 
@@ -331,10 +333,12 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
         dk = torch.zeros((B, T, num_heads, head_k_dim), device=x.device, dtype=x.dtype) if dk is None else dk.contiguous()
         dv = torch.zeros((B, T, num_v_heads, head_v_dim), device=x.device, dtype=x.dtype) if dv is None else dv.contiguous()
 
-        bt = 1 if T == 1 else 32
+        # BT=16 matches forward (16 elems/thread at BD=128, num_warps=4): halves live
+        # register footprint from 255+spills -> ~96 regs, 0 spills, 2-3x SM120 occupancy.
+        bt = 1 if T == 1 else 16
         bd = max(16, triton.next_power_of_2(max(head_k_dim, head_v_dim)))
         nt = triton.cdiv(T, bt)
-        g_tiles = 1 if nt <= 2 else 4
+        g_tiles = 1 if nt <= 2 else 8
         n_groups = triton.cdiv(nt, g_tiles)
         total_groups = B * n_groups
         w_pad = triton.next_power_of_2(W)
@@ -362,12 +366,13 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                 HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
                 HAS_DX=need_dx, HAS_DW=need_dw, HAS_DB=need_db,
                 num_warps=4,
+                num_stages=2,
             )
 
             dx = None
             if need_dx:
                 dx = torch.empty((B, T, C), device=x.device, dtype=x.dtype)
-                bt_dx = 1 if T == 1 else 32
+                bt_dx = 1 if T == 1 else 16
                 bd_dx = 128
                 nt_dx = triton.cdiv(T, bt_dx)
                 _qkv_conv_dx_bwd_kernel[(B * nt_dx, triton.cdiv(C, bd_dx))](

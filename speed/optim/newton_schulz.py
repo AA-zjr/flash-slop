@@ -24,9 +24,9 @@ MUON_COMPILE_COORDINATE_DESCENT = (
     == "1"
 )
 MUON_COMPILE_RECOMPILE_LIMIT = int(os.environ.get("MUON_COMPILE_RECOMPILE_LIMIT", "256"))
-MUON_NS_DTYPE = os.environ.get("MUON_NS_DTYPE", "tf32").lower()
-if MUON_NS_DTYPE not in ("tf32", "bf16", "bfloat16", "fp32", "float32"):
-    raise RuntimeError("MUON_NS_DTYPE must be one of: tf32, bf16, fp32")
+MUON_NS_DTYPE = os.environ.get("MUON_NS_DTYPE", "bf16").lower()
+if MUON_NS_DTYPE not in ("tf32", "bf16", "bfloat16", "fp16", "float16", "fp32", "float32"):
+    raise RuntimeError("MUON_NS_DTYPE must be one of: tf32, bf16, fp16, fp32")
 if MUON_NS_DTYPE == "tf32":
     torch.set_float32_matmul_precision("high")
     try:
@@ -49,11 +49,23 @@ if MUON_COMPILE and hasattr(torch, "_dynamo"):
         pass
 
 
+def _resolve_muon_ns_dtype() -> str:
+    ns_dtype = os.environ.get("MUON_NS_DTYPE", MUON_NS_DTYPE).lower()
+    if ns_dtype not in ("tf32", "bf16", "bfloat16", "fp16", "float16", "fp32", "float32"):
+        raise RuntimeError(
+            f"MUON_NS_DTYPE must be one of: tf32, bf16, fp16, fp32; got {ns_dtype!r}"
+        )
+    return ns_dtype
+
+
 def _muon_ns_cast_input(G: torch.Tensor) -> torch.Tensor:
     if not G.is_cuda:
         return G.float()
-    if MUON_NS_DTYPE in ("bf16", "bfloat16"):
+    ns_dtype = _resolve_muon_ns_dtype()
+    if ns_dtype in ("bf16", "bfloat16"):
         return G.bfloat16()
+    if ns_dtype in ("fp16", "float16"):
+        return G.half()
     return G.float()
 
 
@@ -131,11 +143,7 @@ def batched_zeropower_via_newtonschulz5(
     if G.ndim != 3:
         raise RuntimeError(f"R22 batched Muon expects [B,M,N], got {tuple(G.shape)}")
     target_dtype = G.dtype if out_dtype is None else out_dtype
-    ns_dtype = os.environ.get("MUON_NS_DTYPE", "bf16").lower()
-    if G.is_cuda and ns_dtype in ("bf16", "bfloat16"):
-        X = G.bfloat16()
-    else:
-        X = G.float()
+    X = _muon_ns_cast_input(G)
     transposed = False
     if X.shape[-2] > X.shape[-1]:
         X = X.transpose(-2, -1)

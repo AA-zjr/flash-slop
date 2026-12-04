@@ -171,7 +171,7 @@ def _split_launch_configs(q,k,v,out,do,block_size):
     mode = os.environ.get('LANDMARK_SPLIT_TUNING', 'optimized')
     if mode not in ('baseline', 'optimized'):
         raise ValueError('LANDMARK_SPLIT_TUNING must be baseline or optimized')
-    baseline = (32, 4 if q.shape[-1] <= 64 else 8, 1)
+    baseline = (32, 4 if q.shape[-1] < 64 else 8, 1)
     if (mode == 'optimized' and block_size == 64 and q.is_cuda
             and q.shape[-1] == 64 and q.shape[2] >= 64 and q.shape[2] % 64 == 0
             and k.shape[:2] == q.shape[:2] and k.shape[3] == 64

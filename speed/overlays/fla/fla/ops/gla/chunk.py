@@ -341,9 +341,10 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
     configs=[
         triton.Config({'BK': BK, 'BV': BV}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64]
-        for BV in [64, 128]
-        for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
+        for BV in [32, 64, 128]
+        for num_warps in [4, 8]
+        for num_stages in ([2, 3, 4] if check_shared_mem('hopper') else [2, 3])
+        if not (BV == 128 and num_warps < 8)
     ],
     key=['BT', 'HV', 'STATE_V_FIRST'],
     **autotune_cache_kwargs,

@@ -11,10 +11,14 @@ from .module import (
 )
 from .native import NativeRMSNorm, rmsnorm_ref
 from .triton_kernel import (
+    FusedAddRMSNormFunc,
     FusedRMSNormFunc,
     MAX_FUSED_RMSNORM_COLS,
     _RMSNORM_BWD_GROUP_M,
+    can_fuse_add_rmsnorm,
+    fused_add_rmsnorm,
     fused_rmsnorm,
+    get_rmsnorm_fusion_stats,
 )
 
 RMSNORM_SOURCE_FILES: tuple[str, ...] = (
@@ -25,6 +29,7 @@ RMSNORM_SOURCE_FILES: tuple[str, ...] = (
 )
 
 __all__ = [
+    "FusedAddRMSNormFunc",
     "FusedRMSNormFunc",
     "MAX_FUSED_RMSNORM_COLS",
     "NativeRMSNorm",
@@ -34,7 +39,10 @@ __all__ = [
     "TE_RMSNORM_IMPORT_ERROR",
     "USE_TE_RMSNORM",
     "_RMSNORM_BWD_GROUP_M",
+    "can_fuse_add_rmsnorm",
+    "fused_add_rmsnorm",
     "fused_rmsnorm",
+    "get_rmsnorm_fusion_stats",
     "install_rmsnorm_optimizations",
     "resolve_effective_rmsnorm_backend",
     "rmsnorm_ref",

@@ -366,22 +366,34 @@ def _accumulate_dw_chunk(
     h_chunk: torch.Tensor,
     *,
     is_first: bool,
-    dw_fp32_accum: bool,
-    dw_tmp: torch.Tensor | None,
+    dw_alpha: float,
 ) -> None:
-    """Accumulate d_logits^T @ h_chunk into d_weight with zero atomics."""
-    if dw_fp32_accum:
-        assert dw_tmp is not None
-        torch.mm(d_logits.t(), h_chunk, out=dw_tmp)
-        if is_first:
-            d_weight.copy_(dw_tmp)
-        else:
-            d_weight.add_(dw_tmp)
-    else:
-        if is_first:
+    """Accumulate dw_alpha * (d_logits^T @ h_chunk) into d_weight with zero atomics."""
+    if is_first:
+        if dw_alpha == 1.0:
             torch.mm(d_logits.t(), h_chunk, out=d_weight)
+        elif d_weight.is_cuda:
+            torch.addmm(d_weight, d_logits.t(), h_chunk, beta=0.0, alpha=dw_alpha, out=d_weight)
         else:
-            torch.addmm(d_weight, d_logits.t(), h_chunk, out=d_weight)
+            torch.mm(d_logits.t(), h_chunk, out=d_weight)
+            d_weight.mul_(dw_alpha)
+    else:
+        torch.addmm(d_weight, d_logits.t(), h_chunk, beta=1.0, alpha=dw_alpha, out=d_weight)
+
+
+def _scale_fp16_striped(
+    src: torch.Tensor,
+    scale_fp32: torch.Tensor,
+    out_dtype: torch.dtype,
+    strip_rows: int = 8192,
+) -> torch.Tensor:
+    """Scale a large FP16 tensor by an FP32 scalar in small strips (avoids 640 MiB FP32 spike and FP16 subnormal underflow)."""
+    out = torch.empty(src.shape, device=src.device, dtype=out_dtype)
+    rows = src.size(0)
+    for start in range(0, rows, strip_rows):
+        end = min(start + strip_rows, rows)
+        out[start:end].copy_(src[start:end].float() * scale_fp32)
+    return out
 
 
 class _FusedChunkedLinearCEFunction(torch.autograd.Function):
@@ -457,22 +469,15 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
             if (inline_bwd and need_dh)
             else None
         )
-        # FP16 accumulates d_weight in FP32 to prevent overflow when N > 4096;
-        # BF16 and FP32 have 8-bit exponent range (max 3.4e38) so in-place addmm is safe
-        # and avoids allocating a separate [V, D] temporary buffer.
-        dw_fp32_accum = compute_dtype == torch.float16
+        # Keep d_weight in compute_dtype (160 MiB at V=65536, zero extra dw_tmp buffer
+        # and zero extra FP32 add_ kernel). On FP16, scale each addmm chunk by 1/n_chunks
+        # in the cuBLAS epilogue so multi-chunk sums never overflow FP16 (max 65504),
+        # then unscale by n_chunks in backward().
+        n_chunks = (N + chunk_cap - 1) // chunk_cap
+        dw_alpha = (1.0 / n_chunks) if compute_dtype == torch.float16 else 1.0
         d_weight = (
-            torch.empty(
-                (V, D),
-                device=h_flat.device,
-                dtype=torch.float32 if dw_fp32_accum else compute_dtype,
-            )
-            if (inline_bwd and need_dw)
-            else None
-        )
-        dw_tmp = (
             torch.empty((V, D), device=h_flat.device, dtype=compute_dtype)
-            if (inline_bwd and need_dw and dw_fp32_accum)
+            if (inline_bwd and need_dw)
             else None
         )
 
@@ -539,12 +544,11 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
                         logits_c,
                         h_gemm,
                         is_first=(start == 0),
-                        dw_fp32_accum=dw_fp32_accum,
-                        dw_tmp=dw_tmp,
+                        dw_alpha=dw_alpha,
                     )
 
         # Free transient [chunk_cap, V] scratchpad immediately before saving ctx
-        del logits_buf, loss_chunk_buf, h_safe_buf, dw_tmp
+        del logits_buf, loss_chunk_buf, h_safe_buf
 
         ctx.reduction = reduction
         ctx.ignore_index = int(ignore_index)
@@ -553,6 +557,7 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
         ctx.hidden_dtype = hidden.dtype
         ctx.weight_dtype = weight.dtype
         ctx.inline_bwd = inline_bwd
+        ctx.dw_unscale = float(n_chunks) if compute_dtype == torch.float16 else 1.0
 
         if reduction == "none":
             assert all_losses is not None
@@ -588,18 +593,19 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
                 if d_hidden.dtype == torch.float32:
                     dh_out = d_hidden * eff_scale
                 elif d_hidden.dtype == torch.float16:
-                    # Avoid FP16 subnormal underflow when eff_scale = grad_out / N is < 6e-5
-                    dh_out = (d_hidden.float() * eff_scale).to(ctx.hidden_dtype)
+                    # Avoid FP16 subnormal underflow and full-tensor FP32 spikes
+                    dh_out = _scale_fp16_striped(d_hidden, eff_scale, ctx.hidden_dtype)
                 else:
                     dh_out = (d_hidden * eff_scale.to(d_hidden.dtype)).to(ctx.hidden_dtype)
             dw_out = None
             if need_dw and d_weight is not None:
+                dw_scale = eff_scale * ctx.dw_unscale
                 if d_weight.dtype == torch.float32:
-                    dw_out = (d_weight * eff_scale).to(ctx.weight_dtype)
+                    dw_out = (d_weight * dw_scale).to(ctx.weight_dtype)
                 elif d_weight.dtype == torch.float16:
-                    dw_out = (d_weight.float() * eff_scale).to(ctx.weight_dtype)
+                    dw_out = _scale_fp16_striped(d_weight, dw_scale, ctx.weight_dtype)
                 else:
-                    dw_out = (d_weight * eff_scale.to(d_weight.dtype)).to(ctx.weight_dtype)
+                    dw_out = (d_weight * dw_scale.to(d_weight.dtype)).to(ctx.weight_dtype)
             return dh_out, dw_out, None, None, None, None, None
 
         # reduction == "none": 1-pass chunked backward using saved FP32 LSE
@@ -626,19 +632,11 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
             if need_dh
             else None
         )
-        dw_fp32_accum = compute_dtype == torch.float16
+        n_chunks = (N + chunk_cap - 1) // chunk_cap
+        dw_alpha = (1.0 / n_chunks) if compute_dtype == torch.float16 else 1.0
         d_weight = (
-            torch.empty(
-                (V, D),
-                device=h_flat.device,
-                dtype=torch.float32 if dw_fp32_accum else compute_dtype,
-            )
-            if need_dw
-            else None
-        )
-        dw_tmp = (
             torch.empty((V, D), device=h_flat.device, dtype=compute_dtype)
-            if (need_dw and dw_fp32_accum)
+            if need_dw
             else None
         )
 
@@ -675,12 +673,18 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
                     logits_c,
                     h_gemm,
                     is_first=(start == 0),
-                    dw_fp32_accum=dw_fp32_accum,
-                    dw_tmp=dw_tmp,
+                    dw_alpha=dw_alpha,
                 )
 
         dh_out = d_hidden.to(ctx.hidden_dtype) if d_hidden is not None else None
-        dw_out = d_weight.to(ctx.weight_dtype) if d_weight is not None else None
+        if d_weight is not None:
+            if dw_alpha != 1.0:
+                unscale = torch.tensor(float(n_chunks), device=d_weight.device, dtype=torch.float32)
+                dw_out = _scale_fp16_striped(d_weight, unscale, ctx.weight_dtype)
+            else:
+                dw_out = d_weight.to(ctx.weight_dtype)
+        else:
+            dw_out = None
         return dh_out, dw_out, None, None, None, None, None
 
 
