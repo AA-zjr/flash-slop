@@ -498,7 +498,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "MIN_LR": "1e-5",
         "WARMUP_STEPS": "10",
         "BNB_MIN_8BIT_SIZE": "4096",
-        "R22_MUON_GROUP_MAX_MIN_DIM": "1280",
+        "R22_MUON_GROUP_MAX_MIN_DIM": "640",
         "KDA_STRICT_AUDIT": "0",
         "KDA_RUNTIME_FILE_VERIFY": "0",
         "R22_STEP_WALL_SYNC": "0",

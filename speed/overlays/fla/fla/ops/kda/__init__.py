@@ -5,6 +5,11 @@ if _source:
     _p = str(Path(_source) / "fla" / "ops" / "kda")
     if _p not in __path__:
         __path__.append(_p)
+_bundled = Path(__file__).resolve().parents[6] / "fla" / "fla" / "ops" / "kda"
+if _bundled.is_dir():
+    _bp = str(_bundled)
+    if _bp not in __path__:
+        __path__.append(_bp)
 from .chunk import chunk_kda
 from .fused_recurrent import fused_recurrent_kda
 __all__ = ["chunk_kda", "fused_recurrent_kda"]

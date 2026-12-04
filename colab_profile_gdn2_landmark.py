@@ -889,12 +889,15 @@ def _unwrap_triton_jit(obj: Any) -> Any:
     return None
 
 
-def _iter_compiled_kernels(cache_obj: Any):
-    if cache_obj is None:
+def _iter_compiled_kernels(cache_obj: Any, _depth: int = 0):
+    if cache_obj is None or _depth > 6:
         return
     if isinstance(cache_obj, dict):
         for v in cache_obj.values():
-            yield from _iter_compiled_kernels(v)
+            yield from _iter_compiled_kernels(v, _depth + 1)
+    elif isinstance(cache_obj, (tuple, list)):
+        for v in cache_obj:
+            yield from _iter_compiled_kernels(v, _depth + 1)
     elif hasattr(cache_obj, "n_regs") or hasattr(cache_obj, "metadata"):
         yield cache_obj
 
@@ -957,48 +960,53 @@ def inspect_triton_kernels(active_gpu: GpuSpec) -> list[dict[str, Any]]:
             jit_fn = _unwrap_triton_jit(obj)
             if jit_fn is None:
                 continue
-            cache_obj = getattr(jit_fn, "cache", None)
-            if not cache_obj:
+            cache_sources = []
+            for cname in ("cache", "device_caches"):
+                cval = getattr(jit_fn, cname, None)
+                if cval:
+                    cache_sources.append(cval)
+            if not cache_sources:
                 continue
-            for ck in _iter_compiled_kernels(cache_obj):
-                if id(ck) in seen_ck_ids:
-                    continue
-                seen_ck_ids.add(id(ck))
-                st = _extract_kernel_stats(ck)
-                occ_active = compute_occupancy(active_gpu, st["n_regs"], st["shared"], st["num_warps"])
-                occ_sm120 = compute_occupancy(SM120_REF, st["n_regs"], st["shared"], st["num_warps"])
-                flags: list[str] = []
-                if st["n_spills"] > 0:
-                    flags.append(f"SPILLS={st['n_spills']}")
-                if st["n_regs"] > 128:
-                    flags.append(f"REGS={st['n_regs']}>128")
-                if st["shared"] > SM120_REF.max_smem_per_cta:
-                    flags.append(f"SMEM={st['shared']}>99KiB_SM120_FAIL")
-                elif st["shared"] > 99328:
-                    flags.append(f"SMEM={st['shared']}>97KiB")
-                elif st["shared"] > 49152:
-                    flags.append(f"SMEM={st['shared']}>48KiB")
-                if occ_sm120["occ_eff_pct"] < 25.0:
-                    flags.append(f"SM120_OCC={occ_sm120['occ_eff_pct']}%<25%")
-                records.append({
-                    "module": mod_name,
-                    "symbol": attr_name,
-                    "kernel_name": st["kernel_name"],
-                    "n_regs": st["n_regs"],
-                    "n_spills": st["n_spills"],
-                    "shared_bytes": st["shared"],
-                    "num_warps": st["num_warps"],
-                    "num_stages": st["num_stages"],
-                    "active_occ_pct": occ_active["occ_eff_pct"],
-                    "active_occ_reg_pct": occ_active["occ_reg_pct"],
-                    "active_occ_smem_pct": occ_active["occ_smem_pct"],
-                    "sm120_occ_pct": occ_sm120["occ_eff_pct"],
-                    "sm120_occ_reg_pct": occ_sm120["occ_reg_pct"],
-                    "sm120_occ_smem_pct": occ_sm120["occ_smem_pct"],
-                    "sm120_smem_overflow": occ_sm120["smem_overflow"],
-                    "over_fused": len(flags) > 0,
-                    "flags": flags,
-                })
+            for csrc in cache_sources:
+                for ck in _iter_compiled_kernels(csrc):
+                    if id(ck) in seen_ck_ids:
+                        continue
+                    seen_ck_ids.add(id(ck))
+                    st = _extract_kernel_stats(ck)
+                    occ_active = compute_occupancy(active_gpu, st["n_regs"], st["shared"], st["num_warps"])
+                    occ_sm120 = compute_occupancy(SM120_REF, st["n_regs"], st["shared"], st["num_warps"])
+                    flags: list[str] = []
+                    if st["n_spills"] > 0:
+                        flags.append(f"SPILLS={st['n_spills']}")
+                    if st["n_regs"] > 128:
+                        flags.append(f"REGS={st['n_regs']}>128")
+                    if st["shared"] > SM120_REF.max_smem_per_cta:
+                        flags.append(f"SMEM={st['shared']}>99KiB_SM120_FAIL")
+                    elif st["shared"] > 99328:
+                        flags.append(f"SMEM={st['shared']}>97KiB")
+                    elif st["shared"] > 49152:
+                        flags.append(f"SMEM={st['shared']}>48KiB")
+                    if occ_sm120["occ_eff_pct"] < 25.0:
+                        flags.append(f"SM120_OCC={occ_sm120['occ_eff_pct']}%<25%")
+                    records.append({
+                        "module": mod_name,
+                        "symbol": attr_name,
+                        "kernel_name": st["kernel_name"],
+                        "n_regs": st["n_regs"],
+                        "n_spills": st["n_spills"],
+                        "shared_bytes": st["shared"],
+                        "num_warps": st["num_warps"],
+                        "num_stages": st["num_stages"],
+                        "active_occ_pct": occ_active["occ_eff_pct"],
+                        "active_occ_reg_pct": occ_active["occ_reg_pct"],
+                        "active_occ_smem_pct": occ_active["occ_smem_pct"],
+                        "sm120_occ_pct": occ_sm120["occ_eff_pct"],
+                        "sm120_occ_reg_pct": occ_sm120["occ_reg_pct"],
+                        "sm120_occ_smem_pct": occ_sm120["occ_smem_pct"],
+                        "sm120_smem_overflow": occ_sm120["smem_overflow"],
+                        "over_fused": len(flags) > 0,
+                        "flags": flags,
+                    })
 
     records.sort(key=lambda r: (not r["over_fused"], -r["n_spills"], -r["shared_bytes"], -r["n_regs"], r["module"], r["symbol"]))
     return records
@@ -2470,6 +2478,11 @@ def run_gdn2_suite(
 
         q = torch_mod.randn((B, T, H, K), device="cuda", dtype=dtype, requires_grad=True)
         k = torch_mod.randn((B, T, H, K), device="cuda", dtype=dtype, requires_grad=True)
+        # GDN-2's Householder erase step (I - k (b*k)^T) mathematically requires ||k||_2 = 1;
+        # when use_qk_l2norm_in_kernel=False, callers must supply pre-normalized q, k (matching
+        # GDN2Attention's fused_conv_silu_l2norm frontend and FLA's official test_gdn2.py).
+        q_norm = torch_mod.nn.functional.normalize(q.detach().float(), p=2, dim=-1).to(dtype).requires_grad_(True)
+        k_norm = torch_mod.nn.functional.normalize(k.detach().float(), p=2, dim=-1).to(dtype).requires_grad_(True)
         v = torch_mod.randn((B, T, H, V), device="cuda", dtype=dtype, requires_grad=True)
         g_raw = torch_mod.randn((B, T, H, K), device="cuda", dtype=dtype, requires_grad=True)
         b_gate = torch_mod.rand((B, T, H, K), device="cuda", dtype=dtype, requires_grad=True)
@@ -2479,35 +2492,39 @@ def run_gdn2_suite(
         do_g = torch_mod.randn((B, T, H, V), device="cuda", dtype=dtype)
 
         def _clear_chunk():
-            for t in (q, k, v, g_raw, b_gate, w_gate, A_log, dt_bias):
+            for t in (q, k, q_norm, k_norm, v, g_raw, b_gate, w_gate, A_log, dt_bias):
                 t.grad = None
 
         bytes_chunk_fb = 21 * B * T * H * K * elem_sz
         # Approximate FLOPs for fwd+bwd chunk recurrence (~3 * 8 * B * T * H * K^2)
         flops_chunk_fb = 24.0 * B * T * H * K * K
 
-        # Parity check gate1 vs gate0 (with l2=0 so identical inputs)
+        # Parity check gate1 vs gate0 (with L2-normalized q_norm, k_norm and l2=0 so inputs are valid & identical)
         _clear_chunk()
-        o_g1, _ = chunk_gdn2(q, k, v, g_raw, b_gate, w_gate, scale=K ** -0.5, output_final_state=False, use_qk_l2norm_in_kernel=False, use_gate_in_kernel=True, A_log=A_log, dt_bias=dt_bias)
+        o_g1, _ = chunk_gdn2(q_norm, k_norm, v, g_raw, b_gate, w_gate, scale=K ** -0.5, output_final_state=False, use_qk_l2norm_in_kernel=False, use_gate_in_kernel=True, A_log=A_log, dt_bias=dt_bias)
         o_g1.backward(do_g)
-        dq_g1 = q.grad.detach().clone()
+        dq_g1 = q_norm.grad.detach().clone()
+        dg_g1 = g_raw.grad.detach().clone()
         _clear_chunk()
         g_act = gdn2_log_gate(g_raw, A_log, dt_bias, lower_bound=None)
-        o_g0, _ = chunk_gdn2(q, k, v, g_act, b_gate, w_gate, scale=K ** -0.5, output_final_state=False, use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False)
+        o_g0, _ = chunk_gdn2(q_norm, k_norm, v, g_act, b_gate, w_gate, scale=K ** -0.5, output_final_state=False, use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False)
         o_g0.backward(do_g)
-        dq_g0 = q.grad.detach().clone()
+        dq_g0 = q_norm.grad.detach().clone()
+        dg_g0 = g_raw.grad.detach().clone()
         results["parity"].append(check_parity(torch_mod, o_g0, o_g1, label="gdn2.chunk_gdn2.gate1_vs_gate0.fwd"))
         results["parity"].append(check_parity(torch_mod, dq_g0, dq_g1, label="gdn2.chunk_gdn2.gate1_vs_gate0.dq"))
-        del o_g1, o_g0, dq_g1, dq_g0, g_act
+        results["parity"].append(check_parity(torch_mod, dg_g0, dg_g1, label="gdn2.chunk_gdn2.gate1_vs_gate0.dg"))
+        del o_g1, o_g0, dq_g1, dq_g0, dg_g1, dg_g0, g_act
 
         for use_gate in (True, False):
             for use_l2 in (True, False):
                 label = f"gdn2.chunk_gdn2.gate{int(use_gate)}_l2{int(use_l2)}_fwd_bwd"
 
                 def _run_chunk(ug=use_gate, ul2=use_l2):
+                    qi, ki = (q, k) if ul2 else (q_norm, k_norm)
                     if ug:
                         o, _ = chunk_gdn2(
-                            q, k, v, g_raw, b_gate, w_gate,
+                            qi, ki, v, g_raw, b_gate, w_gate,
                             scale=K ** -0.5, output_final_state=False,
                             use_qk_l2norm_in_kernel=ul2, use_gate_in_kernel=True,
                             A_log=A_log, dt_bias=dt_bias,
@@ -2515,7 +2532,7 @@ def run_gdn2_suite(
                     else:
                         ga = gdn2_log_gate(g_raw, A_log, dt_bias, lower_bound=None)
                         o, _ = chunk_gdn2(
-                            q, k, v, ga, b_gate, w_gate,
+                            qi, ki, v, ga, b_gate, w_gate,
                             scale=K ** -0.5, output_final_state=False,
                             use_qk_l2norm_in_kernel=ul2, use_gate_in_kernel=False,
                         )
@@ -2523,7 +2540,7 @@ def run_gdn2_suite(
 
                 results["benchmarks"].append(bench(label, _run_chunk, est_bytes=bytes_chunk_fb, est_flops=flops_chunk_fb, setup_each=_clear_chunk))
 
-        del q, k, v, g_raw, b_gate, w_gate, A_log, dt_bias, do_g
+        del q, k, q_norm, k_norm, v, g_raw, b_gate, w_gate, A_log, dt_bias, do_g
         _cleanup_cuda(torch_mod)
     except Exception as exc:
         results["errors"].append(f"gdn2.chunk_gdn2: {exc!r}")
@@ -4225,8 +4242,7 @@ def main(argv: list[str] | None = None) -> int:
     # Guard against multi-minute torch.compile(max_autotune) stalls on Colab unless requested
     if not args.muon_compile:
         os.environ.setdefault("MUON_COMPILE", "0")
-
-    env_diag = setup_repo_paths(repo_root)
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     try:
         import torch  # type: ignore
@@ -4246,6 +4262,11 @@ def main(argv: list[str] | None = None) -> int:
         int(props.multi_processor_count),
         float(props.total_memory) / (1024.0 ** 3),
     )
+    # Disable SM120 NVFP4 env default on non-SM120 GPUs before importing any speed.* module
+    if (gpu.cc_major, gpu.cc_minor) != (12, 0) or args.precision != "nvfp4":
+        os.environ.setdefault("SM120_FP4_ENABLED", "0")
+
+    env_diag = setup_repo_paths(repo_root)
 
     if args.dtype == "auto":
         dtype = torch.bfloat16 if (gpu.cc_major, gpu.cc_minor) >= (8, 0) and torch.cuda.is_bf16_supported() else torch.float16

@@ -43,7 +43,7 @@ PRODUCTION_BNB_MIN_8BIT_SIZE = 4096
 # Blackwell sees fewer, larger strided-batched GEMMs instead of thousands of
 # independent small launches.  group_size=1 is the exact R20/R21 fallback.
 R22_MUON_GROUP_SIZE = int(os.environ.get("R22_MUON_GROUP_SIZE", "4"))
-R22_MUON_GROUP_MAX_MIN_DIM = int(os.environ.get("R22_MUON_GROUP_MAX_MIN_DIM", "1280"))
+R22_MUON_GROUP_MAX_MIN_DIM = int(os.environ.get("R22_MUON_GROUP_MAX_MIN_DIM", "640"))
 if R22_MUON_GROUP_SIZE not in (1, 2, 4, 8):
     raise RuntimeError("R22_MUON_GROUP_SIZE must be one of 1,2,4,8")
 if R22_MUON_GROUP_MAX_MIN_DIM < 1:

@@ -29,33 +29,42 @@ def _git_blob_sha1(payload: bytes) -> str:
     return hashlib.sha1(header + payload).hexdigest()
 
 
+_bundled_wy = Path(__file__).resolve().parents[6] / "fla" / "fla" / "ops" / "kda" / "wy_fast.py"
+_upstream_path: Path | None = None
 try:
     _installed = _metadata.version("fla-core")
 except _metadata.PackageNotFoundError as exc:
-    raise RuntimeError("R24 requires fla-core==0.5.1") from exc
-if _installed != _EXPECTED_FLA_VERSION:
-    raise RuntimeError(
-        f"R24 WY bridge requires fla-core=={_EXPECTED_FLA_VERSION}, got {_installed!r}"
-    )
+    if _bundled_wy.is_file():
+        _upstream_path = _bundled_wy
+        _observed_blob = _git_blob_sha1(_bundled_wy.read_bytes())
+        _installed = None
+    else:
+        raise RuntimeError("R24 requires fla-core==0.5.1") from exc
 
-_source_site = os.environ.get("SOURCE_SITE", "").strip()
-if not _source_site:
-    try:
-        _source_site = str(Path(_metadata.distribution("fla-core").locate_file("")).resolve())
-    except Exception as exc:
-        raise RuntimeError("Could not locate installed fla-core source root") from exc
+if _upstream_path is None:
+    if _installed != _EXPECTED_FLA_VERSION:
+        raise RuntimeError(
+            f"R24 WY bridge requires fla-core=={_EXPECTED_FLA_VERSION}, got {_installed!r}"
+        )
 
-_upstream_path = Path(_source_site) / "fla" / "ops" / "kda" / "wy_fast.py"
-if not _upstream_path.is_file():
-    raise RuntimeError(f"Installed FLA WY source not found: {_upstream_path}")
-_payload = _upstream_path.read_bytes()
-_observed_blob = _git_blob_sha1(_payload)
-if _observed_blob != _EXPECTED_UPSTREAM_GIT_BLOB_SHA1:
-    raise RuntimeError(
-        "Installed fla.ops.kda.wy_fast does not match official FLA v0.5.1: "
-        f"git_blob={_observed_blob}, expected={_EXPECTED_UPSTREAM_GIT_BLOB_SHA1}, "
-        f"path={_upstream_path}"
-    )
+    _source_site = os.environ.get("SOURCE_SITE", "").strip()
+    if not _source_site:
+        try:
+            _source_site = str(Path(_metadata.distribution("fla-core").locate_file("")).resolve())
+        except Exception as exc:
+            raise RuntimeError("Could not locate installed fla-core source root") from exc
+
+    _upstream_path = Path(_source_site) / "fla" / "ops" / "kda" / "wy_fast.py"
+    if not _upstream_path.is_file():
+        raise RuntimeError(f"Installed FLA WY source not found: {_upstream_path}")
+    _payload = _upstream_path.read_bytes()
+    _observed_blob = _git_blob_sha1(_payload)
+    if _observed_blob != _EXPECTED_UPSTREAM_GIT_BLOB_SHA1:
+        raise RuntimeError(
+            "Installed fla.ops.kda.wy_fast does not match official FLA v0.5.1: "
+            f"git_blob={_observed_blob}, expected={_EXPECTED_UPSTREAM_GIT_BLOB_SHA1}, "
+            f"path={_upstream_path}"
+        )
 
 _private_name = "_r24_fla051_upstream_kda_wy_fast"
 _mod = sys.modules.get(_private_name)

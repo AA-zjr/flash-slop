@@ -12,9 +12,17 @@ if _source:
     _p = str(Path(_source) / "fla" / "ops" / "kda" / "backends" / "tilelang")
     if _p not in __path__:
         __path__.append(_p)
+_bundled = Path(__file__).resolve().parents[8] / "fla" / "fla" / "ops" / "kda" / "backends" / "tilelang"
+if _bundled.is_dir():
+    _bp = str(_bundled)
+    if _bp not in __path__:
+        __path__.append(_bp)
 
 import torch
-from fla.ops.backends import BaseBackend
+try:
+    from fla.ops.backends import BaseBackend
+except ModuleNotFoundError:
+    from fla.backends import BaseBackend
 
 
 class KDATileLangBackend(BaseBackend):

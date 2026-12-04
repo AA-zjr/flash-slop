@@ -205,7 +205,10 @@ def assert_fla_tilelang_dispatch_once():
     if _FLA_TILELANG_DISPATCH_ASSERTED or not FLA_REQUIRE_TILELANG:
         return
     try:
-        from fla.ops.backends import BackendRegistry
+        try:
+            from fla.ops.backends import BackendRegistry
+        except ModuleNotFoundError:
+            from fla.backends import BackendRegistry
         registry = BackendRegistry._registries.get("kda")
         logged = set() if registry is None else set(registry._logged)
     except Exception as exc:

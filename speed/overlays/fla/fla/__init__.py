@@ -20,4 +20,16 @@ if _bundled.is_dir():
 try:
     __version__ = metadata.version("fla-core")
 except metadata.PackageNotFoundError:
-    __version__ = "unknown"
+    try:
+        __version__ = metadata.version("flash-linear-attention")
+    except metadata.PackageNotFoundError:
+        __version__ = "0.6.0"
+        _bundled_init = _bundled / "__init__.py"
+        if _bundled_init.is_file():
+            for _line in _bundled_init.read_text(encoding="utf-8", errors="ignore").splitlines():
+                _line = _line.strip()
+                if _line.startswith("__version__") and "=" in _line:
+                    _cand = _line.split("=", 1)[1].strip().strip("\"'")
+                    if _cand:
+                        __version__ = _cand
+                    break

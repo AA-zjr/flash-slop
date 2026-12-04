@@ -14,7 +14,10 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from fla.ops.backends import dispatch
+try:
+    from fla.ops.backends import dispatch
+except ModuleNotFoundError:
+    from fla.backends import dispatch
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.index import prepare_chunk_indices
 from fla.ops.utils.op import exp
@@ -285,9 +288,9 @@ def kda_gate_bwd(
         lower_bound=lower_bound,
     )
 
+    dbias = dg.view(-1, H * K).sum(0, dtype=torch.float32).to(dt_bias) if dt_bias is not None else None
     dg = dg.view_as(g).type_as(g)
     dA = dA.sum(0).view_as(A_log).type_as(A_log)
-    dbias = dg.view(-1, H * K).sum(0).to(dt_bias) if dt_bias is not None else None
 
     return dg, dA, dbias
 
@@ -442,7 +445,7 @@ def kda_gate_cumsum_bwd_d128(
         NT=NT,
     )
     dA = dA_partial.sum((0, 1)).view_as(A_log).type_as(A_log)
-    dbias = dg.view(-1, H * D).sum(0).to(dt_bias)
+    dbias = dg.view(-1, H * D).sum(0, dtype=torch.float32).to(dt_bias)
     return dg, dA, dbias
 
 
@@ -600,8 +603,13 @@ def kda_gate_chunk_cumsum(
     output_dtype: torch.dtype | None = torch.float,
     chunk_indices: torch.LongTensor | None = None,
     lower_bound: float | None = None,
+    use_graph: bool = False,
     **kwargs,
 ) -> torch.Tensor:
+    if use_graph:
+        raise RuntimeError(
+            "speed/overlays/fla kda_gate_chunk_cumsum does not implement use_graph=True masking."
+        )
     if cu_seqlens is not None:
         assert g.shape[0] == 1, "Only batch size 1 is supported when cu_seqlens are provided"
     assert len(g.shape) == 4

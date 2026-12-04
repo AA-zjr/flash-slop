@@ -1,7 +1,10 @@
 """Opt-in integration with the unchanged NativeMLASelfAttention parameters."""
 import os
 import torch
-from transformer_engine.pytorch import RMSNorm as TERMSNorm
+try:
+    from transformer_engine.pytorch import RMSNorm as TERMSNorm
+except ImportError:
+    TERMSNorm = None
 from .operator import mla
 from .logical import mla_logical
 
@@ -19,7 +22,7 @@ def _arguments(module,x):
     if any(type(z) is not torch.nn.Linear or z.bias is not None for z in linears):
         raise ValueError("unified MLA requires ordinary bias-free BF16 Linear projections")
     norms=(m.q_a_layernorm,m.kv_a_layernorm)
-    if any(not isinstance(z,TERMSNorm) or not bool(getattr(z,"fuse_rmsnorm",False))
+    if any(TERMSNorm is None or not isinstance(z,TERMSNorm) or not bool(getattr(z,"fuse_rmsnorm",False))
         or getattr(z.forward,"__globals__",{}).get("TE_RMSNORM_BACKEND") not in ("te","auto") for z in norms):
         raise ValueError("unified adapter is qualified for fused TE RMSNorm only")
     if any(bool(getattr(z,"zero_centered_gamma",False)) for z in norms):

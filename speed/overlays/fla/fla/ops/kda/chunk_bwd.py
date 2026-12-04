@@ -11,7 +11,10 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.ops.backends import dispatch
+try:
+    from fla.ops.backends import dispatch
+except ModuleNotFoundError:
+    from fla.backends import dispatch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
@@ -479,8 +482,13 @@ def chunk_kda_bwd(
     dt_bias: torch.Tensor | None = None,
     disable_recompute: bool = False,
     cp_context: FLACPContext | None = None,
+    use_graph: bool = False,
     **kwargs,
 ):
+    if use_graph:
+        raise RuntimeError(
+            "speed/overlays/fla chunk_kda_bwd does not implement use_graph=True masking."
+        )
     H, HV = q.shape[2], v.shape[2]
     G = HV // H
 

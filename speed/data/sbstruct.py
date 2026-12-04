@@ -484,14 +484,18 @@ class StructuredOnlinePacker:
             idx, out = self._next_record()
             self._append_record(idx, out)
         bs = self.block_size
-        x = torch.frombuffer(memoryview(self.tokens)[:bs], dtype=torch.long).clone()
-        y = torch.frombuffer(memoryview(self.labels)[1 : bs + 1], dtype=torch.long).clone()
-        t_np = np.frombuffer(memoryview(self.tasks)[1 : bs + 1], dtype=np.int64)
-        y_np = y.numpy()
-        valid_mask = y_np != -1
-        valid = int(valid_mask.sum())
-        fim = int((valid_mask & (t_np == 1)).sum())
-        normal = valid - fim
+        with memoryview(self.tokens) as mv_tok:
+            x = torch.frombuffer(mv_tok[:bs], dtype=torch.long).clone()
+        with memoryview(self.labels) as mv_lab:
+            y = torch.frombuffer(mv_lab[1 : bs + 1], dtype=torch.long).clone()
+        with memoryview(self.tasks) as mv_tsk:
+            t_np = np.frombuffer(mv_tsk[1 : bs + 1], dtype=np.int64)
+            y_np = y.numpy()
+            valid_mask = y_np != -1
+            valid = int(valid_mask.sum())
+            fim = int((valid_mask & (t_np == 1)).sum())
+            normal = valid - fim
+            del t_np
         advance = _packed_chunk_advance(
             self.block_size, continuous_history=self.logical_continuation
         )

@@ -11,7 +11,10 @@ import torch
 import triton
 import triton.language as tl
 
-from fla.ops.backends import dispatch
+try:
+    from fla.ops.backends import dispatch
+except ModuleNotFoundError:
+    from fla.backends import dispatch
 from fla.ops.kda.chunk_intra_token_parallel import chunk_kda_fwd_intra_token_parallel
 from fla.ops.kda.wy_fast import recompute_w_u_fwd
 from fla.ops.utils import prepare_chunk_indices
@@ -819,7 +822,12 @@ def chunk_kda_fwd_intra(
     chunk_indices: torch.LongTensor | None = None,
     safe_gate: bool = False,
     disable_recompute: bool = False,
+    use_graph: bool = False,
 ):
+    if use_graph:
+        raise RuntimeError(
+            "speed/overlays/fla chunk_kda_fwd_intra does not implement use_graph=True masking."
+        )
     B, T, H, K, HV = *k.shape, gk.shape[2]
     BT = chunk_size
     if BT not in (32, 64):
@@ -925,7 +933,12 @@ def chunk_kda_bwd_intra(
     chunk_indices: torch.LongTensor | None = None,
     chunk_size: int = 64,
     safe_gate: bool = False,
+    use_graph: bool = False,
 ):
+    if use_graph:
+        raise RuntimeError(
+            "speed/overlays/fla chunk_kda_bwd_intra does not implement use_graph=True masking."
+        )
     B, T, H, K, HV = *k.shape, g.shape[2]
     BT = chunk_size
     BC = min(16, BT)
