@@ -49,8 +49,11 @@ from speed.loss import (
     CUTCE_SM120_STATIC_TUNED,
     CUTCE_SM120_STATIC_TUNING_ID,
     CUT_CE_VERSION,
+    FUSED_CHUNKED_CE_CHUNK_SIZE,
+    FUSED_CHUNKED_CE_TRITON_AVAILABLE,
     LOSS_REQUIRE_BACKEND,
     USE_CUT_CE,
+    USE_FUSED_CHUNKED_CE,
     build_liger_flce_loss,
     validate_loss_backend_config,
 )
@@ -178,7 +181,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         int(config.fim_min_tokens), float(config.fim_middle_min_frac),
         float(config.fim_middle_max_frac), config.fim_prefix_token,
         config.fim_suffix_token, config.fim_middle_token,
-        str(config.loss_backend), float(config.loss_sanity_max),
+        float(config.loss_sanity_max),
         int(config.kda_short_conv_kernel_size), bool(config.kda_use_causal_conv1d),
         bool(config.kda_use_fla), str(config.kda_conv_backend),
         int(config.mla_kv_rank), int(config.mla_q_rank),
@@ -193,11 +196,15 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         4096, 0.02, 128, 65536, 65536, True, True, True,
         512, 0.10, 0.40, "<|fim_prefix|>",
         "<|fim_suffix|>", "<|fim_middle|>",
-        "cut", 50.0, 4, True, True, "dao", 256, 256, 48, 16, 64,
+        50.0, 4, True, True, "dao", 256, 256, 48, 16, 64,
         False, False, "mlp_mla_kda_qkv_o",
         True, "triton", 64, 16128, 16384,
     ):
         raise RuntimeError(f"Production config drifted: {production_locked_config}")
+    if str(config.loss_backend).lower() not in ("fused_chunked", "cut"):
+        raise RuntimeError(
+            f"Production loss_backend must be 'fused_chunked' or 'cut', got {config.loss_backend!r}"
+        )
 
     device = os.environ.get("DEVICE", "cuda")
     if device != "cuda":
@@ -984,6 +991,13 @@ def select_loss_backend(config: Any, device: str) -> Any:
     if config.loss_backend == "liger" and liger_flce_loss is not None:
         liger_flce_loss = liger_flce_loss.to(device)
         print("🧩 Loss selected: Liger FusedLinearCrossEntropyLoss.")
+    elif config.loss_backend == "fused_chunked" and USE_FUSED_CHUNKED_CE:
+        print(
+            "🧩 Loss selected: Fused Chunked Linear CE (zero-atomic cuBLAS + Triton) | "
+            f"chunk_size={FUSED_CHUNKED_CE_CHUNK_SIZE} | "
+            f"triton={FUSED_CHUNKED_CE_TRITON_AVAILABLE} | "
+            f"fuse_main_mtp={CUTCE_FUSE_MAIN_MTP}."
+        )
     elif config.loss_backend == "cut" and USE_CUT_CE:
         print(
             "🧩 Loss selected: Cut Cross Entropy "

@@ -41,9 +41,9 @@ class GPTConfig:
     tie_embeddings = True
     init_std = float(os.environ.get("INIT_STD", "0.02"))
 
-    # Large-vocab CE. Default remains CutCE, with Liger/chunked override available
-    # only for backend debugging.
-    loss_backend = os.environ.get("LOSS_BACKEND", "cut").lower()
+    # Large-vocab CE. Default is zero-atomic in-place fused_chunked CE (cuBLAS + Triton),
+    # with cut / liger / chunked overrides available via LOSS_BACKEND.
+    loss_backend = os.environ.get("LOSS_BACKEND", "fused_chunked").lower()
     lm_head_chunk_size = int(os.environ.get("LM_HEAD_CHUNK_SIZE", "512"))
     loss_sanity_max = float(os.environ.get("LOSS_SANITY_MAX", "50.0"))
 

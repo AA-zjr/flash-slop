@@ -293,7 +293,7 @@ def categorize_kernel_name(name: str) -> str:
     n = name.lower()
     if any(k in n for k in ("memcpy", "memset", "catarray", "direct_copy", "index_select", "gather", "scatter", "transpose")):
         return "COPY_MEM"
-    if any(k in n for k in ("cce_", "cut_cross_entropy", "liger", "cross_entropy", "nll_loss", "log_softmax", "vocab_parallel")):
+    if any(k in n for k in ("cce_", "cut_cross_entropy", "_fused_ce_", "liger", "cross_entropy", "nll_loss", "log_softmax", "vocab_parallel")):
         return "LOSS_CUTCE"
     if any(k in n for k in ("gdn2", "kda", "chunk_", "fla_", "wy_", "solve_tril", "fused_qkv_conv", "fused_bw", "headwise_rmsnorm", "causal_conv", "chunk_bwd", "chunk_fwd")):
         return "LINEAR_ATTN"
@@ -1399,7 +1399,12 @@ def _build_e2e_config(
     cfg.mtp_loss_weight = 0.1
     cfg.mtp_compile = False
     cfg.mtp_checkpoint_block = ckpt_on
-    cfg.loss_backend = "cut" if use_cutce else ("liger" if use_liger else "chunked")
+    req_loss = os.environ.get("LOSS_BACKEND", "fused_chunked").strip().lower()
+    if req_loss == "cut" and not use_cutce:
+        req_loss = "fused_chunked"
+    elif req_loss == "liger" and not use_liger:
+        req_loss = "fused_chunked"
+    cfg.loss_backend = req_loss
     cfg.lm_head_chunk_size = 512
 
     meta = {
@@ -1918,7 +1923,7 @@ def run_e2e_anatomy(
                     _end(t_mtp)
 
                 t_loss = _mark("loss_ce_fwd")
-                if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0 and cfg.loss_backend == "cut":
+                if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0 and cfg.loss_backend in ("cut", "fused_chunked"):
                     main_loss, mtp_loss = compute_main_mtp_cutce_eager(
                         model,
                         hidden,
@@ -3317,6 +3322,26 @@ def run_loss_mtp_suite(
         r_chunk = bench("loss.chunked_ce.V65536_fb", lambda: safe_chunked_linear_cross_entropy(lm_head, h_main, y_main, chunk_size=512, ignore_index=-1).backward(), est_flops=flops_ce_fb, est_bytes=bytes_ce_fb, setup_each=_clr)
         results["benchmarks"].append(r_chunk)
 
+        # Zero-atomic in-place Fused Chunked Linear CE (cuBLAS + Triton)
+        reset_loss_backend_state()
+        _clr()
+        fc_loss = compute_lm_loss_eager(mock_model, h_main, y_main, loss_backend="fused_chunked", ignore_index=-1)
+        fc_loss.backward()
+        results["parity"].append(check_parity(torch_mod, ref_val, fc_loss.detach(), label="loss.fused_chunked_vs_chunked.loss", max_rel_l2=0.01))
+        results["parity"].append(check_parity(torch_mod, ref_dh, h_main.grad, label="loss.fused_chunked_vs_chunked.dh"))
+        results["parity"].append(check_parity(torch_mod, ref_dw, lm_head.weight.grad, label="loss.fused_chunked_vs_chunked.dw"))
+
+        r_fc = bench("loss.fused_chunked_ce.V65536_fb", lambda: compute_lm_loss_eager(mock_model, h_main, y_main, loss_backend="fused_chunked", ignore_index=-1).backward(), est_flops=flops_ce_fb, est_bytes=bytes_ce_fb, setup_each=_clr)
+        results["benchmarks"].append(r_fc)
+        results["speedups"]["fused_chunked_vs_chunked_x"] = round(r_chunk["median_ms"] / max(1e-6, r_fc["median_ms"]), 3)
+
+        def _fc_main_mtp():
+            l1, l2 = compute_main_mtp_cutce_eager(mock_model, h_main, y_main, h_mtp, y_mtp, loss_backend="fused_chunked", ignore_index=-1)
+            (l1 + 0.1 * l2).backward()
+
+        r_fc_mtp = bench("loss.main_plus_mtp.fused_chunked_fb", _fc_main_mtp, est_flops=2.0 * flops_ce_fb, setup_each=_clr)
+        results["benchmarks"].append(r_fc_mtp)
+
         if use_cutce:
             reset_loss_backend_state()
             _clr()
@@ -3329,6 +3354,7 @@ def run_loss_mtp_suite(
             r_cut = bench("loss.cutce.V65536_fb", lambda: compute_lm_loss_eager(mock_model, h_main, y_main, loss_backend="cut", ignore_index=-1).backward(), est_flops=flops_ce_fb, est_bytes=bytes_ce_fb, setup_each=_clr)
             results["benchmarks"].append(r_cut)
             results["speedups"]["cutce_vs_chunked_x"] = round(r_chunk["median_ms"] / max(1e-6, r_cut["median_ms"]), 3)
+            results["speedups"]["fused_chunked_vs_cutce_x"] = round(r_cut["median_ms"] / max(1e-6, r_fc["median_ms"]), 3)
 
             # Main + MTP fused CutCE vs 2x separate CutCE
             def _sep_main_mtp():

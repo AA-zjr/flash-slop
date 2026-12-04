@@ -13,9 +13,28 @@ import inspect
 import os
 from typing import Any
 
+from .fused_chunked_ce import (
+    TRITON_AVAILABLE as _FUSED_CHUNKED_CE_TRITON_AVAILABLE,
+    TRITON_IMPORT_ERROR as _FUSED_CHUNKED_CE_TRITON_ERROR,
+    fused_chunked_linear_cross_entropy,
+    get_fused_chunked_ce_stats,
+)
+
 LOSS_REQUIRE_BACKEND: bool = os.environ.get("LOSS_REQUIRE_BACKEND", "0") == "1"
 LOSS_VALIDATION_ATOL: float = float(os.environ.get("LOSS_VALIDATION_ATOL", "0.05"))
 LOSS_VALIDATION_RTOL: float = float(os.environ.get("LOSS_VALIDATION_RTOL", "0.01"))
+
+USE_FUSED_CHUNKED_CE: bool = True
+FUSED_CHUNKED_CE_TRITON_AVAILABLE: bool = bool(_FUSED_CHUNKED_CE_TRITON_AVAILABLE)
+FUSED_CHUNKED_CE_TRITON_ERROR: str | None = _FUSED_CHUNKED_CE_TRITON_ERROR
+FUSED_CHUNKED_CE_CHUNK_SIZE: int = int(
+    os.environ.get("FUSED_CHUNKED_CE_CHUNK_SIZE", "1024")
+)
+if FUSED_CHUNKED_CE_CHUNK_SIZE < 1:
+    raise RuntimeError("FUSED_CHUNKED_CE_CHUNK_SIZE must be >= 1")
+FUSED_CHUNKED_CE_REQUIRE_TRITON: bool = (
+    os.environ.get("FUSED_CHUNKED_CE_REQUIRE_TRITON", "0") == "1"
+)
 
 USE_LIGER_FLCE: bool = False
 LIGER_FLCE_IMPORT_ERROR: str | None = None
@@ -103,25 +122,29 @@ _CUTCE_DENSE_IGNORE_RAW: str = os.environ.get("CUTCE_DENSE_IGNORE", "1")
 if _CUTCE_DENSE_IGNORE_RAW not in ("0", "1"):
     raise RuntimeError("CUTCE_DENSE_IGNORE must be 0 or 1")
 CUTCE_DENSE_IGNORE: bool = _CUTCE_DENSE_IGNORE_RAW == "1"
-if CUTCE_DENSE_IGNORE and not CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE:
-    raise RuntimeError(
-        f"Dense-ignore CutCE required but unavailable: {CUTCE_DENSE_IGNORE_GRAPH_ERROR}"
-    )
-if CUTCE_REQUIRE_SM120_STATIC and not CUTCE_SM120_STATIC_TUNED:
-    raise RuntimeError(
-        "CUTCE_REQUIRE_SM120_STATIC=1 but the validated RTX 5090 CutCE overlay "
-        "was not imported; refusing the generic heuristic path"
-    )
-if (
-    CUTCE_REQUIRE_SM120_STATIC
-    and CUTCE_REQUIRED_SM120_TUNING_ID
-    and CUTCE_SM120_STATIC_TUNING_ID != CUTCE_REQUIRED_SM120_TUNING_ID
-):
-    raise RuntimeError(
-        "CutCE SM120 tuning ID mismatch: "
-        f"expected={CUTCE_REQUIRED_SM120_TUNING_ID!r}, "
-        f"actual={CUTCE_SM120_STATIC_TUNING_ID!r}"
-    )
+
+
+def _validate_cutce_contracts() -> None:
+    """Enforce fail-closed CutCE overlay contracts whenever CutCE is selected."""
+    if CUTCE_DENSE_IGNORE and not CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE:
+        raise RuntimeError(
+            f"Dense-ignore CutCE required but unavailable: {CUTCE_DENSE_IGNORE_GRAPH_ERROR}"
+        )
+    if CUTCE_REQUIRE_SM120_STATIC and not CUTCE_SM120_STATIC_TUNED:
+        raise RuntimeError(
+            "CUTCE_REQUIRE_SM120_STATIC=1 but the validated RTX 5090 CutCE overlay "
+            "was not imported; refusing the generic heuristic path"
+        )
+    if (
+        CUTCE_REQUIRE_SM120_STATIC
+        and CUTCE_REQUIRED_SM120_TUNING_ID
+        and CUTCE_SM120_STATIC_TUNING_ID != CUTCE_REQUIRED_SM120_TUNING_ID
+    ):
+        raise RuntimeError(
+            "CutCE SM120 tuning ID mismatch: "
+            f"expected={CUTCE_REQUIRED_SM120_TUNING_ID!r}, "
+            f"actual={CUTCE_SM120_STATIC_TUNING_ID!r}"
+        )
 
 _cutce_filter_raw: str = os.environ.get("CUTCE_FILTER_EPS", "high").strip().lower()
 CUTCE_FILTER_EPS: str | float | None
@@ -142,6 +165,7 @@ else:
 
 def cutce_call_kwargs(ignore_index: int, reduction: str) -> dict[str, Any]:
     """Return an explicit, version-stable CutCE execution policy."""
+    _validate_cutce_contracts()
     if not USE_CUT_CE or linear_cross_entropy is None or LinearCrossEntropyImpl is None:
         raise RuntimeError("Cut Cross Entropy is unavailable")
     signature = inspect.signature(linear_cross_entropy)
@@ -185,8 +209,10 @@ def build_liger_flce_loss(ignore_index: int = -1) -> Any:
 def validate_loss_backend_config(loss_backend: str) -> None:
     """Fail closed at startup if the requested loss backend is invalid or unavailable."""
     backend = str(loss_backend).lower()
-    if backend not in ("cut", "liger", "chunked"):
-        raise RuntimeError("LOSS_BACKEND must be one of: cut, liger, chunked")
+    if backend not in ("cut", "fused_chunked", "liger", "chunked"):
+        raise RuntimeError(
+            "LOSS_BACKEND must be one of: cut, fused_chunked, liger, chunked"
+        )
     if LOSS_REQUIRE_BACKEND:
         if backend == "cut" and not USE_CUT_CE:
             raise RuntimeError(
@@ -196,7 +222,18 @@ def validate_loss_backend_config(loss_backend: str) -> None:
             raise RuntimeError(
                 f"LOSS_BACKEND=liger is required but unavailable: {LIGER_FLCE_IMPORT_ERROR}"
             )
+        if (
+            backend == "fused_chunked"
+            and FUSED_CHUNKED_CE_REQUIRE_TRITON
+            and not FUSED_CHUNKED_CE_TRITON_AVAILABLE
+        ):
+            raise RuntimeError(
+                "LOSS_BACKEND=fused_chunked with FUSED_CHUNKED_CE_REQUIRE_TRITON=1 "
+                f"requires Triton: {FUSED_CHUNKED_CE_TRITON_ERROR}"
+            )
     if backend == "cut" and USE_CUT_CE:
         # Fail during startup instead of silently changing implementation or
         # filtering policy on a CutCE package upgrade.
         cutce_call_kwargs(ignore_index=-1, reduction="mean")
+    elif backend == "cut" and LOSS_REQUIRE_BACKEND:
+        _validate_cutce_contracts()

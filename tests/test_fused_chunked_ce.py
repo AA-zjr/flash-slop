@@ -1,0 +1,365 @@
+"""Gate 0 (CPU/Contract) + Gate 1/3 (CUDA/Triton) anti-cheating tests for Fused Chunked Linear CE."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+GATE_TMPL_DIR = REPO_ROOT / ".agents" / "skills" / "gpu-test-authoring" / "resources"
+if GATE_TMPL_DIR.is_dir() and str(GATE_TMPL_DIR) not in sys.path:
+    sys.path.insert(0, str(GATE_TMPL_DIR))
+
+from gate_templates import (  # noqa: E402
+    assert_all_finite,
+    assert_fwd_bwd_parity,
+    capture_kernel_ledger,
+    poison_cuda_allocator,
+)
+from speed.loss.backends import (  # noqa: E402
+    FUSED_CHUNKED_CE_CHUNK_SIZE,
+    USE_FUSED_CHUNKED_CE,
+    validate_loss_backend_config,
+)
+from speed.loss.fused_chunked_ce import (  # noqa: E402
+    TRITON_AVAILABLE,
+    fused_chunked_linear_cross_entropy,
+    get_fused_chunked_ce_stats,
+)
+from speed.loss.linear_ce import (  # noqa: E402
+    compute_lm_loss_eager,
+    compute_main_mtp_cutce_eager,
+    get_loss_backend_state,
+    reset_loss_backend_state,
+)
+
+
+def _golden_fp32_ce(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    ignore_index: int,
+    reduction: str,
+    grad_out: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor | None]:
+    """Independent FP32 PyTorch reference (zero code shared with fused_chunked_ce)."""
+    valid = (targets != ignore_index) & (targets >= 0) & (targets < weight.size(0))
+    h_ref = hidden.detach().float()
+    # Replace NaNs on ignored rows only in reference input so FP32 F.linear matches
+    # the dense-ignore contract (ignored rows contribute zero loss & zero dW).
+    h_clean = torch.where(valid.unsqueeze(-1), h_ref, torch.zeros_like(h_ref))
+    h_clean = h_clean.detach().requires_grad_(hidden.requires_grad)
+    w_ref = weight.detach().float().requires_grad_(weight.requires_grad)
+
+    logits = F.linear(h_clean.reshape(-1, h_clean.size(-1)), w_ref)
+    t_flat = targets.reshape(-1).long()
+    safe_t = torch.where(valid.reshape(-1), t_flat, torch.zeros_like(t_flat))
+    per_tok = F.cross_entropy(logits, safe_t, reduction="none")
+    per_tok = torch.where(valid.reshape(-1), per_tok, torch.zeros_like(per_tok))
+
+    if reduction == "none":
+        loss = per_tok.reshape(targets.shape)
+    elif reduction == "sum":
+        loss = per_tok.sum()
+    elif reduction == "mean":
+        denom = valid.sum().clamp_min(1).to(per_tok.dtype)
+        loss = per_tok.sum() / denom
+    else:
+        raise ValueError(reduction)
+
+    if hidden.requires_grad or weight.requires_grad:
+        if grad_out is None:
+            loss.backward()
+        else:
+            loss.backward(grad_out.float())
+    return {
+        "loss": loss.detach(),
+        "dh": h_clean.grad.detach() if (hidden.requires_grad and h_clean.grad is not None) else None,
+        "dw": w_ref.grad.detach() if (weight.requires_grad and w_ref.grad is not None) else None,
+    }
+
+
+def _run_fused_and_compare(
+    *,
+    device: str,
+    dtype: torch.dtype,
+    shape: tuple[int, ...],
+    D: int,
+    V: int,
+    chunk_size: int,
+    reduction: str,
+    ignore_index: int = -1,
+    ignore_frac: float = 0.15,
+    poison_ignored_nan: bool = False,
+    all_ignored: bool = False,
+    req_h: bool = True,
+    req_w: bool = True,
+    grad_scale: float = 1.0,
+    require_triton: bool = False,
+) -> None:
+    torch.manual_seed(1234)
+    h = torch.randn(*shape, D, device=device, dtype=dtype)
+    w = (torch.randn(V, D, device=device, dtype=torch.float32) * 0.02).to(dtype)
+
+    probs = 1.0 / (torch.arange(V, device=device, dtype=torch.float32) + 5.0)
+    probs = probs / probs.sum()
+    N = 1
+    for s in shape:
+        N *= s
+    t = torch.multinomial(probs, N, replacement=True).reshape(shape)
+    if all_ignored:
+        t.fill_(ignore_index)
+    elif ignore_frac > 0:
+        mask = torch.rand(shape, device=device) < ignore_frac
+        if mask.all():
+            mask.view(-1)[0] = False
+        t[mask] = ignore_index
+
+    if poison_ignored_nan:
+        ign = t == ignore_index
+        if ign.any():
+            h[ign] = float("nan")
+
+    grad_out = None
+    if reduction == "none":
+        grad_out = torch.randn(shape, device=device, dtype=torch.float32) * grad_scale
+    elif grad_scale != 1.0:
+        grad_out = torch.tensor(grad_scale, device=device, dtype=torch.float32)
+
+    h_ref_in = h.detach().clone().requires_grad_(req_h)
+    w_ref_in = w.detach().clone().requires_grad_(req_w)
+    ref = _golden_fp32_ce(
+        h_ref_in, w_ref_in, t, ignore_index=ignore_index, reduction=reduction, grad_out=grad_out
+    )
+
+    if device == "cuda":
+        poison_cuda_allocator(device=device, num_chunks=4, chunk_mb=4)
+
+    h_act = h.detach().clone().requires_grad_(req_h)
+    w_act = w.detach().clone().requires_grad_(req_w)
+    loss_act = fused_chunked_linear_cross_entropy(
+        h_act,
+        w_act,
+        t,
+        ignore_index=ignore_index,
+        reduction=reduction,
+        chunk_size=chunk_size,
+        require_triton=require_triton,
+    )
+    if req_h or req_w:
+        if grad_out is None:
+            loss_act.backward()
+        else:
+            loss_act.backward(grad_out)
+
+    actual = {
+        "loss": loss_act.detach(),
+        "dh": h_act.grad.detach() if (req_h and h_act.grad is not None) else None,
+        "dw": w_act.grad.detach() if (req_w and w_act.grad is not None) else None,
+    }
+    assert_all_finite(actual.items())
+
+    # Tight tolerances matched to dtype precision (never inflated)
+    if dtype == torch.float32:
+        max_rel_l2, min_cos = 1e-4, 0.999999
+    elif dtype == torch.float16:
+        max_rel_l2, min_cos = 5e-3, 0.9998
+    else:  # bfloat16
+        max_rel_l2, min_cos = 1.5e-2, 0.9995
+
+    assert_fwd_bwd_parity(actual, ref, max_rel_l2=max_rel_l2, min_cosine=min_cos)
+    if req_h:
+        assert h_act.grad is not None and h_act.grad.dtype == dtype
+    if req_w:
+        assert w_act.grad is not None and w_act.grad.dtype == dtype
+
+
+def test_gate0_static_contract_and_fail_closed() -> None:
+    assert USE_FUSED_CHUNKED_CE is True
+    assert FUSED_CHUNKED_CE_CHUNK_SIZE >= 1
+
+    # Single-registry check across bootstrap.py and config.py
+    boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text()
+    cfg_src = (REPO_ROOT / "speed" / "model" / "config.py").read_text()
+    assert '"LOSS_BACKEND": "fused_chunked"' in boot_src
+    assert '"FUSED_CHUNKED_CE_CHUNK_SIZE": "1024"' in boot_src
+    assert '"FUSED_CHUNKED_CE_REQUIRE_TRITON": "1"' in boot_src
+    assert '"LOSS_BACKEND"' in boot_src.split("caller_overrides = {")[1]
+    assert 'os.environ.get("LOSS_BACKEND", "fused_chunked")' in cfg_src
+
+    for valid_name in ("fused_chunked", "cut", "liger", "chunked"):
+        validate_loss_backend_config(valid_name)
+    try:
+        validate_loss_backend_config("bogus_backend")
+        raise AssertionError("validate_loss_backend_config accepted bogus backend")
+    except RuntimeError:
+        pass
+
+    # Fail-closed require_triton=True on CPU must raise RuntimeError (no silent fallback)
+    h = torch.randn(8, 32, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(64, 32, dtype=torch.bfloat16, requires_grad=True)
+    t = torch.randint(0, 64, (8,))
+    try:
+        fused_chunked_linear_cross_entropy(h, w, t, chunk_size=4, require_triton=True)
+        raise AssertionError("require_triton=True did not fail closed on CPU")
+    except RuntimeError as exc:
+        assert "FUSED_CHUNKED_CE_REQUIRE_TRITON=1" in str(exc)
+    print("[PASS] test_gate0_static_contract_and_fail_closed")
+
+
+def test_gate0_cpu_parity_matrix() -> None:
+    get_fused_chunked_ce_stats(reset=True)
+    # Cover reductions, dtypes, non-divisible chunk/vocab sizes, dirty NaN ignored rows,
+    # all-ignored batch, MTP grad_scale=0.1, grad_scale=0.0, frozen weight, frozen hidden, no_grad.
+    cases = [
+        dict(dtype=torch.float32, shape=(137,), D=48, V=311, chunk_size=32, reduction="mean"),
+        dict(dtype=torch.bfloat16, shape=(2, 73), D=64, V=311, chunk_size=32, reduction="mean", poison_ignored_nan=True),
+        dict(dtype=torch.bfloat16, shape=(137,), D=64, V=513, chunk_size=32, reduction="sum", ignore_index=-100),
+        dict(dtype=torch.bfloat16, shape=(2, 65), D=64, V=257, chunk_size=32, reduction="none", grad_scale=0.25, poison_ignored_nan=True),
+        dict(dtype=torch.float16, shape=(160,), D=64, V=512, chunk_size=32, reduction="mean", grad_scale=0.1),
+        dict(dtype=torch.bfloat16, shape=(64,), D=64, V=256, chunk_size=32, reduction="mean", all_ignored=True, poison_ignored_nan=True),
+        dict(dtype=torch.bfloat16, shape=(64,), D=64, V=256, chunk_size=32, reduction="mean", grad_scale=0.0),
+        dict(dtype=torch.bfloat16, shape=(64,), D=64, V=256, chunk_size=32, reduction="mean", req_h=True, req_w=False),
+        dict(dtype=torch.bfloat16, shape=(64,), D=64, V=256, chunk_size=32, reduction="mean", req_h=False, req_w=True),
+    ]
+    for cfg in cases:
+        _run_fused_and_compare(device="cpu", **cfg)
+
+    # Also verify no_grad eval path
+    with torch.no_grad():
+        h = torch.randn(32, 48, dtype=torch.bfloat16)
+        w = (torch.randn(128, 48) * 0.02).to(torch.bfloat16)
+        t = torch.randint(0, 128, (32,))
+        loss = fused_chunked_linear_cross_entropy(h, w, t, chunk_size=16)
+        ref = F.cross_entropy(F.linear(h.float(), w.float()), t)
+        assert (loss - ref).abs().item() < 2e-2
+
+    stats = get_fused_chunked_ce_stats()
+    assert stats["torch_fallback_hits"] > 0
+    assert stats["last_fallback_reason"].startswith("non_cuda_device:") or stats["last_fallback_reason"].startswith("triton_unavailable:")
+    print(f"[PASS] test_gate0_cpu_parity_matrix ({len(cases)} dirty cases + no_grad, stats={stats})")
+
+
+def test_gate0_linear_ce_and_main_mtp_integration() -> None:
+    torch.manual_seed(7)
+    D, V = 64, 257
+    lm_head = nn.Linear(D, V, bias=False, dtype=torch.bfloat16)
+    nn.init.normal_(lm_head.weight, std=0.02)
+    mock_model = SimpleNamespace(
+        lm_head=lm_head,
+        config=SimpleNamespace(lm_head_chunk_size=32, loss_sanity_max=50.0),
+    )
+    h_main = torch.randn(2, 45, D, dtype=torch.bfloat16, requires_grad=True)
+    y_main = torch.randint(0, V, (2, 45))
+    y_main[:, :5] = -1
+    h_mtp = torch.randn(2, 44, D, dtype=torch.bfloat16, requires_grad=True)
+    y_mtp = torch.randint(0, V, (2, 44))
+    y_mtp[:, -4:] = -1
+
+    # Golden reference for main + 0.1 * mtp
+    hm_r = h_main.detach().float().requires_grad_(True)
+    ht_r = h_mtp.detach().float().requires_grad_(True)
+    w_r = lm_head.weight.detach().float().requires_grad_(True)
+    l_main_r = F.cross_entropy(F.linear(hm_r.reshape(-1, D), w_r), y_main.reshape(-1), ignore_index=-1)
+    l_mtp_r = F.cross_entropy(F.linear(ht_r.reshape(-1, D), w_r), y_mtp.reshape(-1), ignore_index=-1)
+    (l_main_r + 0.1 * l_mtp_r).backward()
+
+    reset_loss_backend_state()
+    l_main, l_mtp = compute_main_mtp_cutce_eager(
+        mock_model,
+        h_main,
+        y_main,
+        h_mtp,
+        y_mtp,
+        loss_backend="fused_chunked",
+        ignore_index=-1,
+    )
+    (l_main + 0.1 * l_mtp).backward()
+
+    st = get_loss_backend_state()
+    assert st["validated"] is True and st["active"] == "fused_chunked"
+    assert_fwd_bwd_parity(
+        {"l_main": l_main, "l_mtp": l_mtp, "dhm": h_main.grad, "dht": h_mtp.grad, "dw": lm_head.weight.grad},
+        {"l_main": l_main_r, "l_mtp": l_mtp_r, "dhm": hm_r.grad, "dht": ht_r.grad, "dw": w_r.grad},
+        max_rel_l2=1.5e-2,
+        min_cosine=0.9995,
+    )
+
+    # Also test compute_lm_loss_eager with loss_backend="auto"
+    reset_loss_backend_state()
+    h_main.grad = None
+    lm_head.zero_grad(set_to_none=True)
+    l_auto = compute_lm_loss_eager(mock_model, h_main, y_main, loss_backend="auto", ignore_index=-1)
+    l_auto.backward()
+    assert get_loss_backend_state()["active"] == "fused_chunked"
+    print("[PASS] test_gate0_linear_ce_and_main_mtp_integration")
+
+
+def test_gate1_and_gate3_cuda_triton() -> None:
+    if not (torch.cuda.is_available() and TRITON_AVAILABLE):
+        print("[SKIP] test_gate1_and_gate3_cuda_triton (requires CUDA + Triton)")
+        return
+
+    get_fused_chunked_ce_stats(reset=True)
+    # Test both SINGLE_TILE (V=513 <= 4096) and multi-tile streaming online softmax (V=5003, V=65536)
+    gpu_cases = [
+        dict(dtype=torch.bfloat16, shape=(2, 73), D=128, V=513, chunk_size=64, reduction="mean", poison_ignored_nan=True),
+        dict(dtype=torch.bfloat16, shape=(300,), D=128, V=5003, chunk_size=128, reduction="mean", poison_ignored_nan=True),
+        dict(dtype=torch.bfloat16, shape=(300,), D=128, V=5003, chunk_size=128, reduction="sum", ignore_index=-100),
+        dict(dtype=torch.bfloat16, shape=(2, 95), D=128, V=5003, chunk_size=64, reduction="none", grad_scale=0.1, poison_ignored_nan=True),
+        dict(dtype=torch.float16, shape=(256,), D=128, V=5003, chunk_size=128, reduction="mean", grad_scale=0.1),
+        dict(dtype=torch.bfloat16, shape=(128,), D=128, V=5003, chunk_size=64, reduction="mean", all_ignored=True, poison_ignored_nan=True),
+    ]
+    for cfg in gpu_cases:
+        _run_fused_and_compare(device="cuda", require_triton=True, **cfg)
+
+    stats = get_fused_chunked_ce_stats()
+    assert stats["triton_fwd_bwd_hits"] > 0
+    assert stats["triton_bwd_lse_hits"] > 0
+    assert stats["torch_fallback_hits"] == 0, f"Unexpected fallback on CUDA: {stats}"
+
+    # Gate 3: Production shape V=65536, D=1280, N=2048 kernel ledger + peak VRAM delta check
+    h = torch.randn(2048, 1280, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = (torch.randn(65536, 1280, device="cuda") * 0.02).to(torch.bfloat16).requires_grad_(True)
+    t = torch.randint(0, 65536, (2048,), device="cuda")
+    t[::16] = -1
+
+    # Warmup compile
+    fused_chunked_linear_cross_entropy(h, w, t, chunk_size=1024, require_triton=True).backward()
+    h.grad = None
+    w.grad = None
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base_mem = torch.cuda.memory_allocated()
+
+    def _one_step():
+        h.grad = None
+        w.grad = None
+        fused_chunked_linear_cross_entropy(h, w, t, chunk_size=1024, require_triton=True).backward()
+
+    ledger = capture_kernel_ledger(_one_step)
+    peak_delta_mib = (torch.cuda.max_memory_allocated() - base_mem) / (1024**2)
+    ledger.assert_contains("_fused_ce_inplace_kernel", min_count=2)
+    assert ledger.count_matching("_cce_backward_kernel") == 0
+    assert peak_delta_mib < 400.0, f"Peak VRAM delta too high: {peak_delta_mib:.1f} MiB"
+    print(
+        f"[PASS] test_gate1_and_gate3_cuda_triton "
+        f"(stats={stats}, launches={ledger.total_launches}, peak_delta={peak_delta_mib:.1f} MiB)"
+    )
+
+
+if __name__ == "__main__":
+    test_gate0_static_contract_and_fail_closed()
+    test_gate0_cpu_parity_matrix()
+    test_gate0_linear_ce_and_main_mtp_integration()
+    test_gate1_and_gate3_cuda_triton()
+    print("ALL TESTS PASSED")

@@ -12,12 +12,17 @@ from .backends import (
     CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE,
     CUTCE_DENSE_IGNORE_GRAPH_ERROR,
     CUTCE_FILTER_EPS,
+    FUSED_CHUNKED_CE_CHUNK_SIZE,
+    FUSED_CHUNKED_CE_REQUIRE_TRITON,
     LOSS_REQUIRE_BACKEND,
     LOSS_VALIDATION_ATOL,
     LOSS_VALIDATION_RTOL,
     USE_CUT_CE,
+    USE_FUSED_CHUNKED_CE,
     cutce_call_kwargs,
     dense_ignore_linear_cross_entropy,
+    fused_chunked_linear_cross_entropy,
+    get_fused_chunked_ce_stats,
     linear_cross_entropy,
 )
 
@@ -81,7 +86,9 @@ _LOSS_BACKEND_STATE: dict[str, Any] = {
 
 
 def get_loss_backend_state() -> dict[str, Any]:
-    return dict(_LOSS_BACKEND_STATE)
+    state = dict(_LOSS_BACKEND_STATE)
+    state["fused_chunked_ce"] = get_fused_chunked_ce_stats()
+    return state
 
 
 def reset_loss_backend_state() -> None:
@@ -139,6 +146,8 @@ def _validate_linear_ce_backend_once(
             )
 
         requested = str(requested_backend).lower()
+        if requested == "auto":
+            requested = "fused_chunked"
         candidates = [requested]
         failure_reasons: list[str] = []
         for name in candidates:
@@ -155,6 +164,18 @@ def _validate_linear_ce_backend_once(
                     kwargs = cutce_call_kwargs(ignore_index, "mean")
                     cand = _as_loss_scalar(
                         linear_cross_entropy(h_ce, w_ce, t, **kwargs)
+                    ).float()
+                elif name == "fused_chunked":
+                    if not USE_FUSED_CHUNKED_CE:
+                        raise RuntimeError("fused_chunked CE is not available")
+                    cand = fused_chunked_linear_cross_entropy(
+                        h_ce,
+                        w_ce,
+                        t,
+                        ignore_index=ignore_index,
+                        reduction="mean",
+                        chunk_size=FUSED_CHUNKED_CE_CHUNK_SIZE,
+                        require_triton=FUSED_CHUNKED_CE_REQUIRE_TRITON and h_ce.is_cuda,
                     ).float()
                 elif name == "chunked":
                     _LOSS_BACKEND_STATE["active"] = "chunked"
@@ -244,14 +265,26 @@ def compute_lm_loss_eager(
     if active_backend == "liger" and liger_flce_loss is not None and reduction == "mean":
         return _as_loss_scalar(liger_flce_loss(weight_ce, hidden_ce, targets_flat))
 
-    # 2) Cut Cross Entropy.
+    # 2) Zero-atomic in-place Fused Chunked Linear CE (cuBLAS + Triton).
+    if active_backend == "fused_chunked" and USE_FUSED_CHUNKED_CE:
+        return fused_chunked_linear_cross_entropy(
+            hidden_ce,
+            weight_ce,
+            targets_flat,
+            ignore_index=ignore_index,
+            reduction=reduction,
+            chunk_size=FUSED_CHUNKED_CE_CHUNK_SIZE,
+            require_triton=FUSED_CHUNKED_CE_REQUIRE_TRITON and hidden_ce.is_cuda,
+        )
+
+    # 3) Cut Cross Entropy.
     if active_backend == "cut" and USE_CUT_CE:
         kwargs = cutce_call_kwargs(ignore_index, reduction)
         return _as_loss_scalar(
             linear_cross_entropy(hidden_ce, weight_ce, targets_flat, **kwargs)
         )
 
-    # 3) Last resort: safe chunked CE outside torch.compile.
+    # 4) Last resort: safe chunked CE outside torch.compile.
     return safe_chunked_linear_cross_entropy(
         model.lm_head,
         hidden,
@@ -314,9 +347,30 @@ def compute_main_mtp_cutce_eager(
             sanity_max=sanity_max,
         )
     active_backend = _LOSS_BACKEND_STATE["active"] or loss_backend
+    if active_backend == "fused_chunked" and USE_FUSED_CHUNKED_CE:
+        req_triton = FUSED_CHUNKED_CE_REQUIRE_TRITON and main_hidden_ce.is_cuda
+        main_loss = fused_chunked_linear_cross_entropy(
+            main_hidden_ce,
+            weight_ce,
+            main_targets_flat,
+            ignore_index=ignore_index,
+            reduction="mean",
+            chunk_size=FUSED_CHUNKED_CE_CHUNK_SIZE,
+            require_triton=req_triton,
+        )
+        mtp_loss = fused_chunked_linear_cross_entropy(
+            mtp_hidden_ce,
+            weight_ce,
+            mtp_targets_flat,
+            ignore_index=ignore_index,
+            reduction="mean",
+            chunk_size=FUSED_CHUNKED_CE_CHUNK_SIZE,
+            require_triton=req_triton,
+        )
+        return main_loss, mtp_loss
     if active_backend != "cut" or not USE_CUT_CE:
         raise RuntimeError(
-            "CUTCE_FUSE_MAIN_MTP=1 requires the validated CutCE backend; "
+            "CUTCE_FUSE_MAIN_MTP=1 requires the validated CutCE or fused_chunked backend; "
             f"active={active_backend!r}"
         )
 
