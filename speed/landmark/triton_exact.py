@@ -87,79 +87,89 @@ if triton is not None:
         offs_m_real += tl.where(tl.arange(0, BLOCK_M) == BLOCK_M - 1, -1, 0)
         offs_n = tl.arange(0, BLOCK_N)
         offs_d = tl.arange(0, BLOCK_DMODEL)
+        is_lm = (offs_n == BLOCK_N - 1)[None, :]
 
-        offs_q = off_hz * sqh + offs_m[:, None] * sqm + offs_d[None, :] * sqd
-        offs_k = off_hz * skh + offs_n[None, :] * skn + offs_d[:, None] * skd
-        offs_v = off_hz * svh + offs_n[:, None] * svn + offs_d[None, :] * svd
+        LOG2E: tl.constexpr = 1.4426950408889634
+        LN2: tl.constexpr = 0.6931471805599453
+        qk_scale = sm_scale * LOG2E
+
+        K_base = K + off_hz * skh
+        V_base = V + off_hz * svh
 
         m_prev = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
         l_prev = tl.zeros([BLOCK_M], dtype=tl.float32)
         acc = tl.zeros([BLOCK_M, BLOCK_DMODEL], dtype=tl.float32)
 
-        q_vals = tl.load(Q + offs_q, mask=offs_m[:, None] < N_CTX_Q, other=0.0)
+        q_vals = tl.load(
+            Q + off_hz * sqh + offs_m[:, None] * sqm + offs_d[None, :] * sqd,
+            mask=offs_m[:, None] < N_CTX_Q,
+            other=0.0,
+        )
 
         # Previous complete blocks: ordinary tokens are normalized inside the
         # block and the block competes in the outer softmax through its final
-        # landmark logit.
-        for _ in range(0, N_PREFIX_Q + start_m):
-            k_vals = tl.load(K + offs_k, mask=offs_n[None, :] < N_CTX_KV, other=0.0)
-            qk = tl.dot(q_vals, k_vals, allow_tf32=False) * sm_scale
+        # landmark logit. Keep unnormalized FlashAttention-2 accumulator so we
+        # divide by l_curr only once at the epilogue (eliminates per-block div
+        # and 2D pointer arrays -> 0 spills).
+        for kb in range(0, N_PREFIX_Q + start_m):
+            n_cur = kb * BLOCK_N + offs_n
+            k_vals = tl.load(
+                K_base + n_cur[None, :] * skn + offs_d[:, None] * skd,
+                mask=n_cur[None, :] < N_CTX_KV,
+                other=0.0,
+            )
+            qk = tl.dot(q_vals, k_vals, allow_tf32=False) * qk_scale
 
-            landmark_qk = tl.max(
-                tl.where(
-                    tl.arange(0, BLOCK_N)[None, :] == BLOCK_N - 1,
-                    qk,
-                    float("-inf"),
-                ),
-                axis=1,
-            )
-            normal_qk = tl.where(
-                tl.arange(0, BLOCK_N)[None, :] == BLOCK_N - 1,
-                float("-inf"),
-                qk,
-            )
+            landmark_qk = tl.max(tl.where(is_lm, qk, float("-inf")), axis=1)
+            normal_qk = tl.where(is_lm, float("-inf"), qk)
             normal_m = tl.max(normal_qk, axis=1)
-            normal_p = tl.exp(normal_qk - normal_m[:, None])
-            normal_denom = tl.sum(normal_p, axis=1)
+            normal_p = tl.math.exp2(normal_qk - normal_m[:, None])
+            inv_normal_denom = 1.0 / tl.sum(normal_p, axis=1)
 
             m_curr = tl.maximum(landmark_qk, m_prev)
-            l_prev = l_prev * tl.exp(m_prev - m_curr)
-            landmark_p = tl.exp(landmark_qk - m_curr)
-            l_curr = landmark_p + l_prev
-            l_rcp = 1.0 / l_curr
-            landmark_p = landmark_p * l_rcp
+            alpha = tl.math.exp2(m_prev - m_curr)
+            landmark_p = tl.math.exp2(landmark_qk - m_curr)
+            l_prev = l_prev * alpha + landmark_p
+            acc = acc * alpha[:, None]
 
-            acc = acc * (l_prev * l_rcp)[:, None]
-            v_vals = tl.load(V + offs_v, mask=offs_n[:, None] < N_CTX_KV, other=0.0)
-            grouped_p = landmark_p[:, None] * normal_p / normal_denom[:, None]
-            acc += tl.dot(grouped_p.to(Q.dtype.element_ty), v_vals, allow_tf32=False)
-
-            l_prev = l_curr
+            v_vals = tl.load(
+                V_base + n_cur[:, None] * svn + offs_d[None, :] * svd,
+                mask=n_cur[:, None] < N_CTX_KV,
+                other=0.0,
+            )
+            row_scale = landmark_p * inv_normal_denom
+            grouped_p = (normal_p * row_scale[:, None]).to(Q.dtype.element_ty)
+            acc += tl.dot(grouped_p, v_vals, allow_tf32=False)
             m_prev = m_curr
-            offs_n += BLOCK_N
-            offs_k += BLOCK_N * skn
-            offs_v += BLOCK_N * svn
 
         # Current block is standard causal attention over ordinary tokens.  Its
         # landmark KV is naturally excluded from ordinary rows by causality and
         # from the landmark row by the effective-position adjustment above.
-        k_vals = tl.load(K + offs_k, mask=offs_n[None, :] < N_CTX_KV, other=0.0)
-        qk = tl.dot(q_vals, k_vals, allow_tf32=False) * sm_scale
-        qk = tl.where(offs_m_real[:, None] >= offs_n[None, :], qk, float("-inf"))
+        n_cur = (N_PREFIX_Q + start_m) * BLOCK_N + offs_n
+        k_vals = tl.load(
+            K_base + n_cur[None, :] * skn + offs_d[:, None] * skd,
+            mask=n_cur[None, :] < N_CTX_KV,
+            other=0.0,
+        )
+        qk = tl.dot(q_vals, k_vals, allow_tf32=False) * qk_scale
+        qk = tl.where(offs_m_real[:, None] >= n_cur[None, :], qk, float("-inf"))
 
         m_curr = tl.maximum(tl.max(qk, axis=1), m_prev)
-        l_prev = l_prev * tl.exp(m_prev - m_curr)
-        p = tl.exp(qk - m_curr[:, None])
-        l_curr = tl.sum(p, axis=1) + l_prev
-        l_rcp = 1.0 / l_curr
-        p = p * l_rcp[:, None]
-        acc = acc * (l_prev * l_rcp)[:, None]
-        v_vals = tl.load(V + offs_v, mask=offs_n[:, None] < N_CTX_KV, other=0.0)
+        alpha = tl.math.exp2(m_prev - m_curr)
+        p = tl.math.exp2(qk - m_curr[:, None])
+        l_curr = tl.sum(p, axis=1) + l_prev * alpha
+        acc = acc * alpha[:, None]
+        v_vals = tl.load(
+            V_base + n_cur[:, None] * svn + offs_d[None, :] * svd,
+            mask=n_cur[:, None] < N_CTX_KV,
+            other=0.0,
+        )
         acc += tl.dot(p.to(Q.dtype.element_ty), v_vals, allow_tf32=False)
+        acc = acc * (1.0 / l_curr)[:, None]
 
         offs_l = off_hz * N_CTX_Q + offs_m
         tl.store(L + offs_l, l_curr, mask=offs_m < N_CTX_Q)
-        tl.store(M + offs_l, m_curr, mask=offs_m < N_CTX_Q)
+        tl.store(M + offs_l, m_curr * LN2, mask=offs_m < N_CTX_Q)
         offs_o = off_hz * soh + offs_m[:, None] * som + offs_d[None, :] * sod
         tl.store(Out + offs_o, acc, mask=offs_m[:, None] < N_CTX_Q)
 

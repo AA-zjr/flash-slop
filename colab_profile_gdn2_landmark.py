@@ -297,7 +297,7 @@ def categorize_kernel_name(name: str) -> str:
         return "LOSS_CUTCE"
     if any(k in n for k in ("gdn2", "kda", "chunk_", "fla_", "wy_", "solve_tril", "fused_qkv_conv", "fused_bw", "headwise_rmsnorm", "causal_conv", "chunk_bwd", "chunk_fwd")):
         return "LINEAR_ATTN"
-    if any(k in n for k in ("landmark", "hisa", "flash_fwd", "flash_bwd", "fmha", "sdpa", "remote_sparse", "candidate_", "mla_pack", "rope", "split_", "_delta_kernel", "_dq_kernel", "_dkdv_kernel")):
+    if any(k in n for k in ("landmark", "hisa", "flash_fwd", "flash_bwd", "fmha", "sdpa", "remote_sparse", "candidate_", "mla_pack", "_mla_", "rope", "split_", "_delta_kernel", "_dq_kernel", "_dkdv_kernel")):
         return "MLA_LANDMARK"
     if any(k in n for k in ("muon", "newtonschulz", "lion", "adam", "foreach_", "multi_tensor", "clip_grad", "vector_norm", "l2_norm")):
         return "OPTIM_CLIP"
@@ -1303,6 +1303,7 @@ def _build_e2e_config(
     n_layer: int,
     n_embd: int,
     n_head: int,
+    batch_size: int = 1,
     seq_len: int,
     logical_chunks: int,
     loop_steps: int,
@@ -1710,6 +1711,7 @@ def run_e2e_anatomy(
             n_layer=e2e_layers,
             n_embd=n_embd,
             n_head=n_head,
+            batch_size=batch_size,
             seq_len=seq_len,
             logical_chunks=logical_chunks,
             loop_steps=loop_steps,
@@ -2454,6 +2456,11 @@ def run_e2e_anatomy(
         try:
             from fla.ops.gdn2.chunk_intra import get_gdn2_intra_stats
             res["runtime_counters"]["gdn2_intra"] = get_gdn2_intra_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.mla import get_mla_pipeline_stats
+            res["runtime_counters"]["mla_pipeline"] = get_mla_pipeline_stats(reset=False)
         except Exception:
             pass
 
@@ -3229,7 +3236,7 @@ def run_landmark_suite(
             do_tmp = torch_mod.randn_like(q)
             topm = int(routes_hisa.size(-1))
             grid_rem = (T // route_tile, B * H)
-            nw = 4 if route_tile <= 32 else 8
+            nw = 4
             rem_flops = 4.0 * B * H * T * (topm * block_size) * D_qk
 
             results["benchmarks"].append(bench(
@@ -3306,7 +3313,7 @@ def run_landmark_suite(
 
         results["benchmarks"].append(bench("landmark.split_local.bwd_delta_only", lambda: _delta_kernel[plan["dq_grid"]](out_loc, do, delta_b, T, D_qk, 32, num_warps=4, num_stages=1), est_bytes=2 * B * H * T * D_qk * elem_sz))
         results["benchmarks"].append(bench("landmark.split_local.bwd_dq_only", lambda: _dq_kernel[(T // dq_cfg[0], B * H)](q, k, v, do, l_loc, m_loc, delta_b, dq_b, QT=dq_cfg[0], num_warps=dq_cfg[1], num_stages=dq_cfg[2], **meta), est_flops=1.0 * loc_fwd_flops))
-        results["benchmarks"].append(bench("landmark.split_local.bwd_dkdv_only", lambda: _dkdv_kernel[plan["dkdv_grid"]](q, k, v, do, l_loc, m_loc, delta_b, dk_b, dv_b, QT=dkdv_cfg[0], num_warps=dkdv_cfg[1], num_stages=dkdv_cfg[2], **meta), est_flops=1.5 * loc_fwd_flops))
+        results["benchmarks"].append(bench("landmark.split_local.bwd_dkdv_only", lambda: _dkdv_kernel[plan["dkdv_grid"]](q, k, v, do, l_loc, m_loc, delta_b, dk_b, dv_b, QT=dkdv_cfg[0], HAS_PREFIX=False, num_warps=dkdv_cfg[1], num_stages=dkdv_cfg[2], **meta), est_flops=1.5 * loc_fwd_flops))
         results["benchmarks"].append(bench("landmark.triton_landmark_attention.fwd_bwd", lambda: triton_landmark_attention(q, k, v, block_size=block_size, scale=scale, backward_impl="split").backward(do), est_flops=3.5 * loc_fwd_flops, setup_each=_clr2))
         del do, out_loc, l_loc, m_loc, dq_b, dk_b, dv_b, delta_b
         _cleanup_cuda(torch_mod)

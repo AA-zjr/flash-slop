@@ -231,45 +231,47 @@ def _remote_sparse_merge_fwd_kernel(
     TOPM: tl.constexpr,
     SCALE: tl.constexpr,
 ):
+    LOG2E: tl.constexpr = 1.4426950408889634
+    LN2: tl.constexpr = 0.6931471805599453
+    SCALE_LOG2: tl.constexpr = SCALE * LOG2E
     tile = tl.program_id(0)
     bh = tl.program_id(1)
     rows = tile * ROUTE_TILE + tl.arange(0, ROUTE_TILE)
     dims = tl.arange(0, D)
     cols = tl.arange(0, BLK)
+    is_landmark = cols == BLK - 1
     qoff = (bh * NQ + rows[:, None]) * D + dims[None, :]
     q = tl.load(Q + qoff)
-    acc = tl.load(Out + qoff).to(tl.float32)
     l_prev = tl.load(L + bh * NQ + rows).to(tl.float32)
-    m_prev = tl.load(M + bh * NQ + rows).to(tl.float32)
+    m_prev = tl.load(M + bh * NQ + rows).to(tl.float32) * LOG2E
+    # Unnormalized FlashAttention-2 running accumulator: single division at epilogue
+    acc = tl.load(Out + qoff).to(tl.float32) * l_prev[:, None]
     num_tiles: tl.constexpr = NQ // ROUTE_TILE
 
     for rank in range(0, TOPM):
         block_id = tl.load(Routes + (bh * num_tiles + tile) * TOPM + rank)
         koff = (bh * NP + block_id * BLK + cols[:, None]) * D + dims[None, :]
         k = tl.load(PrefixK + koff)
-        qk = tl.dot(q, tl.trans(k), allow_tf32=False) * SCALE
-        is_landmark = cols == BLK - 1
+        qk = tl.dot(q, tl.trans(k), allow_tf32=False) * SCALE_LOG2
         landmark_qk = tl.max(tl.where(is_landmark[None, :], qk, -float("inf")), axis=1)
         normal_qk = tl.where(is_landmark[None, :], -float("inf"), qk)
         normal_m = tl.max(normal_qk, axis=1)
-        normal_p = tl.exp(normal_qk - normal_m[:, None])
-        normal_p = normal_p / tl.sum(normal_p, axis=1)[:, None]
+        normal_p = tl.math.exp2(normal_qk - normal_m[:, None])
+        inv_denom = 1.0 / tl.sum(normal_p, axis=1)
         v = tl.load(PrefixV + koff)
-        block_value = tl.dot(normal_p.to(q.dtype), v, allow_tf32=False)
 
         m_curr = tl.maximum(m_prev, landmark_qk)
-        local_mass = l_prev * tl.exp(m_prev - m_curr)
-        remote_mass = tl.exp(landmark_qk - m_curr)
-        l_curr = local_mass + remote_mass
-        inv_l = 1.0 / l_curr
-        acc = acc * (local_mass * inv_l)[:, None]
-        acc += block_value * (remote_mass * inv_l)[:, None]
-        l_prev = l_curr
+        alpha = tl.math.exp2(m_prev - m_curr)
+        remote_mass = tl.math.exp2(landmark_qk - m_curr)
+        l_prev = l_prev * alpha + remote_mass
+        acc = acc * alpha[:, None]
+        row_scale = remote_mass * inv_denom
+        acc += tl.dot((normal_p * row_scale[:, None]).to(q.dtype), v, allow_tf32=False)
         m_prev = m_curr
 
-    tl.store(Out + qoff, acc)
+    tl.store(Out + qoff, acc * (1.0 / l_prev)[:, None])
     tl.store(L + bh * NQ + rows, l_prev)
-    tl.store(M + bh * NQ + rows, m_prev)
+    tl.store(M + bh * NQ + rows, m_prev * LN2)
 
 
 @triton.jit
@@ -291,16 +293,19 @@ def _remote_sparse_dq_kernel(
     TOPM: tl.constexpr,
     SCALE: tl.constexpr,
 ):
+    LOG2E: tl.constexpr = 1.4426950408889634
+    SCALE_LOG2: tl.constexpr = SCALE * LOG2E
     tile = tl.program_id(0)
     bh = tl.program_id(1)
     rows = tile * ROUTE_TILE + tl.arange(0, ROUTE_TILE)
     dims = tl.arange(0, D)
     cols = tl.arange(0, BLK)
+    is_landmark = cols == BLK - 1
     qoff = (bh * NQ + rows[:, None]) * D + dims[None, :]
     q = tl.load(Q + qoff)
     do = tl.load(DO + qoff)
     delta = tl.load(Delta + bh * NQ + rows).to(tl.float32)
-    m = tl.load(M + bh * NQ + rows).to(tl.float32)
+    m_log2 = tl.load(M + bh * NQ + rows).to(tl.float32) * LOG2E
     inv_l = 1.0 / tl.load(L + bh * NQ + rows).to(tl.float32)
     dq = tl.zeros((ROUTE_TILE, D), dtype=tl.float32)
     num_tiles: tl.constexpr = NQ // ROUTE_TILE
@@ -310,14 +315,13 @@ def _remote_sparse_dq_kernel(
         koff = (bh * NP + block_id * BLK + cols[:, None]) * D + dims[None, :]
         k = tl.load(PrefixK + koff)
         v = tl.load(PrefixV + koff)
-        qk = tl.dot(q, tl.trans(k), allow_tf32=False) * SCALE
-        is_landmark = cols == BLK - 1
+        qk = tl.dot(q, tl.trans(k), allow_tf32=False) * SCALE_LOG2
         landmark_qk = tl.max(tl.where(is_landmark[None, :], qk, -float("inf")), axis=1)
         normal_qk = tl.where(is_landmark[None, :], -float("inf"), qk)
         normal_m = tl.max(normal_qk, axis=1)
-        cond = tl.exp(normal_qk - normal_m[:, None])
-        cond = cond / tl.sum(cond, axis=1)[:, None]
-        gate = tl.exp(landmark_qk - m) * inv_l
+        cond = tl.math.exp2(normal_qk - normal_m[:, None])
+        cond = cond * (1.0 / tl.sum(cond, axis=1))[:, None]
+        gate = tl.math.exp2(landmark_qk - m_log2) * inv_l
         dp = tl.dot(do, tl.trans(v), allow_tf32=False)
         avg = tl.sum(cond * dp, axis=1)
         p = gate[:, None] * cond
@@ -369,8 +373,8 @@ def _build_causal_tile_remote_routes_cuda(
         raise RuntimeError("LANDMARK_REMOTE_ROUTE_QUERY_CHUNK must be positive")
 
     with torch.no_grad():
-        landmark_c = prefix_compressed_kv[:, block_size - 1 :: block_size].contiguous()
-        landmark_r = prefix_k_rope[:, block_size - 1 :: block_size].contiguous()
+        landmark_c = prefix_compressed_kv[:, block_size - 1 :: block_size]
+        landmark_r = prefix_k_rope[:, block_size - 1 :: block_size]
         from speed.landmark.mla_prefix import expand_mla_k_only
 
         landmark_k = expand_mla_k_only(
@@ -413,6 +417,8 @@ def _build_causal_tile_remote_routes_cuda(
                 torch.topk(scores, k=top_m, dim=-1, largest=True, sorted=True)
                 .indices.to(torch.int32)
             )
+        if len(route_chunks) == 1:
+            return route_chunks[0].contiguous()
         return torch.cat(route_chunks, dim=2).contiguous()
 
 
@@ -525,7 +531,7 @@ class _SparseRemoteLogicalLandmarkAttention(torch.autograd.Function):
             ROUTE_TILE=route_tile,
             TOPM=top_m,
             SCALE=float(scale),
-            num_warps=4 if route_tile <= 32 else 8,
+            num_warps=4,
             num_stages=2,
         )
         ctx.recompute_prefix = bool(recompute_prefix)
@@ -632,7 +638,7 @@ class _SparseRemoteLogicalLandmarkAttention(torch.autograd.Function):
                 ROUTE_TILE=ctx.route_tile,
                 TOPM=route_ids.size(-1),
                 SCALE=ctx.scale,
-                num_warps=4 if ctx.route_tile <= 32 else 8,
+                num_warps=4,
                 num_stages=2,
             )
         return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None

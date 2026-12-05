@@ -67,7 +67,7 @@ def dkdv(c,*,splits=2,qt=64,block=64,warps=8,stages=2,reverse=False,outputs=None
     out=outputs if outputs is not None else (torch.empty_like(k),torch.empty_like(v))
     meta=dict(NQ=nq,NK=nk,D=d,PREFIX=(nk-nq)//block,BLK=block,QT=qt,SCALE=scale,num_warps=warps,num_stages=stages)
     if splits==1:
-        _dkdv_kernel[(nk//block,b*h)](*c,*out,**meta)
+        _dkdv_kernel[(nk//block,b*h)](*c,*out,HAS_PREFIX=(nk > nq),**meta)
     else:
         partial=torch.empty((2,splits,*k.shape),device=k.device,dtype=torch.float32) if partial is None else partial
         _dkdv_splitq_kernel[(nk//block,b*h,splits)](*c,partial[0],partial[1],SPLITS=splits,REVERSE=reverse,**meta)

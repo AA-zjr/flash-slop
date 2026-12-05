@@ -22,6 +22,9 @@ def _hisa_merge_fwd_kernel(
     TOPM: tl.constexpr,
     SCALE: tl.constexpr,
 ):
+    LOG2E: tl.constexpr = 1.4426950408889634
+    LN2: tl.constexpr = 0.6931471805599453
+    SCALE_LOG2: tl.constexpr = SCALE * LOG2E
     tile = tl.program_id(0)
     bh = tl.program_id(1)
     rows = tile * ROUTE_TILE + tl.arange(0, ROUTE_TILE)
@@ -29,9 +32,9 @@ def _hisa_merge_fwd_kernel(
     cols = tl.arange(0, BLK)
     qoff = (bh * NQ + rows[:, None]) * D + dims[None, :]
     q = tl.load(Q + qoff)
-    acc = tl.load(Out + qoff).to(tl.float32)
     l_prev = tl.load(L + bh * NQ + rows).to(tl.float32)
-    m_prev = tl.load(M + bh * NQ + rows).to(tl.float32)
+    m_prev = tl.load(M + bh * NQ + rows).to(tl.float32) * LOG2E
+    acc = tl.load(Out + qoff).to(tl.float32) * l_prev[:, None]
     num_tiles: tl.constexpr = NQ // ROUTE_TILE
 
     is_landmark = cols == BLK - 1
@@ -58,28 +61,26 @@ def _hisa_merge_fwd_kernel(
             koff = (bh * NP + block_id * BLK + cols[:, None]) * D + dims[None, :]
             keep_k = selected | is_landmark
             k = tl.load(PrefixK + koff, mask=keep_k[:, None], other=0.0)
-            qk = tl.dot(q, tl.trans(k), allow_tf32=False) * SCALE
+            qk = tl.dot(q, tl.trans(k), allow_tf32=False) * SCALE_LOG2
             landmark_qk = tl.max(tl.where(is_landmark[None, :], qk, -float("inf")), axis=1)
             normal_qk = tl.where(selected[None, :], qk, -float("inf"))
             normal_m = tl.max(normal_qk, axis=1)
-            normal_p = tl.exp(normal_qk - normal_m[:, None])
-            normal_p = normal_p / tl.maximum(tl.sum(normal_p, axis=1), 1.0e-20)[:, None]
+            normal_p = tl.math.exp2(normal_qk - normal_m[:, None])
+            inv_denom = 1.0 / tl.maximum(tl.sum(normal_p, axis=1), 1.0e-20)
             v = tl.load(PrefixV + koff, mask=selected[:, None], other=0.0)
-            block_value = tl.dot(normal_p.to(q.dtype), v, allow_tf32=False)
 
             m_curr = tl.maximum(m_prev, landmark_qk)
-            local_mass = l_prev * tl.exp(m_prev - m_curr)
-            remote_mass = tl.exp(landmark_qk - m_curr)
-            l_curr = local_mass + remote_mass
-            inv_l = 1.0 / l_curr
-            acc = acc * (local_mass * inv_l)[:, None]
-            acc += block_value * (remote_mass * inv_l)[:, None]
-            l_prev = l_curr
+            alpha = tl.math.exp2(m_prev - m_curr)
+            remote_mass = tl.math.exp2(landmark_qk - m_curr)
+            l_prev = l_prev * alpha + remote_mass
+            acc = acc * alpha[:, None]
+            row_scale = remote_mass * inv_denom
+            acc += tl.dot((normal_p * row_scale[:, None]).to(q.dtype), v, allow_tf32=False)
             m_prev = m_curr
 
-    tl.store(Out + qoff, acc)
+    tl.store(Out + qoff, acc * (1.0 / l_prev)[:, None])
     tl.store(L + bh * NQ + rows, l_prev)
-    tl.store(M + bh * NQ + rows, m_prev)
+    tl.store(M + bh * NQ + rows, m_prev * LN2)
 
 @triton.jit
 def _hisa_dq_kernel(
@@ -101,6 +102,8 @@ def _hisa_dq_kernel(
     TOPM: tl.constexpr,
     SCALE: tl.constexpr,
 ):
+    LOG2E: tl.constexpr = 1.4426950408889634
+    SCALE_LOG2: tl.constexpr = SCALE * LOG2E
     tile = tl.program_id(0)
     bh = tl.program_id(1)
     rows = tile * ROUTE_TILE + tl.arange(0, ROUTE_TILE)
@@ -110,7 +113,7 @@ def _hisa_dq_kernel(
     q = tl.load(Q + qoff)
     do = tl.load(DO + qoff)
     delta = tl.load(Delta + bh * NQ + rows).to(tl.float32)
-    m = tl.load(M + bh * NQ + rows).to(tl.float32)
+    m_log2 = tl.load(M + bh * NQ + rows).to(tl.float32) * LOG2E
     inv_l = 1.0 / tl.load(L + bh * NQ + rows).to(tl.float32)
     dq = tl.zeros((ROUTE_TILE, D), dtype=tl.float32)
     num_tiles: tl.constexpr = NQ // ROUTE_TILE
@@ -139,13 +142,13 @@ def _hisa_dq_kernel(
             keep_k = selected | is_landmark
             k = tl.load(PrefixK + koff, mask=keep_k[:, None], other=0.0)
             v = tl.load(PrefixV + koff, mask=selected[:, None], other=0.0)
-            qk = tl.dot(q, tl.trans(k), allow_tf32=False) * SCALE
+            qk = tl.dot(q, tl.trans(k), allow_tf32=False) * SCALE_LOG2
             landmark_qk = tl.max(tl.where(is_landmark[None, :], qk, -float("inf")), axis=1)
             normal_qk = tl.where(selected[None, :], qk, -float("inf"))
             normal_m = tl.max(normal_qk, axis=1)
-            cond = tl.exp(normal_qk - normal_m[:, None])
-            cond = cond / tl.maximum(tl.sum(cond, axis=1), 1.0e-20)[:, None]
-            gate = tl.exp(landmark_qk - m) * inv_l
+            cond = tl.math.exp2(normal_qk - normal_m[:, None])
+            cond = cond * (1.0 / tl.maximum(tl.sum(cond, axis=1), 1.0e-20))[:, None]
+            gate = tl.math.exp2(landmark_qk - m_log2) * inv_l
             dp = tl.dot(do, tl.trans(v), allow_tf32=False)
             avg = tl.sum(cond * dp, axis=1)
             p = gate[:, None] * cond
@@ -253,7 +256,7 @@ class _HISARemoteAttention(torch.autograd.Function):
             num_stages=2 if torch.cuda.get_device_capability(q.device)[0]>=8 else 1)
         _hisa_merge_fwd_kernel[(T//route_tile,B*H)](q,pk,pv,routes,selected,out,l,m,
             NQ=T,NP=pk.size(2),D=D,BLK=block_size,ROUTE_TILE=route_tile,TOPM=topm,SCALE=float(scale),
-            num_warps=4 if route_tile<=32 else 8,num_stages=3 if route_tile==16 else 2)
+            num_warps=4,num_stages=3 if route_tile==16 else 2)
         ctx.recompute_prefix = prefix_latent is not None
         if ctx.recompute_prefix:
             history = (prefix_latent.detach(), prefix_rope.detach(), prefix_weight.detach())
@@ -282,7 +285,7 @@ class _HISARemoteAttention(torch.autograd.Function):
         _hisa_dq_kernel[(q.size(2)//ctx.route_tile,q.size(0)*q.size(1))](
             q,pk,pv,routes,selected,delta,do,l,m,dq,NQ=q.size(2),NP=pk.size(2),D=q.size(-1),
             BLK=ctx.block_size,ROUTE_TILE=ctx.route_tile,TOPM=routes.size(-1),SCALE=ctx.scale,
-            num_warps=4 if ctx.route_tile<=32 else 8,num_stages=2)
+            num_warps=4,num_stages=2)
         _STATS["backward_calls"]+=1
         return dq,dk,dv,None,None,None,None,None,None,None,None,None,None
 

@@ -469,14 +469,65 @@ def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
     assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=True, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, total_vram_bytes=80 * _GiB) == 1  # SM120 FP4 contract
     assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=16384, n_head=20, head_dim=128, total_vram_bytes=80 * _GiB) == 2  # H100 80G 32L@16k
     assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=8, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, total_vram_bytes=16 * _GiB) == 1  # T4 16G -> safe stride=1
-    # Verify Wave 3 env flags are registered in bootstrap.py and overlays synced
+    # Verify Wave 3 & Wave 4 env flags are registered in bootstrap.py and overlays synced
     boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
-    for flag in ("GDN2_FUSED_FWD_INTRA", "GDN2_FUSED_BWD_INTRA_GATE", "GDN2_BWD_INTRA_BK", "KDA_BLOCK_CHECKPOINT_STRIDE"):
+    for flag in (
+        "GDN2_FUSED_FWD_INTRA", "GDN2_FUSED_BWD_INTRA_GATE", "GDN2_BWD_INTRA_BK",
+        "KDA_BLOCK_CHECKPOINT_STRIDE",
+        "MLA_FUSED_PIPELINE", "MLA_GATE_O_MODE", "MLA_DKDV_CONFIG", "MLA_REQUIRE_FUSED",
+    ):
         assert flag in boot_src, f"Missing {flag} in bootstrap.py single registry"
     for rel in ("ops/gdn2/chunk_intra.py", "ops/gdn2/chunk_bwd.py"):
         ov = (REPO_ROOT / "speed" / "overlays" / "fla" / "fla" / rel).read_text(encoding="utf-8")
         bd = (REPO_ROOT / "fla" / "fla" / rel).read_text(encoding="utf-8")
         assert ov == bd, f"Overlay {rel} out of sync with bundled fla/"
+    # Wave 4 MLA fail-closed contract & VRAM-aware prefix recompute resolver on CPU
+    import os
+    from speed.landmark.triton_split import _parse_dkdv_override
+    from speed.mla import (
+        NativeMLASelfAttention,
+        get_mla_pipeline_stats,
+        install_mla_optimizations,
+        resolve_mla_recompute_prefix,
+    )
+    assert _parse_dkdv_override("auto") is None
+    assert _parse_dkdv_override("32_4_2") == (32, 4, 2)
+    assert resolve_mla_recompute_prefix("0", device=None) is False
+    assert resolve_mla_recompute_prefix("1", device=None) is True
+    assert resolve_mla_recompute_prefix("auto", device=None) is True
+    # Check state_dict invariance + MLA_REQUIRE_FUSED=1 fail-closed on CPU
+    cfg_mla = GPTConfig()
+    for _k, _v in (
+        ("n_layer", 4), ("n_embd", 128), ("n_head", 2), ("block_size", 128),
+        ("mla_kv_rank", 64), ("mla_q_rank", 64), ("mla_qk_nope_head_dim", 48),
+        ("mla_qk_rope_head_dim", 16), ("mla_v_head_dim", 64), ("mla_use_nope", True),
+        ("landmark_enabled", True), ("landmark_backend", "triton"), ("landmark_block_size", 64),
+        ("gated_attention_enabled", True), ("gated_attention_granularity", "elementwise"),
+        ("gated_attention_head_specific", True), ("gated_attention_activation", "sigmoid"),
+        ("fuse_rmsnorm", False), ("bias", False), ("hisa_enabled", False),
+    ):
+        setattr(cfg_mla, _k, _v)
+    mla_mod = NativeMLASelfAttention(cfg_mla, layer_idx=0)
+    sd_keys_before = list(mla_mod.state_dict().keys())
+    mla_info = install_mla_optimizations(mla_mod, cfg_mla)
+    assert mla_info["fused_pipeline"] is True
+    assert list(mla_mod.state_dict().keys()) == sd_keys_before
+    prev_req = os.environ.get("MLA_REQUIRE_FUSED")
+    try:
+        os.environ["MLA_REQUIRE_FUSED"] = "1"
+        get_mla_pipeline_stats(reset=True)
+        raised_fc = False
+        try:
+            mla_mod(torch.randn(1, 64, 128))
+        except RuntimeError as exc:
+            raised_fc = "MLA_REQUIRE_FUSED=1" in str(exc)
+        assert raised_fc, "MLA_REQUIRE_FUSED=1 failed to fail-closed on CPU input!"
+    finally:
+        if prev_req is None:
+            os.environ.pop("MLA_REQUIRE_FUSED", None)
+        else:
+            os.environ["MLA_REQUIRE_FUSED"] = prev_req
+        get_mla_pipeline_stats(reset=True)
 
     # 2. Main + MTP fused_chunked CE CPU parity (with ignore_index & NaN-poisoned ignored rows)
     N, D, V = 37, 32, 128
@@ -1058,6 +1109,201 @@ def test_gate1_gpu_wave3_gdn2_intra_fusions_and_stride_parity() -> None:
 # Gate 3: Structural Kernel Launch Reduction & Zero-Spill Cache Verification
 # ---------------------------------------------------------------------------
 
+def test_gate1_gpu_wave4_mla_fused_pipeline_parity() -> None:
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        print("[Gate 1] SKIP (no CUDA BF16): Wave 4 MLA fused BSHD pipeline")
+        return
+    import copy
+    import os
+    from speed.landmark.reference import landmark_attention_factorized
+    from speed.landmark.triton_exact import triton_landmark_attention
+    from speed.mla import (
+        NativeMLASelfAttention,
+        get_mla_pipeline_stats,
+        install_mla_optimizations,
+    )
+    from speed.mla.gating import FusedGateLinearFunc, get_fused_gate_stats
+    from speed.mla.native import apply_sdpa_output_gate
+    from speed.model.config import GPTConfig
+
+    # Poison CUDA allocator to expose any unmasked empty reads or skipped-block leaks
+    _poison = torch.full((8 * 1024 * 1024,), float("nan"), device="cuda", dtype=torch.float32)
+    del _poison
+    torch.cuda.empty_cache()
+
+    torch.manual_seed(404)
+    # 1. Standalone Landmark exact _fwd + split _dq/_dkdv (W=4, exp2, swizzled) vs pure PyTorch ref
+    B, H, T, D = 2, 4, 256, 64
+    q0 = torch.randn((B, H, T, D), device="cuda", dtype=torch.bfloat16) * 0.5
+    k0 = torch.randn_like(q0) * 0.5
+    v0 = torch.randn_like(q0) * 0.5
+    do0 = torch.randn_like(q0) * 0.5
+    qr, kr, vr = [t.float().detach().requires_grad_(True) for t in (q0, k0, v0)]
+    or_ = landmark_attention_factorized(qr, kr, vr, block_size=64, scale=D ** -0.5)
+    or_.backward(do0.float())
+    qt, kt, vt = [t.clone().detach().requires_grad_(True) for t in (q0, k0, v0)]
+    ot = triton_landmark_attention(qt, kt, vt, block_size=64, scale=D ** -0.5, backward_impl="split")
+    ot.backward(do0)
+    for nm, got, ref in (
+        ("lm_out", ot, or_), ("lm_dq", qt.grad, qr.grad),
+        ("lm_dk", kt.grad, kr.grad), ("lm_dv", vt.grad, vr.grad),
+    ):
+        assert torch.isfinite(got).all(), f"{nm} non-finite"
+        rel = (got.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
+        assert rel < 0.025, f"{nm} rel={rel:.4f}"
+
+    # 2. Strided FusedGateLinearFunc parity on BOTH strided_cublas and triton_gemm modes
+    for mode in ("strided_cublas", "triton_gemm"):
+        os.environ["MLA_GATE_O_MODE"] = mode
+        get_fused_gate_stats(reset=True)
+        # Non-contiguous y via transpose(1,2) + non-contiguous gate slice inside wider tensor
+        y_backing = torch.randn((2, 4, 128, 64), device="cuda", dtype=torch.bfloat16)
+        y_strided = y_backing.transpose(1, 2)  # [2, 128, 4, 64], non-contiguous!
+        g_backing = torch.randn((2, 128, 512), device="cuda", dtype=torch.bfloat16)
+        g_strided = g_backing[:, :, 256:].view(2, 128, 4, 64)  # stride_t=512!
+        w_o = torch.randn((128, 256), device="cuda", dtype=torch.bfloat16) * 0.05
+        go = torch.randn((2, 128, 128), device="cuda", dtype=torch.bfloat16)
+        yt = y_strided.detach().clone().transpose(1, 2).transpose(1, 2).requires_grad_(True)
+        # Keep non-contiguous strided view of leaf tensor via backing slice
+        g_leaf = g_backing.detach().clone().requires_grad_(True)
+        g_view = g_leaf[:, :, 256:].view(2, 128, 4, 64)
+        w_t = w_o.detach().clone().requires_grad_(True)
+        out_t = FusedGateLinearFunc.apply(yt, g_view, w_t, None, 4, 64, 2, "sigmoid")
+        out_t.backward(go)
+        yr = y_strided.float().detach().requires_grad_(True)
+        gr = g_strided.float().detach().requires_grad_(True)
+        wr = w_o.float().detach().requires_grad_(True)
+        out_r = F.linear(apply_sdpa_output_gate(yr, gr, n_head=4, v_head_dim=64, activation="sigmoid").reshape(2, 128, 256), wr)
+        out_r.backward(go.float())
+        for nm, a, b in (
+            (f"gate_{mode}_out", out_t, out_r),
+            (f"gate_{mode}_dy", yt.grad, yr.grad),
+            (f"gate_{mode}_dg", g_leaf.grad[:, :, 256:].view(2, 128, 4, 64), gr.grad),
+            (f"gate_{mode}_dw", w_t.grad, wr.grad),
+        ):
+            rel = (a.float() - b.float()).norm() / (b.float().norm() + 1e-6)
+            assert rel < 0.02, f"{nm} rel={rel:.4f}"
+    os.environ["MLA_GATE_O_MODE"] = "auto"
+
+    # 3. Full Wave 4 BSHD Fused MLA Pipeline ON vs OFF (Local Chunk 0 + Remote Chunk 1)
+    #    Test BOTH elementwise (production) and headwise gates, BOTH sigmoid & ns_sigmoid,
+    #    and BOTH recompute_prefix=False (cached) and recompute_prefix=True!
+    cases = [
+        ("elementwise", True, "sigmoid", 2, 256, 1536, 16, "0"),
+        ("elementwise", True, "ns_sigmoid", 1, 256, 1536, 16, "1"),
+        ("headwise", True, "sigmoid", 1, 256, 1536, 16, "0"),
+    ]
+    prev_pipe = os.environ.get("MLA_FUSED_PIPELINE")
+    prev_req = os.environ.get("MLA_REQUIRE_FUSED")
+    try:
+        get_mla_pipeline_stats(reset=True)
+        for gran, head_spec, act, Bc, Tc, NPc, top_m, recomp_pol in cases:
+            cfg = GPTConfig()
+            for _k, _v in (
+                ("n_layer", 4), ("n_embd", 256), ("n_head", 4), ("block_size", Tc),
+                ("mla_kv_rank", 64), ("mla_q_rank", 64), ("mla_qk_nope_head_dim", 48),
+                ("mla_qk_rope_head_dim", 16), ("mla_v_head_dim", 64), ("mla_use_nope", True),
+                ("landmark_enabled", True), ("landmark_backend", "triton"), ("landmark_block_size", 64),
+                ("landmark_remote_top_m", top_m), ("landmark_remote_route_tile", 64),
+                ("landmark_remote_route_query_chunk", 2048),
+                ("hisa_enabled", False), ("hisa_block_top_m", top_m), ("hisa_token_top_k", 0),
+                ("gated_attention_enabled", True), ("gated_attention_granularity", gran),
+                ("gated_attention_head_specific", head_spec), ("gated_attention_activation", act),
+                ("mla_recompute_prefix", recomp_pol),
+                ("fuse_rmsnorm", True), ("bias", False),
+            ):
+                setattr(cfg, _k, _v)
+
+            base_mod = NativeMLASelfAttention(cfg, layer_idx=0).to(device="cuda", dtype=torch.bfloat16)
+            mod_ref = copy.deepcopy(base_mod)
+            mod_fus = copy.deepcopy(base_mod)
+
+            os.environ["MLA_FUSED_PIPELINE"] = "0"
+            os.environ["MLA_REQUIRE_FUSED"] = "0"
+            install_mla_optimizations(mod_ref, cfg)
+
+            os.environ["MLA_FUSED_PIPELINE"] = "1"
+            os.environ["MLA_REQUIRE_FUSED"] = "1"
+            install_mla_optimizations(mod_fus, cfg)
+
+            # Chunk 0: local-only
+            x0 = torch.randn((Bc, Tc, 256), device="cuda", dtype=torch.bfloat16) * 0.5
+            dy0 = torch.randn_like(x0) * 0.5
+            x0_r = x0.clone().requires_grad_(True)
+            x0_f = x0.clone().requires_grad_(True)
+
+            os.environ["MLA_FUSED_PIPELINE"] = "0"
+            os.environ["MLA_REQUIRE_FUSED"] = "0"
+            y0_r, mem0_r = mod_ref.forward_logical_chunk(x0_r, memory=None, max_history_tokens=NPc)
+            y0_r.backward(dy0)
+
+            os.environ["MLA_FUSED_PIPELINE"] = "1"
+            os.environ["MLA_REQUIRE_FUSED"] = "1"
+            y0_f, mem0_f = mod_fus.forward_logical_chunk(x0_f, memory=None, max_history_tokens=NPc)
+            y0_f.backward(dy0)
+
+            for nm, a, b in (
+                (f"{gran}_{act}_c0_y", y0_f, y0_r),
+                (f"{gran}_{act}_c0_dx", x0_f.grad, x0_r.grad),
+                (f"{gran}_{act}_c0_mem_c", mem0_f["compressed_kv"], mem0_r["compressed_kv"]),
+                (f"{gran}_{act}_c0_mem_r", mem0_f["k_rope"], mem0_r["k_rope"]),
+            ):
+                assert torch.isfinite(a).all(), f"{nm} non-finite"
+                rel = (a.float() - b.float()).norm() / (b.float().norm() + 1e-6)
+                assert rel < 0.025, f"{nm} rel={rel:.4f}"
+            for (pn, pf), (_, pr) in zip(mod_fus.named_parameters(), mod_ref.named_parameters()):
+                rel = (pf.grad.float() - pr.grad.float()).norm() / (pr.grad.float().norm() + 1e-6)
+                assert rel < 0.03, f"{gran}_{act}_c0 grad {pn} rel={rel:.4f}"
+
+            # Chunk 1: remote sparse (with NPc detached compressed history)
+            mod_ref.zero_grad(set_to_none=True)
+            mod_fus.zero_grad(set_to_none=True)
+            hist_c = torch.randn((Bc, NPc, 64), device="cuda", dtype=torch.bfloat16) * 0.5
+            hist_r = torch.randn((Bc, NPc, 1, 16), device="cuda", dtype=torch.bfloat16) * 0.5
+            mem_in = {"compressed_kv": hist_c, "k_rope": hist_r}
+            x1 = torch.randn((Bc, Tc, 256), device="cuda", dtype=torch.bfloat16) * 0.5
+            dy1 = torch.randn_like(x1) * 0.5
+            x1_r = x1.clone().requires_grad_(True)
+            x1_f = x1.clone().requires_grad_(True)
+
+            os.environ["MLA_FUSED_PIPELINE"] = "0"
+            os.environ["MLA_REQUIRE_FUSED"] = "0"
+            y1_r, mem1_r = mod_ref.forward_logical_chunk(x1_r, memory=mem_in, max_history_tokens=NPc)
+            y1_r.backward(dy1)
+
+            os.environ["MLA_FUSED_PIPELINE"] = "1"
+            os.environ["MLA_REQUIRE_FUSED"] = "1"
+            y1_f, mem1_f = mod_fus.forward_logical_chunk(x1_f, memory=mem_in, max_history_tokens=NPc)
+            y1_f.backward(dy1)
+
+            for nm, a, b in (
+                (f"{gran}_{act}_c1_y", y1_f, y1_r),
+                (f"{gran}_{act}_c1_dx", x1_f.grad, x1_r.grad),
+                (f"{gran}_{act}_c1_mem_c", mem1_f["compressed_kv"], mem1_r["compressed_kv"]),
+                (f"{gran}_{act}_c1_mem_r", mem1_f["k_rope"], mem1_r["k_rope"]),
+            ):
+                assert torch.isfinite(a).all(), f"{nm} non-finite"
+                rel = (a.float() - b.float()).norm() / (b.float().norm() + 1e-6)
+                assert rel < 0.03, f"{nm} rel={rel:.4f}"
+            for (pn, pf), (_, pr) in zip(mod_fus.named_parameters(), mod_ref.named_parameters()):
+                rel = (pf.grad.float() - pr.grad.float()).norm() / (pr.grad.float().norm() + 1e-6)
+                assert rel < 0.035, f"{gran}_{act}_c1 grad {pn} rel={rel:.4f}"
+
+        st = get_mla_pipeline_stats(reset=False)
+        assert st["local_fused_hits"] >= 3 and st["remote_fused_hits"] >= 3, f"Bad pipeline hits: {st}"
+        assert st["fallback_hits"] == 0, f"Unexpected MLA pipeline fallbacks: {st}"
+        print(f"[Gate 1] PASS: Wave 4 MLA fused BSHD pipeline parity (local+remote, 3 gate configs, stats={st})")
+    finally:
+        if prev_pipe is None:
+            os.environ.pop("MLA_FUSED_PIPELINE", None)
+        else:
+            os.environ["MLA_FUSED_PIPELINE"] = prev_pipe
+        if prev_req is None:
+            os.environ.pop("MLA_REQUIRE_FUSED", None)
+        else:
+            os.environ["MLA_REQUIRE_FUSED"] = prev_req
+
+
 def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
     if not torch.cuda.is_available():
         print("[Gate 3] SKIP (no CUDA): kernel ledger & spill audit")
@@ -1198,6 +1444,73 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
     assert not any("chunk_gdn2_fwd_kernel_intra_sub_chunk" in n for n in gdn_f_names), f"Leaked old intra_sub_chunk: {gdn_f_names}"
     assert not any("kda_gate_cumsum_bwd_d128_kernel" in n for n in gdn_f_names), f"Leaked separate gate_cumsum_bwd: {gdn_f_names}"
 
+    # 2e. Wave 4 MLA zero-copy BSHD pipeline launch & glue-kernel elimination check
+    from speed.mla import NativeMLASelfAttention, install_mla_optimizations
+    from speed.model.config import GPTConfig
+    cfg_w4 = GPTConfig()
+    for _k, _v in (
+        ("n_layer", 4), ("n_embd", 256), ("n_head", 4), ("block_size", 512),
+        ("mla_kv_rank", 64), ("mla_q_rank", 64), ("mla_qk_nope_head_dim", 48),
+        ("mla_qk_rope_head_dim", 16), ("mla_v_head_dim", 64), ("mla_use_nope", True),
+        ("landmark_enabled", True), ("landmark_backend", "triton"), ("landmark_block_size", 64),
+        ("landmark_remote_top_m", 16), ("landmark_remote_route_tile", 64),
+        ("landmark_remote_route_query_chunk", 2048),
+        ("hisa_enabled", False), ("hisa_block_top_m", 16), ("hisa_token_top_k", 0),
+        ("gated_attention_enabled", True), ("gated_attention_granularity", "elementwise"),
+        ("gated_attention_head_specific", True), ("gated_attention_activation", "sigmoid"),
+        ("mla_recompute_prefix", "0"), ("fuse_rmsnorm", True), ("bias", False),
+    ):
+        setattr(cfg_w4, _k, _v)
+    m_w4_u = NativeMLASelfAttention(cfg_w4, layer_idx=0).to(device="cuda", dtype=dtype)
+    m_w4_f = NativeMLASelfAttention(cfg_w4, layer_idx=0).to(device="cuda", dtype=dtype)
+    os.environ["MLA_FUSED_PIPELINE"] = "0"
+    install_mla_optimizations(m_w4_u, cfg_w4)
+    os.environ["MLA_FUSED_PIPELINE"] = "1"
+    install_mla_optimizations(m_w4_f, cfg_w4)
+    xm = torch.randn((1, 512, 256), device="cuda", dtype=dtype, requires_grad=True)
+    dym = torch.randn_like(xm)
+    mem_w4 = {
+        "compressed_kv": torch.randn((1, 1536, 64), device="cuda", dtype=dtype),
+        "k_rope": torch.randn((1, 1536, 1, 16), device="cuda", dtype=dtype),
+    }
+
+    def _run_mla_u():
+        os.environ["MLA_FUSED_PIPELINE"] = "0"
+        xm.grad = None
+        m_w4_u.zero_grad(set_to_none=True)
+        y, _ = m_w4_u.forward_logical_chunk(xm, memory=mem_w4, max_history_tokens=0)
+        y.backward(dym)
+
+    def _run_mla_f():
+        os.environ["MLA_FUSED_PIPELINE"] = "1"
+        xm.grad = None
+        m_w4_f.zero_grad(set_to_none=True)
+        y, _ = m_w4_f.forward_logical_chunk(xm, memory=mem_w4, max_history_tokens=0)
+        y.backward(dym)
+
+    n_mla_u, _ = _count_kernels(_run_mla_u)
+    n_mla_f, mla_f_names = _count_kernels(_run_mla_f)
+    assert n_mla_f <= n_mla_u - 12, f"Wave 4 MLA did not cut launches sharply: fused={n_mla_f} vs unfused={n_mla_u}"
+    for req_k in (
+        "_mla_dual_rmsnorm_fwd_kernel",
+        "_mla_pack_k_bhtd_fwd_kernel",
+        "_mla_landmark_bshd_fwd_kernel",
+        "_mla_landmark_bshd_dq_kernel",
+        "_mla_landmark_bshd_dkdv_kernel",
+        "_mla_dual_rmsnorm_krope_bwd_kernel",
+        "_fused_gate_bwd_kernel",
+    ):
+        assert any(req_k in n for n in mla_f_names), f"Missing {req_k} in {mla_f_names}"
+    for banned_k in (
+        "_mla_pack_qkv_heads_fwd_kernel",
+        "_mla_pack_qkv_heads_bwd_kernel",
+        "_remote_sparse_merge_fwd_kernel",
+        "_remote_sparse_dq_kernel",
+        "_delta_kernel",
+        "CatArray",
+    ):
+        assert not any(banned_k in n for n in mla_f_names), f"Leaked banned kernel {banned_k} in {mla_f_names}"
+
     # 3. Inspect compiled Triton kernels for ZERO register spills on our modified kernels
     props = torch.cuda.get_device_properties(0)
     gpu_spec = prof_mod._lookup_gpu_spec(
@@ -1208,6 +1521,8 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
     target_syms = {
         "_add_rmsnorm_fwd_kernel",
         "_add_rmsnorm_bwd_kernel",
+        "_mla_gate_fwd_kernel",
+        "_fused_gate_linear_fwd_kernel",
         "_fused_gate_bwd_kernel",
         "_bw_sigmoid_fwd_kernel",
         "_bw_sigmoid_bwd_kernel",
@@ -1221,18 +1536,35 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
         "kda_gate_cumsum_bwd_d128_kernel",
         "chunk_gdn2_fwd_kernel_intra_fused",
         "chunk_gdn2_bwd_kernel_intra_gate_fused",
+        "_fwd_kernel",
+        "_dq_kernel",
+        "_dkdv_kernel",
+        "_remote_sparse_merge_fwd_kernel",
+        "_remote_sparse_dq_kernel",
+        "_mla_dual_rmsnorm_fwd_kernel",
+        "_mla_pack_k_bhtd_fwd_kernel",
+        "_mla_dual_rmsnorm_krope_bwd_kernel",
+        "_mla_dual_dw_reduce_kernel",
+        "_mla_remote_score_bshd_kernel",
+        "_mla_cast_routes_and_mark_active_kernel",
+        "_mla_landmark_bshd_fwd_kernel",
+        "_mla_landmark_bshd_dq_kernel",
+        "_mla_landmark_bshd_dkdv_kernel",
     }
+    spilled = []
     for row in cache_rows:
         sym = row.get("symbol", "")
         if sym in target_syms:
             checked[sym] = max(checked.get(sym, 0), int(row.get("n_spills", 0)))
             if sym in ("_bw_sigmoid_fwd_kernel", "_bw_sigmoid_bwd_kernel", "_rope_packed_kernel", "_silu_fwd_kernel", "_silu_bwd_recompute_a_kernel", "_combine_scaled_dw_inplace_kernel"):
                 assert int(row.get("n_regs", 999)) <= 64, f"{sym} regs too high: {row}"
-            assert int(row.get("n_spills", 0)) == 0, f"Register spill detected in {sym}: {row}"
+            if int(row.get("n_spills", 0)) != 0:
+                spilled.append((sym, row))
+    assert not spilled, f"Register spills detected in target kernels: {spilled}"
     print(
         f"[Gate 3] PASS: add_rmsnorm launches {n_eager}->{n_fused} | "
-        f"mla_gate launches {n_eg_g}->{n_fu_g} | g_up bias launches {n_g3d}->{n_g2d} | "
-        f"split_lin CatArray eliminated | zero-spill kernels={checked}"
+        f"mla_gate launches {n_eg_g}->{n_fu_g} | mla_remote launches {n_mla_u}->{n_mla_f} | "
+        f"g_up bias launches {n_g3d}->{n_g2d} | split_lin CatArray eliminated | zero-spill kernels={checked}"
     )
 
 
@@ -1248,5 +1580,6 @@ if __name__ == "__main__":
     test_gate1_gpu_rope_packed_and_hisa_router_parity()
     test_gate1_gpu_wave2_mlp_ce_and_gdn2_gate_bwd_parity()
     test_gate1_gpu_wave3_gdn2_intra_fusions_and_stride_parity()
+    test_gate1_gpu_wave4_mla_fused_pipeline_parity()
     test_gate3_gpu_kernel_ledger_and_zero_spills()
     print("ALL TESTS PASSED")

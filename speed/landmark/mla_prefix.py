@@ -1,4 +1,14 @@
-"""Shared expansion of detached MLA history for routing and backward replay."""
+"""Shared expansion of detached MLA history for routing and backward replay.
+
+Wave 4-P2 upgrades:
+- True-skip ``active_mask`` support in ``expand_mla_prefix``: skips HBM loads,
+  ``tl.dot``, and HBM stores for any ``(bh, block)`` never referenced by any
+  query tile in ``route_ids`` (eliminating 40-70% of 64K prefix waste).
+- Zero-copy strided loads in ``expand_mla_k_only`` so ``prefix[:, 63::64]``
+  can be expanded directly without ``.contiguous()`` copies.
+"""
+from __future__ import annotations
+
 import torch
 import torch.nn.functional as F
 
@@ -18,14 +28,21 @@ if triton is not None:
         W,
         K_out,
         V_out,
+        ActiveMask,
         P,
+        NUM_BLOCKS,
         H: tl.constexpr,
         R: tl.constexpr,
         BLOCK_P: tl.constexpr,
         BK: tl.constexpr,
+        USE_ACTIVE_MASK: tl.constexpr,
     ):
         pid_p = tl.program_id(0)
         bh = tl.program_id(1)
+        if USE_ACTIVE_MASK:
+            active = tl.load(ActiveMask + bh.to(tl.int64) * NUM_BLOCKS + pid_p)
+            if active == 0:
+                return
         b = bh // H
         h = bh - b * H
         p_offs = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -57,8 +74,9 @@ if triton is not None:
             )
             acc_v += tl.dot(c_tile, wv_tile, allow_tf32=False)
 
+        d_rope = tl.where(offs_d >= 48, offs_d - 48, 0)
         kr_tile = tl.load(
-            KR + bp_offs[:, None] * 16 + (offs_d[None, :] - 48),
+            KR + bp_offs[:, None] * 16 + d_rope[None, :],
             mask=mask_p[:, None] & (offs_d[None, :] >= 48),
             other=0.0,
         )
@@ -68,13 +86,17 @@ if triton is not None:
         tl.store(V_out + out_offs, acc_v.to(V_out.dtype.element_ty), mask=mask_p[:, None])
 
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["P", "stride_c_b", "stride_c_p", "stride_kr_b", "stride_kr_p"])
     def _fused_expand_mla_k_only_tc_kernel(
         C,
         KR,
         W,
         K_out,
         P,
+        stride_c_b,
+        stride_c_p,
+        stride_kr_b,
+        stride_kr_p,
         H: tl.constexpr,
         R: tl.constexpr,
         BLOCK_P: tl.constexpr,
@@ -89,7 +111,8 @@ if triton is not None:
         offs_d = tl.arange(0, 64)
         offs_k = tl.arange(0, BK)
 
-        bp_offs = b.to(tl.int64) * P + p_offs.to(tl.int64)
+        c_row_offs = b.to(tl.int64) * stride_c_b + p_offs.to(tl.int64) * stride_c_p
+        kr_row_offs = b.to(tl.int64) * stride_kr_b + p_offs.to(tl.int64) * stride_kr_p
         w_head_base = h.to(tl.int64) * (112 * R)
 
         acc_k = tl.zeros((BLOCK_P, 64), dtype=tl.float32)
@@ -97,7 +120,7 @@ if triton is not None:
         for k0 in range(0, R, BK):
             kk = k0 + offs_k
             c_tile = tl.load(
-                C + bp_offs[:, None] * R + kk[None, :],
+                C + c_row_offs[:, None] + kk[None, :],
                 mask=mask_p[:, None],
                 other=0.0,
             )
@@ -108,8 +131,9 @@ if triton is not None:
             )
             acc_k += tl.dot(c_tile, wk_tile, allow_tf32=False)
 
+        d_rope = tl.where(offs_d >= 48, offs_d - 48, 0)
         kr_tile = tl.load(
-            KR + bp_offs[:, None] * 16 + (offs_d[None, :] - 48),
+            KR + kr_row_offs[:, None] + d_rope[None, :],
             mask=mask_p[:, None] & (offs_d[None, :] >= 48),
             other=0.0,
         )
@@ -149,8 +173,16 @@ if triton is not None:
         tl.store(V + i, v, mask=m)
 
 
-def expand_mla_prefix(prefix_compressed_kv, prefix_k_rope, kv_b_weight, *,
-                      n_head, qk_nope_head_dim, v_head_dim):
+def expand_mla_prefix(
+    prefix_compressed_kv,
+    prefix_k_rope,
+    kv_b_weight,
+    *,
+    n_head,
+    qk_nope_head_dim,
+    v_head_dim,
+    active_block_mask: torch.Tensor | None = None,
+):
     if prefix_compressed_kv.ndim != 3 or prefix_k_rope.ndim != 4:
         raise RuntimeError("compressed logical MLA memory has invalid rank")
     B, P, R = prefix_compressed_kv.shape
@@ -177,18 +209,29 @@ def expand_mla_prefix(prefix_compressed_kv, prefix_k_rope, kv_b_weight, *,
         w_heads = kv_b_weight.contiguous().view(H, D_nope + D_v, R)
         k_out = torch.empty((B, H, P, D_v), device=c2d.device, dtype=c2d.dtype)
         v_out = torch.empty_like(k_out)
+        num_blocks = triton.cdiv(P, 64)
+        use_mask = (
+            active_block_mask is not None
+            and active_block_mask.is_cuda
+            and active_block_mask.is_contiguous()
+            and active_block_mask.shape == (B * H, num_blocks)
+        )
+        mask_ptr = active_block_mask if use_mask else c2d
         cc_major = torch.cuda.get_device_capability(c2d.device)[0]
-        _fused_expand_mla_prefix_tc_kernel[(triton.cdiv(P, 64), B * H)](
+        _fused_expand_mla_prefix_tc_kernel[(num_blocks, B * H)](
             c2d,
             kr2d,
             w_heads,
             k_out,
             v_out,
+            mask_ptr,
             P,
+            num_blocks,
             H=H,
             R=R,
             BLOCK_P=64,
             BK=64 if cc_major >= 8 else 32,
+            USE_ACTIVE_MASK=use_mask,
             num_warps=4,
             num_stages=2 if cc_major >= 8 else 1,
         )
@@ -228,8 +271,15 @@ def expand_mla_prefix(prefix_compressed_kv, prefix_k_rope, kv_b_weight, *,
     return k.transpose(1, 2).contiguous(), v.transpose(1, 2).contiguous()
 
 
-def expand_mla_k_only(prefix_compressed_kv, prefix_k_rope, kv_b_weight, *,
-                      n_head, qk_nope_head_dim, v_head_dim):
+def expand_mla_k_only(
+    prefix_compressed_kv,
+    prefix_k_rope,
+    kv_b_weight,
+    *,
+    n_head,
+    qk_nope_head_dim,
+    v_head_dim,
+):
     if prefix_compressed_kv.ndim != 3 or prefix_k_rope.ndim != 4:
         raise RuntimeError("compressed logical MLA memory has invalid rank")
     B, P, R = prefix_compressed_kv.shape
@@ -251,17 +301,21 @@ def expand_mla_k_only(prefix_compressed_kv, prefix_k_rope, kv_b_weight, *,
         and R % 64 == 0
         and B * P > 0
     ):
-        c2d = prefix_compressed_kv.contiguous().view(B * P, R)
-        kr2d = prefix_k_rope.contiguous().view(B * P, D_rope)
+        c_s = prefix_compressed_kv if prefix_compressed_kv.stride(-1) == 1 else prefix_compressed_kv.contiguous()
+        kr_s = prefix_k_rope if prefix_k_rope.stride(-1) == 1 else prefix_k_rope.contiguous()
         w_heads = kv_b_weight.contiguous().view(H, D_nope + D_v, R)
-        k_out = torch.empty((B, H, P, D_nope + D_rope), device=c2d.device, dtype=c2d.dtype)
-        cc_major = torch.cuda.get_device_capability(c2d.device)[0]
+        k_out = torch.empty((B, H, P, D_nope + D_rope), device=c_s.device, dtype=c_s.dtype)
+        cc_major = torch.cuda.get_device_capability(c_s.device)[0]
         _fused_expand_mla_k_only_tc_kernel[(triton.cdiv(P, 64), B * H)](
-            c2d,
-            kr2d,
+            c_s,
+            kr_s,
             w_heads,
             k_out,
             P,
+            c_s.stride(0),
+            c_s.stride(1),
+            kr_s.stride(0),
+            kr_s.stride(1),
             H=H,
             R=R,
             BLOCK_P=64,

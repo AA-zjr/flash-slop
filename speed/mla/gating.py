@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
@@ -60,12 +61,12 @@ except ImportError as _exc:
     tl = _UnavailableTL()  # type: ignore[assignment]
 
 
-# Pure gate config & math helpers are imported from .native; below is the
-# Triton Fusion Island B (FusedGateLinearFunc) optimization.
-
 _FUSED_GATE_STATS: dict[str, int] = {
     "fwd_hits": 0,
+    "fwd_strided_cublas_hits": 0,
+    "fwd_triton_gemm_hits": 0,
     "bwd_triton_hits": 0,
+    "bwd_fused_delta_hits": 0,
     "bwd_fallback_hits": 0,
 }
 
@@ -84,14 +85,92 @@ def _gate_kind(granularity: str, head_specific: bool) -> int:
     return 2 if head_specific else 3
 
 
-@triton.jit
+def _resolve_gate_o_mode() -> str:
+    mode = os.environ.get("MLA_GATE_O_MODE", "auto").strip().lower()
+    if mode in ("auto", "strided_cublas"):
+        return "strided_cublas"
+    if mode in ("triton_gemm", "fused_gemm"):
+        return "triton_gemm"
+    raise RuntimeError(
+        f"MLA_GATE_O_MODE must be auto|strided_cublas|triton_gemm, got {mode!r}"
+    )
+
+
+@triton.jit(do_not_specialize=["M", "T", "stride_y_b", "stride_y_t", "stride_y_h", "stride_g_b", "stride_g_t", "stride_g_h"])
+def _mla_gate_fwd_kernel(
+    y_ptr,
+    gate_ptr,
+    gated_out_ptr,
+    M,
+    T,
+    stride_y_b,
+    stride_y_t,
+    stride_y_h,
+    stride_g_b,
+    stride_g_t,
+    stride_g_h,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    GATE_KIND: tl.constexpr,
+    NS_SIGMOID: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Zero-copy strided gate forward: accepts BSHD or BHTD-transposed y and
+    strided gate_score (e.g. slice inside qkv_latent) without .contiguous() copies.
+    """
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    dims = tl.arange(0, BLOCK_D)
+    m_r = rows < M
+    m_d = dims < D
+    m_rd = m_r[:, None] & m_d[None, :]
+
+    b = rows // T
+    t = rows - b * T
+    y_off = b[:, None] * stride_y_b + t[:, None] * stride_y_t + pid_h * stride_y_h + dims[None, :]
+    y = tl.load(y_ptr + y_off, mask=m_rd, other=0.0).to(tl.float32)
+
+    if GATE_KIND == 0:
+        raw = tl.load(gate_ptr + b * stride_g_b + t * stride_g_t + pid_h * stride_g_h, mask=m_r, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = (0.5 + 0.5 * sig if NS_SIGMOID else sig)[:, None]
+    elif GATE_KIND == 1:
+        raw = tl.load(gate_ptr + b * stride_g_b + t * stride_g_t, mask=m_r, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = (0.5 + 0.5 * sig if NS_SIGMOID else sig)[:, None]
+    elif GATE_KIND == 2:
+        g_off = b[:, None] * stride_g_b + t[:, None] * stride_g_t + pid_h * stride_g_h + dims[None, :]
+        raw = tl.load(gate_ptr + g_off, mask=m_rd, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
+    else:
+        g_off = b[:, None] * stride_g_b + t[:, None] * stride_g_t + dims[None, :]
+        raw = tl.load(gate_ptr + g_off, mask=m_rd, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
+
+    gated = (y * gate).to(gated_out_ptr.dtype.element_ty)
+    out_off = rows[:, None] * (H * D) + pid_h * D + dims[None, :]
+    tl.store(gated_out_ptr + out_off, gated, mask=m_rd)
+
+
+@triton.jit(do_not_specialize=["M", "T", "stride_y_b", "stride_y_t", "stride_y_h", "stride_g_b", "stride_g_t", "stride_g_h"])
 def _fused_gate_linear_fwd_kernel(
     y_ptr,
     gate_ptr,
     weight_ptr,
     bias_ptr,
     out_ptr,
-    M: tl.constexpr,
+    M,
+    T,
+    stride_y_b,
+    stride_y_t,
+    stride_y_h,
+    stride_g_b,
+    stride_g_t,
+    stride_g_h,
     N: tl.constexpr,
     K: tl.constexpr,
     H: tl.constexpr,
@@ -102,57 +181,74 @@ def _fused_gate_linear_fwd_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
 ):
+    """L2-swizzled strided fused gate + o_proj GEMM (used when MLA_GATE_O_MODE=triton_gemm)."""
     pid = tl.program_id(0)
-    grid_n = tl.cdiv(N, BLOCK_N)
-    pid_m = pid // grid_n
-    pid_n = pid - pid_m * grid_n
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
+    m_mask = offs_m < M
+    n_mask = offs_n < N
+    b = offs_m // T
+    t = offs_m - b * T
+    y_row_base = b * stride_y_b + t * stride_y_t
+    g_row_base = b * stride_g_b + t * stride_g_t
+
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k_block in range(0, tl.cdiv(K, BLOCK_K)):
         kk = k_block * BLOCK_K + offs_k
-        y = tl.load(
-            y_ptr + offs_m[:, None] * K + kk[None, :],
-            mask=(offs_m[:, None] < M) & (kk[None, :] < K),
-            other=0.0,
-        ).to(tl.float32)
+        k_mask = kk < K
         head = kk // D
         dim = kk - head * D
+        y_off = y_row_base[:, None] + head[None, :].to(tl.int64) * stride_y_h + dim[None, :]
+        y = tl.load(y_ptr + y_off, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
         if GATE_KIND == 0:
-            gate_off = offs_m[:, None] * H + head[None, :]
+            gate_off = g_row_base[:, None] + head[None, :].to(tl.int64) * stride_g_h
         elif GATE_KIND == 1:
-            gate_off = offs_m[:, None]
+            gate_off = g_row_base[:, None]
         elif GATE_KIND == 2:
-            gate_off = offs_m[:, None] * K + kk[None, :]
+            gate_off = g_row_base[:, None] + head[None, :].to(tl.int64) * stride_g_h + dim[None, :]
         else:
-            gate_off = offs_m[:, None] * D + dim[None, :]
-        raw = tl.load(
-            gate_ptr + gate_off,
-            mask=(offs_m[:, None] < M) & (kk[None, :] < K),
-            other=0.0,
-        ).to(tl.float32)
+            gate_off = g_row_base[:, None] + dim[None, :]
+        raw = tl.load(gate_ptr + gate_off, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
         sig = tl.sigmoid(raw)
         gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
         a = (y * gate).to(y_ptr.dtype.element_ty)
         w = tl.load(
             weight_ptr + offs_n[None, :] * K + kk[:, None],
-            mask=(offs_n[None, :] < N) & (kk[:, None] < K),
+            mask=n_mask[None, :] & k_mask[:, None],
             other=0.0,
         )
         acc += tl.dot(a, w)
     if HAS_BIAS:
-        bias = tl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
+        bias = tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
         acc += bias[None, :]
     tl.store(
         out_ptr + offs_m[:, None] * N + offs_n[None, :],
         acc.to(out_ptr.dtype.element_ty),
-        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+        mask=m_mask[:, None] & n_mask[None, :],
     )
 
 
-@triton.jit(do_not_specialize=["M"])
+@triton.jit(
+    do_not_specialize=[
+        "M", "T",
+        "stride_y_b", "stride_y_t", "stride_y_h",
+        "stride_g_b", "stride_g_t", "stride_g_h",
+        "stride_gy_b", "stride_gy_t", "stride_gy_h",
+        "stride_gg_b", "stride_gg_t", "stride_gg_h",
+    ]
+)
 def _fused_gate_bwd_kernel(
     y_ptr,
     grad_gated_ptr,
@@ -160,72 +256,263 @@ def _fused_gate_bwd_kernel(
     gated_out_ptr,
     grad_y_out_ptr,
     grad_gate_out_ptr,
+    delta_out_ptr,
     M,
+    T,
+    stride_y_b,
+    stride_y_t,
+    stride_y_h,
+    stride_g_b,
+    stride_g_t,
+    stride_g_h,
+    stride_gy_b,
+    stride_gy_t,
+    stride_gy_h,
+    stride_gg_b,
+    stride_gg_t,
+    stride_gg_h,
     H: tl.constexpr,
     D: tl.constexpr,
     GATE_KIND: tl.constexpr,
     NS_SIGMOID: tl.constexpr,
+    COMPUTE_DELTA: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    """Single-pass fused gate backward: emits gated=y*gate, grad_y=grad_gated*gate,
-    and per-head/element grad_gate without materializing intermediate [M, H*D] tensors.
+    """Single-pass strided fused gate backward:
+    - Reads strided y (BSHD or BHTD view) & strided gate_score (directly inside qkv_latent)
+    - Emits contiguous gated=y*gate (for o_proj dW GEMM)
+    - Emits grad_y directly in caller's layout (zero do.contiguous() copy!)
+    - Emits grad_gate directly into caller's destination (e.g. dqkv_latent slice, zero CatArray!)
+    - Optionally computes Landmark Delta = sum(y * grad_y_bf16, dim=-1) in-register (zero _delta_kernel!)
     """
     pid_m = tl.program_id(0).to(tl.int64)
-    pid_h = tl.program_id(1)
+    pid_h = tl.program_id(1).to(tl.int64)
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     dims = tl.arange(0, BLOCK_D)
     m_r = rows < M
     m_d = dims < D
     m_rd = m_r[:, None] & m_d[None, :]
 
+    b = rows // T
+    t = rows - b * T
     K = H * D
-    base_off = rows.to(tl.int64)[:, None] * K + pid_h * D + dims[None, :]
-    y = tl.load(y_ptr + base_off, mask=m_rd, other=0.0).to(tl.float32)
-    gg = tl.load(grad_gated_ptr + base_off, mask=m_rd, other=0.0).to(tl.float32)
+    contig_off = rows[:, None] * K + pid_h * D + dims[None, :]
+    y_off = b[:, None] * stride_y_b + t[:, None] * stride_y_t + pid_h * stride_y_h + dims[None, :]
+    y = tl.load(y_ptr + y_off, mask=m_rd, other=0.0).to(tl.float32)
+    gg = tl.load(grad_gated_ptr + contig_off, mask=m_rd, other=0.0).to(tl.float32)
 
     if GATE_KIND == 0:
-        raw = tl.load(gate_ptr + rows.to(tl.int64) * H + pid_h, mask=m_r, other=0.0).to(tl.float32)
+        raw = tl.load(gate_ptr + b * stride_g_b + t * stride_g_t + pid_h * stride_g_h, mask=m_r, other=0.0).to(tl.float32)
         sig = tl.sigmoid(raw)
         gate = (0.5 + 0.5 * sig if NS_SIGMOID else sig)[:, None]
         deriv = ((0.5 if NS_SIGMOID else 1.0) * sig * (1.0 - sig))[:, None]
     elif GATE_KIND == 1:
-        raw = tl.load(gate_ptr + rows.to(tl.int64), mask=m_r, other=0.0).to(tl.float32)
+        raw = tl.load(gate_ptr + b * stride_g_b + t * stride_g_t, mask=m_r, other=0.0).to(tl.float32)
         sig = tl.sigmoid(raw)
         gate = (0.5 + 0.5 * sig if NS_SIGMOID else sig)[:, None]
         deriv = ((0.5 if NS_SIGMOID else 1.0) * sig * (1.0 - sig))[:, None]
     elif GATE_KIND == 2:
-        raw = tl.load(gate_ptr + base_off, mask=m_rd, other=0.0).to(tl.float32)
+        g_off = b[:, None] * stride_g_b + t[:, None] * stride_g_t + pid_h * stride_g_h + dims[None, :]
+        raw = tl.load(gate_ptr + g_off, mask=m_rd, other=0.0).to(tl.float32)
         sig = tl.sigmoid(raw)
         gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
         deriv = (0.5 if NS_SIGMOID else 1.0) * sig * (1.0 - sig)
     else:
-        raw = tl.load(
-            gate_ptr + rows.to(tl.int64)[:, None] * D + dims[None, :], mask=m_rd, other=0.0
-        ).to(tl.float32)
+        g_off = b[:, None] * stride_g_b + t[:, None] * stride_g_t + dims[None, :]
+        raw = tl.load(gate_ptr + g_off, mask=m_rd, other=0.0).to(tl.float32)
         sig = tl.sigmoid(raw)
         gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
         deriv = (0.5 if NS_SIGMOID else 1.0) * sig * (1.0 - sig)
 
-    gated = y * gate
-    grad_y = gg * gate
-    tl.store(gated_out_ptr + base_off, gated.to(gated_out_ptr.dtype.element_ty), mask=m_rd)
-    tl.store(grad_y_out_ptr + base_off, grad_y.to(grad_y_out_ptr.dtype.element_ty), mask=m_rd)
+    gated = (y * gate).to(gated_out_ptr.dtype.element_ty)
+    grad_y_cast = (gg * gate).to(grad_y_out_ptr.dtype.element_ty)
+    tl.store(gated_out_ptr + contig_off, gated, mask=m_rd)
+    gy_off = b[:, None] * stride_gy_b + t[:, None] * stride_gy_t + pid_h * stride_gy_h + dims[None, :]
+    tl.store(grad_y_out_ptr + gy_off, grad_y_cast, mask=m_rd)
+
+    if COMPUTE_DELTA:
+        # Bit-exact match with _delta_kernel (uses BF16-rounded dO cast to fp32)
+        y_cast = y.to(y_ptr.dtype.element_ty).to(tl.float32)
+        delta_val = tl.sum(tl.where(m_rd, y_cast * grad_y_cast.to(tl.float32), 0.0), axis=1)
+        tl.store(delta_out_ptr + (b * H + pid_h) * T + t, delta_val, mask=m_r)
 
     raw_g = tl.where(m_rd, gg * y * deriv, 0.0)
     if GATE_KIND == 0 or GATE_KIND == 1:
         g_head = tl.sum(raw_g, axis=1)
         tl.store(
-            grad_gate_out_ptr + rows.to(tl.int64) * H + pid_h,
+            grad_gate_out_ptr + b * stride_gg_b + t * stride_gg_t + pid_h * stride_gg_h,
             g_head.to(grad_gate_out_ptr.dtype.element_ty),
             mask=m_r,
         )
     else:
+        gg_off = b[:, None] * stride_gg_b + t[:, None] * stride_gg_t + pid_h * stride_gg_h + dims[None, :]
         tl.store(
-            grad_gate_out_ptr + base_off,
+            grad_gate_out_ptr + gg_off,
             raw_g.to(grad_gate_out_ptr.dtype.element_ty),
             mask=m_rd,
         )
+
+
+def _norm_strided_y(y: torch.Tensor) -> torch.Tensor:
+    """Keep BSHD or BHTD-transposed y zero-copy when dim-stride == 1."""
+    if y.stride(-1) == 1:
+        return y
+    return y.contiguous()
+
+
+def _norm_strided_gate(gate_score: torch.Tensor, kind: int) -> torch.Tensor:
+    """Keep strided gate_score (e.g. slice inside qkv_latent) zero-copy when dim-stride == 1."""
+    if kind in (0, 1):
+        if gate_score.stride(-1) == 1:
+            return gate_score
+        return gate_score.contiguous()
+    if gate_score.stride(-1) == 1:
+        return gate_score
+    return gate_score.contiguous()
+
+
+def launch_strided_gate_fwd(
+    y: torch.Tensor,
+    gate_score: torch.Tensor,
+    *,
+    kind: int,
+    activation: str,
+) -> torch.Tensor:
+    """Compute gated = y * act(gate_score) into contiguous [M, H*D] without copying strided inputs."""
+    y_s = _norm_strided_y(y)
+    g_s = _norm_strided_gate(gate_score, kind)
+    B, T, H, D = y_s.shape
+    M = B * T
+    gated = torch.empty((M, H * D), device=y_s.device, dtype=y_s.dtype)
+    block_d = 1 << (D - 1).bit_length()
+    block_m = 8 if block_d <= 128 else 4
+    grid = (triton.cdiv(M, block_m), H)
+    _mla_gate_fwd_kernel[grid](
+        y_s,
+        g_s,
+        gated,
+        M,
+        T,
+        y_s.stride(0),
+        y_s.stride(1),
+        y_s.stride(2),
+        g_s.stride(0),
+        g_s.stride(1),
+        g_s.stride(2),
+        H=H,
+        D=D,
+        GATE_KIND=int(kind),
+        NS_SIGMOID=(str(activation) == "ns_sigmoid"),
+        BLOCK_M=block_m,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return gated
+
+
+def launch_strided_gate_bwd(
+    y: torch.Tensor,
+    grad_gated: torch.Tensor,
+    gate_score: torch.Tensor,
+    *,
+    kind: int,
+    activation: str,
+    grad_y_out: torch.Tensor | None = None,
+    grad_gate_out: torch.Tensor | None = None,
+    compute_delta: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Run strided single-pass gate backward with optional in-register Landmark Delta
+    and optional direct scatter of grad_gate into a pre-allocated buffer (e.g. dqkv_latent).
+    Returns (gated_2d, grad_y, grad_gate, delta_or_None).
+    """
+    y_s = _norm_strided_y(y)
+    g_s = _norm_strided_gate(gate_score, kind)
+    B, T, H, D = y_s.shape
+    M, K = B * T, H * D
+    grad_gated_c = grad_gated.reshape(M, K).contiguous()
+    block_d = 1 << (D - 1).bit_length()
+    gated = torch.empty((M, K), device=y_s.device, dtype=y_s.dtype)
+    if grad_y_out is None:
+        grad_y_buf = torch.empty((B, T, H, D), device=y_s.device, dtype=y_s.dtype)
+    else:
+        grad_y_buf = grad_y_out
+
+    direct_gg = grad_gate_out is not None and kind in (0, 2)
+    if direct_gg:
+        gg_buf = grad_gate_out
+        assert gg_buf is not None
+        s_gg_b, s_gg_t, s_gg_h = gg_buf.stride(0), gg_buf.stride(1), gg_buf.stride(2)
+    else:
+        if kind == 0:
+            gg_buf = torch.empty((B, T, H, 1), device=y_s.device, dtype=gate_score.dtype)
+            s_gg_b, s_gg_t, s_gg_h = gg_buf.stride(0), gg_buf.stride(1), gg_buf.stride(2)
+        elif kind == 1:
+            gg_buf = torch.empty((B, T, H, 1), device=y_s.device, dtype=torch.float32)
+            s_gg_b, s_gg_t, s_gg_h = gg_buf.stride(0), gg_buf.stride(1), gg_buf.stride(2)
+        elif kind == 2:
+            gg_buf = torch.empty((B, T, H, D), device=y_s.device, dtype=gate_score.dtype)
+            s_gg_b, s_gg_t, s_gg_h = gg_buf.stride(0), gg_buf.stride(1), gg_buf.stride(2)
+        else:
+            gg_buf = torch.empty((B, T, H, D), device=y_s.device, dtype=torch.float32)
+            s_gg_b, s_gg_t, s_gg_h = gg_buf.stride(0), gg_buf.stride(1), gg_buf.stride(2)
+
+    if compute_delta:
+        delta_buf = torch.empty((B * H, T), device=y_s.device, dtype=torch.float32)
+        delta_ptr = delta_buf
+    else:
+        delta_buf = None
+        delta_ptr = y_s  # dummy non-null pointer (never accessed when COMPUTE_DELTA=False)
+
+    block_m = 8 if block_d <= 128 else 4
+    grid = (triton.cdiv(M, block_m), H)
+    _fused_gate_bwd_kernel[grid](
+        y_s,
+        grad_gated_c,
+        g_s,
+        gated,
+        grad_y_buf,
+        gg_buf,
+        delta_ptr,
+        M,
+        T,
+        y_s.stride(0),
+        y_s.stride(1),
+        y_s.stride(2),
+        g_s.stride(0),
+        g_s.stride(1),
+        g_s.stride(2),
+        grad_y_buf.stride(0),
+        grad_y_buf.stride(1),
+        grad_y_buf.stride(2),
+        s_gg_b,
+        s_gg_t,
+        s_gg_h,
+        H=H,
+        D=D,
+        GATE_KIND=int(kind),
+        NS_SIGMOID=(str(activation) == "ns_sigmoid"),
+        COMPUTE_DELTA=bool(compute_delta),
+        BLOCK_M=block_m,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    _FUSED_GATE_STATS["bwd_triton_hits"] += 1
+    if compute_delta:
+        _FUSED_GATE_STATS["bwd_fused_delta_hits"] += 1
+
+    if direct_gg:
+        grad_gate = gg_buf
+    elif kind == 0:
+        grad_gate = gg_buf.view_as(gate_score)
+    elif kind == 1:
+        grad_gate = gg_buf.sum(dim=2, keepdim=True).view_as(gate_score).to(dtype=gate_score.dtype)
+    elif kind == 2:
+        grad_gate = gg_buf.view_as(gate_score)
+    else:
+        grad_gate = gg_buf.sum(dim=2, keepdim=True).view_as(gate_score).to(dtype=gate_score.dtype)
+
+    return gated, grad_y_buf, grad_gate, delta_buf
 
 
 def _expand_gate_torch(gate_score, M, H, D, kind, activation, dtype):
@@ -251,101 +538,87 @@ def _expand_gate_torch(gate_score, M, H, D, kind, activation, dtype):
 class FusedGateLinearFunc(torch.autograd.Function):
     @staticmethod
     def forward(ctx, y, gate_score, weight, bias, n_heads, head_dim, gate_kind, activation):
-        y = y.contiguous()
-        gate_score = gate_score.contiguous()
+        y_s = _norm_strided_y(y)
+        g_s = _norm_strided_gate(gate_score, int(gate_kind))
         weight = weight.contiguous()
-        B, T, H, D = y.shape
+        B, T, H, D = y_s.shape
         M, K, N = B * T, H * D, weight.size(0)
         if H != int(n_heads) or D != int(head_dim) or weight.size(1) != K:
             raise RuntimeError(
                 f"Fused gate-o shape mismatch: y={tuple(y.shape)}, weight={tuple(weight.shape)}, "
                 f"expected H={n_heads},D={head_dim}"
             )
-        y2 = y.view(M, K)
-        out = torch.empty((M, N), device=y.device, dtype=y.dtype)
-        bias_tensor = bias if bias is not None else weight.new_empty((1,))
-        BM, BN, BK = 32, 64, 32
-        grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN),)
-        _fused_gate_linear_fwd_kernel[grid](
-            y2,
-            gate_score,
-            weight,
-            bias_tensor,
-            out,
-            M,
-            N,
-            K,
-            H,
-            D,
-            GATE_KIND=int(gate_kind),
-            NS_SIGMOID=(str(activation) == "ns_sigmoid"),
-            HAS_BIAS=(bias is not None),
-            BLOCK_M=BM,
-            BLOCK_N=BN,
-            BLOCK_K=BK,
-            num_warps=4,
-        )
+        mode = _resolve_gate_o_mode()
+        if mode == "strided_cublas" and 0 < D <= 256 and M > 0:
+            gated = launch_strided_gate_fwd(y_s, g_s, kind=int(gate_kind), activation=str(activation))
+            out = torch.matmul(gated, weight.t())
+            if bias is not None:
+                out = out + bias
+            _FUSED_GATE_STATS["fwd_strided_cublas_hits"] += 1
+        else:
+            out = torch.empty((M, N), device=y_s.device, dtype=y_s.dtype)
+            bias_tensor = bias if bias is not None else weight.new_empty((1,))
+            BM, BN, BK = 64, 64, 32
+            grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN),)
+            _fused_gate_linear_fwd_kernel[grid](
+                y_s,
+                g_s,
+                weight,
+                bias_tensor,
+                out,
+                M,
+                T,
+                y_s.stride(0),
+                y_s.stride(1),
+                y_s.stride(2),
+                g_s.stride(0),
+                g_s.stride(1),
+                g_s.stride(2),
+                N=N,
+                K=K,
+                H=H,
+                D=D,
+                GATE_KIND=int(gate_kind),
+                NS_SIGMOID=(str(activation) == "ns_sigmoid"),
+                HAS_BIAS=(bias is not None),
+                BLOCK_M=BM,
+                BLOCK_N=BN,
+                BLOCK_K=BK,
+                GROUP_M=8,
+                num_warps=4,
+                num_stages=2,
+            )
+            _FUSED_GATE_STATS["fwd_triton_gemm_hits"] += 1
         _FUSED_GATE_STATS["fwd_hits"] += 1
-        ctx.save_for_backward(y, gate_score, weight)
+        # Save zero-copy strided views (no extra y/gate_score clones, no saved gated!)
+        ctx.save_for_backward(y_s, g_s, weight)
         ctx.bias_present = bias is not None
         ctx.meta = (B, T, H, D, int(gate_kind), str(activation))
         return out.view(B, T, N)
 
     @staticmethod
     def backward(ctx, grad_out):
-        y, gate_score, weight = ctx.saved_tensors
+        y_s, g_s, weight = ctx.saved_tensors
         B, T, H, D, kind, activation = ctx.meta
         M, K = B * T, H * D
         go = grad_out.reshape(M, -1).contiguous()
-        y2 = y.reshape(M, K).contiguous()
         grad_gated = torch.matmul(go, weight)
 
-        block_d = 1 << (D - 1).bit_length()
-        if _HAS_TRITON and y.is_cuda and 0 < D <= 256 and M > 0:
-            gated = torch.empty((M, K), device=y.device, dtype=y.dtype)
-            grad_y2 = torch.empty((M, K), device=y.device, dtype=y.dtype)
-            if kind == 0:
-                grad_gate_buf = torch.empty((M, H), device=y.device, dtype=gate_score.dtype)
-            elif kind == 1:
-                grad_gate_buf = torch.empty((M, H), device=y.device, dtype=torch.float32)
-            elif kind == 2:
-                grad_gate_buf = torch.empty((M, K), device=y.device, dtype=gate_score.dtype)
-            else:
-                grad_gate_buf = torch.empty((M, H, D), device=y.device, dtype=torch.float32)
-
-            block_m = 8 if block_d <= 128 else 4
-            grid = (triton.cdiv(M, block_m), H)
-            _fused_gate_bwd_kernel[grid](
-                y2,
+        if _HAS_TRITON and y_s.is_cuda and 0 < D <= 256 and M > 0:
+            gated, grad_y, grad_gate, _ = launch_strided_gate_bwd(
+                y_s,
                 grad_gated,
-                gate_score.contiguous(),
-                gated,
-                grad_y2,
-                grad_gate_buf,
-                M,
-                H=H,
-                D=D,
-                GATE_KIND=int(kind),
-                NS_SIGMOID=(str(activation) == "ns_sigmoid"),
-                BLOCK_M=block_m,
-                BLOCK_D=block_d,
-                num_warps=4,
+                g_s,
+                kind=kind,
+                activation=activation,
+                compute_delta=False,
             )
-            _FUSED_GATE_STATS["bwd_triton_hits"] += 1
-            grad_y = grad_y2.view_as(y)
-            if kind == 0:
-                grad_gate = grad_gate_buf.view_as(gate_score)
-            elif kind == 1:
-                grad_gate = grad_gate_buf.sum(dim=-1, keepdim=True).view_as(gate_score).to(dtype=gate_score.dtype)
-            elif kind == 2:
-                grad_gate = grad_gate_buf.view_as(gate_score)
-            else:
-                grad_gate = grad_gate_buf.sum(dim=1, keepdim=True).view_as(gate_score).to(dtype=gate_score.dtype)
         else:
             _FUSED_GATE_STATS["bwd_fallback_hits"] += 1
-            gate, deriv = _expand_gate_torch(gate_score, M, H, D, kind, activation, y.dtype)
+            y2 = y_s.reshape(M, K).contiguous()
+            gate, deriv = _expand_gate_torch(g_s, M, H, D, kind, activation, y_s.dtype)
             gated = y2 * gate
-            grad_y = (grad_gated * gate).view_as(y)
+            grad_y = (grad_gated * gate).view(B, T, H, D)
             raw_grad_expanded = grad_gated * y2 * deriv
             if kind == 0:
                 grad_gate = raw_grad_expanded.view(M, H, D).sum(dim=-1, keepdim=True)
@@ -355,7 +628,7 @@ class FusedGateLinearFunc(torch.autograd.Function):
                 grad_gate = raw_grad_expanded.view(M, H, D)
             else:
                 grad_gate = raw_grad_expanded.view(M, H, D).sum(dim=1, keepdim=True)
-            grad_gate = grad_gate.view_as(gate_score).to(dtype=gate_score.dtype)
+            grad_gate = grad_gate.view_as(g_s).to(dtype=g_s.dtype)
 
         grad_weight = torch.matmul(go.transpose(0, 1), gated).to(dtype=weight.dtype)
         grad_bias = go.sum(dim=0).to(dtype=grad_out.dtype) if ctx.bias_present else None

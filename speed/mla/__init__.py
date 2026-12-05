@@ -11,6 +11,12 @@ from .backends import (
     USE_FLASH_ATTN,
     flash_attn_func,
 )
+from .fused_pipeline import (
+    can_use_fused_mla_pipeline,
+    get_mla_pipeline_stats,
+    run_fused_mla_forward,
+    run_fused_mla_logical_chunk,
+)
 from .gating import (
     FusedGateLinearFunc,
     MLAGateConfig,
@@ -63,6 +69,7 @@ MLA_SOURCE_FILES: tuple[str, ...] = (
     "speed/mla/rope.py",
     "speed/mla/pack.py",
     "speed/mla/gating.py",
+    "speed/mla/fused_pipeline.py",
     "speed/mla/sparse_landmark.py",
     "speed/mla/native.py",
     "speed/mla/optimize.py",
@@ -100,6 +107,7 @@ __all__ = [
     "apply_rope_ref",
     "apply_rope_triton",
     "apply_sdpa_output_gate",
+    "can_use_fused_mla_pipeline",
     "compute_sdpa_output_gate_dim",
     "effective_remote_top_m",
     "flash_attn_func",
@@ -107,6 +115,7 @@ __all__ = [
     "fused_mla_pack_k",
     "fused_mla_pack_qk_rope",
     "fused_mla_pack_qkv_heads",
+    "get_mla_pipeline_stats",
     "hisa_token_prune_active",
     "install_mla_optimizations",
     "is_sparse_remote_cuda_selftest_done",
@@ -116,6 +125,8 @@ __all__ = [
     "project_gated_output",
     "reset_sparse_remote_cuda_selftest_state",
     "resolve_mla_recompute_prefix",
+    "run_fused_mla_forward",
+    "run_fused_mla_logical_chunk",
     "shape_sdpa_output_gate_score",
     "validate_sparse_remote_cuda_once",
 ]

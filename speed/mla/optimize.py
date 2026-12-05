@@ -15,6 +15,11 @@ from speed.common import retain_detached_kv_tail
 from speed.rmsnorm import install_rmsnorm_optimizations
 
 from .backends import FLASH_ATTN_IMPORT_ERROR, USE_FLASH_ATTN, flash_attn_func
+from .fused_pipeline import (
+    get_mla_pipeline_stats,
+    run_fused_mla_forward,
+    run_fused_mla_logical_chunk,
+)
 from .gating import project_gated_output
 from .native import NativeMLASelfAttention, logical_linear_weight
 from .pack import fused_mla_pack_k, fused_mla_pack_qk_rope, fused_mla_pack_qkv_heads
@@ -32,13 +37,17 @@ from .sparse_landmark import (
 def resolve_mla_recompute_prefix(
     policy: str = "auto",
     device: torch.device | None = None,
+    *,
+    prefix_bytes: int | None = None,
+    n_mla_layers: int = 1,
 ) -> bool:
-    """Resolve whether backward should recompute 48K detached MLA prefix expansion.
+    """Resolve whether backward should recompute detached MLA prefix expansion.
 
-    On >=40 GiB GPUs (e.g. H100/H200), keeping (prefix_k, prefix_v) across all 8
-    MLA layers costs at most ~1.92 GiB total and eliminates the redundant backward
-    48K prefix GEMM. On <40 GiB GPUs (e.g. RTX 5090 32 GiB), auto keeps recompute
-    enabled to protect the tight memory envelope.
+    When ``prefix_bytes`` is supplied, ``auto`` caches expanded ``(prefix_k, prefix_v)``
+    whenever ``n_mla_layers * prefix_bytes <= 5%`` of device VRAM on >=20 GiB GPUs
+    (e.g. L4 22G at 8L@16K uses only 80 MiB = 0.35% VRAM; H100 80G at 32L@64K uses
+    1.92 GiB = 2.4% VRAM), while still recomputing on tight footprints (RTX 5090 32G
+    at 32L@64K where 1.92 GiB > 5% VRAM = 1.60 GiB, or T4 16G).
     """
     p = str(policy or "auto").strip().lower()
     if p in ("1", "true", "yes"):
@@ -48,7 +57,13 @@ def resolve_mla_recompute_prefix(
     if p != "auto":
         raise RuntimeError(f"MLA_RECOMPUTE_PREFIX must be auto|0|1, got {policy!r}")
     if device is not None and device.type == "cuda" and torch.cuda.is_available():
-        return torch.cuda.get_device_properties(device).total_memory < (40 << 30)
+        total_mem = int(torch.cuda.get_device_properties(device).total_memory)
+        if total_mem >= (40 << 30):
+            return False
+        if prefix_bytes is not None and total_mem >= (20 << 30):
+            total_prefix = max(1, int(n_mla_layers)) * int(prefix_bytes)
+            return total_prefix > int(0.05 * total_mem)
+        return True
     return True
 
 
@@ -210,9 +225,14 @@ def _opt_logical_chunk_attention(
 
     prefix_compressed_kv = None
     prefix_k_rope = None
+    _prefix_bytes = None
+    if memory is not None and memory.get("compressed_kv") is not None:
+        _prefix_bytes = 2 * B * self.n_head * memory["compressed_kv"].size(1) * self.q_head_dim * 2
     recompute_prefix = resolve_mla_recompute_prefix(
         getattr(self, "recompute_prefix_policy", "auto"),
         device=q_heads.device,
+        prefix_bytes=_prefix_bytes,
+        n_mla_layers=int(getattr(self, "_total_mla_layers", 1)),
     )
 
     if memory is None:
@@ -346,6 +366,14 @@ def _opt_unified_logical(self: NativeMLASelfAttention, x, memory=None, max_histo
     return unified_logical(self, x, memory, max_history_tokens)
 
 
+def _opt_fused_pipeline_forward(self: NativeMLASelfAttention, x):
+    return run_fused_mla_forward(self, x)
+
+
+def _opt_fused_pipeline_logical(self: NativeMLASelfAttention, x, memory=None, max_history_tokens=0):
+    return run_fused_mla_logical_chunk(self, x, memory=memory, max_history_tokens=max_history_tokens)
+
+
 def install_mla_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
     """Install RMSNorm, Triton RoPE/Pack/Gate, FlashAttn/Landmark/HISA/Unified onto native MLA."""
     modules = (
@@ -354,7 +382,7 @@ def install_mla_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
         else [m for _, m in root.named_modules() if isinstance(m, NativeMLASelfAttention)]
     )
     if not modules:
-        return {"mla_layers": 0, "rmsnorm_upgraded": 0, "unified": False}
+        return {"mla_layers": 0, "rmsnorm_upgraded": 0, "unified": False, "fused_pipeline": False}
 
     if bool(getattr(config, "hisa_enabled", False)):
         from speed.landmark.hisa_training import validate_hisa_config
@@ -364,11 +392,13 @@ def install_mla_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
     fuse_rmsnorm = bool(getattr(config, "fuse_rmsnorm", True))
     recompute_policy = str(getattr(config, "mla_recompute_prefix", "auto")).lower()
     use_unified = os.environ.get("LANDMARK_MLA_UNIFIED", "0") == "1"
+    use_fused_pipeline = (not use_unified) and (os.environ.get("MLA_FUSED_PIPELINE", "1") == "1")
 
     rmsnorm_upgraded = 0
     for attn in modules:
         rmsnorm_upgraded += install_rmsnorm_optimizations(attn, fuse_rmsnorm=fuse_rmsnorm)
         attn.recompute_prefix_policy = recompute_policy
+        attn._total_mla_layers = len(modules)
         attn._apply_rope = types.MethodType(_opt_apply_rope, attn)
         attn._pack_qk = types.MethodType(_opt_pack_qk, attn)
         attn._pack_qkv_heads = types.MethodType(_opt_pack_qkv_heads, attn)
@@ -378,10 +408,14 @@ def install_mla_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
         if use_unified:
             attn.forward = types.MethodType(_opt_unified_forward, attn)
             attn.forward_logical_chunk = types.MethodType(_opt_unified_logical, attn)
+        elif use_fused_pipeline:
+            attn.forward = types.MethodType(_opt_fused_pipeline_forward, attn)
+            attn.forward_logical_chunk = types.MethodType(_opt_fused_pipeline_logical, attn)
 
     return {
         "mla_layers": len(modules),
         "rmsnorm_upgraded": rmsnorm_upgraded,
         "unified": use_unified,
+        "fused_pipeline": use_fused_pipeline,
         "recompute_prefix_policy": recompute_policy,
     }
