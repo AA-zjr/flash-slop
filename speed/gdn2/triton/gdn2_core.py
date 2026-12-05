@@ -138,6 +138,11 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             _GDN2_CORE_STATS["direct_retain_hits"] += 1
         else:
             _GDN2_CORE_STATS["internal_recompute_calls"] += 1
+            if os.environ.get("GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE", "0") == "1":
+                raise RuntimeError(
+                    "GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE=1 but _ChunkGDN2ReplayFunc.backward "
+                    "fell back to internal recompute (neither checkpoint replay nor direct retain active)"
+                )
 
         if do is None and dht is None:
             return (None,) * 16

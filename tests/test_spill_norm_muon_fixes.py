@@ -469,13 +469,96 @@ def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
     assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=True, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, total_vram_bytes=80 * _GiB) == 1  # SM120 FP4 contract
     assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=16384, n_head=20, head_dim=128, total_vram_bytes=80 * _GiB) == 2  # H100 80G 32L@16k
     assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=8, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, total_vram_bytes=16 * _GiB) == 1  # T4 16G -> safe stride=1
-    # Verify Wave 3 & Wave 4 env flags are registered in bootstrap.py and overlays synced
+
+    # P0-1 & P0-4: Full VRAM-aware checkpoint policy + 15% partial greedy direct-retain contract
+    from speed.model.config import resolve_default_gdn2_checkpoint_policy
+    assert resolve_default_gdn2_checkpoint_policy(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=8, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, mtp_enabled=True, total_vram_bytes=22 * _GiB) == (False, 1, False)  # L4 8L@8k: 13.3G <= 15.8G
+    assert resolve_default_gdn2_checkpoint_policy(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, mtp_enabled=True, total_vram_bytes=22 * _GiB) == (True, 1, True)   # L4 32L@8k: safe stride=1
+    assert resolve_default_gdn2_checkpoint_policy(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, mtp_enabled=True, total_vram_bytes=32 * _GiB)[:2] == (True, 2)   # 5090 32G BF16 32L@8k: stride=2
+    assert resolve_default_gdn2_checkpoint_policy(kda_mixer="gdn2", sm120_fp4_enabled=True, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, mtp_enabled=True, total_vram_bytes=80 * _GiB) == (True, 1, True)    # SM120 FP4 contract
+    assert resolve_default_gdn2_checkpoint_policy(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, mtp_enabled=True, total_vram_bytes=80 * _GiB) == (False, 1, False) # H100 80G 32L@8k
+    assert resolve_default_gdn2_checkpoint_policy(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=16384, n_head=20, head_dim=128, mtp_enabled=True, total_vram_bytes=80 * _GiB) == (True, 2, False) # H100 80G 32L@16k
+    assert resolve_default_gdn2_checkpoint_policy(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=16384, n_head=20, head_dim=128, mtp_enabled=True, total_vram_bytes=141 * _GiB) == (False, 1, False) # H200 141G 32L@16k
+    assert resolve_default_gdn2_checkpoint_policy(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=8, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, mtp_enabled=True, total_vram_bytes=16 * _GiB) == (True, 1, True)   # T4 16G safe
+
+    # Verify colab_profile_gdn2_landmark._build_e2e_config does NOT silently bypass adaptive policy under default 'block'
+    import colab_profile_gdn2_landmark as _prof_mod
+    _l4_spec = _prof_mod._lookup_gpu_spec("NVIDIA L4", 8, 9, 58, 22.0)
+    _cfg_l4, _meta_l4 = _prof_mod._build_e2e_config(
+        gpu=_l4_spec, mixer="gdn2", n_layer=8, n_embd=1280, n_head=20, batch_size=1, seq_len=8192,
+        logical_chunks=2, loop_steps=1, checkpoint_mode="block", precision="bf16", mtp_enabled=True,
+        block_size=64, block_top_m=32, hisa_top_k=0, route_tile=64, gdn2_fuse_in_norm=False,
+        use_te=False, use_flash=False, use_cutce=False, use_liger=False,
+    )
+    assert _cfg_l4.kda_block_checkpoint is False and _cfg_l4.mtp_checkpoint_block is False, _meta_l4
+    _t4_spec = _prof_mod._lookup_gpu_spec("Tesla T4", 7, 5, 40, 15.0)
+    _cfg_t4, _meta_t4 = _prof_mod._build_e2e_config(
+        gpu=_t4_spec, mixer="gdn2", n_layer=8, n_embd=1280, n_head=20, batch_size=1, seq_len=8192,
+        logical_chunks=2, loop_steps=1, checkpoint_mode="block", precision="bf16", mtp_enabled=True,
+        block_size=64, block_top_m=32, hisa_top_k=0, route_tile=64, gdn2_fuse_in_norm=False,
+        use_te=False, use_flash=False, use_cutce=False, use_liger=False,
+    )
+    assert _cfg_t4.kda_block_checkpoint is True and _cfg_t4.kda_block_checkpoint_stride == 1 and _cfg_t4.mtp_checkpoint_block is True, _meta_t4
+
+    # Greedy partial direct-retain budget (15% of 32G = 4.8G -> 13 layers fit at 360 MiB/layer)
+    assert _resolve_gdn2_disable_internal_recompute("auto", is_mtp=False, outer_checkpoint_active=False, device=None, unckpt_trunk_layers=12, unckpt_trunk_rank=11, total_vram_bytes=32 * _GiB) is True
+    assert _resolve_gdn2_disable_internal_recompute("auto", is_mtp=False, outer_checkpoint_active=False, device=None, unckpt_trunk_layers=20, unckpt_trunk_rank=0, total_vram_bytes=32 * _GiB) is True
+    assert _resolve_gdn2_disable_internal_recompute("auto", is_mtp=False, outer_checkpoint_active=False, device=None, unckpt_trunk_layers=20, unckpt_trunk_rank=19, total_vram_bytes=32 * _GiB) is False
+
+    # P0-3 CPU contracts: clip_and_scale_gradients parity + Muon fail-closed on CPU
+    import os
+    from speed.optim.newton_schulz import fused_muon_step_2d, get_muon_triton_stats
+    from speed.runtime.step_ops import clip_and_scale_gradients
+
+    prev_req_muon = os.environ.get("MUON_REQUIRE_TRITON_FUSED")
+    os.environ["MUON_REQUIRE_TRITON_FUSED"] = "1"
+    try:
+        p_cpu = torch.randn(32, 16, dtype=torch.bfloat16)
+        g_cpu = torch.randn_like(p_cpu)
+        b_cpu = torch.zeros_like(p_cpu, dtype=torch.float32)
+        try:
+            fused_muon_step_2d(p_cpu, g_cpu, b_cpu, lr=0.01, momentum=0.95)
+            raise AssertionError("MUON_REQUIRE_TRITON_FUSED=1 must fail closed on CPU")
+        except RuntimeError:
+            pass
+    finally:
+        if prev_req_muon is None:
+            os.environ.pop("MUON_REQUIRE_TRITON_FUSED", None)
+        else:
+            os.environ["MUON_REQUIRE_TRITON_FUSED"] = prev_req_muon
+
+    torch.manual_seed(7)
+    mock_m = torch.nn.Module()
+    mock_m.attn = torch.nn.Module()
+    mock_m.attn.qkv_a_proj = torch.nn.Linear(32, 32, bias=False).to(torch.bfloat16)
+    mock_m.mlp_w = torch.nn.Parameter(torch.randn(64, 32, dtype=torch.bfloat16))
+    mock_m.gate_f32 = torch.nn.Parameter(torch.randn(16, dtype=torch.float32))
+    param_list = (mock_m.attn.qkv_a_proj.weight, mock_m.mlp_w, mock_m.gate_f32)
+    g_raw = [
+        torch.randn_like(param_list[0]) * 3.0,
+        torch.randn_like(param_list[1]) * 2.5,
+        torch.randn_like(param_list[2]) * 4.0,
+    ]
+    for p, gr in zip(param_list, g_raw):
+        p.grad = gr.clone()
+    ref_norm = torch.linalg.vector_norm(torch.cat([gr.float().reshape(-1) for gr in g_raw])) / 4.0
+    ref_attn = torch.linalg.vector_norm(g_raw[0].float().reshape(-1)) / 4.0
+    ref_scale = min(1.0, 1.0 / (float(ref_norm) + 1e-6)) / 4.0
+    gn, an = clip_and_scale_gradients(mock_m, grad_denom=4, device="cpu", will_log_this_step=True)
+    assert abs(float(gn) - float(ref_norm)) / max(1e-6, float(ref_norm)) < 5e-3, f"clip grad_norm mismatch: {gn} vs {ref_norm}"
+    assert an is not None and abs(float(an) - float(ref_attn)) / max(1e-6, float(ref_attn)) < 5e-3
+    for p, gr in zip(param_list, g_raw):
+        assert_tensor_close(gr.float() * ref_scale, p.grad.float(), name="clip_scale_cpu", max_rel_l2=2e-2, min_cos=0.9995)
+
+    # Verify Wave 3, 4 & P0 env flags are registered in bootstrap.py and overlays synced
     boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
     for flag in (
         "GDN2_FUSED_FWD_INTRA", "GDN2_FUSED_BWD_INTRA_GATE", "GDN2_BWD_INTRA_BK",
         "GDN2_FUSED_CONV_BWD", "GDN2_CONV_BWD_WARPS",
         "GDN2_INTRA_BF16_DOT", "GDN2_BWD_INTERMEDIATE_BF16", "GDN2_REQUIRE_FUSED",
-        "KDA_BLOCK_CHECKPOINT_STRIDE",
+        "GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE",
+        "KDA_BLOCK_CHECKPOINT_STRIDE", "MTP_CHECKPOINT_BLOCK",
+        "MUON_TRITON_FUSED", "MUON_REQUIRE_TRITON_FUSED",
         "MLA_FUSED_PIPELINE", "MLA_GATE_O_MODE", "MLA_DKDV_CONFIG", "MLA_REQUIRE_FUSED",
     ):
         assert flag in boot_src, f"Missing {flag} in bootstrap.py single registry"
@@ -1970,14 +2053,29 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
         "_mla_landmark_bshd_fwd_kernel",
         "_mla_landmark_bshd_dq_kernel",
         "_mla_landmark_bshd_dkdv_kernel",
+        "_muon_momentum_nesterov_prep_2d_kernel",
+        "_muon_cast_transpose_sqnorm_3d_kernel",
+        "_muon_finalize_inv_norm_kernel",
+        "_muon_scale_inplace_3d_kernel",
+        "_muon_param_update_2d_kernel",
     }
     spilled = []
     for row in cache_rows:
         sym = row.get("symbol", "")
         if sym in target_syms:
             checked[sym] = max(checked.get(sym, 0), int(row.get("n_spills", 0)))
-            if sym in ("_bw_sigmoid_fwd_kernel", "_bw_sigmoid_bwd_kernel", "_rope_packed_kernel", "_silu_fwd_kernel", "_silu_bwd_recompute_a_kernel", "_combine_scaled_dw_inplace_kernel"):
+            if sym in (
+                "_bw_sigmoid_fwd_kernel", "_bw_sigmoid_bwd_kernel", "_rope_packed_kernel",
+                "_silu_fwd_kernel", "_silu_bwd_recompute_a_kernel", "_combine_scaled_dw_inplace_kernel",
+                "_muon_finalize_inv_norm_kernel", "_muon_scale_inplace_3d_kernel",
+            ):
                 assert int(row.get("n_regs", 999)) <= 64, f"{sym} regs too high: {row}"
+            if sym in (
+                "_muon_momentum_nesterov_prep_2d_kernel",
+                "_muon_cast_transpose_sqnorm_3d_kernel",
+                "_muon_param_update_2d_kernel",
+            ):
+                assert int(row.get("n_regs", 999)) <= 80, f"{sym} regs too high: {row}"
             if sym == "_mla_pack_k_bhtd_fwd_kernel":
                 assert int(row.get("n_regs", 999)) <= 48, f"{sym} regs too high (Wave 6 2D pack): {row}"
             if sym == "_mla_landmark_bshd_fwd_kernel" and props.major >= 8:
@@ -1998,6 +2096,200 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
     )
 
 
+def test_gate1_gpu_wave7_p0_muon_clip_gdn2_parity() -> None:
+    """Gate 1 + Gate 3 GPU verification for Wave 7 P0 optimizations:
+    1. Fused Triton Muon 2D step + batched/2D NS5 prepare parity vs eager PyTorch reference
+       across tall/wide/square/unaligned shapes, FP32 & BF16 momentum buffers, Nesterov ON/OFF,
+       weight_decay=0/0.05, multi-step state updates, allocator NaN poisoning, and fail-closed checks.
+    2. Fast clip_and_scale_gradients parity + launch count <= 25 on 110-param mixed BF16/FP32 model.
+    3. Standalone GDN2Attention zero internal recompute under GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE=1.
+    """
+    if not torch.cuda.is_available():
+        print("[Gate 1 Wave7 P0] SKIP (no CUDA)")
+        return
+
+    from torch.profiler import ProfilerActivity, profile
+    from speed.gdn2 import GDN2Attention, get_gdn2_runtime_stats, install_gdn2_optimizations
+    from speed.model.config import GPTConfig
+    from speed.optim.newton_schulz import (
+        batched_zeropower_via_newtonschulz5,
+        fused_muon_step_2d,
+        get_muon_triton_stats,
+        zeropower_via_newtonschulz5,
+    )
+    from speed.runtime.step_ops import clip_and_scale_gradients
+
+    dev = torch.device("cuda")
+    # 1. Poison CUDA allocator before tests
+    poison = torch.full((4 * 1024 * 1024,), float("nan"), device=dev, dtype=torch.float32)
+    del poison
+
+    # 1a. Fused Muon 2D step parity across dirty matrix geometries & recipes
+    get_muon_triton_stats(reset=True)
+    prev_triton = os.environ.get("MUON_TRITON_FUSED")
+    prev_req = os.environ.get("MUON_REQUIRE_TRITON_FUSED")
+    try:
+        for shape, buf_dtype, nesterov, wd in (
+            ((512, 128), torch.float32, True, 0.0),      # tall (M>N, transposed path), R17 FP32 buf
+            ((128, 512), torch.float32, True, 0.05),     # wide (M<N, non-transposed) + weight decay
+            ((256, 256), torch.bfloat16, False, 0.0),    # square + BF16 buf + no Nesterov
+            ((193, 71), torch.float32, True, 0.01),      # unaligned odd dims (mask edge check)
+        ):
+            torch.manual_seed(1234 + shape[0])
+            p_ref = (torch.randn(shape, device=dev) * 0.1).to(torch.bfloat16)
+            b_ref = torch.zeros(shape, device=dev, dtype=buf_dtype)
+            p_fus = p_ref.clone()
+            b_fus = b_ref.clone()
+            lr, mom = 0.01, 0.95
+            aspect = max(1.0, shape[0] / max(1, shape[1])) ** 0.5
+
+            for _step in range(3):
+                g = (torch.randn(shape, device=dev) * 0.25).to(torch.bfloat16)
+                # Eager reference (MUON_TRITON_FUSED=0) with single FP32->dtype rounding
+                os.environ["MUON_TRITON_FUSED"] = "0"
+                os.environ["MUON_REQUIRE_TRITON_FUSED"] = "0"
+                g_f = g.float()
+                b_ref_f = b_ref.float() * mom + g_f
+                b_ref.copy_(b_ref_f.to(buf_dtype))
+                u_in = (g_f + mom * b_ref_f) if nesterov else b_ref_f
+                upd_ref = zeropower_via_newtonschulz5(u_in, steps=5, out_dtype=p_ref.dtype)
+                p_ref_f = p_ref.float() * (1.0 - lr * wd) if wd != 0.0 else p_ref.float()
+                p_ref.copy_((p_ref_f - (lr * aspect) * upd_ref.float()).to(p_ref.dtype))
+
+                # Fused Triton path (MUON_REQUIRE_TRITON_FUSED=1)
+                os.environ["MUON_TRITON_FUSED"] = "1"
+                os.environ["MUON_REQUIRE_TRITON_FUSED"] = "1"
+                ran = fused_muon_step_2d(
+                    p_fus, g, b_fus, lr=lr, momentum=mom, weight_decay=wd, nesterov=nesterov, steps=5
+                )
+                assert ran is True
+            assert_tensor_close(b_ref.float(), b_fus.float(), name=f"muon_buf_{shape}", max_rel_l2=2e-3, min_cos=0.9999)
+            assert_tensor_close(p_ref.float(), p_fus.float(), name=f"muon_param_{shape}", max_rel_l2=2e-3, min_cos=0.9999)
+
+        # 1b. Standalone batched NS5 parity (B=1 and B=4, tall and wide)
+        for bshape in ((1, 320, 128), (4, 256, 128), (4, 128, 320)):
+            torch.manual_seed(77 + bshape[1])
+            gb = (torch.randn(bshape, device=dev) * 0.3).to(torch.bfloat16)
+            os.environ["MUON_TRITON_FUSED"] = "0"
+            os.environ["MUON_REQUIRE_TRITON_FUSED"] = "0"
+            ob_ref = batched_zeropower_via_newtonschulz5(gb, steps=5, out_dtype=torch.bfloat16)
+            os.environ["MUON_TRITON_FUSED"] = "1"
+            os.environ["MUON_REQUIRE_TRITON_FUSED"] = "1"
+            ob_fus = batched_zeropower_via_newtonschulz5(gb, steps=5, out_dtype=torch.bfloat16)
+            assert_tensor_close(ob_ref.float(), ob_fus.float(), name=f"muon_bns5_{bshape}", max_rel_l2=2e-3, min_cos=0.9999)
+
+        st_muon = get_muon_triton_stats()
+        assert st_muon["fused_step_2d_hits"] == 12, st_muon
+        assert st_muon["fused_prep_hits"] >= 15, st_muon
+        # Fail-closed negative check: non-contiguous grad under MUON_REQUIRE_TRITON_FUSED=1 MUST raise
+        os.environ["MUON_TRITON_FUSED"] = "1"
+        os.environ["MUON_REQUIRE_TRITON_FUSED"] = "1"
+        p_nc = torch.randn((64, 32), device=dev, dtype=torch.bfloat16)
+        g_nc = torch.randn((32, 64), device=dev, dtype=torch.bfloat16).t()
+        b_nc = torch.zeros_like(p_nc, dtype=torch.float32)
+        try:
+            fused_muon_step_2d(p_nc, g_nc, b_nc, lr=0.01, momentum=0.95)
+            raise AssertionError("Non-contiguous grad must fail closed under MUON_REQUIRE_TRITON_FUSED=1")
+        except RuntimeError:
+            pass
+    finally:
+        if prev_triton is None:
+            os.environ.pop("MUON_TRITON_FUSED", None)
+        else:
+            os.environ["MUON_TRITON_FUSED"] = prev_triton
+        if prev_req is None:
+            os.environ.pop("MUON_REQUIRE_TRITON_FUSED", None)
+        else:
+            os.environ["MUON_REQUIRE_TRITON_FUSED"] = prev_req
+
+    # 2. Fast clip_and_scale_gradients GPU parity + Gate 3 launch count budget (<= 25 vs old 239!)
+    torch.manual_seed(42)
+    m_clip = torch.nn.Module()
+    m_clip.bf16_params = torch.nn.ParameterList([
+        torch.nn.Parameter(torch.randn((64, 64), device=dev, dtype=torch.bfloat16))
+        for _ in range(96)
+    ])
+    m_clip.fp32_params = torch.nn.ParameterList([
+        torch.nn.Parameter(torch.randn((64,), device=dev, dtype=torch.float32))
+        for _ in range(14)
+    ])
+    raw_grads = [torch.randn_like(p) * 2.0 for p in m_clip.parameters()]
+    ref_norm = torch.linalg.vector_norm(torch.cat([g.float().reshape(-1) for g in raw_grads])) / 2.0
+    ref_scale = torch.clamp(1.0 / (ref_norm + 1e-6), max=1.0) / 2.0
+
+    def _run_clip():
+        for p, g0 in zip(m_clip.parameters(), raw_grads):
+            p.grad = g0.clone()
+        return clip_and_scale_gradients(m_clip, grad_denom=2, device="cuda", will_log_this_step=False)
+
+    gn_gpu, _ = _run_clip()
+    assert abs(float(gn_gpu.item()) - float(ref_norm.item())) / max(1e-6, float(ref_norm.item())) < 1e-2
+    for p, g0 in zip(m_clip.parameters(), raw_grads):
+        assert_tensor_close(g0.float() * ref_scale, p.grad.float(), name="clip_gpu", max_rel_l2=2e-2, min_cos=0.9995)
+
+    # Profile launches of clip_and_scale_gradients alone (grads already populated)
+    for p, g0 in zip(m_clip.parameters(), raw_grads):
+        p.grad = g0.clone()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as pf_clip:
+        clip_and_scale_gradients(m_clip, grad_denom=2, device="cuda", will_log_this_step=False)
+        torch.cuda.synchronize()
+    n_clip_launches = sum(1 for e in pf_clip.events() if e.device_type == torch.autograd.DeviceType.CUDA)
+    assert n_clip_launches <= 25, f"clip_and_scale_gradients launch storm regressed: {n_clip_launches} > 25"
+
+    # 3. Standalone GDN2Attention zero internal recompute under GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE=1
+    cfg_g = GPTConfig()
+    for k, v in (
+        ("n_layer", 8), ("n_embd", 512), ("n_head", 4), ("block_size", 512),
+        ("kimi_linear_enabled", True), ("kda_to_mla_ratio", 3), ("kda_mixer", "gdn2"),
+        ("gdn2_head_dim", 128), ("gdn2_expand_v", 1.0), ("gdn2_num_v_heads", 4),
+        ("gdn2_safe_gate", True), ("gdn2_gate_lower_bound", -5.0), ("gdn2_fused", True),
+        ("gdn2_fuse_in_norm", False), ("gdn2_decay_precision", "bf16"),
+        ("gdn2_bw_precision", "bf16"), ("gdn2_out_gate_precision", "bf16"),
+        ("fp8_enabled", False), ("sm120_fp4_enabled", False),
+        ("activation_checkpoint_mode", "block"), ("kda_block_checkpoint", True),
+        ("gdn2_disable_internal_recompute", "auto"),
+    ):
+        setattr(cfg_g, k, v)
+    gdn_standalone = GDN2Attention(cfg_g, layer_idx=0).to(device=dev, dtype=torch.bfloat16)
+    gdn_standalone.A_log.data = gdn_standalone.A_log.data.float()
+    gdn_standalone.dt_bias.data = gdn_standalone.dt_bias.data.float()
+    summary_g = install_gdn2_optimizations(gdn_standalone, cfg_g)
+    total_vram = int(torch.cuda.get_device_properties(dev).total_memory)
+    if total_vram >= (20 << 30):
+        assert summary_g["direct_retain_layers"] == 1, f"Standalone GDN2 must direct-retain: {summary_g}"
+        xg = (torch.randn((1, 512, 512), device=dev) * 0.2).to(torch.bfloat16).detach().requires_grad_(True)
+        dyg = torch.randn_like(xg) * 0.2
+        get_gdn2_runtime_stats(reset=True)
+        prev_no_recomp = os.environ.get("GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE")
+        os.environ["GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE"] = "1"
+        try:
+            gdn_standalone(xg).backward(dyg)
+            st_g = get_gdn2_runtime_stats()
+            assert st_g["direct_retain_hits"] == 1 and st_g["internal_recompute_calls"] == 0, st_g
+            xg.grad = None
+            gdn_standalone.zero_grad(set_to_none=True)
+            with profile(activities=[ProfilerActivity.CUDA]) as pf_gdn:
+                gdn_standalone(xg).backward(dyg)
+                torch.cuda.synchronize()
+            recomp_wu_calls = sum(
+                1 for e in pf_gdn.events()
+                if e.device_type == torch.autograd.DeviceType.CUDA and "recompute_w_u_fwd_gdn2" in e.key
+            )
+            assert recomp_wu_calls == 1, f"Expected 1 recompute_w_u call (no internal bwd recompute), got {recomp_wu_calls}"
+        finally:
+            if prev_no_recomp is None:
+                os.environ.pop("GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE", None)
+            else:
+                os.environ["GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE"] = prev_no_recomp
+
+    print(
+        f"[Gate 1+3 Wave7 P0] PASS: Muon Triton 2D/batched parity ok | "
+        f"clip_and_scale_gradients launches={n_clip_launches} (<=25) | "
+        f"standalone GDN2 zero internal recompute verified"
+    )
+
+
 if __name__ == "__main__":
     test_gate0_muon_threshold_and_single_source_of_truth()
     test_gate0_triton_spill_free_config_contracts()
@@ -2012,5 +2304,6 @@ if __name__ == "__main__":
     test_gate1_gpu_wave3_gdn2_intra_fusions_and_stride_parity()
     test_gate1_gpu_wave5_gdn2_comprehensive_parity()
     test_gate1_gpu_wave4_mla_fused_pipeline_parity()
+    test_gate1_gpu_wave7_p0_muon_clip_gdn2_parity()
     test_gate3_gpu_kernel_ledger_and_zero_spills()
     print("ALL TESTS PASSED")

@@ -22,9 +22,11 @@ from .backends import (
     cutce_call_kwargs,
     dense_ignore_linear_cross_entropy,
     fused_chunked_linear_cross_entropy,
+    fused_chunked_main_mtp_combined_linear_cross_entropy,
     fused_chunked_main_mtp_linear_cross_entropy,
     get_fused_chunked_ce_stats,
     linear_cross_entropy,
+    resolve_default_fused_chunked_ce_chunk_size,
 )
 
 _dynamo_disable = getattr(getattr(torch, "_dynamo", None), "disable", lambda fn: fn)
@@ -270,13 +272,16 @@ def compute_lm_loss_eager(
 
     # 2) Zero-atomic in-place Fused Chunked Linear CE (cuBLAS + Triton).
     if active_backend == "fused_chunked" and USE_FUSED_CHUNKED_CE:
+        eff_chunk = resolve_default_fused_chunked_ce_chunk_size(
+            vocab_size=int(weight_ce.shape[0])
+        )
         return fused_chunked_linear_cross_entropy(
             hidden_ce,
             weight_ce,
             targets_flat,
             ignore_index=ignore_index,
             reduction=reduction,
-            chunk_size=FUSED_CHUNKED_CE_CHUNK_SIZE,
+            chunk_size=eff_chunk,
             require_triton=FUSED_CHUNKED_CE_REQUIRE_TRITON and hidden_ce.is_cuda,
         )
 
@@ -310,8 +315,16 @@ def compute_main_mtp_cutce_eager(
     ignore_index: int = -1,
     sanity_max: float = 50.0,
     dense_ignore_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fuse main and depth-1 MTP CutCE into one exact per-token reduction."""
+    mtp_loss_weight: float | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Fuse main and depth-1 MTP CutCE into one exact per-token reduction.
+
+    When ``mtp_loss_weight`` is provided, returns
+    ``(combined_loss, main_loss_detached, mtp_loss_detached)`` and uses the
+    single-buffer shared ``dw`` fast path on ``fused_chunked`` (saving 160 MiB
+    VRAM and eliminating the separate dw combine kernel). When omitted, returns
+    ``(main_loss, mtp_loss)`` for full backward compatibility.
+    """
     weight = model.lm_head.weight
     main_hidden_flat = main_hidden.reshape(-1, main_hidden.size(-1))
     mtp_hidden_flat = mtp_hidden.reshape(-1, mtp_hidden.size(-1))
@@ -352,6 +365,21 @@ def compute_main_mtp_cutce_eager(
     active_backend = _LOSS_BACKEND_STATE["active"] or loss_backend
     if active_backend == "fused_chunked" and USE_FUSED_CHUNKED_CE:
         req_triton = FUSED_CHUNKED_CE_REQUIRE_TRITON and main_hidden_ce.is_cuda
+        eff_chunk = resolve_default_fused_chunked_ce_chunk_size(
+            vocab_size=int(weight_ce.shape[0])
+        )
+        if mtp_loss_weight is not None:
+            return fused_chunked_main_mtp_combined_linear_cross_entropy(
+                main_hidden_ce,
+                main_targets_flat,
+                mtp_hidden_ce,
+                mtp_targets_flat,
+                weight_ce,
+                mtp_loss_weight=float(mtp_loss_weight),
+                ignore_index=ignore_index,
+                chunk_size=eff_chunk,
+                require_triton=req_triton,
+            )
         return fused_chunked_main_mtp_linear_cross_entropy(
             main_hidden_ce,
             main_targets_flat,
@@ -359,7 +387,7 @@ def compute_main_mtp_cutce_eager(
             mtp_targets_flat,
             weight_ce,
             ignore_index=ignore_index,
-            chunk_size=FUSED_CHUNKED_CE_CHUNK_SIZE,
+            chunk_size=eff_chunk,
             require_triton=req_triton,
         )
     if active_backend != "cut" or not USE_CUT_CE:
@@ -404,4 +432,6 @@ def compute_main_mtp_cutce_eager(
     mtp_valid = mtp_targets_flat.ne(ignore_index).sum().clamp_min(1)
     main_loss = token_losses[:main_rows].sum() / main_valid.to(token_losses.dtype)
     mtp_loss = token_losses[main_rows:].sum() / mtp_valid.to(token_losses.dtype)
+    if mtp_loss_weight is not None:
+        return main_loss + float(mtp_loss_weight) * mtp_loss, main_loss.detach(), mtp_loss.detach()
     return main_loss, mtp_loss

@@ -31,8 +31,11 @@ from .backends import (
     cutce_call_kwargs,
     dense_ignore_linear_cross_entropy,
     fused_chunked_linear_cross_entropy,
+    fused_chunked_main_mtp_combined_linear_cross_entropy,
+    fused_chunked_main_mtp_linear_cross_entropy,
     get_fused_chunked_ce_stats,
     linear_cross_entropy,
+    resolve_default_fused_chunked_ce_chunk_size,
     validate_loss_backend_config,
 )
 from .linear_ce import (
@@ -90,10 +93,13 @@ __all__ = [
     "cutce_call_kwargs",
     "dense_ignore_linear_cross_entropy",
     "fused_chunked_linear_cross_entropy",
+    "fused_chunked_main_mtp_combined_linear_cross_entropy",
+    "fused_chunked_main_mtp_linear_cross_entropy",
     "get_fused_chunked_ce_stats",
     "get_loss_backend_state",
     "linear_cross_entropy",
     "reset_loss_backend_state",
+    "resolve_default_fused_chunked_ce_chunk_size",
     "safe_chunked_linear_cross_entropy",
     "validate_loss_backend_config",
 ]

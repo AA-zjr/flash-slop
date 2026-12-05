@@ -20,6 +20,24 @@ def get_gdn2_runtime_stats(reset: bool = False) -> dict[str, int]:
     return get_gdn2_core_stats(reset=reset)
 
 
+def _gdn2_internal_retain_bytes_per_layer(
+    *,
+    seq_len: int = 8192,
+    num_heads: int = 20,
+    head_dim: int = 128,
+) -> int:
+    """Estimated extra VRAM per uncheckpointed GDN-2 layer to retain internal intermediates.
+
+    Covers g_cumsum (FP32) + w_wy, u_wy, qg, kg, v_new (BF16) + chunk states h (BF16)
+    ~= 360 MiB/layer at T=8192, H=20, D=128.
+    """
+    nt = max(1, (int(seq_len) + 63) // 64)
+    return (
+        14 * int(seq_len) * int(num_heads) * int(head_dim)
+        + 2 * nt * int(num_heads) * int(head_dim) * int(head_dim)
+    )
+
+
 def _resolve_gdn2_disable_internal_recompute(
     policy: str,
     *,
@@ -27,9 +45,11 @@ def _resolve_gdn2_disable_internal_recompute(
     outer_checkpoint_active: bool,
     device: torch.device | None,
     unckpt_trunk_layers: int = 0,
+    unckpt_trunk_rank: int = 0,
     seq_len: int = 8192,
     num_heads: int = 20,
     head_dim: int = 128,
+    total_vram_bytes: int | None = None,
 ) -> bool:
     p = str(policy or "auto").strip().lower()
     if p in ("1", "true", "yes"):
@@ -42,22 +62,26 @@ def _resolve_gdn2_disable_internal_recompute(
         return True
     if outer_checkpoint_active:
         return False
-    if device is not None and device.type == "cuda" and torch.cuda.is_available():
+    total_mem = total_vram_bytes
+    if total_mem is None and device is not None and device.type == "cuda" and torch.cuda.is_available():
         total_mem = int(torch.cuda.get_device_properties(device).total_memory)
+    if total_mem is not None:
+        total_mem = int(total_mem)
         if total_mem >= (64 << 30):
             return True
-        # Retain GDN-2 internal intermediates (g_cumsum FP32 + w/u/qg/kg/v_new BF16
-        # + chunk states h BF16 ~= 360 MiB/layer at T=8192, H=20, D=128) on
-        # uncheckpointed trunk layers whenever the total extra footprint stays
-        # conservatively within 10% of device VRAM (e.g. <=2.26 GiB on L4 22G,
-        # <=3.20 GiB on RTX 5090 32G).
+        # Retain GDN-2 internal intermediates (~360 MiB/layer at T=8192, H=20, D=128)
+        # on uncheckpointed trunk layers within a conservative 15% device VRAM cap
+        # (<=3.30 GiB on L4 22G covering all 6 unckpt 8L layers; <=4.80 GiB on RTX 5090
+        # 32G covering all 12 stride=2 32L layers). If more uncheckpointed layers exist
+        # than fit the cap, greedily retain the first `max_retain` layers rather than
+        # dropping all of them to internal recompute.
         if total_mem >= (20 << 30) and unckpt_trunk_layers > 0:
-            nt = max(1, (int(seq_len) + 63) // 64)
-            bytes_per_layer = (
-                14 * int(seq_len) * int(num_heads) * int(head_dim)
-                + 2 * nt * int(num_heads) * int(head_dim) * int(head_dim)
+            bytes_per_layer = _gdn2_internal_retain_bytes_per_layer(
+                seq_len=seq_len, num_heads=num_heads, head_dim=head_dim
             )
-            if int(unckpt_trunk_layers) * bytes_per_layer <= int(0.10 * total_mem):
+            budget = int(0.15 * total_mem)
+            max_retain = budget // max(1, bytes_per_layer)
+            if int(unckpt_trunk_rank) < max_retain:
                 return True
     return False
 
@@ -107,7 +131,10 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
 
     # First determine per-layer outer checkpoint topology so VRAM-aware
     # internal-recompute policy knows the exact number of uncheckpointed trunk layers.
+    # A bare standalone GDN2Attention (block is None) has no outer Block checkpoint wrapper.
     def _layer_outer_ckpt(block: nn.Module | None, is_mtp: bool) -> bool:
+        if block is None and isinstance(root, GDN2Attention):
+            return False
         if is_mtp:
             return bool(getattr(config, "mtp_checkpoint_block", False))
         if block is not None and hasattr(block, "is_linear_attn_checkpointed"):
@@ -133,6 +160,7 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
     ckpt_layers = 0
     unckpt_layers = 0
     direct_retain_layers = 0
+    unckpt_trunk_rank = 0
     for (block, attn), outer_ckpt in zip(pairs, layer_outer_flags):
         attn.fp8_enabled = fp8_enabled
         attn.decay_precision = decay_prec
@@ -159,12 +187,14 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
                 fused_in_norm += 1
 
         attn_device = attn.o_proj.weight.device
+        cur_rank = unckpt_trunk_rank if (not is_mtp and not outer_ckpt) else 0
         attn.disable_internal_recompute = _resolve_gdn2_disable_internal_recompute(
             internal_recompute_policy,
             is_mtp=is_mtp,
             outer_checkpoint_active=outer_ckpt,
             device=attn_device,
             unckpt_trunk_layers=unckpt_trunk_layers,
+            unckpt_trunk_rank=cur_rank,
             seq_len=seq_len_est,
             num_heads=int(getattr(attn, "num_v_heads", getattr(attn, "num_heads", 20))),
             head_dim=int(getattr(attn, "head_k_dim", 128)),
@@ -174,6 +204,7 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
                 ckpt_layers += 1
             else:
                 unckpt_layers += 1
+                unckpt_trunk_rank += 1
         if attn.disable_internal_recompute:
             direct_retain_layers += 1
 

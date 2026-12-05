@@ -9,9 +9,7 @@ import torch
 
 from speed.common import nvtx_range
 from speed.optim import prefetch_r17_muon_h2d
-from speed.runtime.longtrain import append_longtrain_metric
 from speed.runtime.profiling import StepTimingTracker
-from speed.training_metrics import dataset_counters, dataset_step_counts
 
 _ATTN_GRAD_NAME_PATTERNS = (
     "attn.qkv_a_proj",
@@ -44,38 +42,50 @@ def clip_and_scale_gradients(
             grad_group_names.setdefault(key, []).append(name)
 
     with nvtx_range("TRAIN/GRAD_CLIP_PREP"):
-        all_norms: list[torch.Tensor] = []
-        attn_norms: list[torch.Tensor] = []
+        group_l2_norms: list[torch.Tensor] = []
+        attn_norm_slices: list[torch.Tensor] = []
         for key, grads_for_foreach in grad_groups.items():
             if hasattr(torch, "_foreach_norm"):
                 group_norms = torch._foreach_norm(grads_for_foreach, 2)
+                stacked_f32 = torch.stack(group_norms).detach().float()
             else:
-                group_norms = tuple(
-                    torch.linalg.vector_norm(g.detach().float())
-                    for g in grads_for_foreach
+                stacked_f32 = torch.stack(
+                    [torch.linalg.vector_norm(g.detach().float()) for g in grads_for_foreach]
                 )
-            for p_name, g_norm in zip(grad_group_names[key], group_norms):
-                n_fp32 = g_norm.detach().float()
-                all_norms.append(n_fp32)
-                if will_log_this_step and any(pat in p_name for pat in _ATTN_GRAD_NAME_PATTERNS):
-                    attn_norms.append(n_fp32)
-        if all_norms:
-            grad_norm = torch.linalg.vector_norm(torch.stack(all_norms)) * inv_grad_denom
+            group_l2_norms.append(torch.linalg.vector_norm(stacked_f32))
+            if will_log_this_step:
+                attn_idxs = [
+                    i
+                    for i, p_name in enumerate(grad_group_names[key])
+                    if any(pat in p_name for pat in _ATTN_GRAD_NAME_PATTERNS)
+                ]
+                if attn_idxs:
+                    idx_t = torch.tensor(attn_idxs, device=stacked_f32.device, dtype=torch.long)
+                    attn_norm_slices.append(stacked_f32.index_select(0, idx_t))
+        if group_l2_norms:
+            grad_norm = (
+                group_l2_norms[0]
+                if len(group_l2_norms) == 1
+                else torch.linalg.vector_norm(torch.stack(group_l2_norms))
+            ) * inv_grad_denom
         else:
             grad_norm = torch.zeros((), device=device, dtype=torch.float32)
         native_mla_grad_norm = (
-            torch.linalg.vector_norm(torch.stack(attn_norms)) * inv_grad_denom
-            if (will_log_this_step and attn_norms)
+            torch.linalg.vector_norm(torch.cat(attn_norm_slices, dim=0)) * inv_grad_denom
+            if (will_log_this_step and attn_norm_slices)
             else None
         )
         clip_coef = torch.clamp(1.0 / (grad_norm + 1e-6), max=1.0)
         combined_scale = clip_coef * inv_grad_denom
-        for grads_for_foreach in grad_groups.values():
+        for key, grads_for_foreach in grad_groups.items():
+            scale_for_group = combined_scale.to(device=key[0], dtype=key[1])
             if hasattr(torch, "_foreach_mul_"):
-                torch._foreach_mul_(grads_for_foreach, combined_scale)
+                # Match scalar tensor dtype to the grad group so PyTorch takes the
+                # fused multi-tensor CUDA fast route (1 kernel instead of N mul_ launches).
+                torch._foreach_mul_(grads_for_foreach, scale_for_group)
             else:
                 for grad_tensor in grads_for_foreach:
-                    grad_tensor.mul_(combined_scale)
+                    grad_tensor.mul_(scale_for_group)
     return grad_norm, native_mla_grad_norm
 
 
@@ -310,6 +320,9 @@ def log_longtrain_optimizer_step(
     interval_metrics: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Verify dataset step token count and append optimizer_step JSONL metric record."""
+    from speed.runtime.longtrain import append_longtrain_metric
+    from speed.training_metrics import dataset_counters, dataset_step_counts
+
     assert previous_data_counters is not None
     current_data_counters = dataset_counters(dataset)
     data_counts = dataset_step_counts(previous_data_counters, current_data_counters)

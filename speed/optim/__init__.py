@@ -24,7 +24,11 @@ from .muon_offload import (
     r17_muon_diagnostics,
     verify_r17_optimizer_topology,
 )
-from .newton_schulz import zeropower_via_newtonschulz5
+from .newton_schulz import (
+    fused_muon_step_2d,
+    get_muon_triton_stats,
+    zeropower_via_newtonschulz5,
+)
 
 OPTIM_SOURCE_FILES = (
     "speed/optim/__init__.py",
@@ -43,7 +47,9 @@ __all__ = [
     "R22_MUON_GROUP_SIZE",
     "RAW_CHECKPOINT_SCHEMA",
     "build_optimizer",
+    "fused_muon_step_2d",
     "get_lr",
+    "get_muon_triton_stats",
     "inventory_sha256",
     "muon_group_size_for_shape",
     "prefetch_r17_muon_h2d",

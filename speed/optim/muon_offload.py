@@ -27,7 +27,11 @@ from .inventory import (
     inventory_sha256,
     validate_inventory,
 )
-from .newton_schulz import batched_zeropower_via_newtonschulz5
+from .newton_schulz import (
+    batched_zeropower_via_newtonschulz5,
+    fused_muon_step_2d,
+    zeropower_via_newtonschulz5,
+)
 
 RAW_CHECKPOINT_SCHEMA = "r17_raw_muon_fp32_pinned_v1"
 PRODUCTION_MUON_LR = 0.01
@@ -263,6 +267,15 @@ class R17PinnedHostMuon(Optimizer):
         grads: tuple[torch.Tensor, ...],
         group: dict[str, Any],
     ) -> None:
+        if len(group_indices) == 1:
+            index = group_indices[0]
+            self._update_one(
+                self._parameters[index],
+                grads[index],
+                momentum_batch[0],
+                group,
+            )
+            return
         g_batch = self._group_grad_view(group_indices)
         for lane, index in enumerate(group_indices):
             g_batch[lane].copy_(grads[index], non_blocking=False)
@@ -440,14 +453,25 @@ class R17PinnedHostMuon(Optimizer):
         momentum_buffer: torch.Tensor,
         group: dict[str, Any],
     ) -> None:
+        weight_decay = float(group["weight_decay"])
+        lr = float(group["lr"])
+        momentum = float(group["momentum"])
+        if self._ns_callable is zeropower_via_newtonschulz5 and fused_muon_step_2d(
+            parameter,
+            grad,
+            momentum_buffer,
+            lr=lr,
+            momentum=momentum,
+            weight_decay=weight_decay,
+            nesterov=bool(group["nesterov"]),
+            steps=int(group["ns_steps"]),
+        ):
+            return
         if self._grad_scratch is not None:
             g = self._grad_scratch[: grad.numel()].view_as(grad)
             g.copy_(grad)
         else:
             g = grad.float()
-        weight_decay = float(group["weight_decay"])
-        lr = float(group["lr"])
-        momentum = float(group["momentum"])
         if weight_decay != 0.0:
             parameter.mul_(1.0 - lr * weight_decay)
         momentum_buffer.mul_(momentum).add_(g)

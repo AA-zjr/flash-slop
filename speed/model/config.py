@@ -55,6 +55,78 @@ def resolve_default_gdn2_checkpoint_stride(
     return 2 if extra_bytes <= int(0.25 * int(total_vram_bytes)) else 1
 
 
+def resolve_default_gdn2_checkpoint_policy(
+    *,
+    kda_mixer: str,
+    sm120_fp4_enabled: bool,
+    n_layer: int,
+    kda_to_mla_ratio: int,
+    batch_size: int,
+    seq_len: int,
+    n_head: int,
+    head_dim: int,
+    mtp_enabled: bool = True,
+    total_vram_bytes: int | None = None,
+) -> tuple[bool, int, bool]:
+    """Resolve full VRAM-aware GDN-2 checkpoint policy: ``(kda_ckpt, stride, mtp_ckpt)``.
+
+    Calibrated on NVIDIA L4 (8L@8K BF16, B=1, H=20, D=128):
+      - All checkpointed (stride=1):  7.05 GiB peak
+      - Half checkpointed (stride=2): 10.03 GiB peak
+      - Zero checkpointing (off):     13.29 GiB peak (+892 MiB/unckpt GDN-2 layer
+        including direct internal retain, -103.8 ms / -5.8% faster per step).
+
+    Using a conservative 51 * B * T * H * D (~1020 MiB/layer at 8K) estimate plus
+    base non-GDN2 footprint (5.0 GiB + 0.30 GiB * n_layer) capped strictly at <=72%
+    of device VRAM (leaving >=28% free headroom):
+      - Disables redundant GDN-2 + MTP recompute when full activations safely fit
+        (e.g., 8L@8K on L4 22G, 32L@8K BF16 on H100 80G, 32L@16K BF16 on H200 141G);
+      - Falls back to stride=2 or stride=1 on tighter envelopes (e.g., 32L@8K on 5090
+        32G stays stride=2, 32L@8K on 24G / T4 16G / SM120 FP4 stays stride=1).
+    """
+    if str(kda_mixer).lower() != "gdn2" or bool(sm120_fp4_enabled):
+        return True, 1, True
+    vram = total_vram_bytes
+    if vram is None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                vram = int(torch.cuda.get_device_properties(0).total_memory)
+            else:
+                return True, 1, True
+        except Exception:
+            return True, 1, True
+    vram = int(vram)
+    if vram < (20 << 30):
+        return True, 1, True
+
+    interval = max(1, int(kda_to_mla_ratio) + 1)
+    n_mla = sum(1 for i in range(int(n_layer)) if ((i + 1) % interval) == 0)
+    n_lin = max(0, int(n_layer) - n_mla)
+    n_mtp = 1 if bool(mtp_enabled) else 0
+    per_layer_bytes = 51 * max(1, int(batch_size)) * int(seq_len) * int(n_head) * int(head_dim)
+    base_bytes = (5 << 30) + int(n_layer) * (307 << 20)
+
+    if base_bytes + (n_lin + n_mtp) * per_layer_bytes <= int(0.72 * vram):
+        return False, 1, False
+
+    stride = resolve_default_gdn2_checkpoint_stride(
+        kda_mixer=kda_mixer,
+        sm120_fp4_enabled=sm120_fp4_enabled,
+        n_layer=n_layer,
+        kda_to_mla_ratio=kda_to_mla_ratio,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        n_head=n_head,
+        head_dim=head_dim,
+        total_vram_bytes=vram,
+    )
+    unckpt_trunk = (n_lin // 2) if stride == 2 else 0
+    mtp_fits = (base_bytes + (unckpt_trunk + n_mtp) * per_layer_bytes) <= int(0.68 * vram)
+    return True, stride, (False if (n_mtp > 0 and mtp_fits) else True)
+
+
 class GPTConfig:
     """Fixed winning recipe config.
 
@@ -312,27 +384,34 @@ class GPTConfig:
 
     activation_checkpoint_mode = os.environ.get("ACTIVATION_CHECKPOINT_MODE", "block").lower()
     kda_block_checkpoint_stride_env = os.environ.get("KDA_BLOCK_CHECKPOINT_STRIDE")
-    kda_block_checkpoint = os.environ.get(
-        "KDA_BLOCK_CHECKPOINT",
-        "1" if kda_block_checkpoint_stride_env is not None else "0",
-    ) == "1"
+    _kda_ckpt_env = os.environ.get("KDA_BLOCK_CHECKPOINT")
+    _kda_stride_raw = (kda_block_checkpoint_stride_env or "").strip().lower()
+    _auto_gdn2_policy = resolve_default_gdn2_checkpoint_policy(
+        kda_mixer=kda_mixer,
+        sm120_fp4_enabled=sm120_fp4_enabled,
+        n_layer=n_layer,
+        kda_to_mla_ratio=kda_to_mla_ratio,
+        batch_size=int(os.environ.get("MICRO_BATCH_SIZE", "1")),
+        seq_len=block_size,
+        n_head=n_head,
+        head_dim=gdn2_head_dim if kda_mixer == "gdn2" else kda_head_dim,
+        mtp_enabled=(os.environ.get("MTP_ENABLED", "0") == "1"),
+    )
+    if _kda_ckpt_env is not None and _kda_ckpt_env.strip().lower() != "auto":
+        kda_block_checkpoint = _kda_ckpt_env.strip().lower() == "1"
+    elif _kda_stride_raw not in ("", "auto"):
+        kda_block_checkpoint = True
+    elif _kda_ckpt_env is not None and _kda_ckpt_env.strip().lower() == "auto":
+        kda_block_checkpoint = _auto_gdn2_policy[0]
+    else:
+        kda_block_checkpoint = False
     # Scope used for KDA layers selected by KDA_BLOCK_CHECKPOINT[_STRIDE].
     #   attention: recompute only the KDA attention residual; keep TE FP8 MLP activations.
     #   block:     recompute the complete KDA block (original behavior, lowest memory).
     #   mlp:       recompute only the MLP residual.
     kda_checkpoint_scope = os.environ.get("KDA_CHECKPOINT_SCOPE", "attention").lower()
-    _kda_stride_raw = (kda_block_checkpoint_stride_env or "").strip().lower()
     if _kda_stride_raw in ("", "auto"):
-        kda_block_checkpoint_stride = resolve_default_gdn2_checkpoint_stride(
-            kda_mixer=kda_mixer,
-            sm120_fp4_enabled=sm120_fp4_enabled,
-            n_layer=n_layer,
-            kda_to_mla_ratio=kda_to_mla_ratio,
-            batch_size=int(os.environ.get("MICRO_BATCH_SIZE", "1")),
-            seq_len=block_size,
-            n_head=n_head,
-            head_dim=gdn2_head_dim if kda_mixer == "gdn2" else kda_head_dim,
-        )
+        kda_block_checkpoint_stride = _auto_gdn2_policy[1] if kda_block_checkpoint else 1
     else:
         kda_block_checkpoint_stride = int(_kda_stride_raw)
     kda_block_checkpoint_offset = int(os.environ.get("KDA_BLOCK_CHECKPOINT_OFFSET", "0"))
@@ -349,7 +428,11 @@ class GPTConfig:
     # Eager is the validated formal path. Compilation remains an explicit A/B
     # switch because it regressed this fixed 16K workload on RTX 5090.
     mtp_compile = os.environ.get("MTP_COMPILE", "0") == "1"
-    mtp_checkpoint_block = os.environ.get("MTP_CHECKPOINT_BLOCK", "1") == "1"
+    _mtp_ckpt_raw = os.environ.get("MTP_CHECKPOINT_BLOCK", "auto").strip().lower()
+    if _mtp_ckpt_raw in ("", "auto"):
+        mtp_checkpoint_block = _auto_gdn2_policy[2]
+    else:
+        mtp_checkpoint_block = _mtp_ckpt_raw == "1"
     mtp_debug_validate_idx = os.environ.get("MTP_DEBUG_VALIDATE_IDX", "0") == "1"
     # Optional causal tail padding lets MTP token rows meet TE FP8 alignment.
     # Padded outputs are discarded, so the supervised T-d positions are unchanged.

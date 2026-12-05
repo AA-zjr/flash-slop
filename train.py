@@ -400,7 +400,7 @@ def main():
                         if mtp_targets.numel() == 0:
                             raise RuntimeError("CUTCE_FUSE_MAIN_MTP=1 produced empty MTP targets")
                         with nvtx_range("LOSS/MAIN_MTP_CUTCE"):
-                            main_loss, mtp_loss = compute_main_mtp_cutce_eager(
+                            loss, main_loss, mtp_loss = compute_main_mtp_cutce_eager(
                                 model,
                                 hidden,
                                 Y,
@@ -410,6 +410,7 @@ def main():
                                 liger_flce_loss=liger_flce_loss,
                                 ignore_index=-1,
                                 sanity_max=config.loss_sanity_max,
+                                mtp_loss_weight=float(getattr(config, "mtp_loss_weight", 0.0)),
                             )
                         timing_t5 = timing.now()
                         timing.add("mtp", timing_mtp_done - timing_t3)
@@ -447,7 +448,7 @@ def main():
                                 mtp_loss = mtp_loss_sum / mtp_valid_tokens.clamp_min(1).to(mtp_loss_sum.dtype)
                         timing_t5 = timing.now()
                         timing.add("mtp", timing_t5 - timing_t4)
-                    loss = main_loss + float(getattr(config, "mtp_loss_weight", 0.0)) * mtp_loss
+                        loss = main_loss + float(getattr(config, "mtp_loss_weight", 0.0)) * mtp_loss
 
         loss_weight = float(batch_valid_tokens)
         loss_detached = loss.detach().float() * loss_weight

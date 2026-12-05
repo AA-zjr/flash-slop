@@ -1180,7 +1180,7 @@ def _auto_e2e_preset(gpu: GpuSpec) -> dict[str, Any]:
 
 
 class _SimpleGPUMuonAdamW:
-    """Portable Muon (batched NS5) + AdamW composite optimizer for non-SM120 GPUs."""
+    """Portable Muon (fused Triton + batched NS5) + Lion8bit (or fused AdamW fallback) optimizer."""
 
     def __init__(
         self,
@@ -1188,7 +1188,7 @@ class _SimpleGPUMuonAdamW:
         muon_params,
         aux_params,
         *,
-        lr: float = 1e-3,
+        lr: float = 1e-4,
         muon_lr: float = 0.01,
         group_size: int = 4,
         group_max_min_dim: int | None = None,
@@ -1206,7 +1206,31 @@ class _SimpleGPUMuonAdamW:
         )
         self.momentum = 0.95
         self.bufs: dict[int, Any] = {}
-        self.aux_opt = torch_mod.optim.AdamW(self.aux_params, lr=lr, betas=(0.9, 0.95), weight_decay=0.0) if self.aux_params else None
+        self.aux_opt = None
+        self.aux_opt_kind = "none"
+        if self.aux_params:
+            try:
+                import bitsandbytes as bnb  # type: ignore[import-not-found]
+
+                if hasattr(bnb.optim, "Lion8bit"):
+                    self.aux_opt = bnb.optim.Lion8bit(
+                        self.aux_params, lr=lr, betas=(0.9, 0.99), weight_decay=0.0, min_8bit_size=4096
+                    )
+                    self.aux_opt_kind = "bnb_lion8bit"
+            except Exception:
+                self.aux_opt = None
+            if self.aux_opt is None:
+                use_fused = all(p.is_cuda for p in self.aux_params)
+                try:
+                    self.aux_opt = torch_mod.optim.AdamW(
+                        self.aux_params, lr=lr, betas=(0.9, 0.95), weight_decay=0.0, fused=use_fused
+                    )
+                    self.aux_opt_kind = "adamw_fused_fallback" if use_fused else "adamw_fallback"
+                except Exception:
+                    self.aux_opt = torch_mod.optim.AdamW(
+                        self.aux_params, lr=lr, betas=(0.9, 0.95), weight_decay=0.0
+                    )
+                    self.aux_opt_kind = "adamw_fallback"
         # Pre-group Muon params by (shape, dtype), honoring R22_MUON_GROUP_MAX_MIN_DIM
         # so large 1280-wide matrices run single-matrix addmm instead of slower baddbmm.
         buckets: dict[tuple[tuple[int, ...], Any], list[Any]] = {}
@@ -1231,7 +1255,7 @@ class _SimpleGPUMuonAdamW:
                 else:
                     self._single_groups += 1
 
-    def get_stats(self) -> dict[str, int]:
+    def get_stats(self) -> dict[str, Any]:
         return {
             "group_size": self.group_size,
             "group_max_min_dim": self.group_max_min_dim,
@@ -1239,6 +1263,7 @@ class _SimpleGPUMuonAdamW:
             "batched_groups": self._batched_groups,
             "single_groups": self._single_groups,
             "max_batched_min_dim": self._max_batched_min_dim,
+            "aux_opt_kind": self.aux_opt_kind,
         }
 
     def zero_grad(self, set_to_none: bool = True):
@@ -1248,7 +1273,11 @@ class _SimpleGPUMuonAdamW:
             self.aux_opt.zero_grad(set_to_none=set_to_none)
 
     def step(self):
-        from speed.optim.newton_schulz import batched_zeropower_via_newtonschulz5, zeropower_via_newtonschulz5
+        from speed.optim.newton_schulz import (
+            batched_zeropower_via_newtonschulz5,
+            fused_muon_step_2d,
+            zeropower_via_newtonschulz5,
+        )
 
         with self.torch.no_grad():
             for grp in self.groups:
@@ -1260,13 +1289,24 @@ class _SimpleGPUMuonAdamW:
                     g = p.grad
                     buf = self.bufs.get(id(p))
                     if buf is None:
-                        buf = g.detach().clone()
+                        buf = self.torch.zeros_like(p)
                         self.bufs[id(p)] = buf
-                    else:
+                    if not fused_muon_step_2d(
+                        p,
+                        g,
+                        buf,
+                        lr=self.muon_lr,
+                        momentum=self.momentum,
+                        weight_decay=0.0,
+                        nesterov=True,
+                        steps=5,
+                    ):
                         buf.mul_(self.momentum).add_(g)
-                    upd = zeropower_via_newtonschulz5(g.add(buf, alpha=self.momentum), steps=5, out_dtype=p.dtype)
-                    scale = max(1.0, p.shape[0] / max(1, p.shape[1])) ** 0.5
-                    p.add_(upd, alpha=-self.muon_lr * scale)
+                        upd = zeropower_via_newtonschulz5(
+                            g.add(buf, alpha=self.momentum), steps=5, out_dtype=p.dtype
+                        )
+                        scale = max(1.0, p.shape[0] / max(1, p.shape[1])) ** 0.5
+                        p.add_(upd, alpha=-self.muon_lr * scale)
                 else:
                     ns_in = []
                     for p in active:
@@ -1430,16 +1470,21 @@ def _build_e2e_config(
     cfg.compile_dense_mlp = False
     cfg.compile_fp8_attention_linears = False
 
-    # Activation checkpointing
-    ckpt_on = checkpoint_mode.lower() not in ("off", "none", "0", "false")
-    cfg.activation_checkpoint_mode = "block" if ckpt_on else "off"
-    cfg.kda_block_checkpoint = ckpt_on
+    # Activation checkpointing (VRAM-aware adaptive policy when checkpoint_mode='auto')
+    ckpt_req = checkpoint_mode.strip().lower()
+    ckpt_on = ckpt_req not in ("off", "none", "0", "false")
     _stride_env = (os.environ.get("KDA_BLOCK_CHECKPOINT_STRIDE") or "").strip().lower()
-    if _stride_env not in ("", "auto"):
-        cfg.kda_block_checkpoint_stride = max(1, int(_stride_env))
-    elif ckpt_on and mixer.lower() == "gdn2" and eff_prec != "nvfp4":
-        from speed.model.config import resolve_default_gdn2_checkpoint_stride
-        cfg.kda_block_checkpoint_stride = resolve_default_gdn2_checkpoint_stride(
+    _kda_ckpt_env = (os.environ.get("KDA_BLOCK_CHECKPOINT") or "").strip().lower()
+    _mtp_ckpt_env = (os.environ.get("MTP_CHECKPOINT_BLOCK") or "").strip().lower()
+
+    if not ckpt_on:
+        cfg.activation_checkpoint_mode = "off"
+        cfg.kda_block_checkpoint = False
+        cfg.kda_block_checkpoint_stride = 1
+        cfg.mtp_checkpoint_block = False
+    elif ckpt_req in ("auto", "block") and _stride_env in ("", "auto") and _kda_ckpt_env in ("", "auto") and mixer.lower() == "gdn2" and eff_prec != "nvfp4":
+        from speed.model.config import resolve_default_gdn2_checkpoint_policy
+        kda_ckpt_auto, stride_auto, mtp_ckpt_auto = resolve_default_gdn2_checkpoint_policy(
             kda_mixer=mixer,
             sm120_fp4_enabled=(eff_prec == "nvfp4"),
             n_layer=cfg.n_layer,
@@ -1448,19 +1493,44 @@ def _build_e2e_config(
             seq_len=seq_len,
             n_head=cfg.n_head,
             head_dim=cfg.gdn2_head_dim,
+            mtp_enabled=bool(mtp_enabled),
+            total_vram_bytes=int(gpu.vram_gib * (1 << 30)),
+        )
+        cfg.activation_checkpoint_mode = "block" if (kda_ckpt_auto or mtp_ckpt_auto) else "off"
+        cfg.kda_block_checkpoint = bool(kda_ckpt_auto)
+        cfg.kda_block_checkpoint_stride = int(stride_auto)
+        cfg.mtp_checkpoint_block = (
+            bool(mtp_ckpt_auto) if _mtp_ckpt_env in ("", "auto") else (_mtp_ckpt_env == "1")
         )
     else:
-        cfg.kda_block_checkpoint_stride = 1
+        cfg.activation_checkpoint_mode = "block"
+        cfg.kda_block_checkpoint = True if _kda_ckpt_env in ("", "auto") else (_kda_ckpt_env == "1")
+        if _stride_env not in ("", "auto"):
+            cfg.kda_block_checkpoint_stride = max(1, int(_stride_env))
+        elif mixer.lower() == "gdn2" and eff_prec != "nvfp4":
+            from speed.model.config import resolve_default_gdn2_checkpoint_stride
+            cfg.kda_block_checkpoint_stride = resolve_default_gdn2_checkpoint_stride(
+                kda_mixer=mixer,
+                sm120_fp4_enabled=(eff_prec == "nvfp4"),
+                n_layer=cfg.n_layer,
+                kda_to_mla_ratio=cfg.kda_to_mla_ratio,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                n_head=cfg.n_head,
+                head_dim=cfg.gdn2_head_dim,
+            )
+        else:
+            cfg.kda_block_checkpoint_stride = 1
+        cfg.mtp_checkpoint_block = True if _mtp_ckpt_env in ("", "auto") else (_mtp_ckpt_env == "1")
     cfg.kda_block_checkpoint_offset = int(os.environ.get("KDA_BLOCK_CHECKPOINT_OFFSET", "0")) % cfg.kda_block_checkpoint_stride
-    cfg.mla_block_checkpoint = ckpt_on
-    cfg.fp8_mlp_checkpoint = "auto" if ckpt_on else "0"
+    cfg.mla_block_checkpoint = bool(cfg.activation_checkpoint_mode != "off")
+    cfg.fp8_mlp_checkpoint = "auto" if cfg.activation_checkpoint_mode != "off" else "0"
 
     # MTP & Loss
     cfg.mtp_enabled = bool(mtp_enabled)
     cfg.mtp_depth = 1
     cfg.mtp_loss_weight = 0.1
     cfg.mtp_compile = False
-    cfg.mtp_checkpoint_block = ckpt_on
     req_loss = os.environ.get("LOSS_BACKEND", "fused_chunked").strip().lower()
     if req_loss == "cut" and not use_cutce:
         req_loss = "fused_chunked"
@@ -1478,7 +1548,9 @@ def _build_e2e_config(
         "logical_context_size": cfg.logical_context_size,
         "logical_context_chunks": cfg.logical_context_chunks,
         "checkpoint_mode": cfg.activation_checkpoint_mode,
+        "kda_block_checkpoint": cfg.kda_block_checkpoint,
         "kda_block_checkpoint_stride": cfg.kda_block_checkpoint_stride,
+        "mtp_checkpoint_block": cfg.mtp_checkpoint_block,
     }
     return cfg, meta
 
@@ -1766,9 +1838,9 @@ def run_e2e_anatomy(
         param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
         vram_after_model = torch_mod.cuda.memory_allocated()
 
-        # Build optimizer (real R17PinnedHostMuon on SM120 if available, else portable GPU Muon+AdamW)
+        # Build optimizer (real R17PinnedHostMuon + Lion8bit on SM120 if available, else portable GPU Muon + Lion8bit/fused AdamW)
         muon_params, aux_params, muon_names, _aux_names = split_muon_aux_params(model)
-        opt_kind = "gpu_muon_batched_ns5_adamw"
+        opt_kind = "gpu_muon_triton_ns5_aux"
         opt_pinned_host_bytes = 0
         if (gpu.cc_major, gpu.cc_minor) == (12, 0):
             try:
@@ -1786,15 +1858,22 @@ def run_e2e_anatomy(
                     nesterov=cfg.muon_nesterov,
                     allow_dynamic_inventory=True,
                 )
-                aux_opt = torch_mod.optim.AdamW(aux_params, lr=1e-4, betas=(0.9, 0.95))
-                optimizer = CompositeOptimizer([("muon", r17), ("aux", aux_opt)])
-                opt_kind = "r17_pinned_host_muon_adamw"
+                try:
+                    import bitsandbytes as bnb  # type: ignore[import-not-found]
+                    aux_opt = bnb.optim.Lion8bit(aux_params, lr=1e-4, betas=(0.9, 0.99), min_8bit_size=4096)
+                    opt_kind = "r17_pinned_host_muon_lion8bit"
+                except Exception:
+                    aux_opt = torch_mod.optim.AdamW(aux_params, lr=1e-4, betas=(0.9, 0.95), fused=True)
+                    opt_kind = "r17_pinned_host_muon_adamw_fused_fallback"
+                optimizer = CompositeOptimizer([("muon", r17), ("aux_lion8bit", aux_opt)])
                 opt_pinned_host_bytes = sum(p.numel() * p.element_size() for p in muon_params)
             except Exception as exc:
                 res["errors"].append(f"r17_muon_fallback: {exc!r}")
                 optimizer = _SimpleGPUMuonAdamW(torch_mod, muon_params, aux_params, group_size=4)
+                opt_kind = f"gpu_muon_triton_ns5_{optimizer.aux_opt_kind}"
         else:
             optimizer = _SimpleGPUMuonAdamW(torch_mod, muon_params, aux_params, group_size=4)
+            opt_kind = f"gpu_muon_triton_ns5_{optimizer.aux_opt_kind}"
 
         res["config"]["optimizer"] = opt_kind
         res["config"]["total_params_m"] = round(total_params / 1e6, 2)
@@ -1990,7 +2069,7 @@ def run_e2e_anatomy(
 
                 t_loss = _mark("loss_ce_fwd")
                 if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0 and cfg.loss_backend in ("cut", "fused_chunked"):
-                    main_loss, mtp_loss = compute_main_mtp_cutce_eager(
+                    loss, main_loss, mtp_loss = compute_main_mtp_cutce_eager(
                         model,
                         hidden,
                         y_dev,
@@ -1999,8 +2078,8 @@ def run_e2e_anatomy(
                         loss_backend=cfg.loss_backend,
                         ignore_index=-1,
                         sanity_max=cfg.loss_sanity_max,
+                        mtp_loss_weight=float(cfg.mtp_loss_weight),
                     )
-                    loss = main_loss + float(cfg.mtp_loss_weight) * mtp_loss
                 else:
                     main_loss = compute_lm_loss_eager(
                         model,
@@ -2380,16 +2459,16 @@ def run_e2e_anatomy(
                 from torch.profiler import ProfilerActivity, profile
 
                 torch_mod.cuda.synchronize()
-                t0 = time.perf_counter()
                 with profile(
                     activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
                     record_shapes=False,
                     profile_memory=False,
                     with_stack=False,
                 ) as prof:
+                    t0 = time.perf_counter()
                     _run_one_step(None, None)
                     torch_mod.cuda.synchronize()
-                wall_ms = (time.perf_counter() - t0) * 1000.0
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
                 res["cupti"] = _parse_cupti_profiler(prof, wall_ms=wall_ms)
                 res["projected_32l"] = _compute_projected_32l(res["cupti"])
                 if trace_out:
@@ -2399,6 +2478,11 @@ def run_e2e_anatomy(
                 res["errors"].append(f"cupti: {exc!r}")
 
         # Collect fail-closed fast-path hit counters
+        try:
+            from speed.optim.newton_schulz import get_muon_triton_stats
+            res["runtime_counters"]["muon_triton"] = get_muon_triton_stats(reset=False)
+        except Exception:
+            pass
         try:
             from speed.gdn2 import get_gdn2_runtime_stats
             res["runtime_counters"]["gdn2"] = get_gdn2_runtime_stats(reset=False)

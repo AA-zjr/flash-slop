@@ -27,11 +27,13 @@ from gate_templates import (  # noqa: E402
 from speed.loss.backends import (  # noqa: E402
     FUSED_CHUNKED_CE_CHUNK_SIZE,
     USE_FUSED_CHUNKED_CE,
+    resolve_default_fused_chunked_ce_chunk_size,
     validate_loss_backend_config,
 )
 from speed.loss.fused_chunked_ce import (  # noqa: E402
     TRITON_AVAILABLE,
     fused_chunked_linear_cross_entropy,
+    fused_chunked_main_mtp_combined_linear_cross_entropy,
     get_fused_chunked_ce_stats,
 )
 from speed.loss.linear_ce import (  # noqa: E402
@@ -191,10 +193,24 @@ def test_gate0_static_contract_and_fail_closed() -> None:
     boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text()
     cfg_src = (REPO_ROOT / "speed" / "model" / "config.py").read_text()
     assert '"LOSS_BACKEND": "fused_chunked"' in boot_src
-    assert '"FUSED_CHUNKED_CE_CHUNK_SIZE": "1024"' in boot_src
+    assert '"FUSED_CHUNKED_CE_CHUNK_SIZE": "auto"' in boot_src
     assert '"FUSED_CHUNKED_CE_REQUIRE_TRITON": "1"' in boot_src
     assert '"LOSS_BACKEND"' in boot_src.split("caller_overrides = {")[1]
     assert 'os.environ.get("LOSS_BACKEND", "fused_chunked")' in cfg_src
+
+    # Adaptive chunk_size resolver matrix across real GPU VRAM envelopes
+    _GiB = 1 << 30
+    assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=65536, total_vram_bytes=16 * _GiB) == 1024
+    assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=65536, total_vram_bytes=22 * _GiB) == 4096
+    assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=65536, total_vram_bytes=32 * _GiB) == 4096
+    assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=65536, total_vram_bytes=80 * _GiB) == 4096
+    assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=131072, total_vram_bytes=80 * _GiB) == 2048
+    assert resolve_default_fused_chunked_ce_chunk_size("2048", vocab_size=65536, total_vram_bytes=16 * _GiB) == 2048
+    try:
+        resolve_default_fused_chunked_ce_chunk_size("0")
+        raise AssertionError("chunk_size=0 should have raised")
+    except RuntimeError:
+        pass
 
     for valid_name in ("fused_chunked", "cut", "liger", "chunked"):
         validate_loss_backend_config(valid_name)
@@ -294,6 +310,58 @@ def test_gate0_linear_ce_and_main_mtp_integration() -> None:
         min_cosine=0.9995,
     )
 
+    # Also test shared-dw combined Main+MTP fast path (asymmetric valid counts + non-unit loss_weight + edge masks)
+    for _case_name, w_mtp, grad_mul, mask_all_main, mask_all_mtp in (
+        ("asymmetric_normal", 0.1, 7.5, False, False),
+        ("weight_zero", 0.0, 2.0, False, False),
+        ("all_mtp_ignored", 0.35, 3.0, False, True),
+        ("all_main_ignored", 0.35, 3.0, True, False),
+    ):
+        ym_c = y_main.clone()
+        yt_c = y_mtp.clone()
+        if mask_all_main:
+            ym_c.fill_(-1)
+        if mask_all_mtp:
+            yt_c.fill_(-1)
+        hm_r2 = h_main.detach().float().requires_grad_(True)
+        ht_r2 = h_mtp.detach().float().requires_grad_(True)
+        w_r2 = lm_head.weight.detach().float().requires_grad_(True)
+        l1_r2 = (
+            torch.zeros((), dtype=torch.float32)
+            if mask_all_main
+            else F.cross_entropy(F.linear(hm_r2.reshape(-1, D), w_r2), ym_c.reshape(-1), ignore_index=-1)
+        )
+        l2_r2 = (
+            torch.zeros((), dtype=torch.float32)
+            if mask_all_mtp
+            else F.cross_entropy(F.linear(ht_r2.reshape(-1, D), w_r2), yt_c.reshape(-1), ignore_index=-1)
+        )
+        ((l1_r2 + w_mtp * l2_r2) * grad_mul).backward()
+
+        hm_c = h_main.detach().clone().requires_grad_(True)
+        ht_c = h_mtp.detach().clone().requires_grad_(True)
+        w_c = lm_head.weight.detach().clone().requires_grad_(True)
+        get_fused_chunked_ce_stats(reset=True)
+        comb, l1_d, l2_d = fused_chunked_main_mtp_combined_linear_cross_entropy(
+            hm_c, ym_c, ht_c, yt_c, w_c,
+            mtp_loss_weight=w_mtp, ignore_index=-1, chunk_size=24, require_triton=False,
+        )
+        (comb * grad_mul).backward()
+        assert get_fused_chunked_ce_stats()["main_mtp_shared_dw_hits"] == 1
+        assert_fwd_bwd_parity(
+            {"comb": comb, "l1": l1_d, "l2": l2_d, "dhm": hm_c.grad, "dht": ht_c.grad, "dw": w_c.grad},
+            {
+                "comb": l1_r2 + w_mtp * l2_r2,
+                "l1": l1_r2,
+                "l2": l2_r2,
+                "dhm": hm_r2.grad if hm_r2.grad is not None else torch.zeros_like(hm_r2),
+                "dht": ht_r2.grad if ht_r2.grad is not None else torch.zeros_like(ht_r2),
+                "dw": w_r2.grad if w_r2.grad is not None else torch.zeros_like(w_r2),
+            },
+            max_rel_l2=1.5e-2,
+            min_cosine=0.9995,
+        )
+
     # Also test compute_lm_loss_eager with loss_backend="auto"
     reset_loss_backend_state()
     h_main.grad = None
@@ -326,6 +394,50 @@ def test_gate1_and_gate3_cuda_triton() -> None:
     assert stats["triton_fwd_bwd_hits"] > 0
     assert stats["triton_bwd_lse_hits"] > 0
     assert stats["torch_fallback_hits"] == 0, f"Unexpected fallback on CUDA: {stats}"
+
+    # Gate 1 + Gate 3 for P0-2 shared-dw Main+MTP combined CE on CUDA (BF16)
+    torch.manual_seed(99)
+    h1_g = (torch.randn(192, 128, device="cuda") * 0.25).to(torch.bfloat16).detach().requires_grad_(True)
+    h2_g = (torch.randn(180, 128, device="cuda") * 0.25).to(torch.bfloat16).detach().requires_grad_(True)
+    w_g = (torch.randn(5003, 128, device="cuda") * 0.05).to(torch.bfloat16).detach().requires_grad_(True)
+    t1_g = torch.randint(0, 5003, (192,), device="cuda")
+    t2_g = torch.randint(0, 5003, (180,), device="cuda")
+    t1_g[:25] = -1
+    t2_g[-40:] = -1
+    # Golden FP32 reference
+    h1_r = h1_g.detach().float().requires_grad_(True)
+    h2_r = h2_g.detach().float().requires_grad_(True)
+    w_r = w_g.detach().float().requires_grad_(True)
+    l1_r = F.cross_entropy(F.linear(h1_r, w_r), t1_g, ignore_index=-1)
+    l2_r = F.cross_entropy(F.linear(h2_r, w_r), t2_g, ignore_index=-1)
+    ((l1_r + 0.1 * l2_r) * 5.0).backward()
+
+    get_fused_chunked_ce_stats(reset=True)
+    comb_g, l1_gd, l2_gd = fused_chunked_main_mtp_combined_linear_cross_entropy(
+        h1_g, t1_g, h2_g, t2_g, w_g, mtp_loss_weight=0.1, ignore_index=-1, chunk_size=64, require_triton=True
+    )
+    (comb_g * 5.0).backward()
+    st_comb = get_fused_chunked_ce_stats()
+    assert st_comb["main_mtp_shared_dw_hits"] == 1 and st_comb["torch_fallback_hits"] == 0, st_comb
+    assert_fwd_bwd_parity(
+        {"comb": comb_g, "l1": l1_gd, "l2": l2_gd, "dh1": h1_g.grad, "dh2": h2_g.grad, "dw": w_g.grad},
+        {"comb": l1_r + 0.1 * l2_r, "l1": l1_r, "l2": l2_r, "dh1": h1_r.grad, "dh2": h2_r.grad, "dw": w_r.grad},
+        max_rel_l2=1.5e-2,
+        min_cosine=0.9995,
+    )
+
+    def _one_comb_step():
+        h1_g.grad = h2_g.grad = w_g.grad = None
+        c_out, _, _ = fused_chunked_main_mtp_combined_linear_cross_entropy(
+            h1_g, t1_g, h2_g, t2_g, w_g, mtp_loss_weight=0.1, ignore_index=-1, chunk_size=64, require_triton=True
+        )
+        c_out.backward()
+
+    comb_ledger = capture_kernel_ledger(_one_comb_step)
+    comb_ledger.assert_contains("_fused_ce_inplace_kernel", min_count=6)
+    assert comb_ledger.count_matching("_combine_scaled_dw_inplace_kernel") == 0, (
+        "Shared-dw combined Main+MTP CE must not launch _combine_scaled_dw_inplace_kernel"
+    )
 
     # Gate 3: Production shape V=65536, D=1280, N=2048 kernel ledger + peak VRAM delta check
     h = torch.randn(2048, 1280, device="cuda", dtype=torch.bfloat16, requires_grad=True)
