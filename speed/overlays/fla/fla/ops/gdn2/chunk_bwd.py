@@ -58,34 +58,48 @@ if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
 
 
+_GDN2_BWD_STATS: dict[str, int] = {
+    "wy_bf16_intermediate_hits": 0,
+    "wy_fp32_intermediate_hits": 0,
+}
+
+
+def get_gdn2_bwd_stats(reset: bool = False) -> dict[str, int]:
+    stats = dict(_GDN2_BWD_STATS)
+    if reset:
+        for k in _GDN2_BWD_STATS:
+            _GDN2_BWD_STATS[k] = 0
+    return stats
+
+
 def _wy_dqkg_configs() -> list[triton.Config]:
     if IS_NVIDIA_HOPPER:
         return [
             triton.Config({'BK': BK, 'BV': BV}, num_warps=8, num_stages=num_stages)
-            for BK, BV in [(16, 16), (16, 32), (32, 32), (32, 64)]
-            for num_stages in [2, 3]
-        ] + [
-            triton.Config({'BK': 32, 'BV': 64}, num_warps=8, num_stages=1),
-            triton.Config({'BK': 32, 'BV': 128}, num_warps=8, num_stages=1),
+            for BK, BV in [(16, 16), (16, 32), (32, 32), (32, 64), (64, 32)]
+            for num_stages in [1, 2]
         ]
-    # Note: FLA's `check_shared_mem('ada')` checks >= 99 KiB (Ada/L4/4090/5090/A100),
-    # whereas the A100 threshold requires 163 KiB and returns False on 99 KiB GPUs
-    # (L4 & RTX 5090 SM120), accidentally disabling 2-stage pipelining.
-    # Deferring k/g/b/gn loads past the inner V-loop also lets (BK=32, BV=64/128, S=1)
-    # fit within <= 40 KiB SMEM with ~2x fewer register spills and 1.20x speedup.
+    # Wave 5-P0B: With 32x32 block-triangular dA updates (skipping the dead
+    # upper-right 32x32 quadrant, 4x smaller dA accumulator), int32 local chunk
+    # offsets, and immediate b_dkgb contraction before g/q/k/b loads,
+    # (BK=32, BV=64/32, W=8, S=1) hit 0 register spills on Ada/SM120 with
+    # 24 KiB SMEM (<= 48 KiB SM120 limit) and beat the spilled baseline.
     if check_shared_mem('ada'):
         return [
-            triton.Config({'BK': BK, 'BV': BV}, num_warps=8, num_stages=2)
-            for BK, BV in [(16, 32), (32, 32)]
-        ] + [
-            triton.Config({'BK': 32, 'BV': 32}, num_warps=8, num_stages=1),
             triton.Config({'BK': 32, 'BV': 64}, num_warps=8, num_stages=1),
-            triton.Config({'BK': 32, 'BV': 128}, num_warps=8, num_stages=1),
         ]
     return [
         triton.Config({'BK': BK, 'BV': BV}, num_warps=8, num_stages=1)
         for BK, BV in [(16, 16), (16, 32), (32, 32)]
     ]
+
+
+@triton.jit
+def _split_rows_halves(x, BH: tl.constexpr, BN: tl.constexpr):
+    """Split a [2*BH, BN] tile into top [BH, BN] and bottom [BH, BN] halves in registers."""
+    x3 = tl.reshape(x, [2, BH, BN])
+    x3p = tl.permute(x3, [1, 2, 0])
+    return tl.split(x3p)
 
 
 @triton.heuristics({
@@ -132,74 +146,105 @@ def chunk_gdn2_bwd_kernel_wy_dqkg_fused(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_t = tl.program_id(0)
+    i_bh = tl.program_id(1)
     i_b, i_h = i_bh // H, i_bh % H
 
     if IS_VARLEN:
-        i_tg = i_t
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        i_tg = i_t.to(tl.int64)
+        i_n, i_t_val = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
-        NT = tl.cdiv(T, BT)
+        t0 = i_t_val * BT
     else:
         NT = tl.cdiv(T, BT)
-        i_tg = (i_b * NT + i_t).to(tl.int64)
-        bos, eos = (i_b * T).to(tl.int64), (i_b * T + T).to(tl.int64)
+        i_tg = i_b.to(tl.int64) * NT + i_t.to(tl.int64)
+        bos = i_b.to(tl.int64) * T
+        t0 = i_t * BT
 
-    o_t = i_t * BT + tl.arange(0, BT)
+    if t0 >= T:
+        return
+
+    t_rem = T - t0
+    last_loc = tl.minimum(BT, t_rem) - 1
+
+    # Shift to chunk start once in scalar int64; all 2D offsets inside the chunk are int32!
+    t_loc = tl.arange(0, BT)
     o_A = tl.arange(0, BT)
-    m_t = o_t < T
-    m_last = (o_t == min(T, i_t * BT + BT) - 1)
+    m_t = t_loc < t_rem
+    m_last = (t_loc == last_loc)
     m_AT = (o_A[:, None] < BT) & m_t[None, :]
     m_dA = m_t[:, None] & (o_A[None, :] < BT)
 
-    q += (bos * H + i_h) * K
-    k += (bos * H + i_h) * K
-    v += (bos * H + i_h) * V
-    v_new += (bos * H + i_h) * V
-    g += (bos * H + i_h) * K
-    b += (bos * H + i_h) * K
-    w_gate += (bos * H + i_h) * V
-    A += (bos * H + i_h) * BT
-    h += (i_tg * H + i_h) * K * V
-    do += (bos * H + i_h) * V
-    dh += (i_tg * H + i_h) * K * V
-    dq += (bos * H + i_h) * K
-    dk += (bos * H + i_h) * K
-    dv += (bos * H + i_h) * V
-    dv2 += (bos * H + i_h) * V
-    dg += (bos * H + i_h) * K
-    db += (bos * H + i_h) * K
-    dw += (bos * H + i_h) * V
-    dA += (bos * H + i_h) * BT
+    base_k = ((bos + t0) * H + i_h) * K
+    base_v = ((bos + t0) * H + i_h) * V
+    base_a = ((bos + t0) * H + i_h) * BT
+    base_h = (i_tg * H + i_h) * (K * V)
 
-    p_A = A + o_A[:, None] + o_t[None, :] * (H * BT)
-    b_A = tl.load(p_A, mask=m_AT, other=0.0)
+    a_off_t = o_A[:, None] + t_loc[None, :] * (H * BT)
+    a_off = t_loc[:, None] * (H * BT) + o_A[None, :]
 
-    b_dA = tl.zeros([BT, BT], dtype=tl.float32)
+    USE_TRI_SPLIT: tl.constexpr = (BT >= 32) and ((BT % 2) == 0)
+    BH: tl.constexpr = BT // 2 if USE_TRI_SPLIT else BT
 
-    for i_v in range(tl.cdiv(V, BV)):
-        o_v = i_v * BV + tl.arange(0, BV)
-        m_vv = m_t[:, None] & (o_v[None, :] < V)
-        p_v = v + o_t[:, None] * (H * V) + o_v[None, :]
-        p_dv = dv + o_t[:, None] * (H * V) + o_v[None, :]
-        p_dv2 = dv2 + o_t[:, None] * (H * V) + o_v[None, :]
-        p_wg = w_gate + o_t[:, None] * (H * V) + o_v[None, :]
-        p_dw_gate = dw + o_t[:, None] * (H * V) + o_v[None, :]
+    # Phase 1: Value-side WY backward (dv2, dw, and V-contribution to dA).
+    # For BT>=32 (production BT=64), split dA into 3 lower-triangular [BH, BH]
+    # blocks (skipping the dead upper-right quadrant, 4x smaller accumulator -> 0 spills).
+    b_A_p1 = tl.load(A + base_a + a_off_t, mask=m_AT, other=0.0)
+    if USE_TRI_SPLIT:
+        o_h0 = tl.arange(0, BH)
+        o_h1 = BH + tl.arange(0, BH)
+        m_t0 = o_h0 < t_rem
+        m_t1 = o_h1 < t_rem
+        da00_off = o_h0[:, None] * (H * BT) + o_h0[None, :]
+        da10_off = o_h1[:, None] * (H * BT) + o_h0[None, :]
+        da11_off = o_h1[:, None] * (H * BT) + o_h1[None, :]
+        m_da00 = m_t0[:, None] & (o_h0[None, :] < BT)
+        m_da10 = m_t1[:, None] & (o_h0[None, :] < BT)
+        m_da11 = m_t1[:, None] & (o_h1[None, :] < BT)
 
-        b_v = tl.load(p_v, mask=m_vv, other=0.0)
-        b_dv = tl.load(p_dv, mask=m_vv, other=0.0)
-        b_wg = tl.load(p_wg, mask=m_vv, other=0.0)
-        # dA gets (w_gate * v) on the value side - the GDN-2 channel-wise twist.
-        b_dA = tl.dot(b_dv, tl.trans((b_v * b_wg).to(b_dv.dtype)), b_dA)
+        b_dA00 = tl.zeros([BH, BH], dtype=tl.float32)
+        b_dA10 = tl.zeros([BH, BH], dtype=tl.float32)
+        b_dA11 = tl.zeros([BH, BH], dtype=tl.float32)
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_vv = m_t[:, None] & (o_v[None, :] < V)
+            v_off = t_loc[:, None] * (H * V) + o_v[None, :]
 
-        b_dvb = tl.dot(b_A, b_dv)
-        b_dv2 = b_dvb * b_wg
-        b_dw_gate = b_dvb * b_v
+            b_v = tl.load(v + base_v + v_off, mask=m_vv, other=0.0)
+            b_dv = tl.load(dv + base_v + v_off, mask=m_vv, other=0.0)
+            b_wg = tl.load(w_gate + base_v + v_off, mask=m_vv, other=0.0)
+            b_vw = (b_v * b_wg).to(b_dv.dtype)
+            dv0, dv1 = _split_rows_halves(b_dv, BH, BV)
+            vw0, vw1 = _split_rows_halves(b_vw, BH, BV)
+            b_dA00 = tl.dot(dv0, tl.trans(vw0), b_dA00)
+            b_dA10 = tl.dot(dv1, tl.trans(vw0), b_dA10)
+            b_dA11 = tl.dot(dv1, tl.trans(vw1), b_dA11)
 
-        tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_vv)
-        tl.store(p_dw_gate, b_dw_gate.to(p_dw_gate.dtype.element_ty), mask=m_vv)
+            b_dvb = tl.dot(b_A_p1, b_dv)
+            tl.store(dv2 + base_v + v_off, (b_dvb * b_wg).to(dv2.dtype.element_ty), mask=m_vv)
+            tl.store(dw + base_v + v_off, (b_dvb * b_v).to(dw.dtype.element_ty), mask=m_vv)
+        tl.store(dA + base_a + da00_off, b_dA00.to(dA.dtype.element_ty), mask=m_da00)
+        tl.store(dA + base_a + da10_off, b_dA10.to(dA.dtype.element_ty), mask=m_da10)
+        tl.store(dA + base_a + da11_off, b_dA11.to(dA.dtype.element_ty), mask=m_da11)
+    else:
+        b_dA = tl.zeros([BT, BT], dtype=tl.float32)
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_vv = m_t[:, None] & (o_v[None, :] < V)
+            v_off = t_loc[:, None] * (H * V) + o_v[None, :]
 
+            b_v = tl.load(v + base_v + v_off, mask=m_vv, other=0.0)
+            b_dv = tl.load(dv + base_v + v_off, mask=m_vv, other=0.0)
+            b_wg = tl.load(w_gate + base_v + v_off, mask=m_vv, other=0.0)
+            b_dA = tl.dot(b_dv, tl.trans((b_v * b_wg).to(b_dv.dtype)), b_dA)
+
+            b_dvb = tl.dot(b_A_p1, b_dv)
+            tl.store(dv2 + base_v + v_off, (b_dvb * b_wg).to(dv2.dtype.element_ty), mask=m_vv)
+            tl.store(dw + base_v + v_off, (b_dvb * b_v).to(dw.dtype.element_ty), mask=m_vv)
+        tl.store(dA + base_a + a_off, b_dA.to(dA.dtype.element_ty), mask=m_dA)
+
+    # Phase 2: Key-side inter-chunk + WY backward with minimal live register set.
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
@@ -214,77 +259,74 @@ def chunk_gdn2_bwd_kernel_wy_dqkg_fused(
             o_v = i_v * BV + tl.arange(0, BV)
             m_vv = m_t[:, None] & (o_v[None, :] < V)
             m_hv = (o_v[:, None] < V) & m_k[None, :]
-            p_v_new = v_new + o_t[:, None] * (H * V) + o_v[None, :]
-            p_do = do + o_t[:, None] * (H * V) + o_v[None, :]
+            v_off = t_loc[:, None] * (H * V) + o_v[None, :]
             if STATE_V_FIRST:
-                p_h = h + o_v[:, None] * K + o_k[None, :]
-                p_dh = dh + o_v[:, None] * K + o_k[None, :]
+                h_off = o_v[:, None] * K + o_k[None, :]
             else:
-                p_h = h + o_v[:, None] + o_k[None, :] * V
-                p_dh = dh + o_v[:, None] + o_k[None, :] * V
-            p_dv = dv + o_t[:, None] * (H * V) + o_v[None, :]
-            # Stagger operand loads right before each tl.dot to cut live register peak.
-            b_h = tl.load(p_h, mask=m_hv, other=0.0)
-            b_do = tl.load(p_do, mask=m_vv, other=0.0)
+                h_off = o_v[:, None] + o_k[None, :] * V
+
+            b_h = tl.load(h + base_h + h_off, mask=m_hv, other=0.0)
+            b_do = tl.load(do + base_v + v_off, mask=m_vv, other=0.0)
             b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
-            b_dv = tl.load(p_dv, mask=m_vv, other=0.0)
+            b_dv = tl.load(dv + base_v + v_off, mask=m_vv, other=0.0)
             b_dw_flow = tl.dot(b_dv.to(b_do.dtype), b_h.to(b_do.dtype), b_dw_flow)
-            b_dh = tl.load(p_dh, mask=m_hv, other=0.0)
+            b_dh = tl.load(dh + base_h + h_off, mask=m_hv, other=0.0)
             b_dgk += tl.sum(b_h * b_dh, axis=0)
-            b_v_new = tl.load(p_v_new, mask=m_vv, other=0.0)
+            b_v_new = tl.load(v_new + base_v + v_off, mask=m_vv, other=0.0)
             b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
 
-        # Defer k/g/b/gn loads until after the inner V-loop so they do not occupy
-        # live registers during the 3x tl.dot inner loop (cuts spills ~2x and
-        # unlocks BV=64/128 single-pass V tiles).
-        p_k = k + o_t[:, None] * (H * K) + o_k[None, :]
-        p_g = g + o_t[:, None] * (H * K) + o_k[None, :]
-        p_b = b + o_t[:, None] * (H * K) + o_k[None, :]
-        b_k = tl.load(p_k, mask=m_kk, other=0.0)
-        b_g = tl.load(p_g, mask=m_kk, other=0.0).to(tl.float32)
-        b_b = tl.load(p_b, mask=m_kk, other=0.0)
+        # Contract A @ (-dw_flow) BEFORE loading g/q/k/b so b_dw_flow shrinks to BF16
+        # and b_A_k dies before any key-side tiles enter registers.
+        b_dw_flow_t = (-b_dw_flow).to(A.dtype.element_ty)
+        b_A_k = tl.load(A + base_a + a_off_t, mask=m_AT, other=0.0)
+        b_dkgb = tl.dot(b_A_k, b_dw_flow_t)
 
-        p_gn = g + (min(T, i_t * BT + BT) - 1).to(tl.int64) * H * K + o_k
-        b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)
-
+        k_off = t_loc[:, None] * (H * K) + o_k[None, :]
+        b_g = tl.load(g + base_k + k_off, mask=m_kk, other=0.0).to(tl.float32)
         b_gk_exp = exp2(b_g)
-        b_dgk *= exp2(b_gn)
         b_dq = b_dq * b_gk_exp * scale
-        b_dk = b_dk * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_g), 0)
+        tl.store(dq + base_k + k_off, b_dq.to(dq.dtype.element_ty), mask=m_kk)
 
-        b_kg = b_k * b_gk_exp
-        b_kg_b = b_kg * b_b
-
-        b_dw_flow = -b_dw_flow.to(b_A.dtype)
-        # dA gets (b * exp(gk) * k) on the key side - the GDN-2 channel-wise twist.
-        b_dA = tl.dot(b_dw_flow, tl.trans(b_kg_b.to(b_A.dtype)), b_dA)
-
-        b_dkgb = tl.dot(b_A, b_dw_flow)
-        p_db = db + o_t[:, None] * (H * K) + o_k[None, :]
-        b_db_partial = b_dkgb * b_kg
-        tl.store(p_db, b_db_partial.to(p_db.dtype.element_ty), mask=m_kk)
-
-        p_q = q + o_t[:, None] * (H * K) + o_k[None, :]
-        b_q = tl.load(p_q, mask=m_kk, other=0.0)
+        b_dg = tl.load(q + base_k + k_off, mask=m_kk, other=0.0) * b_dq
+        b_gn = tl.load(g + base_k + last_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)
+        b_dk = b_dk * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_g), 0.0)
+        b_k = tl.load(k + base_k + k_off, mask=m_kk, other=0.0)
         b_kdk = b_k * b_dk
-        b_dgk += tl.sum(b_kdk, axis=0)
-        b_dg = b_q * b_dq - b_kdk + m_last[:, None] * b_dgk + b_kg_b * b_dkgb
-        b_dk = b_dk + b_dkgb * (b_gk_exp * b_b)
+        b_dg = b_dg - b_kdk + m_last[:, None] * (b_dgk * exp2(b_gn) + tl.sum(b_kdk, axis=0))
 
-        p_dq = dq + o_t[:, None] * (H * K) + o_k[None, :]
-        p_dk = dk + o_t[:, None] * (H * K) + o_k[None, :]
-        p_dg = dg + o_t[:, None] * (H * K) + o_k[None, :]
-        tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_kk)
-        tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_kk)
-        tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_kk)
+        b_gb = b_gk_exp * tl.load(b + base_k + k_off, mask=m_kk, other=0.0)
+        tl.store(dk + base_k + k_off, (b_dk + b_dkgb * b_gb).to(dk.dtype.element_ty), mask=m_kk)
+        tl.store(db + base_k + k_off, (b_dkgb * (b_k * b_gk_exp)).to(db.dtype.element_ty), mask=m_kk)
+        b_kg_b = b_k * b_gb
+        tl.store(dg + base_k + k_off, (b_dg + b_kg_b * b_dkgb).to(dg.dtype.element_ty), mask=m_kk)
 
-    m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
-    b_dA = tl.where(m_A, b_dA, 0)
-    b_dA = tl.dot(b_dA.to(b_A.dtype), b_A)
-    b_dA = tl.dot(b_A, b_dA.to(b_A.dtype))
-    b_dA = tl.where(m_A, -b_dA, 0)
-    p_dA = dA + o_t[:, None] * (H * BT) + o_A[None, :]
-    tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_dA)
+        # Accumulate key-side dA using [BH, BH] lower-triangular blocks (4x smaller acc -> 0 spills).
+        if USE_TRI_SPLIT:
+            dw0, dw1 = _split_rows_halves(b_dw_flow_t, BH, BK)
+            kg0, kg1 = _split_rows_halves(b_kg_b.to(A.dtype.element_ty), BH, BK)
+            t00 = tl.load(dA + base_a + da00_off, mask=m_da00, other=0.0).to(tl.float32)
+            t00 = tl.dot(dw0, tl.trans(kg0), t00)
+            tl.store(dA + base_a + da00_off, t00.to(dA.dtype.element_ty), mask=m_da00)
+            t10 = tl.load(dA + base_a + da10_off, mask=m_da10, other=0.0).to(tl.float32)
+            t10 = tl.dot(dw1, tl.trans(kg0), t10)
+            tl.store(dA + base_a + da10_off, t10.to(dA.dtype.element_ty), mask=m_da10)
+            t11 = tl.load(dA + base_a + da11_off, mask=m_da11, other=0.0).to(tl.float32)
+            t11 = tl.dot(dw1, tl.trans(kg1), t11)
+            tl.store(dA + base_a + da11_off, t11.to(dA.dtype.element_ty), mask=m_da11)
+        else:
+            b_dA_k = tl.load(dA + base_a + a_off, mask=m_dA, other=0.0).to(tl.float32)
+            b_dA_k = tl.dot(b_dw_flow_t, tl.trans(b_kg_b.to(A.dtype.element_ty)), b_dA_k)
+            tl.store(dA + base_a + a_off, b_dA_k.to(dA.dtype.element_ty), mask=m_dA)
+
+    # Mask the load with strictly lower-triangular m_A so the unwritten upper-right
+    # quadrant of dA is never read (safe even against NaN-poisoned allocator buffers).
+    m_A = (t_loc[:, None] > o_A[None, :]) & (m_t[:, None] & m_t[None, :])
+    b_dA_fin = tl.load(dA + base_a + a_off, mask=m_A, other=0.0).to(tl.float32)
+    b_A_fin = tl.load(A + base_a + a_off_t, mask=m_AT, other=0.0)
+    b_dA_fin = tl.dot(b_dA_fin.to(b_A_fin.dtype), b_A_fin)
+    b_dA_fin = tl.dot(b_A_fin, b_dA_fin.to(b_A_fin.dtype))
+    b_dA_fin = tl.where(m_A, -b_dA_fin, 0.0)
+    tl.store(dA + base_a + a_off, b_dA_fin.to(dA.dtype.element_ty), mask=m_dA)
 
 
 @dispatch('gdn2')
@@ -315,11 +357,21 @@ def chunk_gdn2_bwd_wy_dqkg_fused(
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    dq = torch.empty_like(q, dtype=torch.float32)
-    dk = torch.empty_like(k, dtype=torch.float32)
+    use_bf16_inter = (
+        os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "1") == "1"
+        and q.dtype == torch.bfloat16
+    )
+    inter_dtype = torch.bfloat16 if use_bf16_inter else torch.float32
+    if use_bf16_inter:
+        _GDN2_BWD_STATS["wy_bf16_intermediate_hits"] += 1
+    else:
+        _GDN2_BWD_STATS["wy_fp32_intermediate_hits"] += 1
+
+    dq = torch.empty_like(q, dtype=inter_dtype)
+    dk = torch.empty_like(k, dtype=inter_dtype)
     dv2 = torch.empty_like(v)
     dg = torch.empty_like(g, dtype=torch.float32)
-    db = torch.empty_like(b, dtype=torch.float32)
+    db = torch.empty_like(b, dtype=inter_dtype)
     dw = torch.empty_like(w_gate)
     dA = torch.empty_like(A, dtype=torch.float32)
 

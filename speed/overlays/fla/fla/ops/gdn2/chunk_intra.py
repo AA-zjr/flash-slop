@@ -41,6 +41,7 @@ _GDN2_INTRA_STATS: dict[str, int] = {
     "fwd_intra_unfused_hits": 0,
     "bwd_intra_gate_fused_hits": 0,
     "bwd_intra_unfused_hits": 0,
+    "bwd_bf16_dot_hits": 0,
 }
 
 
@@ -181,8 +182,8 @@ def chunk_gdn2_fwd_kernel_intra_sub_chunk(
 @fla_cache_autotune(
     configs=[
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=2)
-        for BK in ([16, 32, 64] if IS_NVIDIA_HOPPER else [16, 32])
-        for num_warps in [2, 4, 8]
+        for BK in ([16, 32, 64] if IS_NVIDIA_HOPPER else [16])
+        for num_warps in ([2, 4, 8] if IS_NVIDIA_HOPPER else [4, 8])
         if not (BK >= 32 and num_warps < 4)
         and not (BK == 64 and num_warps < 8)
     ],
@@ -804,26 +805,29 @@ def chunk_gdn2_fwd_kernel_intra_fused(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    if i_t * BT >= T:
+    t0 = i_t * BT
+    if t0 >= T:
         return
 
-    i_tc0 = i_t * BT
-    i_tc1 = i_t * BT + BC
-    i_tc2 = i_t * BT + 2 * BC
-    i_tc3 = i_t * BT + 3 * BC
+    # Shift base pointers to chunk start once in int64; all within-chunk offsets stay int32!
+    t_rem = (T - t0).to(tl.int32)
+    i_tc0: tl.constexpr = 0
+    i_tc1: tl.constexpr = BC
+    i_tc2: tl.constexpr = 2 * BC
+    i_tc3: tl.constexpr = 3 * BC
 
-    q += (bos * H + i_h) * K
-    k += (bos * H + i_h) * K
-    g += (bos * H + i_h) * K
-    b += (bos * H + i_h) * K
-    Aqk += (bos * H + i_h) * BT
-    Akk += (bos * H + i_h) * BT
+    q += ((bos + t0) * H + i_h) * K
+    k += ((bos + t0) * H + i_h) * K
+    g += ((bos + t0) * H + i_h) * K
+    b += ((bos + t0) * H + i_h) * K
+    Aqk += ((bos + t0) * H + i_h) * BT
+    Akk += ((bos + t0) * H + i_h) * BT
 
     o_i = tl.arange(0, BC)
-    m_tc0 = (i_tc0 + o_i) < T
-    m_tc1 = (i_tc1 + o_i) < T
-    m_tc2 = (i_tc2 + o_i) < T
-    m_tc3 = (i_tc3 + o_i) < T
+    m_tc0 = (i_tc0 + o_i) < t_rem
+    m_tc1 = (i_tc1 + o_i) < t_rem
+    m_tc2 = (i_tc2 + o_i) < t_rem
+    m_tc3 = (i_tc3 + o_i) < t_rem
     m_tril = o_i[:, None] >= o_i[None, :]
     m_I = o_i[:, None] == o_i[None, :]
     b_zero = tl.zeros([BC, BC], dtype=Akk.dtype.element_ty)
@@ -848,8 +852,8 @@ def chunk_gdn2_fwd_kernel_intra_fused(
         b_gk0 = tl.where(m_tc0[:, None], exp2(-b_dm0) * scale_neg, 0.0)
         b_kgt0 = tl.trans(b_k0 * b_gk0)
         b_bk0 = (b_b0.to(tl.float32) * b_k0.to(tl.float32)).to(b_k0.dtype)
-        b_Aqk00 = tl.dot(b_q0 * b_gq0, b_kgt0, b_Aqk00)
-        b_Akk00 = tl.dot(b_bk0 * b_gq0, b_kgt0, b_Akk00)
+        b_Aqk00 = tl.dot(b_q0 * b_gq0, b_kgt0, b_Aqk00, input_precision=SAFE_GATE_DOT_PRECISION)
+        b_Akk00 = tl.dot(b_bk0 * b_gq0, b_kgt0, b_Akk00, input_precision=SAFE_GATE_DOT_PRECISION)
 
     tl.store(Aqk + (i_tc0 + o_i)[:, None] * (H * BT) + o_i[None, :], tl.where(m_tril, b_Aqk00 * scale, 0.0).to(Aqk.dtype.element_ty), mask=m_tc0[:, None] & (o_i[None, :] < BT))
     b_Ai00 = tl.where(m_tril, _invert_diag_block_16(b_Akk00, m_tc0, o_i, m_I, BC), 0.0)
@@ -859,7 +863,7 @@ def chunk_gdn2_fwd_kernel_intra_fused(
     tl.store(Akk + (i_tc0 + o_i)[:, None] * (H * BT) + (3 * BC + o_i)[None, :], b_zero, mask=m_tc0[:, None] & ((3 * BC + o_i)[None, :] < BT))
 
     # --- Row-strip 1: off-diag (1, 0) + diag (1, 1) ---
-    if i_tc1 < T:
+    if i_tc1 < t_rem:
         b_Aqk10 = tl.zeros([BC, BC], dtype=tl.float32)
         b_Akk10 = tl.zeros([BC, BC], dtype=tl.float32)
         b_Aqk11 = tl.zeros([BC, BC], dtype=tl.float32)
@@ -879,8 +883,8 @@ def chunk_gdn2_fwd_kernel_intra_fused(
             b_qg1 = b_q1.to(tl.float32) * b_gqn1
             b_bkg1 = (b_b1.to(tl.float32) * b_k1.to(tl.float32)) * b_gqn1
             b_kgt1 = tl.trans(b_k1.to(tl.float32) * tl.where(m_tc1[:, None], exp2(-b_dm1) * scale_neg, 0.0))
-            b_Aqk11 = tl.dot(b_qg1 * scale_pos, b_kgt1, b_Aqk11)
-            b_Akk11 = tl.dot(b_bkg1 * scale_pos, b_kgt1, b_Akk11)
+            b_Aqk11 = tl.dot(b_qg1 * scale_pos, b_kgt1, b_Aqk11, input_precision=SAFE_GATE_DOT_PRECISION)
+            b_Akk11 = tl.dot(b_bkg1 * scale_pos, b_kgt1, b_Akk11, input_precision=SAFE_GATE_DOT_PRECISION)
 
             m_0 = m_tc0[:, None] & m_k[None, :]
             b_k0 = tl.load(k + (i_tc0 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_0, other=0.0).to(tl.float32)
@@ -904,10 +908,9 @@ def chunk_gdn2_fwd_kernel_intra_fused(
         tl.store(Akk + (i_tc1 + o_i)[:, None] * (H * BT) + (2 * BC + o_i)[None, :], b_zero, mask=m_tc1[:, None] & ((2 * BC + o_i)[None, :] < BT))
         tl.store(Akk + (i_tc1 + o_i)[:, None] * (H * BT) + (3 * BC + o_i)[None, :], b_zero, mask=m_tc1[:, None] & ((3 * BC + o_i)[None, :] < BT))
 
-    # --- Row-strip 2: off-diag (2, 0), (2, 1) + diag (2, 2) ---
-    if i_tc2 < T:
-        b_Aqk20 = tl.zeros([BC, BC], dtype=tl.float32)
-        b_Akk20 = tl.zeros([BC, BC], dtype=tl.float32)
+    # --- Row-strip 2: 2-pass low-register split (4 accs -> 2 accs, 0 spills at BK=64 across all H/K!) ---
+    if i_tc2 < t_rem:
+        # Pass 2a: diag (2, 2) + off-diag (2, 1) (only 4 accs live)
         b_Aqk21 = tl.zeros([BC, BC], dtype=tl.float32)
         b_Akk21 = tl.zeros([BC, BC], dtype=tl.float32)
         b_Aqk22 = tl.zeros([BC, BC], dtype=tl.float32)
@@ -927,15 +930,8 @@ def chunk_gdn2_fwd_kernel_intra_fused(
             b_qg2 = b_q2.to(tl.float32) * b_gqn2
             b_bkg2 = (b_b2.to(tl.float32) * b_k2.to(tl.float32)) * b_gqn2
             b_kgt2 = tl.trans(b_k2.to(tl.float32) * tl.where(m_tc2[:, None], exp2(-b_dm2) * scale_neg, 0.0))
-            b_Aqk22 = tl.dot(b_qg2 * scale_pos, b_kgt2, b_Aqk22)
-            b_Akk22 = tl.dot(b_bkg2 * scale_pos, b_kgt2, b_Akk22)
-
-            m_0 = m_tc0[:, None] & m_k[None, :]
-            b_k0 = tl.load(k + (i_tc0 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_0, other=0.0).to(tl.float32)
-            b_g0 = tl.load(g + (i_tc0 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_0, other=0.0).to(tl.float32)
-            b_kgt0 = tl.trans(b_k0 * exp2(b_gn2[None, :] - b_g0))
-            b_Aqk20 = tl.dot(b_qg2, b_kgt0, b_Aqk20)
-            b_Akk20 = tl.dot(b_bkg2, b_kgt0, b_Akk20)
+            b_Aqk22 = tl.dot(b_qg2 * scale_pos, b_kgt2, b_Aqk22, input_precision=SAFE_GATE_DOT_PRECISION)
+            b_Akk22 = tl.dot(b_bkg2 * scale_pos, b_kgt2, b_Akk22, input_precision=SAFE_GATE_DOT_PRECISION)
 
             m_1 = m_tc1[:, None] & m_k[None, :]
             b_k1 = tl.load(k + (i_tc1 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_1, other=0.0).to(tl.float32)
@@ -944,28 +940,53 @@ def chunk_gdn2_fwd_kernel_intra_fused(
             b_Aqk21 = tl.dot(b_qg2, b_kgt1, b_Aqk21)
             b_Akk21 = tl.dot(b_bkg2, b_kgt1, b_Akk21)
 
-        tl.store(Aqk + (i_tc2 + o_i)[:, None] * (H * BT) + o_i[None, :], (b_Aqk20 * scale).to(Aqk.dtype.element_ty), mask=m_tc2[:, None] & (o_i[None, :] < BT))
         tl.store(Aqk + (i_tc2 + o_i)[:, None] * (H * BT) + (BC + o_i)[None, :], (b_Aqk21 * scale).to(Aqk.dtype.element_ty), mask=m_tc2[:, None] & ((BC + o_i)[None, :] < BT))
         tl.store(Aqk + (i_tc2 + o_i)[:, None] * (H * BT) + (2 * BC + o_i)[None, :], tl.where(m_tril, b_Aqk22 * scale, 0.0).to(Aqk.dtype.element_ty), mask=m_tc2[:, None] & ((2 * BC + o_i)[None, :] < BT))
 
         b_Ai22 = tl.where(m_tril, _invert_diag_block_16(b_Akk22, m_tc2, o_i, m_I, BC), 0.0)
-        b_Ai00_r = tl.load(Akk + (i_tc0 + o_i)[:, None] * (H * BT) + o_i[None, :], mask=m_tc0[:, None] & (o_i[None, :] < BT), other=0.0).to(tl.float32)
-        b_Ai10_r = tl.load(Akk + (i_tc1 + o_i)[:, None] * (H * BT) + o_i[None, :], mask=m_tc1[:, None] & (o_i[None, :] < BT), other=0.0).to(tl.float32)
         b_Ai11_r = tl.load(Akk + (i_tc1 + o_i)[:, None] * (H * BT) + (BC + o_i)[None, :], mask=m_tc1[:, None] & ((BC + o_i)[None, :] < BT), other=0.0).to(tl.float32)
         b_M21 = tl.dot(b_Ai22, b_Akk21, input_precision=SOLVE_TRIL_DOT_PRECISION)
         b_Ai21 = -tl.dot(b_M21, b_Ai11_r, input_precision=SOLVE_TRIL_DOT_PRECISION)
-        b_Ai20 = -tl.dot(
-            tl.dot(b_Ai22, b_Akk20, input_precision=SOLVE_TRIL_DOT_PRECISION),
-            b_Ai00_r,
-            input_precision=SOLVE_TRIL_DOT_PRECISION,
-        ) - tl.dot(b_M21, b_Ai10_r, input_precision=SOLVE_TRIL_DOT_PRECISION)
-        tl.store(Akk + (i_tc2 + o_i)[:, None] * (H * BT) + o_i[None, :], b_Ai20.to(Akk.dtype.element_ty), mask=m_tc2[:, None] & (o_i[None, :] < BT))
         tl.store(Akk + (i_tc2 + o_i)[:, None] * (H * BT) + (BC + o_i)[None, :], b_Ai21.to(Akk.dtype.element_ty), mask=m_tc2[:, None] & ((BC + o_i)[None, :] < BT))
         tl.store(Akk + (i_tc2 + o_i)[:, None] * (H * BT) + (2 * BC + o_i)[None, :], b_Ai22.to(Akk.dtype.element_ty), mask=m_tc2[:, None] & ((2 * BC + o_i)[None, :] < BT))
         tl.store(Akk + (i_tc2 + o_i)[:, None] * (H * BT) + (3 * BC + o_i)[None, :], b_zero, mask=m_tc2[:, None] & ((3 * BC + o_i)[None, :] < BT))
 
+        # Pass 2b: off-diag (2, 0) (only 2 accs live; strip 2 is L1-hot)
+        b_Aqk20 = tl.zeros([BC, BC], dtype=tl.float32)
+        b_Akk20 = tl.zeros([BC, BC], dtype=tl.float32)
+        for i_k in range(tl.cdiv(K, BK)):
+            o_k = i_k * BK + tl.arange(0, BK)
+            m_k = o_k < K
+            m_2 = m_tc2[:, None] & m_k[None, :]
+            b_q2 = tl.load(q + (i_tc2 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_2, other=0.0).to(tl.float32)
+            b_k2 = tl.load(k + (i_tc2 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_2, other=0.0).to(tl.float32)
+            b_g2 = tl.load(g + (i_tc2 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_2, other=0.0).to(tl.float32)
+            b_b2 = tl.load(b + (i_tc2 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_2, other=0.0).to(tl.float32)
+            b_gn2 = tl.load(g + i_tc2 * H * K + o_k, mask=m_k, other=0.0).to(tl.float32)
+            b_gqn2 = tl.where(m_tc2[:, None], exp2(b_g2 - b_gn2[None, :]), 0.0)
+            b_qg2 = b_q2 * b_gqn2
+            b_bkg2 = (b_b2 * b_k2) * b_gqn2
+
+            m_0 = m_tc0[:, None] & m_k[None, :]
+            b_k0 = tl.load(k + (i_tc0 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_0, other=0.0).to(tl.float32)
+            b_g0 = tl.load(g + (i_tc0 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_0, other=0.0).to(tl.float32)
+            b_kgt0 = tl.trans(b_k0 * exp2(b_gn2[None, :] - b_g0))
+            b_Aqk20 = tl.dot(b_qg2, b_kgt0, b_Aqk20)
+            b_Akk20 = tl.dot(b_bkg2, b_kgt0, b_Akk20)
+
+        tl.store(Aqk + (i_tc2 + o_i)[:, None] * (H * BT) + o_i[None, :], (b_Aqk20 * scale).to(Aqk.dtype.element_ty), mask=m_tc2[:, None] & (o_i[None, :] < BT))
+        b_Ai00_r = tl.load(Akk + (i_tc0 + o_i)[:, None] * (H * BT) + o_i[None, :], mask=m_tc0[:, None] & (o_i[None, :] < BT), other=0.0).to(tl.float32)
+        b_Ai10_r = tl.load(Akk + (i_tc1 + o_i)[:, None] * (H * BT) + o_i[None, :], mask=m_tc1[:, None] & (o_i[None, :] < BT), other=0.0).to(tl.float32)
+        b_Ai22_r = tl.load(Akk + (i_tc2 + o_i)[:, None] * (H * BT) + (2 * BC + o_i)[None, :], mask=m_tc2[:, None] & ((2 * BC + o_i)[None, :] < BT), other=0.0).to(tl.float32)
+        b_Ai20 = -tl.dot(
+            tl.dot(b_Ai22_r, b_Akk20, input_precision=SOLVE_TRIL_DOT_PRECISION),
+            b_Ai00_r,
+            input_precision=SOLVE_TRIL_DOT_PRECISION,
+        ) - tl.dot(b_M21, b_Ai10_r, input_precision=SOLVE_TRIL_DOT_PRECISION)
+        tl.store(Akk + (i_tc2 + o_i)[:, None] * (H * BT) + o_i[None, :], b_Ai20.to(Akk.dtype.element_ty), mask=m_tc2[:, None] & (o_i[None, :] < BT))
+
     # --- Row-strip 3: 2-pass low-register split + L1/L2 reload (0 spills at BK=64!) ---
-    if i_tc3 < T:
+    if i_tc3 < t_rem:
         # Pass 3a: diag (3, 3) + off-diag (3, 2) (only 4 accs live)
         b_Aqk32 = tl.zeros([BC, BC], dtype=tl.float32)
         b_Akk32 = tl.zeros([BC, BC], dtype=tl.float32)
@@ -986,8 +1007,8 @@ def chunk_gdn2_fwd_kernel_intra_fused(
             b_qg3 = b_q3.to(tl.float32) * b_gqn3
             b_bkg3 = (b_b3.to(tl.float32) * b_k3.to(tl.float32)) * b_gqn3
             b_kgt3 = tl.trans(b_k3.to(tl.float32) * tl.where(m_tc3[:, None], exp2(-b_dm3) * scale_neg, 0.0))
-            b_Aqk33 = tl.dot(b_qg3 * scale_pos, b_kgt3, b_Aqk33)
-            b_Akk33 = tl.dot(b_bkg3 * scale_pos, b_kgt3, b_Akk33)
+            b_Aqk33 = tl.dot(b_qg3 * scale_pos, b_kgt3, b_Aqk33, input_precision=SAFE_GATE_DOT_PRECISION)
+            b_Akk33 = tl.dot(b_bkg3 * scale_pos, b_kgt3, b_Akk33, input_precision=SAFE_GATE_DOT_PRECISION)
 
             m_2 = m_tc2[:, None] & m_k[None, :]
             b_k2 = tl.load(k + (i_tc2 + o_i)[:, None] * (H * K) + o_k[None, :], mask=m_2, other=0.0).to(tl.float32)
@@ -1073,7 +1094,7 @@ def chunk_gdn2_fwd_kernel_intra_fused(
         for num_stages in ([2, 3] if IS_NVIDIA_HOPPER else [2, 3])
         if not (num_warps == 4 and num_stages >= 3)
     ],
-    key=['BK', 'NC', 'BT'],
+    key=['BK', 'NC', 'BT', 'USE_BF16_DOT'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['B', 'T', 'NT'])
@@ -1113,6 +1134,7 @@ def chunk_gdn2_bwd_kernel_intra_gate_fused(
     USE_GATHER: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    USE_BF16_DOT: tl.constexpr,
 ):
     """Wave 3-P1B: Block-level bwd_intra fused with reverse chunk-cumsum + gate backward.
 
@@ -1183,8 +1205,13 @@ def chunk_gdn2_bwd_kernel_intra_gate_fused(
                     b_kg = b_kj * exp2(b_gn - b_gk)
                     b_dAqk = tl.load(dAqk + o_c[:, None] * (H * BT) + (i_j * BC + o_i)[None, :], mask=m_dj, other=0.0)
                     b_dAkk = tl.load(dAkk + o_c[:, None] * (H * BT) + (i_j * BC + o_i)[None, :], mask=m_dj, other=0.0)
-                    b_dq2 = tl.dot(b_dAqk, b_kg, b_dq2)
-                    b_dk2 = tl.dot(b_dAkk, b_kg, b_dk2)
+                    if USE_BF16_DOT:
+                        b_kg_bf = b_kg.to(tl.bfloat16)
+                        b_dq2 = tl.dot(b_dAqk.to(tl.bfloat16), b_kg_bf, b_dq2)
+                        b_dk2 = tl.dot(b_dAkk.to(tl.bfloat16), b_kg_bf, b_dk2)
+                    else:
+                        b_dq2 = tl.dot(b_dAqk, b_kg, b_dq2)
+                        b_dk2 = tl.dot(b_dAkk, b_kg, b_dk2)
                 b_gqn = exp2(b_g - b_gn)
                 b_dq2 *= b_gqn
                 b_dk2 *= b_gqn
@@ -1231,8 +1258,8 @@ def chunk_gdn2_bwd_kernel_intra_gate_fused(
             b_db_tile = b_dk2 * b_k
             b_dk2 = b_dk2 * b_b
             b_dg2 = b_q * b_dq2
-            b_dq2 = b_dq2 + tl.load(dq + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0)
-            b_db2 = b_db_tile + tl.load(db + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0)
+            b_dq2 = b_dq2 + tl.load(dq + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0).to(tl.float32)
+            b_db2 = b_db_tile + tl.load(db + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0).to(tl.float32)
             tl.store(dq2 + o_c[:, None] * (H * K) + o_k[None, :], b_dq2.to(dq2.dtype.element_ty), mask=m_kc)
             tl.store(db2 + o_c[:, None] * (H * K) + o_k[None, :], b_db2.to(db2.dtype.element_ty), mask=m_kc)
 
@@ -1253,8 +1280,12 @@ def chunk_gdn2_bwd_kernel_intra_gate_fused(
                     b_gkn = exp2(b_gk - b_gn_u)
                     b_qg_u = b_qj * tl.where(m_j[:, None], b_gkn, 0.0)
                     b_kbg_u = b_kbj * tl.where(m_j[:, None], b_gkn, 0.0)
-                    b_dkt = tl.dot(b_dAqk_u, b_qg_u, b_dkt)
-                    b_dkt = tl.dot(b_dAkk_u, b_kbg_u, b_dkt)
+                    if USE_BF16_DOT:
+                        b_dkt = tl.dot(b_dAqk_u.to(tl.bfloat16), b_qg_u.to(tl.bfloat16), b_dkt)
+                        b_dkt = tl.dot(b_dAkk_u.to(tl.bfloat16), b_kbg_u.to(tl.bfloat16), b_dkt)
+                    else:
+                        b_dkt = tl.dot(b_dAqk_u, b_qg_u, b_dkt)
+                        b_dkt = tl.dot(b_dAkk_u, b_kbg_u, b_dkt)
                 b_dkt *= exp2(b_gn_u - b_g)
 
             if SAFE_GATE:
@@ -1297,8 +1328,8 @@ def chunk_gdn2_bwd_kernel_intra_gate_fused(
                     p_gkj += H * K
                     p_bj += H * K
 
-            b_dg2 = b_dg2 + (b_dk2 - b_dkt) * b_k + tl.load(dg + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0)
-            b_dk2 = b_dk2 + tl.load(dk + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0) + b_dkt
+            b_dg2 = b_dg2 + (b_dk2 - b_dkt) * b_k + tl.load(dg + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0).to(tl.float32)
+            b_dk2 = b_dk2 + tl.load(dk + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0).to(tl.float32) + b_dkt
             tl.store(dk2 + o_c[:, None] * (H * K) + o_k[None, :], b_dk2.to(dk2.dtype.element_ty), mask=m_kc)
 
             # In-register reverse cumsum + raw gate backward (eliminates 80 MiB dg2 round-trip)
@@ -1456,7 +1487,7 @@ def chunk_gdn2_fwd_intra(
         b=b,
         w_gate=w_gate,
         A=Akk,
-        q=q if disable_recompute else None,
+        q=q,
         gk=gk,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -1506,6 +1537,10 @@ def chunk_gdn2_bwd_intra_gate_fused(
         else None
     )
 
+    _use_bf16_dot = (
+        os.environ.get("GDN2_INTRA_BF16_DOT", "0") == "1"
+        and q.dtype == torch.bfloat16
+    )
     grid = (NK * NT, B * H)
     chunk_gdn2_bwd_kernel_intra_gate_fused[grid](
         q=q,
@@ -1541,6 +1576,7 @@ def chunk_gdn2_bwd_intra_gate_fused(
         SAFE_GATE=safe_gate,
         GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2,
         USE_GATHER=IS_GATHER_SUPPORTED,
+        USE_BF16_DOT=_use_bf16_dot,
     )
     dA_log = dA_partial.sum(dim=(0, 1, 2)).view_as(A_log).type_as(A_log)
     dt_bias_grad = (
@@ -1549,6 +1585,8 @@ def chunk_gdn2_bwd_intra_gate_fused(
         else None
     )
     _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
+    if _use_bf16_dot:
+        _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
     return dq2, dk2, db2, dg_out, dA_log, dt_bias_grad
 
 

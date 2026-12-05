@@ -336,6 +336,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
 
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'HAS_G': lambda args: args['g'] is not None,
 })
 @fla_cache_autotune(
     configs=[
@@ -346,7 +347,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_merge(
         for num_stages in ([2, 3, 4] if check_shared_mem('hopper') else [2, 3])
         if not (BV == 128 and num_warps < 8)
     ],
-    key=['BT', 'HV', 'STATE_V_FIRST'],
+    key=['BT', 'HV', 'STATE_V_FIRST', 'HAS_G'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -370,6 +371,7 @@ def chunk_gla_fwd_kernel_o(
     BV: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    HAS_G: tl.constexpr,
 ):
     i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -388,7 +390,8 @@ def chunk_gla_fwd_kernel_o(
     m_s = tl.arange(0, BT)[:, None] >= tl.arange(0, BT)[None, :]
 
     q += (bos * H + i_h) * K
-    g += (bos * HV + i_hv) * K
+    if HAS_G:
+        g += (bos * HV + i_hv) * K
     v += (bos * HV + i_hv) * V
     o += (bos * HV + i_hv) * V
     h += (i_tg * HV + i_hv).to(tl.int64) * K * V
@@ -407,7 +410,6 @@ def chunk_gla_fwd_kernel_o(
         m_k = o_k < K
         m_qk = m_t[:, None] & m_k[None, :]
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
-        p_g = g + o_t[:, None] * (HV*K) + o_k[None, :]
         if STATE_V_FIRST:
             p_h = h + o_v[:, None] * K + o_k[None, :]
             m_h = m_v[:, None] & m_k[None, :]
@@ -417,10 +419,12 @@ def chunk_gla_fwd_kernel_o(
 
         # [BT, BK]
         b_q = tl.load(p_q, mask=m_qk, other=0.0)
-        # [BT, BK]
-        b_g = tl.load(p_g, mask=m_qk, other=0.0).to(tl.float32)
-        # [BT, BK]
-        b_qg = (b_q * exp2(b_g)).to(b_q.dtype)
+        if HAS_G:
+            p_g = g + o_t[:, None] * (HV*K) + o_k[None, :]
+            b_g = tl.load(p_g, mask=m_qk, other=0.0).to(tl.float32)
+            b_qg = (b_q * exp2(b_g)).to(b_q.dtype)
+        else:
+            b_qg = b_q
         b_h = tl.load(p_h, mask=m_h, other=0.0)
         if i_k >= 0:
             if STATE_V_FIRST:
@@ -970,7 +974,7 @@ def chunk_gla_fwd_intra_gk(
 def chunk_gla_fwd_o_gk(
     q: torch.Tensor,
     v: torch.Tensor,
-    g: torch.Tensor,
+    g: torch.Tensor | None,
     A: torch.Tensor,
     h: torch.Tensor,
     scale: float,
@@ -1006,9 +1010,9 @@ def chunk_gla_fwd_o_gk(
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    # vLLM needs zeros for padded rows. This exact fixed-length training path
-    # has no padding and the kernel overwrites every output element.
-    o = torch.empty_like(v) if KDA_GLA_FWD_D128_EMPTY_OUTPUT else torch.zeros_like(v)
+    # Fixed-length non-varlen training overwrites every element of o (B, T, HV, V);
+    # avoid a wasted 40 MiB zero-fill memset per call. Keep zeros_like for varlen/padded paths.
+    o = torch.empty_like(v) if (cu_seqlens is None or KDA_GLA_FWD_D128_EMPTY_OUTPUT) else torch.zeros_like(v)
     def grid(meta): return (triton.cdiv(V, meta['BV']), NT, B * HV)
     chunk_gla_fwd_kernel_o[grid](
         q=q,

@@ -46,10 +46,15 @@ from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
             for num_stages in [2, 3]
         ]
         if IS_NVIDIA_HOPPER
-        else [
-            triton.Config({}, num_warps=num_warps, num_stages=(2 if check_shared_mem('ada') else 1))
-            for num_warps in [4, 8]
-        ]
+        else (
+            [
+                triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+                for num_warps in [4, 8]
+                for num_stages in [1, 2]
+            ]
+            if check_shared_mem('ada')
+            else [triton.Config({}, num_warps=num_warps, num_stages=1) for num_warps in [4, 8]]
+        )
     ),
     key=['H', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
     **autotune_cache_kwargs,

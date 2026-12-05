@@ -134,9 +134,9 @@ def chunk_gdn2_fwd(
         initial_state = compress_h0(initial_state, context=cp_context)
 
     o = chunk_gla_fwd_o_gk(
-        q=q,
+        q=qg if qg is not None else q,
         v=v_new,
-        g=g,
+        g=None if qg is not None else g,
         A=Aqk,
         h=h,
         scale=scale,

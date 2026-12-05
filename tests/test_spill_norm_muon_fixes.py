@@ -473,11 +473,20 @@ def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
     boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
     for flag in (
         "GDN2_FUSED_FWD_INTRA", "GDN2_FUSED_BWD_INTRA_GATE", "GDN2_BWD_INTRA_BK",
+        "GDN2_FUSED_CONV_BWD", "GDN2_CONV_BWD_WARPS",
+        "GDN2_INTRA_BF16_DOT", "GDN2_BWD_INTERMEDIATE_BF16", "GDN2_REQUIRE_FUSED",
         "KDA_BLOCK_CHECKPOINT_STRIDE",
         "MLA_FUSED_PIPELINE", "MLA_GATE_O_MODE", "MLA_DKDV_CONFIG", "MLA_REQUIRE_FUSED",
     ):
         assert flag in boot_src, f"Missing {flag} in bootstrap.py single registry"
-    for rel in ("ops/gdn2/chunk_intra.py", "ops/gdn2/chunk_bwd.py"):
+    for rel in (
+        "ops/gdn2/chunk_intra.py",
+        "ops/gdn2/chunk_bwd.py",
+        "ops/gdn2/chunk_fwd.py",
+        "ops/gdn2/wy_fast.py",
+        "ops/common/chunk_delta_h.py",
+        "ops/gla/chunk.py",
+    ):
         ov = (REPO_ROOT / "speed" / "overlays" / "fla" / "fla" / rel).read_text(encoding="utf-8")
         bd = (REPO_ROOT / "fla" / "fla" / rel).read_text(encoding="utf-8")
         assert ov == bd, f"Overlay {rel} out of sync with bundled fla/"
@@ -1105,6 +1114,233 @@ def test_gate1_gpu_wave3_gdn2_intra_fusions_and_stride_parity() -> None:
     print("[Gate 1] PASS: Wave 3-P1A/P1B fused fwd_intra & bwd_intra_gate parity (dirty shapes + E2E)")
 
 
+def test_gate1_gpu_wave5_gdn2_comprehensive_parity() -> None:
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        print("[Gate 1] SKIP (no CUDA BF16): Wave 5 GDN-2 single-pass conv bwd, BF16 intra, 0-spill wy_dqkg")
+        return
+    import os
+    from fla.ops.gdn2 import chunk_gdn2
+    from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats
+    from fla.ops.gdn2.chunk_intra import get_gdn2_intra_stats
+    from speed.gdn2.triton.fused_conv_norm import (
+        fused_qkv_conv_silu_l2norm,
+        get_fused_conv_norm_stats,
+    )
+
+    dtype = torch.bfloat16
+    tol = 2.5e-2
+    torch.manual_seed(505)
+
+    def _eager_conv_silu_l2norm(x_in, w_in, b_in, prefix_in, H, HV, K, V, eps=1e-6):
+        B, T, C = x_in.shape
+        W = w_in.shape[1]
+        xf = x_in.float()
+        if prefix_in is not None:
+            cat = torch.cat([prefix_in.float(), xf], dim=1)
+        else:
+            cat = F.pad(xf, (0, 0, W - 1, 0))
+        y = F.conv1d(cat.transpose(1, 2), w_in.float().unsqueeze(1), b_in.float() if b_in is not None else None, groups=C).transpose(1, 2)
+        y = F.silu(y)
+        kd = H * K
+        q_e, k_e, v_e = y.split([kd, kd, HV * V], dim=-1)
+        q_e = q_e.view(B, T, H, K)
+        k_e = k_e.view(B, T, H, K)
+        v_e = v_e.view(B, T, HV, V)
+        q_e = q_e * torch.rsqrt((q_e * q_e).sum(dim=-1, keepdim=True) + eps)
+        k_e = k_e * torch.rsqrt((k_e * k_e).sum(dim=-1, keepdim=True) + eps)
+        return q_e, k_e, v_e
+
+    # 1. Wave 5-P0A: Single-pass sliding-window W=4 conv_silu_l2norm backward across dirty shapes
+    #    Covers T=1, 2, 3, 65 (boundary halo across groups), 197, 512, strided non-contiguous x,
+    #    with/without prefix & bias, and fail-closed GDN2_REQUIRE_FUSED=1!
+    prev_conv = os.environ.get("GDN2_FUSED_CONV_BWD")
+    prev_req = os.environ.get("GDN2_REQUIRE_FUSED")
+    try:
+        os.environ["GDN2_FUSED_CONV_BWD"] = "1"
+        os.environ["GDN2_REQUIRE_FUSED"] = "1"
+        get_fused_conv_norm_stats(reset=True)
+        for B, T, H, K, use_pre, use_bias, use_strided in (
+            (1, 1, 4, 128, True, True, False),
+            (1, 2, 4, 128, True, False, False),
+            (1, 3, 4, 128, False, True, False),
+            (2, 65, 4, 128, True, True, False),
+            (1, 197, 8, 128, True, True, True),
+            (1, 512, 8, 128, False, True, False),
+        ):
+            poison_cuda_allocator()
+            C = 3 * H * K
+            if use_strided:
+                backing = torch.randn((B, T, C + 512), device="cuda", dtype=dtype) * 0.4
+                x0 = backing[:, :, :C]
+            else:
+                x0 = torch.randn((B, T, C), device="cuda", dtype=dtype) * 0.4
+            w0 = torch.randn((C, 4), device="cuda", dtype=dtype) * 0.3
+            b0 = torch.randn((C,), device="cuda", dtype=dtype) * 0.1 if use_bias else None
+            pre0 = torch.randn((B, 3, C), device="cuda", dtype=dtype) * 0.4 if use_pre else None
+            dq0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.5
+            dk0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.5
+            dv0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.5
+
+            xr = x0.detach().clone().requires_grad_(True)
+            wr = w0.detach().clone().requires_grad_(True)
+            br = b0.detach().clone().requires_grad_(True) if use_bias else None
+            qr, kr, vr = _eager_conv_silu_l2norm(xr, wr, br, pre0, H, H, K, K)
+            torch.autograd.backward((qr, kr, vr), (dq0.float(), dk0.float(), dv0.float()))
+
+            if use_strided:
+                b_leaf = backing.detach().clone().requires_grad_(True)
+                xt = b_leaf[:, :, :C]
+            else:
+                xt = x0.detach().clone().requires_grad_(True)
+            wt = w0.detach().clone().requires_grad_(True)
+            bt = b0.detach().clone().requires_grad_(True) if use_bias else None
+            qt, kt, vt = fused_qkv_conv_silu_l2norm(
+                xt, wt, bt, num_heads=H, num_v_heads=H, head_k_dim=K, head_v_dim=K, prefix=pre0
+            )
+            torch.autograd.backward((qt, kt, vt), (dq0, dk0, dv0))
+            dx_t = b_leaf.grad[:, :, :C] if use_strided else xt.grad
+
+            tag = f"w5_conv_bwd.B{B}_T{T}_pre{int(use_pre)}_b{int(use_bias)}_str{int(use_strided)}"
+            assert_tensor_close(qr, qt, name=f"{tag}.q", max_rel_l2=tol)
+            assert_tensor_close(kr, kt, name=f"{tag}.k", max_rel_l2=tol)
+            assert_tensor_close(vr, vt, name=f"{tag}.v", max_rel_l2=tol)
+            assert_tensor_close(xr.grad, dx_t, name=f"{tag}.dx", max_rel_l2=tol)
+            assert_tensor_close(wr.grad, wt.grad, name=f"{tag}.dw", max_rel_l2=tol)
+            if use_bias:
+                assert_tensor_close(br.grad, bt.grad, name=f"{tag}.db", max_rel_l2=tol)
+
+        st_c = get_fused_conv_norm_stats()
+        assert st_c["bwd_single_pass_hits"] == 6 and st_c["bwd_legacy_2pass_hits"] == 0, f"Bad conv stats: {st_c}"
+
+        # Fail-closed check: GDN2_REQUIRE_FUSED=1 + GDN2_FUSED_CONV_BWD=0 MUST raise RuntimeError
+        os.environ["GDN2_FUSED_CONV_BWD"] = "0"
+        x_fc = torch.randn((1, 32, 3 * 4 * 128), device="cuda", dtype=dtype, requires_grad=True)
+        w_fc = torch.randn((3 * 4 * 128, 4), device="cuda", dtype=dtype, requires_grad=True)
+        q_fc, k_fc, v_fc = fused_qkv_conv_silu_l2norm(x_fc, w_fc, None, num_heads=4, num_v_heads=4, head_k_dim=128, head_v_dim=128)
+        failed_closed = False
+        try:
+            (q_fc.sum() + k_fc.sum() + v_fc.sum()).backward()
+        except RuntimeError as exc:
+            assert "GDN2_REQUIRE_FUSED=1" in str(exc)
+            failed_closed = True
+        assert failed_closed, "GDN2_REQUIRE_FUSED=1 did not fail closed when GDN2_FUSED_CONV_BWD=0!"
+    finally:
+        if prev_conv is None:
+            os.environ.pop("GDN2_FUSED_CONV_BWD", None)
+        else:
+            os.environ["GDN2_FUSED_CONV_BWD"] = prev_conv
+        if prev_req is None:
+            os.environ.pop("GDN2_REQUIRE_FUSED", None)
+        else:
+            os.environ["GDN2_REQUIRE_FUSED"] = prev_req
+
+    # 2. Wave 5-P0B/P0C/P1: Full chunk_gdn2 Wave 5 ON vs OFF (BF16 off-diag dots, BF16 wy intermediates,
+    #    qg reuse in gla_fwd_o, 0-spill wy_dqkg & bwd_dhu) across dirty + long-context T=2048!
+    prev_bf16_dot = os.environ.get("GDN2_INTRA_BF16_DOT")
+    prev_bf16_int = os.environ.get("GDN2_BWD_INTERMEDIATE_BF16")
+    try:
+        for B, T, H, K, dis_rec in (
+            (1, 73, 4, 128, False),
+            (2, 197, 4, 128, True),
+            (1, 2048, 8, 128, True),
+        ):
+            q0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+            k0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+            v0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+            g0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.5
+            b0 = torch.sigmoid(torch.randn((B, T, H, K), device="cuda", dtype=dtype))
+            w0 = torch.sigmoid(torch.randn((B, T, H, K), device="cuda", dtype=dtype))
+            A0 = torch.randn((H,), device="cuda", dtype=torch.float32) * 0.5
+            dt0 = torch.randn((H * K,), device="cuda", dtype=torch.float32) * 0.1
+            do0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.5
+
+            def _run_w5_gdn2(flag: str):
+                os.environ["GDN2_FUSED_FWD_INTRA"] = "1"
+                os.environ["GDN2_FUSED_BWD_INTRA_GATE"] = "1"
+                os.environ["GDN2_INTRA_BF16_DOT"] = "0"
+                os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = flag
+                poison_cuda_allocator()
+                get_gdn2_intra_stats(reset=True)
+                get_gdn2_bwd_stats(reset=True)
+                ts = [t.clone().requires_grad_(True) for t in (q0, k0, v0, g0, b0, w0, A0, dt0)]
+                o, _ = chunk_gdn2(
+                    q=ts[0], k=ts[1], v=ts[2], g=ts[3], b=ts[4], w=ts[5],
+                    scale=K ** -0.5, chunk_size=64, safe_gate=True, lower_bound=-5.0,
+                    use_gate_in_kernel=True, A_log=ts[6], dt_bias=ts[7],
+                    disable_recompute=dis_rec,
+                )
+                o.backward(do0)
+                return (o.detach(), *[t.grad.detach() for t in ts]), get_gdn2_intra_stats(), get_gdn2_bwd_stats()
+
+            ref_out, _, st_b_off = _run_w5_gdn2("0")
+            tst_out, st_i_on, st_b_on = _run_w5_gdn2("1")
+            assert st_b_off["wy_fp32_intermediate_hits"] == 1
+            assert st_i_on["fwd_intra_fused_hits"] == 1 and st_i_on["bwd_intra_gate_fused_hits"] == 1
+            assert st_i_on["bwd_bf16_dot_hits"] == 0
+            assert st_b_on["wy_bf16_intermediate_hits"] == 1
+            tag = f"w5_gdn2.B{B}_T{T}_rec{int(dis_rec)}"
+            for nm, r_t, t_t in zip(("o", "dq", "dk", "dv", "dg", "db", "dw", "dA", "dbias"), ref_out, tst_out):
+                assert_tensor_close(r_t, t_t, name=f"{tag}.{nm}", max_rel_l2=tol)
+
+        # 3. Role-isolated independent pure-PyTorch golden check (gdn2_recurrent_reference)
+        #    verifies TRI32 wy_dqkg (all 3 lower-tri quadrants incl. dA10!) + BF16 intra + qg-reuse
+        #    gla_fwd_o end-to-end against FP32 reference! Use realistic slow-decay memory gates
+        #    (g_log ~ -0.03..-0.08/tok) and L2-normalized q/k so cross-half dA10 & inter-chunk h are strongly active.
+        from speed.gdn2.native import gdn2_log_gate, gdn2_recurrent_reference
+
+        B_g, T_g, H_g, K_g = 1, 197, 4, 128
+        # Anisotropic correlated q/k (like real LLM heads, cos(k_i, k_j) ~ 0.5) so WY A != I
+        # and cross-half dA10 + inter-chunk state gradients are strongly non-trivial!
+        base_dir = torch.randn((B_g, 1, H_g, K_g), device="cuda", dtype=torch.float32)
+        qg0 = F.normalize(torch.randn((B_g, T_g, H_g, K_g), device="cuda", dtype=torch.float32) + 1.2 * base_dir, dim=-1).to(dtype)
+        kg0 = F.normalize(torch.randn((B_g, T_g, H_g, K_g), device="cuda", dtype=torch.float32) + 1.2 * base_dir, dim=-1).to(dtype)
+        vg0 = torch.randn((B_g, T_g, H_g, K_g), device="cuda", dtype=dtype) * 0.5
+        gg0 = torch.randn((B_g, T_g, H_g, K_g), device="cuda", dtype=dtype) * 0.5 - 4.0
+        bg0 = (0.5 + 0.4 * torch.sigmoid(torch.randn((B_g, T_g, H_g, K_g), device="cuda", dtype=dtype))).to(dtype)
+        wg0 = (0.5 + 0.4 * torch.sigmoid(torch.randn((B_g, T_g, H_g, K_g), device="cuda", dtype=dtype))).to(dtype)
+        Ag0 = torch.randn((H_g,), device="cuda", dtype=torch.float32) * 0.2 - 0.5
+        dtg0 = torch.randn((H_g * K_g,), device="cuda", dtype=torch.float32) * 0.1
+        dog0 = torch.randn((B_g, T_g, H_g, K_g), device="cuda", dtype=dtype) * 0.5
+
+        rs = [t.float().clone().requires_grad_(True) for t in (qg0, kg0, vg0, gg0, bg0, wg0, Ag0, dtg0)]
+        g_log_r = gdn2_log_gate(rs[3], rs[6], rs[7], lower_bound=-5.0)
+        o_r, _ = gdn2_recurrent_reference(
+            rs[0], rs[1], rs[2], g_log_r, rs[4], rs[5],
+            scale=K_g ** -0.5, qk_l2normed=True,
+        )
+        o_r.backward(dog0.float())
+        golden_out = (o_r.detach(), *[t.grad.detach() for t in rs])
+
+        for dis_rec in (False, True):
+            os.environ["GDN2_FUSED_FWD_INTRA"] = "1"
+            os.environ["GDN2_FUSED_BWD_INTRA_GATE"] = "1"
+            os.environ["GDN2_INTRA_BF16_DOT"] = "0"
+            os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = "1"
+            poison_cuda_allocator()
+            ts = [t.clone().requires_grad_(True) for t in (qg0, kg0, vg0, gg0, bg0, wg0, Ag0, dtg0)]
+            o_t, _ = chunk_gdn2(
+                q=ts[0], k=ts[1], v=ts[2], g=ts[3], b=ts[4], w=ts[5],
+                scale=K_g ** -0.5, chunk_size=64, safe_gate=True, lower_bound=-5.0,
+                use_gate_in_kernel=True, A_log=ts[6], dt_bias=ts[7],
+                disable_recompute=dis_rec,
+            )
+            o_t.backward(dog0)
+            tst_golden = (o_t.detach(), *[t.grad.detach() for t in ts])
+            for nm, r_t, t_t in zip(("o", "dq", "dk", "dv", "dg", "db", "dw", "dA", "dbias"), golden_out, tst_golden):
+                assert_tensor_close(r_t, t_t, name=f"w5_golden_T197_rec{int(dis_rec)}.{nm}", max_rel_l2=tol)
+
+        print("[Gate 1] PASS: Wave 5 GDN-2 single-pass conv bwd + TRI32 wy_dqkg + BF16 intra + qg reuse + golden recurrent parity (incl. T=2048)")
+    finally:
+        if prev_bf16_dot is None:
+            os.environ.pop("GDN2_INTRA_BF16_DOT", None)
+        else:
+            os.environ["GDN2_INTRA_BF16_DOT"] = prev_bf16_dot
+        if prev_bf16_int is None:
+            os.environ.pop("GDN2_BWD_INTERMEDIATE_BF16", None)
+        else:
+            os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = prev_bf16_int
+
+
 # ---------------------------------------------------------------------------
 # Gate 3: Structural Kernel Launch Reduction & Zero-Spill Cache Verification
 # ---------------------------------------------------------------------------
@@ -1444,6 +1680,28 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
     assert not any("chunk_gdn2_fwd_kernel_intra_sub_chunk" in n for n in gdn_f_names), f"Leaked old intra_sub_chunk: {gdn_f_names}"
     assert not any("kda_gate_cumsum_bwd_d128_kernel" in n for n in gdn_f_names), f"Leaked separate gate_cumsum_bwd: {gdn_f_names}"
 
+    # 2d-w5. Wave 5 single-pass W=4 conv_silu_l2norm backward launch elimination
+    from speed.gdn2.triton.fused_conv_norm import fused_qkv_conv_silu_l2norm
+    xc_l = torch.randn((1, 512, 3 * 4 * 128), device="cuda", dtype=dtype, requires_grad=True)
+    wc_l = torch.randn((3 * 4 * 128, 4), device="cuda", dtype=dtype, requires_grad=True)
+    bc_l = torch.randn((3 * 4 * 128,), device="cuda", dtype=dtype, requires_grad=True)
+    dqc_l = torch.randn((1, 512, 4, 128), device="cuda", dtype=dtype)
+    dkc_l = torch.randn_like(dqc_l)
+    dvc_l = torch.randn_like(dqc_l)
+
+    def _run_conv_ledger(flag: str):
+        os.environ["GDN2_FUSED_CONV_BWD"] = flag
+        xc_l.grad = wc_l.grad = bc_l.grad = None
+        qc, kc, vc = fused_qkv_conv_silu_l2norm(xc_l, wc_l, bc_l, num_heads=4, num_v_heads=4, head_k_dim=128, head_v_dim=128)
+        torch.autograd.backward((qc, kc, vc), (dqc_l, dkc_l, dvc_l))
+
+    n_conv_u, _ = _count_kernels(lambda: _run_conv_ledger("0"))
+    n_conv_f, conv_f_names = _count_kernels(lambda: _run_conv_ledger("1"))
+    assert n_conv_f < n_conv_u, f"Wave 5 single-pass conv bwd did not cut launches: fused={n_conv_f} vs 2pass={n_conv_u}"
+    assert any("_qkv_conv_silu_l2norm_bwd_w4_fused_kernel" in n for n in conv_f_names), f"Missing w4 fused bwd in {conv_f_names}"
+    assert not any("_qkv_conv_dx_bwd_kernel" in n for n in conv_f_names), f"Leaked legacy conv_dx_bwd in {conv_f_names}"
+    assert not any("_qkv_silu_l2norm_dpre_bwd_kernel" in n for n in conv_f_names), f"Leaked legacy dpre_bwd in {conv_f_names}"
+
     # 2e. Wave 4 MLA zero-copy BSHD pipeline launch & glue-kernel elimination check
     from speed.mla import NativeMLASelfAttention, install_mla_optimizations
     from speed.model.config import GPTConfig
@@ -1528,6 +1786,12 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
         "_bw_sigmoid_bwd_kernel",
         "_qkv_silu_l2norm_dpre_bwd_kernel",
         "_qkv_conv_dx_bwd_kernel",
+        "_qkv_conv_silu_l2norm_bwd_w4_fused_kernel",
+        "chunk_gdn2_bwd_kernel_wy_dqkg_fused",
+        "chunk_gdn2_fwd_kernel_inter_solve_fused",
+        "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64",
+        "chunk_gla_fwd_kernel_o",
+        "recompute_w_u_fwd_gdn2_kernel",
         "_rope_packed_kernel",
         "_fused_candidate_topk_packed",
         "_silu_fwd_kernel",
@@ -1563,6 +1827,7 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
     assert not spilled, f"Register spills detected in target kernels: {spilled}"
     print(
         f"[Gate 3] PASS: add_rmsnorm launches {n_eager}->{n_fused} | "
+        f"conv_bwd launches {n_conv_u}->{n_conv_f} | "
         f"mla_gate launches {n_eg_g}->{n_fu_g} | mla_remote launches {n_mla_u}->{n_mla_f} | "
         f"g_up bias launches {n_g3d}->{n_g2d} | split_lin CatArray eliminated | zero-spill kernels={checked}"
     )
@@ -1580,6 +1845,7 @@ if __name__ == "__main__":
     test_gate1_gpu_rope_packed_and_hisa_router_parity()
     test_gate1_gpu_wave2_mlp_ce_and_gdn2_gate_bwd_parity()
     test_gate1_gpu_wave3_gdn2_intra_fusions_and_stride_parity()
+    test_gate1_gpu_wave5_gdn2_comprehensive_parity()
     test_gate1_gpu_wave4_mla_fused_pipeline_parity()
     test_gate3_gpu_kernel_ledger_and_zero_spills()
     print("ALL TESTS PASSED")

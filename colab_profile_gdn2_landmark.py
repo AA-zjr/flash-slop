@@ -2459,6 +2459,16 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
+            from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats
+            res["runtime_counters"]["gdn2_bwd"] = get_gdn2_bwd_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.gdn2.triton.fused_conv_norm import get_fused_conv_norm_stats
+            res["runtime_counters"]["gdn2_conv_norm"] = get_fused_conv_norm_stats(reset=False)
+        except Exception:
+            pass
+        try:
             from speed.mla import get_mla_pipeline_stats
             res["runtime_counters"]["mla_pipeline"] = get_mla_pipeline_stats(reset=False)
         except Exception:

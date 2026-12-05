@@ -84,7 +84,7 @@ def _delta_h_configs(
                     # (including Blackwell fwd_h) and require >=4 warps for BV>=32.
                     if bv >= 32 and nw < 4:
                         continue
-                    if is_bwd and bv >= 32 and st > 1 and not IS_NVIDIA_HOPPER:
+                    if is_bwd and st > 1 and not IS_NVIDIA_HOPPER:
                         continue
                 cfgs.append(triton.Config({'BV': bv}, num_warps=nw, num_stages=st))
     return cfgs or [
