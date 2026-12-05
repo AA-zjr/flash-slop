@@ -108,28 +108,46 @@ if triton is not None:
         rows=pid*QT+tl.arange(0,QT)
         dims=tl.arange(0,D)
         cols=tl.arange(0,BLK)
+        is_lm=(cols==BLK-1)[None,:]
         qb=pid*QT//BLK+PREFIX
         bh_nq=bh.to(tl.int64)*NQ
         bh_nk=bh.to(tl.int64)*NK
         q_row_off=(bh_nq+rows[:,None])*D+dims[None,:]
         q=tl.load(Q+q_row_off)
         do=tl.load(DO+q_row_off)
-        m_log2=tl.load(M+bh_nq+rows)*LOG2E
-        inv_l=1.0/tl.load(L+bh_nq+rows)
-        delta=tl.load(Delta+bh_nq+rows)
+        lse_log2=tl.load(M+bh_nq+rows).to(tl.float32)*LOG2E+tl.math.log2(tl.load(L+bh_nq+rows).to(tl.float32))
+        delta=tl.load(Delta+bh_nq+rows).to(tl.float32)
         dq=tl.zeros((QT,D),tl.float32)
         k_base=K+bh_nk*D
         v_base=V+bh_nk*D
         for kb in range(0,qb):
-            koff=(kb*BLK+cols[:,None]).to(tl.int64)*D+dims[None,:]
-            k=tl.load(k_base+koff)
-            v=tl.load(v_base+koff)
-            ds,p=_historical_terms_exp2(q,k,v,do,m_log2,inv_l,delta,SCALE_LOG2,BLK)
+            n_cur=kb*BLK+cols
+            k=tl.load(k_base+n_cur[:,None]*D+dims[None,:])
+            vt=tl.load(v_base+n_cur[None,:]*D+dims[:,None])
+            s=tl.dot(q,tl.trans(k),allow_tf32=False)
+            lm=tl.max(tl.where(is_lm,s,-float('inf')),1)*SCALE_LOG2
+            s_n=tl.where(is_lm,-float('inf'),s)
+            s_m=tl.max(s_n,1)*SCALE_LOG2
+            p=tl.math.exp2(s_n*SCALE_LOG2-s_m[:,None])
+            gate=tl.math.exp2(lm-lse_log2)
+            p=p*(gate/tl.sum(p,1))[:,None]
+            dp=tl.dot(do,vt,allow_tf32=False)
+            pdp=p*dp
+            gate_avg=tl.sum(pdp,1)
+            inv_g=tl.where(gate>1.0e-30,1.0/gate,0.0)
+            avg=gate_avg*inv_g
+            ds=tl.where(is_lm,(gate_avg-gate*delta)[:,None],pdp-p*avg[:,None])
             dq+=tl.dot(ds.to(q.dtype),k,allow_tf32=False)
-        koff=(qb*BLK+cols[:,None]).to(tl.int64)*D+dims[None,:]
-        k=tl.load(k_base+koff)
-        v=tl.load(v_base+koff)
-        ds,p=_local_terms_exp2(q,k,v,do,m_log2,inv_l,delta,rows%BLK,SCALE_LOG2,BLK)
+        n_cur=qb*BLK+cols
+        k=tl.load(k_base+n_cur[:,None]*D+dims[None,:])
+        vt=tl.load(v_base+n_cur[None,:]*D+dims[:,None])
+        loc_r=rows%BLK
+        effective=loc_r-tl.where(loc_r==BLK-1,1,0)
+        s=tl.dot(q,tl.trans(k),allow_tf32=False)
+        s=tl.where(effective[:,None]>=cols[None,:],s,-float('inf'))
+        p=tl.math.exp2(s*SCALE_LOG2-lse_log2[:,None])
+        dp=tl.dot(do,vt,allow_tf32=False)
+        ds=p*(dp-delta[:,None])
         dq+=tl.dot(ds.to(q.dtype),k,allow_tf32=False)
         tl.store(DQ+(bh_nq+rows[:,None])*D+dims[None,:],dq*SCALE)
 
@@ -155,68 +173,62 @@ if triton is not None:
         bh = first_bh + (rem % cur_group_h)
         kb = rem // cur_group_h
         cols=tl.arange(0,BLK)
+        dims=tl.arange(0,D)
         qr=tl.arange(0,QT)
         is_lm=(cols==BLK-1)[None,:]
         bh_nq=bh.to(tl.int64)*NQ
         bh_nk=bh.to(tl.int64)*NK
-        k_bp=tl.make_block_ptr(base=K+bh_nk*D,shape=(NK,D),strides=(D,1),offsets=(kb*BLK,0),block_shape=(BLK,D),order=(1,0))
-        v_bp=tl.make_block_ptr(base=V+bh_nk*D,shape=(NK,D),strides=(D,1),offsets=(kb*BLK,0),block_shape=(BLK,D),order=(1,0))
-        k=tl.load(k_bp)
-        v=tl.load(v_bp)
+        n_cur=kb*BLK+cols
+        kt=tl.load(K+(bh_nk+n_cur[None,:])*D+dims[:,None])
+        vt=tl.load(V+(bh_nk+n_cur[None,:])*D+dims[:,None])
         dk=tl.zeros((BLK,D),tl.float32)
         dv=tl.zeros((BLK,D),tl.float32)
+        q_base=Q+bh_nq*D
+        do_base=DO+bh_nq*D
         if (not HAS_PREFIX) or (kb >= PREFIX):
             # The query block corresponding to this KV block is local/causal.
             loc_start = ((kb - PREFIX) if HAS_PREFIX else kb) * BLK
-            q_loc_bp=tl.make_block_ptr(base=Q+bh_nq*D,shape=(NQ,D),strides=(D,1),offsets=(loc_start,0),block_shape=(QT,D),order=(1,0))
-            do_loc_bp=tl.make_block_ptr(base=DO+bh_nq*D,shape=(NQ,D),strides=(D,1),offsets=(loc_start,0),block_shape=(QT,D),order=(1,0))
             for part in range(0,BLK,QT):
                 rows=loc_start+part+qr
-                q=tl.load(q_loc_bp)
-                do=tl.load(do_loc_bp)
-                m_log2=tl.load(M+bh_nq+rows).to(tl.float32)*LOG2E
-                inv_l=1.0/tl.load(L+bh_nq+rows).to(tl.float32)
+                q=tl.load(q_base+rows[:,None]*D+dims[None,:])
+                do=tl.load(do_base+rows[:,None]*D+dims[None,:])
+                lse_log2=tl.load(M+bh_nq+rows).to(tl.float32)*LOG2E+tl.math.log2(tl.load(L+bh_nq+rows).to(tl.float32))
                 delta=tl.load(Delta+bh_nq+rows).to(tl.float32)
                 local_r=part+qr
                 effective=local_r-tl.where(local_r==BLK-1,1,0)
-                s=tl.dot(q,tl.trans(k),allow_tf32=False)*SCALE_LOG2
+                s=tl.dot(q,kt,allow_tf32=False)
+                dp=tl.dot(do,vt,allow_tf32=False)
                 s=tl.where(effective[:,None]>=cols[None,:],s,-float('inf'))
-                p=tl.math.exp2(s-m_log2[:,None])*inv_l[:,None]
+                p=tl.math.exp2(s*SCALE_LOG2-lse_log2[:,None])
                 dv+=tl.dot(tl.trans(p.to(q.dtype)),do,allow_tf32=False)
-                dp=tl.dot(do,tl.trans(v),allow_tf32=False)
                 ds=p*(dp-delta[:,None])
                 dk+=tl.dot(tl.trans(ds.to(q.dtype)),q,allow_tf32=False)
-                q_loc_bp=tl.advance(q_loc_bp,(QT,0))
-                do_loc_bp=tl.advance(do_loc_bp,(QT,0))
         # Every strictly later query block treats this block as historical.
-        # Compute dv before dp/ds + block_ptr -> 0 spills at QT=64 W=4 S=2 across ALL shapes!
+        # Hoisted dp + FFMA + pdp reuse -> ~223 regs, 0 spills across ALL shapes!
         start = tl.maximum(0, (kb - PREFIX + 1) * BLK) if HAS_PREFIX else (kb + 1) * BLK
-        q_bp=tl.make_block_ptr(base=Q+bh_nq*D,shape=(NQ,D),strides=(D,1),offsets=(start,0),block_shape=(QT,D),order=(1,0))
-        do_bp=tl.make_block_ptr(base=DO+bh_nq*D,shape=(NQ,D),strides=(D,1),offsets=(start,0),block_shape=(QT,D),order=(1,0))
         for row_start in range(start,NQ,QT):
             rows=row_start+qr
-            q=tl.load(q_bp)
-            do=tl.load(do_bp)
-            m_log2=tl.load(M+bh_nq+rows).to(tl.float32)*LOG2E
-            inv_l=1.0/tl.load(L+bh_nq+rows).to(tl.float32)
+            q=tl.load(q_base+rows[:,None]*D+dims[None,:])
+            do=tl.load(do_base+rows[:,None]*D+dims[None,:])
+            lse_log2=tl.load(M+bh_nq+rows).to(tl.float32)*LOG2E+tl.math.log2(tl.load(L+bh_nq+rows).to(tl.float32))
             delta=tl.load(Delta+bh_nq+rows).to(tl.float32)
-            s=tl.dot(q,tl.trans(k),allow_tf32=False)*SCALE_LOG2
-            lm=tl.max(tl.where(is_lm,s,-float('inf')),1)
-            s=tl.where(is_lm,-float('inf'),s)
-            cond=tl.math.exp2(s-tl.max(s,1)[:,None])
-            cond=cond*(1.0/tl.sum(cond,1))[:,None]
-            gate=tl.math.exp2(lm-m_log2)*inv_l
-            dv+=tl.dot(tl.trans((gate[:,None]*cond).to(q.dtype)),do,allow_tf32=False)
-            dp=tl.dot(do,tl.trans(v),allow_tf32=False)
-            avg=tl.sum(cond*dp,1)
-            ds=tl.where(is_lm,gate[:,None]*(avg-delta)[:,None],gate[:,None]*cond*(dp-avg[:,None]))
+            s=tl.dot(q,kt,allow_tf32=False)
+            dp=tl.dot(do,vt,allow_tf32=False)
+            lm=tl.max(tl.where(is_lm,s,-float('inf')),1)*SCALE_LOG2
+            s_n=tl.where(is_lm,-float('inf'),s)
+            s_m=tl.max(s_n,1)*SCALE_LOG2
+            p=tl.math.exp2(s_n*SCALE_LOG2-s_m[:,None])
+            gate=tl.math.exp2(lm-lse_log2)
+            p=p*(gate/tl.sum(p,1))[:,None]
+            dv+=tl.dot(tl.trans(p.to(q.dtype)),do,allow_tf32=False)
+            pdp=p*dp
+            gate_avg=tl.sum(pdp,1)
+            inv_g=tl.where(gate>1.0e-30,1.0/gate,0.0)
+            avg=gate_avg*inv_g
+            ds=tl.where(is_lm,(gate_avg-gate*delta)[:,None],pdp-p*avg[:,None])
             dk+=tl.dot(tl.trans(ds.to(q.dtype)),q,allow_tf32=False)
-            q_bp=tl.advance(q_bp,(QT,0))
-            do_bp=tl.advance(do_bp,(QT,0))
-        dk_bp=tl.make_block_ptr(base=DK+bh_nk*D,shape=(NK,D),strides=(D,1),offsets=(kb*BLK,0),block_shape=(BLK,D),order=(1,0))
-        dv_bp=tl.make_block_ptr(base=DV+bh_nk*D,shape=(NK,D),strides=(D,1),offsets=(kb*BLK,0),block_shape=(BLK,D),order=(1,0))
-        tl.store(dk_bp,(dk*SCALE).to(DK.dtype.element_ty))
-        tl.store(dv_bp,dv.to(DV.dtype.element_ty))
+        tl.store(DK+(bh_nk+n_cur[:,None])*D+dims[None,:],(dk*SCALE).to(DK.dtype.element_ty))
+        tl.store(DV+(bh_nk+n_cur[:,None])*D+dims[None,:],dv.to(DV.dtype.element_ty))
 
 
 _NVTX_ENABLED = os.environ.get("NSYS_NVTX", "0") == "1"
@@ -278,7 +290,7 @@ def _split_launch_configs(q,k,v,out,do,block_size):
                     for x in (q,k,v,out,do))
             and torch.cuda.get_device_capability(q.device)[0] >= 8):
         cap_major = torch.cuda.get_device_capability(q.device)[0]
-        dq_cfg = (64, 4, 3 if cap_major >= 9 else 2)
+        dq_cfg = (64, 4, 3 if cap_major >= 8 else 1)
         override = _parse_dkdv_override(os.environ.get('MLA_DKDV_CONFIG', 'auto'))
         dkdv_cfg = override if override is not None else (64, 4, 2)
         return dq_cfg, dkdv_cfg

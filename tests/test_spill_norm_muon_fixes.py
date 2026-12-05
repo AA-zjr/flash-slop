@@ -1388,6 +1388,29 @@ def test_gate1_gpu_wave4_mla_fused_pipeline_parity() -> None:
         rel = (got.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
         assert rel < 0.025, f"{nm} rel={rel:.4f}"
 
+    # 1b. Extreme underflow stress (gate == 0.0 when lm - lse_log2 < -150):
+    #     Proves single-p inv_g = where(gate > 1e-30, 1/gate, 0) never produces NaN/Inf!
+    poison_cuda_allocator()
+    q_hi = torch.randn((1, 4, 256, 64), device="cuda", dtype=torch.bfloat16) * 4.0
+    k_hi = torch.randn_like(q_hi) * 4.0
+    v_hi = torch.randn_like(q_hi) * 0.5
+    do_hi = torch.randn_like(q_hi) * 0.5
+    # Force one dominant block so other historical landmarks underflow to exact gate == 0.0
+    k_hi[:, :, 63, :] = q_hi[:, :, 64:128, :].mean(dim=2) * 3.0
+    qr_u, kr_u, vr_u = [t.float().detach().requires_grad_(True) for t in (q_hi, k_hi, v_hi)]
+    or_u = landmark_attention_factorized(qr_u, kr_u, vr_u, block_size=64, scale=D ** -0.5)
+    or_u.backward(do_hi.float())
+    qt_u, kt_u, vt_u = [t.clone().detach().requires_grad_(True) for t in (q_hi, k_hi, v_hi)]
+    ot_u = triton_landmark_attention(qt_u, kt_u, vt_u, block_size=64, scale=D ** -0.5, backward_impl="split")
+    ot_u.backward(do_hi)
+    for nm, got, ref in (
+        ("lm_underflow_out", ot_u, or_u), ("lm_underflow_dq", qt_u.grad, qr_u.grad),
+        ("lm_underflow_dk", kt_u.grad, kr_u.grad), ("lm_underflow_dv", vt_u.grad, vr_u.grad),
+    ):
+        assert torch.isfinite(got).all(), f"{nm} non-finite under extreme gate==0 underflow"
+        rel = (got.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
+        assert rel < 0.03, f"{nm} rel={rel:.4f}"
+
     # 2. Strided FusedGateLinearFunc parity on BOTH strided_cublas and triton_gemm modes
     for mode in ("strided_cublas", "triton_gemm"):
         os.environ["MLA_GATE_O_MODE"] = mode
@@ -1421,13 +1444,15 @@ def test_gate1_gpu_wave4_mla_fused_pipeline_parity() -> None:
             assert rel < 0.02, f"{nm} rel={rel:.4f}"
     os.environ["MLA_GATE_O_MODE"] = "auto"
 
-    # 3. Full Wave 4 BSHD Fused MLA Pipeline ON vs OFF (Local Chunk 0 + Remote Chunk 1)
-    #    Test BOTH elementwise (production) and headwise gates, BOTH sigmoid & ns_sigmoid,
+    # 3. Full Wave 4+6 Hybrid BSHD/BHTD Fused MLA Pipeline ON vs OFF (Local Chunk 0 + Remote Chunk 1)
+    #    Covers ALL 4 gate kinds (elementwise/headwise x head_specific/shared), BOTH sigmoid & ns_sigmoid,
     #    and BOTH recompute_prefix=False (cached) and recompute_prefix=True!
     cases = [
         ("elementwise", True, "sigmoid", 2, 256, 1536, 16, "0"),
         ("elementwise", True, "ns_sigmoid", 1, 256, 1536, 16, "1"),
         ("headwise", True, "sigmoid", 1, 256, 1536, 16, "0"),
+        ("elementwise", False, "sigmoid", 1, 256, 1536, 16, "0"),
+        ("headwise", False, "ns_sigmoid", 1, 256, 1536, 16, "1"),
     ]
     prev_pipe = os.environ.get("MLA_FUSED_PIPELINE")
     prev_req = os.environ.get("MLA_REQUIRE_FUSED")
@@ -1526,9 +1551,140 @@ def test_gate1_gpu_wave4_mla_fused_pipeline_parity() -> None:
                 assert rel < 0.035, f"{gran}_{act}_c1 grad {pn} rel={rel:.4f}"
 
         st = get_mla_pipeline_stats(reset=False)
-        assert st["local_fused_hits"] >= 3 and st["remote_fused_hits"] >= 3, f"Bad pipeline hits: {st}"
+        assert st["local_fused_hits"] >= 5 and st["remote_fused_hits"] >= 5, f"Bad pipeline hits: {st}"
+        assert st["lse_log2_hits"] >= 10 and st["free_do_bhtd_hits"] >= 10, f"Missing Wave 6 hits: {st}"
+        assert st["active_block_skip_calls"] >= 5, f"Missing active_block_skip calls: {st}"
+        if torch.cuda.get_device_capability(0)[0] >= 8:
+            assert st["fwd_3cta_hits"] >= 10, f"Missing Wave 6 3-CTA fwd hits: {st}"
         assert st["fallback_hits"] == 0, f"Unexpected MLA pipeline fallbacks: {st}"
-        print(f"[Gate 1] PASS: Wave 4 MLA fused BSHD pipeline parity (local+remote, 3 gate configs, stats={st})")
+
+        # 3b. Direct kernel-level anisotropic golden VJP check on _mla_landmark_bshd_{fwd,dq,dkdv}_kernel
+        #     (Non-zero coherent <do, v> so historical/remote avg = sum(cond*dp) is O(10), catching any
+        #     sign/scale defect in pdp - p*avg, LSE_log2, free do_bhtd, or direct v_t/kt!)
+        from speed.mla.fused_pipeline import (
+            _mla_landmark_bshd_dkdv_kernel,
+            _mla_landmark_bshd_dq_kernel,
+            _mla_landmark_bshd_fwd_kernel,
+        )
+
+        def _golden_landmark_local_remote(qf, kf, vf, pkf, pvf, routes_i, scale_v):
+            # Pure PyTorch FP32 factorized Landmark attention (local + optional sparse remote)
+            Bg, Hg, Tg, Dg = qf.shape
+            n_blk = Tg // 64
+            outs = []
+            for qb in range(n_blk):
+                q_b = qf[:, :, qb * 64 : (qb + 1) * 64, :]  # [B, H, 64, D]
+                block_logits = []
+                block_vals = []
+                if pkf is not None:
+                    topm = routes_i.size(-1)
+                    for r in range(topm):
+                        bid = routes_i[:, :, qb, r]  # [B, H]
+                        # Gather [B, H, 64, D]
+                        idx_tok = (bid.unsqueeze(-1) * 64 + torch.arange(64, device=qf.device)).unsqueeze(-1).expand(Bg, Hg, 64, Dg)
+                        kr = torch.gather(pkf, 2, idx_tok)
+                        vr = torch.gather(pvf, 2, idx_tok)
+                        sr = torch.matmul(q_b, kr.transpose(-1, -2)) * scale_v
+                        block_logits.append(sr[..., 63:64])
+                        cond = torch.softmax(sr[..., :63], dim=-1)
+                        block_vals.append(torch.matmul(cond, vr[:, :, :63, :]))
+                for kb in range(qb):
+                    kl = kf[:, :, kb * 64 : (kb + 1) * 64, :]
+                    vl = vf[:, :, kb * 64 : (kb + 1) * 64, :]
+                    sl = torch.matmul(q_b, kl.transpose(-1, -2)) * scale_v
+                    block_logits.append(sl[..., 63:64])
+                    cond = torch.softmax(sl[..., :63], dim=-1)
+                    block_vals.append(torch.matmul(cond, vl[:, :, :63, :]))
+                # Local diagonal causal block (ordinary tokens compete directly with landmark logits)
+                kd = kf[:, :, qb * 64 : (qb + 1) * 64, :]
+                vd = vf[:, :, qb * 64 : (qb + 1) * 64, :]
+                sd = torch.matmul(q_b, kd.transpose(-1, -2)) * scale_v
+                r_idx = torch.arange(64, device=qf.device)
+                eff = r_idx - (r_idx == 63).long()
+                caus = eff[:, None] >= r_idx[None, :]
+                sd = sd.masked_fill(~caus, float("-inf"))
+                all_logits = torch.cat(block_logits + [sd], dim=-1) if block_logits else sd
+                all_w = torch.softmax(all_logits, dim=-1)
+                n_hist = len(block_logits)
+                if n_hist > 0:
+                    w_hist = all_w[..., :n_hist]
+                    v_hist = torch.stack(block_vals, dim=-2)  # [B, H, 64, n_hist, D]
+                    o_b = (w_hist.unsqueeze(-1) * v_hist).sum(dim=-2) + torch.matmul(all_w[..., n_hist:], vd)
+                else:
+                    o_b = torch.matmul(all_w, vd)
+                outs.append(o_b)
+            return torch.cat(outs, dim=2)
+
+        Bg, Hg, Tg, NPg, TOPMg, Dg = 1, 4, 256, 512, 4, 64
+        sc_g = Dg ** -0.5
+        # Anisotropic coherent V & dO (+0.35 mean) + correlated Q/K so avg = sum(cond*dp) ~ 8 >> 0
+        # while BF16 out->delta quantization stays < 0.005 (tight < 0.015 golden check on all 4 tensors!)
+        q_g = (torch.randn((Bg, Tg, Hg, Dg), device="cuda", dtype=torch.bfloat16) * 0.4 + 0.3)
+        k_g = (torch.randn((Bg, Hg, Tg, Dg), device="cuda", dtype=torch.bfloat16) * 0.4 + 0.3)
+        kv_g = torch.randn((Bg, Tg, Hg, 112), device="cuda", dtype=torch.bfloat16) * 0.4
+        kv_g[..., 48:] += 0.35
+        do_bhtd_g = (torch.randn((Bg, Hg, Tg, Dg), device="cuda", dtype=torch.bfloat16) * 0.4 + 0.35)
+        pk_g = (torch.randn((Bg, Hg, NPg, Dg), device="cuda", dtype=torch.bfloat16) * 0.4 + 0.3)
+        pv_g = (torch.randn((Bg, Hg, NPg, Dg), device="cuda", dtype=torch.bfloat16) * 0.4 + 0.35)
+        routes_g = torch.randint(0, NPg // 64, (Bg, Hg, Tg // 64, TOPMg), device="cuda", dtype=torch.int32)
+
+        for has_rem_g in (False, True):
+            poison_cuda_allocator()
+            out_g = torch.empty((Bg, Tg, Hg, Dg), device="cuda", dtype=torch.bfloat16)
+            lse_g = torch.empty((Bg * Hg, Tg), device="cuda", dtype=torch.float32)
+            fwd_kw_g = {"num_warps": 4, "num_stages": 2, "maxnreg": 168} if torch.cuda.get_device_capability(0)[0] >= 8 else {"num_warps": 4, "num_stages": 1}
+            _mla_landmark_bshd_fwd_kernel[(Tg // 64, Bg * Hg)](
+                q_g, k_g, kv_g, pk_g, pv_g, routes_g, out_g, lse_g,
+                Tg, NPg if has_rem_g else 0, H=Hg, SCALE=sc_g,
+                HAS_REMOTE=has_rem_g, TOPM=TOPMg if has_rem_g else 1, **fwd_kw_g,
+            )
+            delta_g = (out_g.transpose(1, 2).float() * do_bhtd_g.float()).sum(dim=-1).reshape(Bg * Hg, Tg).contiguous()
+            dq_g = torch.empty_like(q_g)
+            _mla_landmark_bshd_dq_kernel[(Tg // 64, Bg * Hg)](
+                q_g, k_g, kv_g, pk_g, pv_g, routes_g, do_bhtd_g, lse_g, delta_g, dq_g,
+                Tg, NPg if has_rem_g else 0, H=Hg, SCALE=sc_g,
+                HAS_REMOTE=has_rem_g, TOPM=TOPMg if has_rem_g else 1,
+                num_warps=4, num_stages=3 if torch.cuda.get_device_capability(0)[0] >= 8 else 1,
+            )
+            dkv_g = torch.empty_like(kv_g)
+            dkr_g = torch.empty((Bg, Hg, Tg, 16), device="cuda", dtype=torch.bfloat16)
+            _mla_landmark_bshd_dkdv_kernel[(Tg // 64, Bg * Hg)](
+                q_g, k_g, kv_g, do_bhtd_g, lse_g, delta_g, dkv_g, dkr_g,
+                Tg, H=Hg, QT=64, SCALE=sc_g, num_warps=4, num_stages=2,
+            )
+            # Independent pure-PyTorch FP32 golden backward
+            qf_r = q_g.transpose(1, 2).float().detach().requires_grad_(True)
+            kf_r = k_g.float().detach().requires_grad_(True)
+            vf_r = kv_g[..., 48:].transpose(1, 2).float().detach().requires_grad_(True)
+            of_r = _golden_landmark_local_remote(
+                qf_r, kf_r, vf_r, pk_g.float() if has_rem_g else None, pv_g.float() if has_rem_g else None,
+                routes_g.long() if has_rem_g else None, sc_g,
+            )
+            of_r.backward(do_bhtd_g.float())
+            dk_fused_full = torch.cat([dkv_g[..., :48].transpose(1, 2), dkr_g], dim=-1)
+            tag_g = f"w6_aniso_rem{int(has_rem_g)}"
+            for nm, got, ref in (
+                (f"{tag_g}.out", out_g.transpose(1, 2), of_r),
+                (f"{tag_g}.dq", dq_g.transpose(1, 2), qf_r.grad),
+                (f"{tag_g}.dk", dk_fused_full, kf_r.grad),
+                (f"{tag_g}.dv", dkv_g[..., 48:].transpose(1, 2), vf_r.grad),
+            ):
+                assert torch.isfinite(got).all(), f"{nm} non-finite"
+                rel = (got.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
+                assert rel < 0.015, f"{nm} rel={rel:.4f}"
+
+        # 4. Fail-closed negative check: MLA_REQUIRE_FUSED=1 MUST raise on bypassed condition
+        os.environ["MLA_FUSED_PIPELINE"] = "0"
+        os.environ["MLA_REQUIRE_FUSED"] = "1"
+        failed_closed = False
+        try:
+            mod_fus.forward_logical_chunk(x0_f.detach(), memory=None, max_history_tokens=0)
+        except RuntimeError as exc:
+            assert "MLA_REQUIRE_FUSED=1" in str(exc)
+            failed_closed = True
+        assert failed_closed, "MLA_REQUIRE_FUSED=1 did not fail closed when MLA_FUSED_PIPELINE=0!"
+
+        print(f"[Gate 1] PASS: Wave 4+6 MLA fused pipeline parity (local+remote, all 4 gate kinds, gate==0 underflow, fail-closed, stats={st})")
     finally:
         if prev_pipe is None:
             os.environ.pop("MLA_FUSED_PIPELINE", None)
@@ -1822,6 +1978,15 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
             checked[sym] = max(checked.get(sym, 0), int(row.get("n_spills", 0)))
             if sym in ("_bw_sigmoid_fwd_kernel", "_bw_sigmoid_bwd_kernel", "_rope_packed_kernel", "_silu_fwd_kernel", "_silu_bwd_recompute_a_kernel", "_combine_scaled_dw_inplace_kernel"):
                 assert int(row.get("n_regs", 999)) <= 64, f"{sym} regs too high: {row}"
+            if sym == "_mla_pack_k_bhtd_fwd_kernel":
+                assert int(row.get("n_regs", 999)) <= 48, f"{sym} regs too high (Wave 6 2D pack): {row}"
+            if sym == "_mla_landmark_bshd_fwd_kernel" and props.major >= 8:
+                assert int(row.get("n_regs", 999)) <= 168, f"{sym} missed 3-CTA <=168 reg budget: {row}"
+                assert int(row.get("shared_bytes", 999999)) <= 32768, f"{sym} SMEM > 32 KiB: {row}"
+            if sym in ("_mla_landmark_bshd_dq_kernel", "_mla_landmark_bshd_dkdv_kernel", "_dq_kernel", "_dkdv_kernel"):
+                assert int(row.get("shared_bytes", 999999)) <= 49152, f"{sym} SMEM > 48 KiB (SM120 2-CTA unsafe): {row}"
+            if sym == "_mla_landmark_bshd_dkdv_kernel":
+                assert int(row.get("n_regs", 999)) <= 240, f"{sym} regs regressed toward 255: {row}"
             if int(row.get("n_spills", 0)) != 0:
                 spilled.append((sym, row))
     assert not spilled, f"Register spills detected in target kernels: {spilled}"

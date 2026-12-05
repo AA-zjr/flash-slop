@@ -81,10 +81,6 @@ if triton is not None:
         BLOCK_N: tl.constexpr = BLOCK
 
         offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        # A landmark query (last row in each block) has an effective causal
-        # position one token earlier, preventing it from reading its own KV.
-        offs_m_real = (start_m + N_PREFIX_Q) * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_m_real += tl.where(tl.arange(0, BLOCK_M) == BLOCK_M - 1, -1, 0)
         offs_n = tl.arange(0, BLOCK_N)
         offs_d = tl.arange(0, BLOCK_DMODEL)
         is_lm = (offs_n == BLOCK_N - 1)[None, :]
@@ -118,6 +114,11 @@ if triton is not None:
                 mask=n_cur[None, :] < N_CTX_KV,
                 other=0.0,
             )
+            v_vals = tl.load(
+                V_base + n_cur[:, None] * svn + offs_d[None, :] * svd,
+                mask=n_cur[:, None] < N_CTX_KV,
+                other=0.0,
+            )
             qk = tl.dot(q_vals, k_vals, allow_tf32=False) * qk_scale
 
             landmark_qk = tl.max(tl.where(is_lm, qk, float("-inf")), axis=1)
@@ -132,11 +133,6 @@ if triton is not None:
             l_prev = l_prev * alpha + landmark_p
             acc = acc * alpha[:, None]
 
-            v_vals = tl.load(
-                V_base + n_cur[:, None] * svn + offs_d[None, :] * svd,
-                mask=n_cur[:, None] < N_CTX_KV,
-                other=0.0,
-            )
             row_scale = landmark_p * inv_normal_denom
             grouped_p = (normal_p * row_scale[:, None]).to(Q.dtype.element_ty)
             acc += tl.dot(grouped_p, v_vals, allow_tf32=False)
@@ -144,11 +140,18 @@ if triton is not None:
 
         # Current block is standard causal attention over ordinary tokens.  Its
         # landmark KV is naturally excluded from ordinary rows by causality and
-        # from the landmark row by the effective-position adjustment above.
+        # from the landmark row by the effective-position adjustment below.
+        offs_m_real = (start_m + N_PREFIX_Q) * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_m_real += tl.where(tl.arange(0, BLOCK_M) == BLOCK_M - 1, -1, 0)
         n_cur = (N_PREFIX_Q + start_m) * BLOCK_N + offs_n
         k_vals = tl.load(
             K_base + n_cur[None, :] * skn + offs_d[:, None] * skd,
             mask=n_cur[None, :] < N_CTX_KV,
+            other=0.0,
+        )
+        v_vals = tl.load(
+            V_base + n_cur[:, None] * svn + offs_d[None, :] * svd,
+            mask=n_cur[:, None] < N_CTX_KV,
             other=0.0,
         )
         qk = tl.dot(q_vals, k_vals, allow_tf32=False) * qk_scale
@@ -159,11 +162,6 @@ if triton is not None:
         p = tl.math.exp2(qk - m_curr[:, None])
         l_curr = tl.sum(p, axis=1) + l_prev * alpha
         acc = acc * alpha[:, None]
-        v_vals = tl.load(
-            V_base + n_cur[:, None] * svn + offs_d[None, :] * svd,
-            mask=n_cur[:, None] < N_CTX_KV,
-            other=0.0,
-        )
         acc += tl.dot(p.to(Q.dtype.element_ty), v_vals, allow_tf32=False)
         acc = acc * (1.0 / l_curr)[:, None]
 
@@ -382,7 +380,8 @@ class _FusedLandmarkAttention(torch.autograd.Function):
         l = torch.empty((batch * heads, query_length), device=q.device, dtype=torch.float32)
         m = torch.empty_like(l)
         num_warps = 4 if dim <= 64 else 8
-        num_stages = 2 if torch.cuda.get_device_capability(q.device)[0] >= 8 else 1
+        cc_major = torch.cuda.get_device_capability(q.device)[0]
+        num_stages = 2 if cc_major >= 8 else 1
         _fwd_kernel[grid](
             q,
             k,
