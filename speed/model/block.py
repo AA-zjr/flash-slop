@@ -67,8 +67,9 @@ class Block(nn.Module):
             nn.Linear(4 * config.n_embd, config.n_embd, bias=False),
         )
 
-    def _should_checkpoint_linear_attn(self) -> bool:
-        if not (self.training and self.is_kda_layer and not self.is_mtp_block):
+    def is_linear_attn_checkpointed(self) -> bool:
+        """Pure topology check (independent of .training) for linear-attn block checkpointing."""
+        if not (self.is_kda_layer and not self.is_mtp_block):
             return False
         if self._activation_checkpoint_mode in ("off", "none", "false", "0"):
             return False
@@ -77,6 +78,9 @@ class Block(nn.Module):
         if self._kda_block_checkpoint_stride > 1 and self._kda_ordinal >= 0:
             return (self._kda_ordinal % self._kda_block_checkpoint_stride) == self._kda_block_checkpoint_offset
         return True
+
+    def _should_checkpoint_linear_attn(self) -> bool:
+        return bool(self.training and self.is_linear_attn_checkpointed())
 
     def _should_exclude_gdn2_o_proj_from_ckpt(self, x: torch.Tensor) -> bool:
         p = self._gdn2_ckpt_exclude_o_policy

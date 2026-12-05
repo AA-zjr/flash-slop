@@ -46,6 +46,8 @@ except Exception:
 
 _GDN2_CORE_STATS: dict[str, int] = {
     "replay_hits": 0,
+    "direct_retain_hits": 0,
+    "internal_recompute_calls": 0,
     "chunk_calls": 0,
     "recurrent_calls": 0,
 }
@@ -132,6 +134,10 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
         if reuse:
             _GDN2_CORE_STATS["replay_hits"] += 1
             g_cumsum, w_wy, u_wy, qg, kg, v_new, h = payload
+        elif retain_direct:
+            _GDN2_CORE_STATS["direct_retain_hits"] += 1
+        else:
+            _GDN2_CORE_STATS["internal_recompute_calls"] += 1
 
         if do is None and dht is None:
             return (None,) * 16

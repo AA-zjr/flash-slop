@@ -435,6 +435,49 @@ def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
     assert chunk_loss.dtype == torch.float32, f"Expected FP32 scalar loss, got {chunk_loss.dtype}"
     assert_tensor_close(ref_fp32_loss, chunk_loss, name="safe_chunked_ce.bf16_fp32_accum", max_rel_l2=2e-3, min_cos=0.9999)
 
+    # 1c. Wave 3-P0 selective GDN-2 checkpointing topology & VRAM-aware internal recompute contract
+    from speed.gdn2.optimize import _resolve_gdn2_disable_internal_recompute
+    from speed.model.config import GPTConfig, resolve_default_gdn2_checkpoint_stride
+    cfg_p0 = GPTConfig()
+    for _k, _v in (
+        ("n_layer", 8), ("n_embd", 64), ("n_head", 4), ("block_size", 256),
+        ("kimi_linear_enabled", True), ("kda_to_mla_ratio", 3), ("kda_mixer", "gdn2"),
+        ("gdn2_head_dim", 16), ("gdn2_expand_v", 1.0), ("gdn2_num_v_heads", 4),
+        ("gdn2_safe_gate", True), ("gdn2_gate_lower_bound", -5.0),
+        ("fp8_enabled", False), ("sm120_fp4_enabled", False), ("loop_steps", 1),
+        ("fuse_rmsnorm", False), ("activation_checkpoint_mode", "block"),
+        ("kda_block_checkpoint", True), ("kda_block_checkpoint_stride", 2),
+        ("kda_block_checkpoint_offset", 0), ("mla_kv_rank", 16), ("mla_q_rank", 16),
+        ("mla_qk_nope_head_dim", 12), ("mla_qk_rope_head_dim", 4),
+        ("mla_v_head_dim", 16), ("landmark_attention", False),
+    ):
+        setattr(cfg_p0, _k, _v)
+    blocks_p0 = torch.nn.ModuleList([Block(cfg_p0, i) for i in range(8)])
+    lin_flags = [b.is_linear_attn_checkpointed() for b in blocks_p0 if b.is_kda_layer]
+    mla_flags = [b.is_linear_attn_checkpointed() for b in blocks_p0 if not b.is_kda_layer]
+    assert lin_flags == [True, False, True, False, True, False], f"Bad stride=2 topology: {lin_flags}"
+    assert mla_flags == [False, False], f"MLA blocks must not be linear-attn checkpointed: {mla_flags}"
+    assert _resolve_gdn2_disable_internal_recompute("auto", is_mtp=False, outer_checkpoint_active=True, device=None) is False
+    assert _resolve_gdn2_disable_internal_recompute("auto", is_mtp=True, outer_checkpoint_active=False, device=None) is True
+    assert _resolve_gdn2_disable_internal_recompute("1", is_mtp=False, outer_checkpoint_active=True, device=None) is True
+    # VRAM-aware stride resolver matrix across real GPU envelopes (no silent OOM on 32L/16k)
+    _GiB = 1 << 30
+    assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=8, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, total_vram_bytes=22 * _GiB) == 2  # L4 8L@8k
+    assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, total_vram_bytes=24 * _GiB) == 1  # 24G 32L@8k -> safe stride=1
+    assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, total_vram_bytes=32 * _GiB) == 2  # 5090 32L@8k BF16/FP8
+    assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=16384, n_head=20, head_dim=128, total_vram_bytes=32 * _GiB) == 1  # 5090 32L@16k -> safe stride=1
+    assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=True, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, total_vram_bytes=80 * _GiB) == 1  # SM120 FP4 contract
+    assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, kda_to_mla_ratio=3, batch_size=1, seq_len=16384, n_head=20, head_dim=128, total_vram_bytes=80 * _GiB) == 2  # H100 80G 32L@16k
+    assert resolve_default_gdn2_checkpoint_stride(kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=8, kda_to_mla_ratio=3, batch_size=1, seq_len=8192, n_head=20, head_dim=128, total_vram_bytes=16 * _GiB) == 1  # T4 16G -> safe stride=1
+    # Verify Wave 3 env flags are registered in bootstrap.py and overlays synced
+    boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
+    for flag in ("GDN2_FUSED_FWD_INTRA", "GDN2_FUSED_BWD_INTRA_GATE", "GDN2_BWD_INTRA_BK", "KDA_BLOCK_CHECKPOINT_STRIDE"):
+        assert flag in boot_src, f"Missing {flag} in bootstrap.py single registry"
+    for rel in ("ops/gdn2/chunk_intra.py", "ops/gdn2/chunk_bwd.py"):
+        ov = (REPO_ROOT / "speed" / "overlays" / "fla" / "fla" / rel).read_text(encoding="utf-8")
+        bd = (REPO_ROOT / "fla" / "fla" / rel).read_text(encoding="utf-8")
+        assert ov == bd, f"Overlay {rel} out of sync with bundled fla/"
+
     # 2. Main + MTP fused_chunked CE CPU parity (with ignore_index & NaN-poisoned ignored rows)
     N, D, V = 37, 32, 128
     h1_0 = torch.randn(N, D, dtype=torch.float32)
@@ -863,6 +906,154 @@ def test_gate1_gpu_wave2_mlp_ce_and_gdn2_gate_bwd_parity() -> None:
     print("[Gate 1] PASS: Wave 2 FusedSiLUMLP, Main+MTP CE, kda_gate_cumsum_bwd_d128 & bwd_intra parity")
 
 
+def test_gate1_gpu_wave3_gdn2_intra_fusions_and_stride_parity() -> None:
+    if not torch.cuda.is_available():
+        print("[Gate 1] SKIP (no CUDA): Wave 3 GDN-2 intra fusions & selective checkpointing")
+        return
+    import os
+    from fla.ops.gdn2 import chunk_gdn2
+    from fla.ops.gdn2.chunk_intra import (
+        chunk_gdn2_bwd_intra,
+        chunk_gdn2_bwd_intra_gate_fused,
+        chunk_gdn2_fwd_intra,
+        get_gdn2_intra_stats,
+    )
+    from fla.ops.kda.gate import kda_gate_cumsum_bwd_d128
+
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    tol = 2.5e-2 if dtype == torch.bfloat16 else 8e-3
+    torch.manual_seed(303)
+
+    # 1. Wave 3-P1A: chunk_gdn2_fwd_kernel_intra_fused vs unfused (intra_sub_chunk + inter_solve_fused)
+    for B, T, H, K, lb in ((1, 256, 4, 128, -5.0), (2, 197, 8, 128, -5.0), (1, 73, 4, 64, None)):
+        poison_cuda_allocator()
+        q0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+        k0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+        v0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+        gk0 = -torch.rand((B, T, H, K), device="cuda", dtype=torch.float32).cumsum(dim=1) * 0.02
+        # Keep chunk-local cumsum bounded
+        gk0 = gk0 - gk0[:, (torch.arange(T, device="cuda") // 64) * 64, :, :]
+        b0 = torch.sigmoid(torch.randn((B, T, H, K), device="cuda", dtype=dtype))
+        wg0 = torch.sigmoid(torch.randn((B, T, H, K), device="cuda", dtype=dtype))
+        scale = K ** -0.5
+
+        os.environ["GDN2_FUSED_FWD_INTRA"] = "0"
+        get_gdn2_intra_stats(reset=True)
+        w_r, u_r, qg_r, kg_r, Aqk_r, Akk_r = chunk_gdn2_fwd_intra(
+            q=q0, k=k0, v=v0, gk=gk0, b=b0, w_gate=wg0, scale=scale,
+            chunk_size=64, safe_gate=True, lower_bound=lb, disable_recompute=True,
+        )
+        st_u = get_gdn2_intra_stats()
+        assert st_u["fwd_intra_unfused_hits"] == 1 and st_u["fwd_intra_fused_hits"] == 0
+
+        poison_cuda_allocator()
+        os.environ["GDN2_FUSED_FWD_INTRA"] = "1"
+        get_gdn2_intra_stats(reset=True)
+        w_t, u_t, qg_t, kg_t, Aqk_t, Akk_t = chunk_gdn2_fwd_intra(
+            q=q0, k=k0, v=v0, gk=gk0, b=b0, w_gate=wg0, scale=scale,
+            chunk_size=64, safe_gate=True, lower_bound=lb, disable_recompute=True,
+        )
+        st_f = get_gdn2_intra_stats()
+        assert st_f["fwd_intra_fused_hits"] == 1 and st_f["fwd_intra_unfused_hits"] == 0
+
+        # Mask Aqk to causal lower triangle (upper triangle is uninitialized in both)
+        pos_in_chunk = torch.arange(T, device="cuda") % 64
+        tril_mask = (pos_in_chunk[:, None] >= torch.arange(64, device="cuda")[None, :])[None, :, None, :]
+        tag = f"w3_fwd_intra.B{B}_T{T}_H{H}_K{K}_lb{lb}"
+        assert_tensor_close(torch.where(tril_mask, Aqk_r, 0), torch.where(tril_mask, Aqk_t, 0), name=f"{tag}.Aqk", max_rel_l2=tol)
+        assert_tensor_close(Akk_r, Akk_t, name=f"{tag}.Akk", max_rel_l2=tol)
+        assert_tensor_close(w_r, w_t, name=f"{tag}.w", max_rel_l2=tol)
+        assert_tensor_close(u_r, u_t, name=f"{tag}.u", max_rel_l2=tol)
+        assert_tensor_close(qg_r, qg_t, name=f"{tag}.qg", max_rel_l2=tol)
+        assert_tensor_close(kg_r, kg_t, name=f"{tag}.kg", max_rel_l2=tol)
+
+    # 2. Wave 3-P1B: chunk_gdn2_bwd_intra_gate_fused vs unfused (bwd_intra + kda_gate_cumsum_bwd_d128)
+    for B, T, H, K, lb, use_bias in (
+        (1, 256, 4, 128, -5.0, True),
+        (2, 197, 8, 128, -5.0, True),
+        (1, 197, 4, 128, None, True),
+        (1, 128, 4, 64, -5.0, False),
+    ):
+        poison_cuda_allocator()
+        q0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+        k0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+        g0 = -torch.rand((B, T, H, K), device="cuda", dtype=torch.float32) * 0.5
+        b0 = torch.sigmoid(torch.randn((B, T, H, K), device="cuda", dtype=dtype))
+        dAqk0 = torch.randn((B, T, H, 64), device="cuda", dtype=torch.float32) * 0.1
+        dAkk0 = torch.randn((B, T, H, 64), device="cuda", dtype=torch.float32) * 0.1
+        dq0 = torch.randn((B, T, H, K), device="cuda", dtype=torch.float32) * 0.1
+        dk0 = torch.randn((B, T, H, K), device="cuda", dtype=torch.float32) * 0.1
+        db0 = torch.randn((B, T, H, K), device="cuda", dtype=torch.float32) * 0.1
+        dg0 = torch.randn((B, T, H, K), device="cuda", dtype=torch.float32) * 0.1
+        g_org0 = torch.randn((B, T, H, K), device="cuda", dtype=dtype)
+        A_log0 = torch.randn((H,), device="cuda", dtype=torch.float32) * 0.5
+        dt_bias0 = torch.randn((H * K,), device="cuda", dtype=torch.float32) * 0.1 if use_bias else None
+
+        dq_r, dk_r, db_r, dg_mid = chunk_gdn2_bwd_intra(
+            q=q0, k=k0, g=g0, b=b0, dAqk=dAqk0, dAkk=dAkk0,
+            dq=dq0, dk=dk0, db=db0, dg=dg0, chunk_size=64, safe_gate=True, lower_bound=lb,
+        )
+        dg_r, dA_r, dbias_r = kda_gate_cumsum_bwd_d128(
+            g=g_org0, A_log=A_log0, dt_bias=dt_bias0, dyg=dg_mid, chunk_size=64, lower_bound=lb,
+        )
+
+        poison_cuda_allocator()
+        get_gdn2_intra_stats(reset=True)
+        dq_t, dk_t, db_t, dg_t, dA_t, dbias_t = chunk_gdn2_bwd_intra_gate_fused(
+            q=q0, k=k0, g=g0, b=b0, dAqk=dAqk0, dAkk=dAkk0,
+            dq=dq0, dk=dk0, db=db0, dg=dg0,
+            g_org=g_org0, A_log=A_log0, dt_bias=dt_bias0,
+            chunk_size=64, safe_gate=True, lower_bound=lb,
+        )
+        st = get_gdn2_intra_stats()
+        assert st["bwd_intra_gate_fused_hits"] == 1 and st["bwd_intra_unfused_hits"] == 0
+
+        tag = f"w3_bwd_intra_gate.B{B}_T{T}_H{H}_K{K}_lb{lb}_bias{int(use_bias)}"
+        assert_tensor_close(dq_r, dq_t, name=f"{tag}.dq", max_rel_l2=tol)
+        assert_tensor_close(dk_r, dk_t, name=f"{tag}.dk", max_rel_l2=tol)
+        assert_tensor_close(db_r, db_t, name=f"{tag}.db", max_rel_l2=tol)
+        assert_tensor_close(dg_r, dg_t, name=f"{tag}.dg", max_rel_l2=tol)
+        assert_tensor_close(dA_r, dA_t, name=f"{tag}.dA", max_rel_l2=tol)
+        if use_bias:
+            assert_tensor_close(dbias_r, dbias_t, name=f"{tag}.dbias", max_rel_l2=tol)
+        else:
+            assert dbias_t is None
+
+    # 3. End-to-end chunk_gdn2 Fwd+Bwd differential (Wave 3-P1 ON vs OFF)
+    B, T, H, K = 1, 512, 8, 128
+    q_base = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+    k_base = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+    v_base = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.25
+    g_base = torch.randn((B, T, H, K), device="cuda", dtype=dtype) * 0.5
+    b_base = torch.sigmoid(torch.randn((B, T, H, K), device="cuda", dtype=dtype))
+    w_base = torch.sigmoid(torch.randn((B, T, H, K), device="cuda", dtype=dtype))
+    A_base = torch.randn((H,), device="cuda", dtype=torch.float32) * 0.5
+    dt_base = torch.randn((H * K,), device="cuda", dtype=torch.float32) * 0.1
+    do = torch.randn((B, T, H, K), device="cuda", dtype=dtype)
+
+    def _run_e2e_gdn2(fused_flag: str):
+        os.environ["GDN2_FUSED_FWD_INTRA"] = fused_flag
+        os.environ["GDN2_FUSED_BWD_INTRA_GATE"] = fused_flag
+        poison_cuda_allocator()
+        get_gdn2_intra_stats(reset=True)
+        ts = [t.clone().requires_grad_(True) for t in (q_base, k_base, v_base, g_base, b_base, w_base, A_base, dt_base)]
+        o, _ = chunk_gdn2(
+            q=ts[0], k=ts[1], v=ts[2], g=ts[3], b=ts[4], w=ts[5],
+            scale=K ** -0.5, chunk_size=64, safe_gate=True, lower_bound=-5.0,
+            use_gate_in_kernel=True, A_log=ts[6], dt_bias=ts[7],
+        )
+        o.backward(do)
+        return (o.detach(), *[t.grad.detach() for t in ts]), get_gdn2_intra_stats()
+
+    ref_e2e, st_off = _run_e2e_gdn2("0")
+    tst_e2e, st_on = _run_e2e_gdn2("1")
+    assert st_off["fwd_intra_unfused_hits"] == 1 and st_off["bwd_intra_unfused_hits"] == 1
+    assert st_on["fwd_intra_fused_hits"] == 1 and st_on["bwd_intra_gate_fused_hits"] == 1
+    for nm, a, b_ in zip(("o", "dq", "dk", "dv", "dg", "db", "dw", "dA", "dbias"), ref_e2e, tst_e2e):
+        assert_tensor_close(a, b_, name=f"w3_chunk_gdn2_e2e.{nm}", max_rel_l2=tol)
+    print("[Gate 1] PASS: Wave 3-P1A/P1B fused fwd_intra & bwd_intra_gate parity (dirty shapes + E2E)")
+
+
 # ---------------------------------------------------------------------------
 # Gate 3: Structural Kernel Launch Reduction & Zero-Spill Cache Verification
 # ---------------------------------------------------------------------------
@@ -973,6 +1164,40 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
     n_g2d, g2d_names = _count_kernels(_gup_2d)
     assert n_g2d < n_g3d, f"2D g_up did not fuse bias add: 2d={n_g2d} ({g2d_names}) vs 3d={n_g3d} ({g3d_names})"
 
+    # 2d. Wave 3-P1A/P1B kernel launch elimination check
+    import os
+    from fla.ops.gdn2 import chunk_gdn2
+    Bq, Tq, Hq, Kq = 1, 512, 4, 128
+    q_l = torch.randn((Bq, Tq, Hq, Kq), device="cuda", dtype=dtype, requires_grad=True)
+    k_l = torch.randn((Bq, Tq, Hq, Kq), device="cuda", dtype=dtype, requires_grad=True)
+    v_l = torch.randn((Bq, Tq, Hq, Kq), device="cuda", dtype=dtype, requires_grad=True)
+    g_l = torch.randn((Bq, Tq, Hq, Kq), device="cuda", dtype=dtype, requires_grad=True)
+    b_l = torch.sigmoid(torch.randn((Bq, Tq, Hq, Kq), device="cuda", dtype=dtype)).requires_grad_(True)
+    w_l = torch.sigmoid(torch.randn((Bq, Tq, Hq, Kq), device="cuda", dtype=dtype)).requires_grad_(True)
+    A_l = torch.randn((Hq,), device="cuda", dtype=torch.float32, requires_grad=True)
+    dt_l = torch.randn((Hq * Kq,), device="cuda", dtype=torch.float32, requires_grad=True)
+    do_l = torch.randn((Bq, Tq, Hq, Kq), device="cuda", dtype=dtype)
+
+    def _run_gdn2_ledger(flag: str):
+        os.environ["GDN2_FUSED_FWD_INTRA"] = flag
+        os.environ["GDN2_FUSED_BWD_INTRA_GATE"] = flag
+        for t in (q_l, k_l, v_l, g_l, b_l, w_l, A_l, dt_l):
+            t.grad = None
+        o, _ = chunk_gdn2(
+            q=q_l, k=k_l, v=v_l, g=g_l, b=b_l, w=w_l,
+            scale=Kq ** -0.5, chunk_size=64, safe_gate=True, lower_bound=-5.0,
+            use_gate_in_kernel=True, A_log=A_l, dt_bias=dt_l,
+        )
+        o.backward(do_l)
+
+    n_gdn_u, gdn_u_names = _count_kernels(lambda: _run_gdn2_ledger("0"))
+    n_gdn_f, gdn_f_names = _count_kernels(lambda: _run_gdn2_ledger("1"))
+    assert n_gdn_f < n_gdn_u, f"Wave 3-P1 did not reduce GDN-2 launches: fused={n_gdn_f} vs unfused={n_gdn_u}"
+    assert any("chunk_gdn2_fwd_kernel_intra_fused" in n for n in gdn_f_names), f"Missing fwd_intra_fused in {gdn_f_names}"
+    assert any("chunk_gdn2_bwd_kernel_intra_gate_fused" in n for n in gdn_f_names), f"Missing bwd_intra_gate_fused in {gdn_f_names}"
+    assert not any("chunk_gdn2_fwd_kernel_intra_sub_chunk" in n for n in gdn_f_names), f"Leaked old intra_sub_chunk: {gdn_f_names}"
+    assert not any("kda_gate_cumsum_bwd_d128_kernel" in n for n in gdn_f_names), f"Leaked separate gate_cumsum_bwd: {gdn_f_names}"
+
     # 3. Inspect compiled Triton kernels for ZERO register spills on our modified kernels
     props = torch.cuda.get_device_properties(0)
     gpu_spec = prof_mod._lookup_gpu_spec(
@@ -994,6 +1219,8 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
         "_silu_bwd_recompute_a_kernel",
         "_combine_scaled_dw_inplace_kernel",
         "kda_gate_cumsum_bwd_d128_kernel",
+        "chunk_gdn2_fwd_kernel_intra_fused",
+        "chunk_gdn2_bwd_kernel_intra_gate_fused",
     }
     for row in cache_rows:
         sym = row.get("symbol", "")
@@ -1020,5 +1247,6 @@ if __name__ == "__main__":
     test_gate1_gpu_gdn2_fused_gates_and_conv_bwd_parity()
     test_gate1_gpu_rope_packed_and_hisa_router_parity()
     test_gate1_gpu_wave2_mlp_ce_and_gdn2_gate_bwd_parity()
+    test_gate1_gpu_wave3_gdn2_intra_fusions_and_stride_parity()
     test_gate3_gpu_kernel_ledger_and_zero_spills()
     print("ALL TESTS PASSED")

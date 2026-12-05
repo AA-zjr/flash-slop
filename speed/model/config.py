@@ -8,6 +8,53 @@ from speed.landmark.training import LandmarkTrainingGeometry
 from speed.logical_context import LogicalContextGeometry
 
 
+def resolve_default_gdn2_checkpoint_stride(
+    *,
+    kda_mixer: str,
+    sm120_fp4_enabled: bool,
+    n_layer: int,
+    kda_to_mla_ratio: int,
+    batch_size: int,
+    seq_len: int,
+    n_head: int,
+    head_dim: int,
+    total_vram_bytes: int | None = None,
+) -> int:
+    """Resolve safe default GDN-2 block-checkpoint stride (1 or 2) from device VRAM.
+
+    Empirically measured on NVIDIA L4 (T=8192, H=20, D=128): one uncheckpointed
+    GDN-2 attention layer retains ~584 MiB (~29.2 * B * T * H * D bytes). Using a
+    conservative 32 * B * T * H * D estimate and capping extra SavedAct at <=25%
+    of device VRAM enables stride=2 wherever safe (e.g., 8L@8k on L4 22G,
+    32L@8k on RTX 5090 32G, 32L@16k on H100 80G) while keeping stride=1 on
+    tighter footprints (T4 16G, 32L@16k on 32G, 32L@8k on 24G, or SM120 FP4).
+    """
+    if str(kda_mixer).lower() != "gdn2" or bool(sm120_fp4_enabled):
+        return 1
+    if total_vram_bytes is None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                total_vram_bytes = int(torch.cuda.get_device_properties(0).total_memory)
+            else:
+                return 1
+        except Exception:
+            return 1
+    if int(total_vram_bytes) < (20 << 30):
+        return 1
+    interval = max(1, int(kda_to_mla_ratio) + 1)
+    n_mla = sum(1 for i in range(int(n_layer)) if ((i + 1) % interval) == 0)
+    n_lin = max(0, int(n_layer) - n_mla)
+    unckpt_layers = n_lin // 2
+    if unckpt_layers <= 0:
+        return 1
+    extra_bytes = (
+        unckpt_layers * 32 * max(1, int(batch_size)) * int(seq_len) * int(n_head) * int(head_dim)
+    )
+    return 2 if extra_bytes <= int(0.25 * int(total_vram_bytes)) else 1
+
+
 class GPTConfig:
     """Fixed winning recipe config.
 
@@ -274,7 +321,20 @@ class GPTConfig:
     #   block:     recompute the complete KDA block (original behavior, lowest memory).
     #   mlp:       recompute only the MLP residual.
     kda_checkpoint_scope = os.environ.get("KDA_CHECKPOINT_SCOPE", "attention").lower()
-    kda_block_checkpoint_stride = int(kda_block_checkpoint_stride_env or "1")
+    _kda_stride_raw = (kda_block_checkpoint_stride_env or "").strip().lower()
+    if _kda_stride_raw in ("", "auto"):
+        kda_block_checkpoint_stride = resolve_default_gdn2_checkpoint_stride(
+            kda_mixer=kda_mixer,
+            sm120_fp4_enabled=sm120_fp4_enabled,
+            n_layer=n_layer,
+            kda_to_mla_ratio=kda_to_mla_ratio,
+            batch_size=int(os.environ.get("MICRO_BATCH_SIZE", "1")),
+            seq_len=block_size,
+            n_head=n_head,
+            head_dim=gdn2_head_dim if kda_mixer == "gdn2" else kda_head_dim,
+        )
+    else:
+        kda_block_checkpoint_stride = int(_kda_stride_raw)
     kda_block_checkpoint_offset = int(os.environ.get("KDA_BLOCK_CHECKPOINT_OFFSET", "0"))
     kda_strided_uncheckpointed = os.environ.get("KDA_STRIDED_UNCHECKPOINTED", "1") == "1"
     mla_block_checkpoint = os.environ.get("MLA_BLOCK_CHECKPOINT", "1") == "1"

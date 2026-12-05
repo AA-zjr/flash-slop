@@ -30,6 +30,7 @@ wise, V-dim) at the same time.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -39,7 +40,7 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
-from fla.ops.gdn2.chunk_intra import chunk_gdn2_bwd_intra
+from fla.ops.gdn2.chunk_intra import chunk_gdn2_bwd_intra, chunk_gdn2_bwd_intra_gate_fused
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv
 from fla.ops.kda.gate import kda_gate_bwd, kda_gate_chunk_cumsum
@@ -504,31 +505,13 @@ def chunk_gdn2_bwd(
         state_v_first=state_v_first,
     )
 
-    dq, dk, db, dg = chunk_gdn2_bwd_intra(
-        q=q,
-        k=k,
-        g=g,
-        b=b,
-        dAqk=dAqk,
-        dAkk=dAkk,
-        dq=dq,
-        dk=dk,
-        db=db,
-        dg=dg,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-        safe_gate=safe_gate,
-        lower_bound=lower_bound,
-    )
-
     dA_log, dt_bias_grad = None, None
-    _can_fused_gate_cumsum = (
-        kda_gate_cumsum_bwd_d128 is not None
+    _can_fused_bwd_intra_gate = (
+        os.environ.get("GDN2_FUSED_BWD_INTRA_GATE", "1") == "1"
         and use_gate_in_kernel
         and cu_seqlens is None
         and chunk_indices is None
-        and chunk_size in (16, 32, 64, 128)
+        and chunk_size == 64
         and g_org is not None
         and g_org.ndim == 4
         and A_log is not None
@@ -537,30 +520,82 @@ def chunk_gdn2_bwd(
         and dg.dtype == torch.float32
         and g_org.is_cuda
     )
-    if _can_fused_gate_cumsum:
-        dg, dA_log, dt_bias_grad = kda_gate_cumsum_bwd_d128(
-            g=g_org,
+    if _can_fused_bwd_intra_gate:
+        dq, dk, db, dg, dA_log, dt_bias_grad = chunk_gdn2_bwd_intra_gate_fused(
+            q=q,
+            k=k,
+            g=g,
+            b=b,
+            dAqk=dAqk,
+            dAkk=dAkk,
+            dq=dq,
+            dk=dk,
+            db=db,
+            dg=dg,
+            g_org=g_org,
             A_log=A_log,
             dt_bias=dt_bias,
-            dyg=dg,
             chunk_size=chunk_size,
+            safe_gate=safe_gate,
             lower_bound=lower_bound,
         )
     else:
-        dg = chunk_local_cumsum(
-            dg,
-            chunk_size=chunk_size,
-            reverse=True,
+        dq, dk, db, dg = chunk_gdn2_bwd_intra(
+            q=q,
+            k=k,
+            g=g,
+            b=b,
+            dAqk=dAqk,
+            dAkk=dAkk,
+            dq=dq,
+            dk=dk,
+            db=db,
+            dg=dg,
             cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
             chunk_indices=chunk_indices,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
         )
-        if use_gate_in_kernel:
-            dg, dA_log, dt_bias_grad = kda_gate_bwd(
+
+        _can_fused_gate_cumsum = (
+            kda_gate_cumsum_bwd_d128 is not None
+            and use_gate_in_kernel
+            and cu_seqlens is None
+            and chunk_indices is None
+            and chunk_size in (16, 32, 64, 128)
+            and g_org is not None
+            and g_org.ndim == 4
+            and A_log is not None
+            and (dt_bias is None or dt_bias.numel() == g_org.shape[2] * g_org.shape[3])
+            and g_org.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and dg.dtype == torch.float32
+            and g_org.is_cuda
+        )
+        if _can_fused_gate_cumsum:
+            dg, dA_log, dt_bias_grad = kda_gate_cumsum_bwd_d128(
                 g=g_org,
                 A_log=A_log,
                 dt_bias=dt_bias,
                 dyg=dg,
+                chunk_size=chunk_size,
                 lower_bound=lower_bound,
             )
+        else:
+            dg = chunk_local_cumsum(
+                dg,
+                chunk_size=chunk_size,
+                reverse=True,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+            )
+            if use_gate_in_kernel:
+                dg, dA_log, dt_bias_grad = kda_gate_bwd(
+                    g=g_org,
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    dyg=dg,
+                    lower_bound=lower_bound,
+                )
 
     return dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad

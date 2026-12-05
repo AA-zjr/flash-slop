@@ -26,6 +26,10 @@ def _resolve_gdn2_disable_internal_recompute(
     is_mtp: bool,
     outer_checkpoint_active: bool,
     device: torch.device | None,
+    unckpt_trunk_layers: int = 0,
+    seq_len: int = 8192,
+    num_heads: int = 20,
+    head_dim: int = 128,
 ) -> bool:
     p = str(policy or "auto").strip().lower()
     if p in ("1", "true", "yes"):
@@ -39,7 +43,22 @@ def _resolve_gdn2_disable_internal_recompute(
     if outer_checkpoint_active:
         return False
     if device is not None and device.type == "cuda" and torch.cuda.is_available():
-        return torch.cuda.get_device_properties(device).total_memory >= (64 << 30)
+        total_mem = int(torch.cuda.get_device_properties(device).total_memory)
+        if total_mem >= (64 << 30):
+            return True
+        # Retain GDN-2 internal intermediates (g_cumsum FP32 + w/u/qg/kg/v_new BF16
+        # + chunk states h BF16 ~= 360 MiB/layer at T=8192, H=20, D=128) on
+        # uncheckpointed trunk layers whenever the total extra footprint stays
+        # conservatively within 10% of device VRAM (e.g. <=2.26 GiB on L4 22G,
+        # <=3.20 GiB on RTX 5090 32G).
+        if total_mem >= (20 << 30) and unckpt_trunk_layers > 0:
+            nt = max(1, (int(seq_len) + 63) // 64)
+            bytes_per_layer = (
+                14 * int(seq_len) * int(num_heads) * int(head_dim)
+                + 2 * nt * int(num_heads) * int(head_dim) * int(head_dim)
+            )
+            if int(unckpt_trunk_layers) * bytes_per_layer <= int(0.10 * total_mem):
+                return True
     return False
 
 
@@ -86,9 +105,35 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
     if not pairs:
         return {"gdn2_layers": 0, "fused_frontends": 0, "fused_in_norm": 0, "fla_core": 0, "fused_out_norm": 0}
 
+    # First determine per-layer outer checkpoint topology so VRAM-aware
+    # internal-recompute policy knows the exact number of uncheckpointed trunk layers.
+    def _layer_outer_ckpt(block: nn.Module | None, is_mtp: bool) -> bool:
+        if is_mtp:
+            return bool(getattr(config, "mtp_checkpoint_block", False))
+        if block is not None and hasattr(block, "is_linear_attn_checkpointed"):
+            return bool(block.is_linear_attn_checkpointed())
+        return (
+            str(getattr(config, "activation_checkpoint_mode", "block")).lower() not in ("off", "none", "false", "0")
+            and bool(getattr(config, "kda_block_checkpoint", True))
+        )
+
+    layer_outer_flags = [
+        _layer_outer_ckpt(block, n_layer > 0 and attn.layer_idx >= n_layer)
+        for block, attn in pairs
+    ]
+    unckpt_trunk_layers = sum(
+        1
+        for (block, attn), is_ckpt in zip(pairs, layer_outer_flags)
+        if not (n_layer > 0 and attn.layer_idx >= n_layer) and not is_ckpt
+    )
+    seq_len_est = int(getattr(config, "block_size", 8192))
+
     fused_frontends = 0
     fused_in_norm = 0
-    for block, attn in pairs:
+    ckpt_layers = 0
+    unckpt_layers = 0
+    direct_retain_layers = 0
+    for (block, attn), outer_ckpt in zip(pairs, layer_outer_flags):
         attn.fp8_enabled = fp8_enabled
         attn.decay_precision = decay_prec
         attn.bw_precision = bw_prec
@@ -113,21 +158,24 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
                 block.attn_fuses_norm = True
                 fused_in_norm += 1
 
-        outer_ckpt = (
-            bool(getattr(config, "mtp_checkpoint_block", False))
-            if is_mtp
-            else (
-                str(getattr(config, "activation_checkpoint_mode", "block")).lower() != "off"
-                and bool(getattr(config, "kda_block_checkpoint", True))
-            )
-        )
         attn_device = attn.o_proj.weight.device
         attn.disable_internal_recompute = _resolve_gdn2_disable_internal_recompute(
             internal_recompute_policy,
             is_mtp=is_mtp,
             outer_checkpoint_active=outer_ckpt,
             device=attn_device,
+            unckpt_trunk_layers=unckpt_trunk_layers,
+            seq_len=seq_len_est,
+            num_heads=int(getattr(attn, "num_v_heads", getattr(attn, "num_heads", 20))),
+            head_dim=int(getattr(attn, "head_k_dim", 128)),
         )
+        if not is_mtp:
+            if outer_ckpt:
+                ckpt_layers += 1
+            else:
+                unckpt_layers += 1
+        if attn.disable_internal_recompute:
+            direct_retain_layers += 1
 
     fla_core_installed = 0
     if USE_FLA_GDN2:
@@ -147,4 +195,7 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
         "fused_in_norm": fused_in_norm,
         "fla_core": fla_core_installed,
         "fused_out_norm": fused_out_norm,
+        "ckpt_trunk_layers": ckpt_layers,
+        "unckpt_trunk_layers": unckpt_layers,
+        "direct_retain_layers": direct_retain_layers,
     }

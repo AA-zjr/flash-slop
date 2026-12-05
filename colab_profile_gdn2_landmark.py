@@ -331,6 +331,8 @@ def estimate_model_flops_per_step(
     remote_top_m: int = 32,
     mtp_enabled: bool = True,
     checkpoint_linear_attn: bool = True,
+    checkpoint_linear_attn_stride: int = 1,
+    checkpoint_linear_attn_offset: int = 0,
     checkpoint_mla_mlp: bool = False,
 ) -> dict[str, Any]:
     """Analytical FLOPs model per optimizer step (separating useful 3x from recompute +1x)."""
@@ -403,7 +405,10 @@ def estimate_model_flops_per_step(
         chunk_mlp = eff_passes * n_layer * one_mlp_fwd
         total_useful_fwd += chunk_lin + chunk_mla + chunk_mlp + lm_head_fwd + mtp_fwd
         if checkpoint_linear_attn:
-            total_recompute_fwd += chunk_lin
+            _l_stride = max(1, int(checkpoint_linear_attn_stride))
+            _l_off = int(checkpoint_linear_attn_offset) % _l_stride
+            _n_lin_ckpt = sum(1 for _k in range(n_lin) if (_k % _l_stride) == _l_off)
+            total_recompute_fwd += eff_passes * _n_lin_ckpt * one_lin_fwd
         if checkpoint_mla_mlp:
             total_recompute_fwd += eff_passes * n_mla * one_mlp_fwd
 
@@ -1428,8 +1433,24 @@ def _build_e2e_config(
     ckpt_on = checkpoint_mode.lower() not in ("off", "none", "0", "false")
     cfg.activation_checkpoint_mode = "block" if ckpt_on else "off"
     cfg.kda_block_checkpoint = ckpt_on
-    cfg.kda_block_checkpoint_stride = 1
-    cfg.kda_block_checkpoint_offset = 0
+    _stride_env = (os.environ.get("KDA_BLOCK_CHECKPOINT_STRIDE") or "").strip().lower()
+    if _stride_env not in ("", "auto"):
+        cfg.kda_block_checkpoint_stride = max(1, int(_stride_env))
+    elif ckpt_on and mixer.lower() == "gdn2" and eff_prec != "nvfp4":
+        from speed.model.config import resolve_default_gdn2_checkpoint_stride
+        cfg.kda_block_checkpoint_stride = resolve_default_gdn2_checkpoint_stride(
+            kda_mixer=mixer,
+            sm120_fp4_enabled=(eff_prec == "nvfp4"),
+            n_layer=cfg.n_layer,
+            kda_to_mla_ratio=cfg.kda_to_mla_ratio,
+            batch_size=batch_size,
+            seq_len=seq_len,
+            n_head=cfg.n_head,
+            head_dim=cfg.gdn2_head_dim,
+        )
+    else:
+        cfg.kda_block_checkpoint_stride = 1
+    cfg.kda_block_checkpoint_offset = int(os.environ.get("KDA_BLOCK_CHECKPOINT_OFFSET", "0")) % cfg.kda_block_checkpoint_stride
     cfg.mla_block_checkpoint = ckpt_on
     cfg.fp8_mlp_checkpoint = "auto" if ckpt_on else "0"
 
@@ -1456,6 +1477,7 @@ def _build_e2e_config(
         "logical_context_size": cfg.logical_context_size,
         "logical_context_chunks": cfg.logical_context_chunks,
         "checkpoint_mode": cfg.activation_checkpoint_mode,
+        "kda_block_checkpoint_stride": cfg.kda_block_checkpoint_stride,
     }
     return cfg, meta
 
@@ -1889,6 +1911,8 @@ def run_e2e_anatomy(
             remote_top_m=cfg.landmark_remote_top_m,
             mtp_enabled=cfg.mtp_enabled,
             checkpoint_linear_attn=cfg.kda_block_checkpoint,
+            checkpoint_linear_attn_stride=cfg.kda_block_checkpoint_stride,
+            checkpoint_linear_attn_offset=cfg.kda_block_checkpoint_offset,
             checkpoint_mla_mlp=(cfg.fp8_enabled and cfg.activation_checkpoint_mode != "off"),
         )
         res["flops_model"] = flops_info
@@ -2425,6 +2449,11 @@ def run_e2e_anatomy(
         try:
             from fla.ops.kda.gate import get_kda_gate_bwd_stats
             res["runtime_counters"]["kda_gate_bwd"] = get_kda_gate_bwd_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from fla.ops.gdn2.chunk_intra import get_gdn2_intra_stats
+            res["runtime_counters"]["gdn2_intra"] = get_gdn2_intra_stats(reset=False)
         except Exception:
             pass
 
