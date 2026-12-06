@@ -376,8 +376,11 @@ class R17PinnedHostMuon(Optimizer):
         if self._host_states is not None:
             return
         device = self._parameters[0].device
-        if torch.cuda.get_device_capability(device) != (12, 0):
+        cap = torch.cuda.get_device_capability(device)
+        if not self._allow_dynamic_inventory and cap != (12, 0):
             raise RuntimeError("R17 Muon offload is restricted to SM120")
+        if cap[0] < 8:
+            raise RuntimeError(f"R17 Muon offload requires SM80+, got {cap}")
         host_states: list[torch.Tensor] = []
         for spec in self._specs:
             state = torch.zeros(spec.shape, dtype=torch.float32, pin_memory=True)

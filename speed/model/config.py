@@ -214,6 +214,7 @@ def plan_fine_grained_recompute_schedule(
     mla_recompute_prefix: str = "auto",
     mtp_checkpoint_block: str = "auto",
     gdn2_exclude_o_proj: str = "auto",
+    muon_offload_cpu: bool = False,
 ) -> dict[str, object]:
     """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
 
@@ -279,8 +280,10 @@ def plan_fine_grained_recompute_schedule(
     scale = (b * s_len) / 8192.0
     nt = max(1, (s_len + 63) // 64)
 
-    # Calibrated to empirical L4 measurements across 8L (10.63 GiB) and 32L 1.07B (13.76 / 17.39 GiB)
-    static_b = int((0.175 * int(n_layer) + 0.50) * (1 << 30))
+    # Calibrated to empirical L4 measurements across 8L (10.63 GiB) and 32L 1.07B (13.76 / 17.39 GiB).
+    # Offloading Muon momentum buffers to pinned CPU RAM (R17) saves ~0.062 GiB/layer (~1.98 GiB on 32L).
+    static_per_layer_gib = 0.115 if bool(muon_offload_cpu) else 0.175
+    static_b = int((static_per_layer_gib * int(n_layer) + 0.50) * (1 << 30))
     non_gdn2_b = int((n_mlp * 130 + n_mla * 160 + 300) * scale * (1 << 20))
     ws_b = int(1.45 * scale * (1 << 30))
     prefix_len = max(0, (max(1, int(logical_chunks)) - 1) * s_len)

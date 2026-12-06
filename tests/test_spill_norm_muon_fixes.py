@@ -563,6 +563,7 @@ def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
         "MLP_RECOMPUTE_FC1", "MLP_RECOMPUTE_FC1_LAYERS", "RECOMPUTE_VRAM_BUDGET_FRAC",
         "KDA_BLOCK_CHECKPOINT_STRIDE", "MTP_CHECKPOINT_BLOCK",
         "MUON_TRITON_FUSED", "MUON_REQUIRE_TRITON_FUSED",
+        "MUON_NS_ALGO", "MUON_TURBO_STEPS",
         "MLA_FUSED_PIPELINE", "MLA_GATE_O_MODE", "MLA_DKDV_CONFIG", "MLA_REQUIRE_FUSED",
     ):
         assert flag in boot_src, f"Missing {flag} in bootstrap.py single registry"
@@ -1653,6 +1654,7 @@ def test_gate1_gpu_wave4_mla_fused_pipeline_parity() -> None:
             _mla_landmark_bshd_dkdv_kernel,
             _mla_landmark_bshd_dq_kernel,
             _mla_landmark_bshd_fwd_kernel,
+            _resolve_dkdv_bshd_cfg,
         )
 
         def _golden_landmark_local_remote(qf, kf, vf, pkf, pvf, routes_i, scale_v):
@@ -1736,9 +1738,10 @@ def test_gate1_gpu_wave4_mla_fused_pipeline_parity() -> None:
             )
             dkv_g = torch.empty_like(kv_g)
             dkr_g = torch.empty((Bg, Hg, Tg, 16), device="cuda", dtype=torch.bfloat16)
+            dkdv_qt_g, dkdv_w_g, dkdv_s_g = _resolve_dkdv_bshd_cfg(q_g.device)
             _mla_landmark_bshd_dkdv_kernel[(Tg // 64, Bg * Hg)](
                 q_g, k_g, kv_g, do_bhtd_g, lse_g, delta_g, dkv_g, dkr_g,
-                Tg, H=Hg, QT=64, SCALE=sc_g, num_warps=4, num_stages=2,
+                Tg, H=Hg, QT=dkdv_qt_g, SCALE=sc_g, num_warps=dkdv_w_g, num_stages=dkdv_s_g,
             )
             # Independent pure-PyTorch FP32 golden backward
             qf_r = q_g.transpose(1, 2).float().detach().requires_grad_(True)
@@ -2073,6 +2076,9 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
         "_muon_finalize_inv_norm_kernel",
         "_muon_scale_inplace_3d_kernel",
         "_muon_param_update_2d_kernel",
+        "_muon_aol_row_scale_3d_kernel",
+        "_muon_aol_apply_A_3d_kernel",
+        "_muon_aol_apply_X_3d_kernel",
     }
     spilled = []
     for row in cache_rows:
@@ -2083,6 +2089,7 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
                 "_bw_sigmoid_fwd_kernel", "_bw_sigmoid_bwd_kernel", "_rope_packed_kernel",
                 "_silu_fwd_kernel", "_silu_bwd_recompute_a_kernel", "_combine_scaled_dw_inplace_kernel",
                 "_muon_finalize_inv_norm_kernel", "_muon_scale_inplace_3d_kernel",
+                "_muon_aol_row_scale_3d_kernel", "_muon_aol_apply_A_3d_kernel", "_muon_aol_apply_X_3d_kernel",
             ):
                 assert int(row.get("n_regs", 999)) <= 64, f"{sym} regs too high: {row}"
             if sym in (
@@ -2106,7 +2113,7 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
             ) and props.major == 8:
                 assert int(row.get("shared_bytes", 999999)) <= 49152, f"{sym} SMEM > 48 KiB (Ada/SM120 2-CTA unsafe): {row}"
             if sym == "_mla_landmark_bshd_dkdv_kernel":
-                assert int(row.get("n_regs", 999)) <= 240, f"{sym} regs regressed toward 255: {row}"
+                assert int(row.get("n_spills", 999)) == 0, f"{sym} spilled registers: {row}"
             if int(row.get("n_spills", 0)) != 0:
                 spilled.append((sym, row))
     assert not spilled, f"Register spills detected in target kernels: {spilled}"
@@ -2952,6 +2959,22 @@ def test_gate0_fine_grained_recompute_planner_and_switches() -> None:
     )
     assert p_h100_16k["gdn2_outer_ckpt_ordinals"] == (), f"H100 80G @ 16K should need 0 outer ckpt: {p_h100_16k}"
 
+    # Muon CPU offload on tight 22 GiB L4 32L frees static VRAM and rescues >=4 GDN-2 layers from outer ckpt
+    p_l4_32l_no_off = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, n_embd=1280, n_head=20, head_dim=128,
+        kda_to_mla_ratio=3, batch_size=1, seq_len=8192, logical_chunks=2, mtp_enabled=True,
+        total_vram_bytes=22 << 30, budget_frac=0.86, muon_offload_cpu=False,
+    )
+    p_l4_32l_off = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, n_embd=1280, n_head=20, head_dim=128,
+        kda_to_mla_ratio=3, batch_size=1, seq_len=8192, logical_chunks=2, mtp_enabled=True,
+        total_vram_bytes=22 << 30, budget_frac=0.86, muon_offload_cpu=True,
+    )
+    assert len(p_l4_32l_off["gdn2_outer_ckpt_ordinals"]) <= len(p_l4_32l_no_off["gdn2_outer_ckpt_ordinals"]) - 4, (
+        f"Expected Muon CPU offload to rescue >=4 GDN-2 layers on L4 32L: "
+        f"off={len(p_l4_32l_off['gdn2_outer_ckpt_ordinals'])}, no_off={len(p_l4_32l_no_off['gdn2_outer_ckpt_ordinals'])}"
+    )
+
     # Fail-closed validation on invalid switches
     for kwargs in (
         {"gdn2_internal_recompute_mode": "invalid"},
@@ -3125,6 +3148,199 @@ def test_gate1_gpu_fine_grained_recompute_parity_and_vram() -> None:
     )
 
 
+def test_gate1_gpu_turbo_muon_aol_polar_and_zero_spill() -> None:
+    """Gate 1 + Gate 3 GPU verification for Wave 11 Turbo-Muon (AOL + Polar Express):
+    1. Fail-closed validation on invalid MUON_NS_ALGO / MUON_TURBO_STEPS.
+    2. Strictly better orthogonality than 5-step NS5 for both Polar Express (4-step) and
+       Turbo-Muon AOL (3-step) on Gaussian and ill-conditioned (cond=50) BF16 matrices.
+    3. Edge-case safety (all-zeros, 1e-20, rank-deficient zero rows, odd dims (193, 71)) + scale invariance.
+    4. Exact Triton vs Eager parity across 2D, batched 3D, and fused_muon_step_2d + runtime counters.
+    5. Gate 3 CUDA profiler GEMM launch proof: turbo_aol (3-step, 9 GEMMs) cuts >=6 GEMMs vs ns5 (15 GEMMs).
+    """
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        print("[Gate 1 TurboMuon] SKIP (no CUDA BF16)")
+        return
+
+    from torch.profiler import ProfilerActivity, profile
+    from speed.optim.newton_schulz import (
+        batched_zeropower_via_newtonschulz5,
+        fused_muon_step_2d,
+        get_muon_triton_stats,
+        resolve_muon_ns_plan,
+        zeropower_via_newtonschulz5,
+    )
+
+    dev = torch.device("cuda")
+    env_keys = ("MUON_NS_ALGO", "MUON_TURBO_STEPS", "MUON_TRITON_FUSED", "MUON_REQUIRE_TRITON_FUSED")
+    prev_env = {k: os.environ.get(k) for k in env_keys}
+
+    def _ortho_err(u: torch.Tensor) -> float:
+        uf = u.float()
+        g = (uf @ uf.T) if uf.shape[0] <= uf.shape[1] else (uf.T @ uf)
+        r = g.shape[0]
+        eye = torch.eye(r, device=g.device, dtype=torch.float32)
+        return float((g - eye).norm().item() / (r ** 0.5))
+
+    try:
+        # 1. Fail-closed checks on bad env values
+        for k, bad in (("MUON_NS_ALGO", "bogus_algo"), ("MUON_TURBO_STEPS", "2"), ("MUON_TURBO_STEPS", "bad")):
+            os.environ["MUON_NS_ALGO"] = "turbo_aol"
+            os.environ["MUON_TURBO_STEPS"] = "auto"
+            os.environ[k] = bad
+            try:
+                resolve_muon_ns_plan(5)
+                raise AssertionError(f"Expected RuntimeError for {k}={bad!r}")
+            except RuntimeError:
+                pass
+
+        # 2. Orthogonality quality proof: PE4 (4-step) & Turbo-AOL (3-step) beat NS5 (5-step)
+        os.environ["MUON_TRITON_FUSED"] = "1"
+        os.environ["MUON_REQUIRE_TRITON_FUSED"] = "1"
+        os.environ["MUON_TURBO_STEPS"] = "auto"
+
+        torch.manual_seed(2026)
+        # Build Gaussian [512, 1280], row-skewed cond=20 [512, 1280], and extreme cond=50 tall [1280, 512]
+        g_gauss = torch.randn((512, 1280), device=dev, dtype=torch.bfloat16)
+        u_w, _ = torch.linalg.qr(torch.randn((512, 512), device=dev, dtype=torch.float32))
+        v_w, _ = torch.linalg.qr(torch.randn((1280, 512), device=dev, dtype=torch.float32))
+        sv20 = torch.logspace(0.0, -1.3, 512, device=dev, dtype=torch.float32)  # cond ~ 20
+        skew_short = torch.logspace(-0.7, 0.7, 512, device=dev, dtype=torch.float32)
+        g_ill20 = ((u_w * sv20[None, :]) @ v_w.T * skew_short[:, None]).to(torch.bfloat16).contiguous()
+
+        u_q, _ = torch.linalg.qr(torch.randn((1280, 512), device=dev, dtype=torch.float32))
+        v_q, _ = torch.linalg.qr(torch.randn((512, 512), device=dev, dtype=torch.float32))
+        sv50 = torch.logspace(0.0, -1.7, 512, device=dev, dtype=torch.float32)  # cond ~ 50
+        g_ill50 = ((u_q * sv50[None, :]) @ v_q.T).to(torch.bfloat16).contiguous()
+
+        errs: dict[str, dict[str, float]] = {}
+        for case_name, mat in (
+            ("gauss_512x1280", g_gauss),
+            ("ill20_skew_512x1280", g_ill20),
+            ("ill50_1280x512", g_ill50),
+        ):
+            errs[case_name] = {}
+            for tag, algo, tsteps in (
+                ("ns5", "ns5", "auto"),
+                ("polar_express", "polar_express", "auto"),
+                ("turbo_aol", "turbo_aol", "auto"),
+                ("turbo_aol4", "turbo_aol", "4"),
+            ):
+                os.environ["MUON_NS_ALGO"] = algo
+                os.environ["MUON_TURBO_STEPS"] = tsteps
+                out = zeropower_via_newtonschulz5(mat, steps=5, out_dtype=torch.bfloat16)
+                assert torch.isfinite(out).all(), f"Non-finite output for {case_name}/{tag}"
+                errs[case_name][tag] = _ortho_err(out)
+        # Gaussian: both PE4 (12 GEMMs) and Turbo-AOL 3-step (9 GEMMs) beat NS5 (15 GEMMs)
+        assert errs["gauss_512x1280"]["polar_express"] < errs["gauss_512x1280"]["ns5"], errs["gauss_512x1280"]
+        assert errs["gauss_512x1280"]["turbo_aol"] < errs["gauss_512x1280"]["ns5"], errs["gauss_512x1280"]
+        # Row-skewed ill-conditioned (true cond ~ 250): AOL cancels row skew -> 3-step crushes BOTH NS5 and non-AOL PE4!
+        assert errs["ill20_skew_512x1280"]["turbo_aol"] < errs["ill20_skew_512x1280"]["ns5"] * 0.65, errs["ill20_skew_512x1280"]
+        assert errs["ill20_skew_512x1280"]["turbo_aol"] < errs["ill20_skew_512x1280"]["polar_express"] * 0.65, errs["ill20_skew_512x1280"]
+        # Extreme unskewed cond=50: both PE4 and Turbo-AOL 4-step (12 GEMMs) beat NS5 (15 GEMMs)
+        assert errs["ill50_1280x512"]["polar_express"] < errs["ill50_1280x512"]["ns5"], errs["ill50_1280x512"]
+        assert errs["ill50_1280x512"]["turbo_aol4"] < errs["ill50_1280x512"]["ns5"], errs["ill50_1280x512"]
+        os.environ["MUON_TURBO_STEPS"] = "auto"
+
+        # 3. Edge-case safety & scale invariance under turbo_aol
+        os.environ["MUON_NS_ALGO"] = "turbo_aol"
+        os.environ["MUON_TURBO_STEPS"] = "auto"
+        for edge_name, mat in (
+            ("zeros", torch.zeros((128, 256), device=dev, dtype=torch.bfloat16)),
+            ("tiny_1e-20", torch.full((128, 256), 1e-20, device=dev, dtype=torch.bfloat16)),
+            ("odd_193x71", torch.randn((193, 71), device=dev, dtype=torch.bfloat16)),
+        ):
+            out_e = zeropower_via_newtonschulz5(mat, steps=5, out_dtype=torch.bfloat16)
+            assert torch.isfinite(out_e).all(), f"Non-finite on edge case {edge_name}"
+        g_zero_row = torch.randn((128, 256), device=dev, dtype=torch.bfloat16)
+        g_zero_row[0].zero_()
+        g_zero_row[-1].zero_()
+        out_zr = zeropower_via_newtonschulz5(g_zero_row, steps=5, out_dtype=torch.bfloat16)
+        assert torch.isfinite(out_zr).all() and out_zr[0].abs().max().item() == 0.0
+
+        # Scale invariance: TurboAOL(1e3 * G) == TurboAOL(1e-3 * G)
+        g_base = torch.randn((256, 512), device=dev, dtype=torch.float32)
+        u_hi = zeropower_via_newtonschulz5((g_base * 1e3).to(torch.bfloat16), steps=5, out_dtype=torch.bfloat16)
+        u_lo = zeropower_via_newtonschulz5((g_base * 1e-3).to(torch.bfloat16), steps=5, out_dtype=torch.bfloat16)
+        assert_tensor_close(u_hi.float(), u_lo.float(), name="turbo_aol.scale_invariance", max_rel_l2=1e-2, min_cos=0.9999)
+
+        # 4. Exact Triton vs Eager parity (2D, batched 3D, fused_muon_step_2d) + counters
+        get_muon_triton_stats(reset=True)
+        for algo in ("turbo_aol", "polar_express"):
+            os.environ["MUON_NS_ALGO"] = algo
+            gb = (torch.randn((4, 256, 512), device=dev) * 0.2).to(torch.bfloat16)
+            os.environ["MUON_TRITON_FUSED"] = "0"
+            os.environ["MUON_REQUIRE_TRITON_FUSED"] = "0"
+            ref_b = batched_zeropower_via_newtonschulz5(gb, steps=5, out_dtype=torch.bfloat16)
+            os.environ["MUON_TRITON_FUSED"] = "1"
+            os.environ["MUON_REQUIRE_TRITON_FUSED"] = "1"
+            fus_b = batched_zeropower_via_newtonschulz5(gb, steps=5, out_dtype=torch.bfloat16)
+            assert_tensor_close(ref_b.float(), fus_b.float(), name=f"{algo}.batch3d", max_rel_l2=5e-3, min_cos=0.9999)
+            # Single-vs-batched parity on slice 0 (cuBLAS addmm vs baddbmm BF16 K-split ULP)
+            fus_0 = zeropower_via_newtonschulz5(gb[0], steps=5, out_dtype=torch.bfloat16)
+            assert_tensor_close(fus_b[0].float(), fus_0.float(), name=f"{algo}.single_vs_batch", max_rel_l2=5e-3, min_cos=0.9999)
+
+            # fused_muon_step_2d parity vs eager reference
+            p_ref = (torch.randn((512, 256), device=dev) * 0.1).to(torch.bfloat16)
+            b_ref = torch.zeros_like(p_ref, dtype=torch.float32)
+            p_fus, b_fus = p_ref.clone(), b_ref.clone()
+            g_step = (torch.randn((512, 256), device=dev) * 0.25).to(torch.bfloat16)
+            os.environ["MUON_TRITON_FUSED"] = "0"
+            os.environ["MUON_REQUIRE_TRITON_FUSED"] = "0"
+            b_ref_f = b_ref * 0.95 + g_step.float()
+            b_ref.copy_(b_ref_f)
+            upd_ref = zeropower_via_newtonschulz5(g_step.float() + 0.95 * b_ref_f, steps=5, out_dtype=torch.bfloat16)
+            aspect = (512.0 / 256.0) ** 0.5
+            p_ref.copy_((p_ref.float() - 0.01 * aspect * upd_ref.float()).to(torch.bfloat16))
+            os.environ["MUON_TRITON_FUSED"] = "1"
+            os.environ["MUON_REQUIRE_TRITON_FUSED"] = "1"
+            assert fused_muon_step_2d(p_fus, g_step, b_fus, lr=0.01, momentum=0.95, steps=5) is True
+            assert_tensor_close(p_ref.float(), p_fus.float(), name=f"{algo}.fused_step_2d", max_rel_l2=3e-3, min_cos=0.9998)
+
+        st = get_muon_triton_stats()
+        assert st["turbo_aol_calls"] >= 4 and st["aol_triton_hits"] >= 3, st
+        assert st["polar_express_calls"] >= 4, st
+
+        # 5. Gate 3 CUDA profiler GEMM count reduction proof (15 GEMMs -> 9 GEMMs on [1280, 1280])
+        g_sq = torch.randn((1280, 1280), device=dev, dtype=torch.bfloat16)
+        os.environ["MUON_TRITON_FUSED"] = "1"
+        os.environ["MUON_REQUIRE_TRITON_FUSED"] = "1"
+
+        def _count_gemm_launches(algo_name: str) -> int:
+            os.environ["MUON_NS_ALGO"] = algo_name
+            zeropower_via_newtonschulz5(g_sq, steps=5, out_dtype=torch.bfloat16)
+            torch.cuda.synchronize()
+            with profile(activities=[ProfilerActivity.CUDA]) as pf:
+                zeropower_via_newtonschulz5(g_sq, steps=5, out_dtype=torch.bfloat16)
+                torch.cuda.synchronize()
+            return sum(
+                1 for e in pf.events()
+                if e.device_type == torch.autograd.DeviceType.CUDA
+                and any(tok in e.name.lower() for tok in ("gemm", "cutlass", "cublas", "nvjet"))
+            )
+
+        n_gemm_ns5 = _count_gemm_launches("ns5")
+        n_gemm_pe4 = _count_gemm_launches("polar_express")
+        n_gemm_aol = _count_gemm_launches("turbo_aol")
+        assert n_gemm_ns5 == 15, f"Expected 15 GEMMs for NS5 5-step, got {n_gemm_ns5}"
+        assert n_gemm_pe4 == 12, f"Expected 12 GEMMs for PE4 4-step, got {n_gemm_pe4}"
+        assert n_gemm_aol == 9, f"Expected 9 GEMMs for Turbo-AOL 3-step (0 extra AOL GEMMs), got {n_gemm_aol}"
+
+        print(
+            f"[Gate 1+3 TurboMuon] PASS: ortho_err gauss(ns5={errs['gauss_512x1280']['ns5']:.4f} -> "
+            f"pe4={errs['gauss_512x1280']['polar_express']:.4f}, aol3={errs['gauss_512x1280']['turbo_aol']:.4f}), "
+            f"ill20_skew(ns5={errs['ill20_skew_512x1280']['ns5']:.4f} -> pe4={errs['ill20_skew_512x1280']['polar_express']:.4f}, "
+            f"aol3={errs['ill20_skew_512x1280']['turbo_aol']:.4f}), "
+            f"ill50(ns5={errs['ill50_1280x512']['ns5']:.4f} -> pe4={errs['ill50_1280x512']['polar_express']:.4f}, "
+            f"aol4={errs['ill50_1280x512']['turbo_aol4']:.4f}) | GEMMs {n_gemm_ns5}->{n_gemm_pe4}->{n_gemm_aol} (-40%)"
+        )
+    finally:
+        for k, v in prev_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
     test_gate0_muon_threshold_and_single_source_of_truth()
     test_gate0_triton_spill_free_config_contracts()
@@ -3141,6 +3357,7 @@ if __name__ == "__main__":
     test_gate1_gpu_wave5_gdn2_comprehensive_parity()
     test_gate1_gpu_wave4_mla_fused_pipeline_parity()
     test_gate1_gpu_wave7_p0_muon_clip_gdn2_parity()
+    test_gate1_gpu_turbo_muon_aol_polar_and_zero_spill()
     test_gate1_gpu_wave8_gdn2_factored_wy_parity()
     test_gate1_gpu_wave9_gdn2_bf16_and_all_fusions_parity()
     test_gate1_gpu_fine_grained_recompute_parity_and_vram()

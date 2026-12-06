@@ -1091,8 +1091,8 @@ def chunk_gdn2_fwd_kernel_intra_fused(
         b_Ai33 = tl.where(m_tril, _invert_diag_block_16(b_Akk33, m_tc3, o_i, m_I, BC), 0.0)
         b_Ai22_r = tl.load(Akk + (i_tc2 + o_i)[:, None] * (H * BT) + (2 * BC + o_i)[None, :], mask=m_tc2[:, None] & ((2 * BC + o_i)[None, :] < BT), other=0.0)
         if USE_BF16_DOT:
-            b_M32 = tl.dot(b_Ai33.to(tl.bfloat16), b_Akk32.to(tl.bfloat16))
-            b_Ai32 = -tl.dot(b_M32.to(tl.bfloat16), b_Ai22_r.to(tl.bfloat16))
+            b_M32 = tl.dot(b_Ai33.to(tl.bfloat16), b_Akk32.to(tl.bfloat16)).to(tl.bfloat16)
+            b_Ai32 = -tl.dot(b_M32, b_Ai22_r.to(tl.bfloat16))
         else:
             b_M32 = tl.dot(b_Ai33, b_Akk32, input_precision=SOLVE_TRIL_DOT_PRECISION)
             b_Ai32 = -tl.dot(b_M32, b_Ai22_r.to(tl.float32), input_precision=SOLVE_TRIL_DOT_PRECISION)
@@ -1155,15 +1155,15 @@ def chunk_gdn2_fwd_kernel_intra_fused(
         b_Ai21_r = tl.load(Akk + (i_tc2 + o_i)[:, None] * (H * BT) + (BC + o_i)[None, :], mask=m_tc2[:, None] & ((BC + o_i)[None, :] < BT), other=0.0)
         b_Ai33_r = tl.load(Akk + (i_tc3 + o_i)[:, None] * (H * BT) + (3 * BC + o_i)[None, :], mask=m_tc3[:, None] & ((3 * BC + o_i)[None, :] < BT), other=0.0)
         if USE_BF16_DOT:
-            b_M31 = tl.dot(b_Ai33_r.to(tl.bfloat16), b_Akk31.to(tl.bfloat16))
-            b_Ai31 = -tl.dot(b_M31.to(tl.bfloat16), b_Ai11_r.to(tl.bfloat16)) - tl.dot(b_M32.to(tl.bfloat16), b_Ai21_r.to(tl.bfloat16))
+            b_M31 = tl.dot(b_Ai33_r.to(tl.bfloat16), b_Akk31.to(tl.bfloat16)).to(tl.bfloat16)
+            b_Ai31 = -tl.dot(b_M31, b_Ai11_r.to(tl.bfloat16)) - tl.dot(b_M32, b_Ai21_r.to(tl.bfloat16))
             b_Ai30 = (
                 -tl.dot(
                     tl.dot(b_Ai33_r.to(tl.bfloat16), b_Akk30.to(tl.bfloat16)).to(tl.bfloat16),
                     b_Ai00_r.to(tl.bfloat16),
                 )
-                - tl.dot(b_M31.to(tl.bfloat16), b_Ai10_r.to(tl.bfloat16))
-                - tl.dot(b_M32.to(tl.bfloat16), b_Ai20_r.to(tl.bfloat16))
+                - tl.dot(b_M31, b_Ai10_r.to(tl.bfloat16))
+                - tl.dot(b_M32, b_Ai20_r.to(tl.bfloat16))
             )
         else:
             b_M31 = tl.dot(b_Ai33_r.to(tl.float32), b_Akk31, input_precision=SOLVE_TRIL_DOT_PRECISION)
@@ -1539,8 +1539,8 @@ def chunk_gdn2_fwd_kernel_intra_wy_fused(
         b_Ai33 = tl.where(m_tril, _invert_diag_block_16(b_Akk33, m_tc3, o_i, m_I, BC), 0.0)
         b_Ai22_r = tl.load(Akk + (i_tc2 + o_i)[:, None] * (H * BT) + (2 * BC + o_i)[None, :], mask=m_tc2[:, None] & ((2 * BC + o_i)[None, :] < BT), other=0.0)
         if USE_BF16_DOT:
-            b_M32 = tl.dot(b_Ai33.to(tl.bfloat16), b_Akk32.to(tl.bfloat16))
-            b_Ai32 = -tl.dot(b_M32.to(tl.bfloat16), b_Ai22_r.to(tl.bfloat16))
+            b_M32 = tl.dot(b_Ai33.to(tl.bfloat16), b_Akk32.to(tl.bfloat16)).to(tl.bfloat16)
+            b_Ai32 = -tl.dot(b_M32, b_Ai22_r.to(tl.bfloat16))
         else:
             b_M32 = tl.dot(b_Ai33, b_Akk32, input_precision=SOLVE_TRIL_DOT_PRECISION)
             b_Ai32 = -tl.dot(b_M32, b_Ai22_r.to(tl.float32), input_precision=SOLVE_TRIL_DOT_PRECISION)
@@ -1602,15 +1602,15 @@ def chunk_gdn2_fwd_kernel_intra_wy_fused(
         b_Ai21_r = tl.load(Akk + (i_tc2 + o_i)[:, None] * (H * BT) + (BC + o_i)[None, :], mask=m_tc2[:, None] & ((BC + o_i)[None, :] < BT), other=0.0)
         b_Ai33_r = tl.load(Akk + (i_tc3 + o_i)[:, None] * (H * BT) + (3 * BC + o_i)[None, :], mask=m_tc3[:, None] & ((3 * BC + o_i)[None, :] < BT), other=0.0)
         if USE_BF16_DOT:
-            b_M31 = tl.dot(b_Ai33_r.to(tl.bfloat16), b_Akk31.to(tl.bfloat16))
-            b_Ai31 = -tl.dot(b_M31.to(tl.bfloat16), b_Ai11_r.to(tl.bfloat16)) - tl.dot(b_M32.to(tl.bfloat16), b_Ai21_r.to(tl.bfloat16))
+            b_M31 = tl.dot(b_Ai33_r.to(tl.bfloat16), b_Akk31.to(tl.bfloat16)).to(tl.bfloat16)
+            b_Ai31 = -tl.dot(b_M31, b_Ai11_r.to(tl.bfloat16)) - tl.dot(b_M32, b_Ai21_r.to(tl.bfloat16))
             b_Ai30 = (
                 -tl.dot(
                     tl.dot(b_Ai33_r.to(tl.bfloat16), b_Akk30.to(tl.bfloat16)).to(tl.bfloat16),
                     b_Ai00_r.to(tl.bfloat16),
                 )
-                - tl.dot(b_M31.to(tl.bfloat16), b_Ai10_r.to(tl.bfloat16))
-                - tl.dot(b_M32.to(tl.bfloat16), b_Ai20_r.to(tl.bfloat16))
+                - tl.dot(b_M31, b_Ai10_r.to(tl.bfloat16))
+                - tl.dot(b_M32, b_Ai20_r.to(tl.bfloat16))
             )
         else:
             b_M31 = tl.dot(b_Ai33_r.to(tl.float32), b_Akk31, input_precision=SOLVE_TRIL_DOT_PRECISION)
@@ -1672,7 +1672,9 @@ def chunk_gdn2_fwd_kernel_intra_wy_fused(
 
         b_gk = tl.load(g + k_off, mask=m_kk, other=0.0).to(tl.float32)
         b_gk_exp = exp2(b_gk)
-        b_kb = b_kb * b_gk_exp
+        # Compute & store w_wy first so b_kb/b_w die before q/kg load (eliminates Triton 3.9 spills!)
+        b_w = tl.dot(b_A, (b_kb * b_gk_exp).to(b_k.dtype))
+        tl.store(w_wy + k_off, b_w.to(w_wy.dtype.element_ty), mask=m_kk)
 
         b_q = tl.load(q + k_off, mask=m_kk, other=0.0)
         tl.store(qg + k_off, (b_q * b_gk_exp).to(qg.dtype.element_ty), mask=m_kk)
@@ -1680,9 +1682,6 @@ def chunk_gdn2_fwd_kernel_intra_wy_fused(
         b_gn = tl.load(g + last_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)
         b_kg = b_k * tl.where(m_t_loc[:, None], exp2(b_gn[None, :] - b_gk), 0.0)
         tl.store(kg + k_off, b_kg.to(kg.dtype.element_ty), mask=m_kk)
-
-        b_w = tl.dot(b_A, b_kb.to(b_k.dtype))
-        tl.store(w_wy + k_off, b_w.to(w_wy.dtype.element_ty), mask=m_kk)
 
 
 @triton.heuristics({
@@ -1692,9 +1691,8 @@ def chunk_gdn2_fwd_kernel_intra_wy_fused(
 @fla_cache_autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [4, 8]
+        for num_warps in [8]
         for num_stages in ([2, 3] if IS_NVIDIA_HOPPER else [2, 3])
-        if not (num_warps == 4 and num_stages >= 3)
     ],
     key=['BK', 'NC', 'BT', 'USE_BF16_DOT'],
     **autotune_cache_kwargs,

@@ -191,41 +191,40 @@ if triton is not None:
             for part in range(0,BLK,QT):
                 rows=loc_start+part+qr
                 q=tl.load(q_base+rows[:,None]*D+dims[None,:])
-                do=tl.load(do_base+rows[:,None]*D+dims[None,:])
                 lse_log2=tl.load(M+bh_nq+rows).to(tl.float32)*LOG2E+tl.math.log2(tl.load(L+bh_nq+rows).to(tl.float32))
-                delta=tl.load(Delta+bh_nq+rows).to(tl.float32)
                 local_r=part+qr
                 effective=local_r-tl.where(local_r==BLK-1,1,0)
-                s=tl.dot(q,kt,allow_tf32=False)
-                dp=tl.dot(do,vt,allow_tf32=False)
+                s=tl.dot(q,kt,allow_tf32=False)*SCALE_LOG2
                 s=tl.where(effective[:,None]>=cols[None,:],s,-float('inf'))
-                p=tl.math.exp2(s*SCALE_LOG2-lse_log2[:,None])
+                p=tl.math.exp2(s-lse_log2[:,None])
+                do=tl.load(do_base+rows[:,None]*D+dims[None,:])
                 dv+=tl.dot(tl.trans(p.to(q.dtype)),do,allow_tf32=False)
+                dp=tl.dot(do,vt,allow_tf32=False)
+                delta=tl.load(Delta+bh_nq+rows).to(tl.float32)
                 ds=p*(dp-delta[:,None])
                 dk+=tl.dot(tl.trans(ds.to(q.dtype)),q,allow_tf32=False)
         # Every strictly later query block treats this block as historical.
-        # Hoisted dp + FFMA + pdp reuse -> ~223 regs, 0 spills across ALL shapes!
+        # Serialized lifetimes (s -> p -> do -> dv -> dp -> delta -> ds -> dk) -> 0 spills on Triton 3.2-3.9!
         start = tl.maximum(0, (kb - PREFIX + 1) * BLK) if HAS_PREFIX else (kb + 1) * BLK
         for row_start in range(start,NQ,QT):
             rows=row_start+qr
             q=tl.load(q_base+rows[:,None]*D+dims[None,:])
-            do=tl.load(do_base+rows[:,None]*D+dims[None,:])
             lse_log2=tl.load(M+bh_nq+rows).to(tl.float32)*LOG2E+tl.math.log2(tl.load(L+bh_nq+rows).to(tl.float32))
-            delta=tl.load(Delta+bh_nq+rows).to(tl.float32)
-            s=tl.dot(q,kt,allow_tf32=False)
-            dp=tl.dot(do,vt,allow_tf32=False)
-            lm=tl.max(tl.where(is_lm,s,-float('inf')),1)*SCALE_LOG2
-            s_n=tl.where(is_lm,-float('inf'),s)
-            s_m=tl.max(s_n,1)*SCALE_LOG2
-            p=tl.math.exp2(s_n*SCALE_LOG2-s_m[:,None])
+            s=tl.dot(q,kt,allow_tf32=False)*SCALE_LOG2
+            lm=tl.max(tl.where(is_lm,s,-float('inf')),1)
+            s=tl.where(is_lm,-float('inf'),s)
+            s_m=tl.max(s,1)
+            p=tl.math.exp2(s-s_m[:,None])
             gate=tl.math.exp2(lm-lse_log2)
             p=p*(gate/tl.sum(p,1))[:,None]
+            do=tl.load(do_base+rows[:,None]*D+dims[None,:])
             dv+=tl.dot(tl.trans(p.to(q.dtype)),do,allow_tf32=False)
-            pdp=p*dp
-            gate_avg=tl.sum(pdp,1)
+            dp=tl.dot(do,vt,allow_tf32=False)
+            gate_avg=tl.sum(p*dp,1)
             inv_g=tl.where(gate>1.0e-30,1.0/gate,0.0)
             avg=gate_avg*inv_g
-            ds=tl.where(is_lm,(gate_avg-gate*delta)[:,None],pdp-p*avg[:,None])
+            delta=tl.load(Delta+bh_nq+rows).to(tl.float32)
+            ds=tl.where(is_lm,(gate_avg-gate*delta)[:,None],p*(dp-avg[:,None]))
             dk+=tl.dot(tl.trans(ds.to(q.dtype)),q,allow_tf32=False)
         tl.store(DK+(bh_nk+n_cur[:,None])*D+dims[None,:],(dk*SCALE).to(DK.dtype.element_ty))
         tl.store(DV+(bh_nk+n_cur[:,None])*D+dims[None,:],dv.to(DV.dtype.element_ty))
@@ -292,7 +291,7 @@ def _split_launch_configs(q,k,v,out,do,block_size):
         cap_major = torch.cuda.get_device_capability(q.device)[0]
         dq_cfg = (64, 4, 3 if cap_major >= 8 else 1)
         override = _parse_dkdv_override(os.environ.get('MLA_DKDV_CONFIG', 'auto'))
-        dkdv_cfg = override if override is not None else (64, 4, 2)
+        dkdv_cfg = override if override is not None else (32, 4, 2)
         return dq_cfg, dkdv_cfg
     return baseline, baseline
 

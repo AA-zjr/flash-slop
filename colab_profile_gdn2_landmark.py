@@ -333,7 +333,9 @@ def estimate_model_flops_per_step(
     checkpoint_linear_attn: bool = True,
     checkpoint_linear_attn_stride: int = 1,
     checkpoint_linear_attn_offset: int = 0,
+    checkpoint_linear_attn_count: int | None = None,
     checkpoint_mla_mlp: bool = False,
+    grad_accum: int = 1,
 ) -> dict[str, Any]:
     """Analytical FLOPs model per optimizer step (separating useful 3x from recompute +1x)."""
     # Count layer split matching is_kimi_kda_layer: (i + 1) % (ratio + 1) != 0 -> linear, else MLA
@@ -405,13 +407,19 @@ def estimate_model_flops_per_step(
         chunk_mlp = eff_passes * n_layer * one_mlp_fwd
         total_useful_fwd += chunk_lin + chunk_mla + chunk_mlp + lm_head_fwd + mtp_fwd
         if checkpoint_linear_attn:
-            _l_stride = max(1, int(checkpoint_linear_attn_stride))
-            _l_off = int(checkpoint_linear_attn_offset) % _l_stride
-            _n_lin_ckpt = sum(1 for _k in range(n_lin) if (_k % _l_stride) == _l_off)
+            if checkpoint_linear_attn_count is not None:
+                _n_lin_ckpt = max(0, min(n_lin, int(checkpoint_linear_attn_count)))
+            else:
+                _l_stride = max(1, int(checkpoint_linear_attn_stride))
+                _l_off = int(checkpoint_linear_attn_offset) % _l_stride
+                _n_lin_ckpt = sum(1 for _k in range(n_lin) if (_k % _l_stride) == _l_off)
             total_recompute_fwd += eff_passes * _n_lin_ckpt * one_lin_fwd
         if checkpoint_mla_mlp:
             total_recompute_fwd += eff_passes * n_mla * one_mlp_fwd
 
+    ga = max(1, int(grad_accum))
+    total_useful_fwd *= ga
+    total_recompute_fwd *= ga
     # Standard training FLOPs (MFU convention): 3x forward (1x fwd + 2x bwd)
     useful_total_flops = 3.0 * total_useful_fwd
     executed_total_flops = useful_total_flops + total_recompute_fwd
@@ -1373,6 +1381,7 @@ def _build_e2e_config(
     use_flash: bool,
     use_cutce: bool,
     use_liger: bool,
+    muon_offload_cpu: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Construct a valid GPTConfig instance adapted cleanly to the active GPU."""
     from speed.landmark.training import LandmarkTrainingGeometry
@@ -1546,6 +1555,7 @@ def _build_e2e_config(
             mla_recompute_prefix=_mla_pref_env,
             mtp_checkpoint_block=_mtp_ckpt_env if _mtp_ckpt_env else "auto",
             gdn2_exclude_o_proj=_excl_o_env,
+            muon_offload_cpu=bool(muon_offload_cpu),
         )
         outer_ords = plan["gdn2_outer_ckpt_ordinals"]
         cfg.gdn2_outer_ckpt_ordinals = outer_ords if outer_ords else None
@@ -1776,6 +1786,8 @@ def run_e2e_anatomy(
     n_embd: int,
     n_head: int,
     batch_size: int,
+    grad_accum: int = 1,
+    muon_offload: str = "auto",
     seq_len: int,
     logical_chunks: int,
     loop_steps: int,
@@ -1840,6 +1852,12 @@ def run_e2e_anatomy(
 
         reset_loss_backend_state()
 
+        use_muon_offload = (
+            (muon_offload == "1")
+            or (muon_offload == "auto" and (gpu.cc_major, gpu.cc_minor) == (12, 0))
+        )
+        grad_accum = max(1, int(grad_accum))
+
         cfg, cfg_meta = _build_e2e_config(
             gpu=gpu,
             mixer=mixer,
@@ -1862,6 +1880,7 @@ def run_e2e_anatomy(
             use_flash=use_flash,
             use_cutce=use_cutce,
             use_liger=use_liger,
+            muon_offload_cpu=use_muon_offload,
         )
         res["config"] = {
             "mixer": cfg.kda_mixer,
@@ -1869,6 +1888,10 @@ def run_e2e_anatomy(
             "n_embd": cfg.n_embd,
             "n_head": cfg.n_head,
             "batch_size": batch_size,
+            "grad_accum": grad_accum,
+            "effective_batch_tokens": batch_size * grad_accum * cfg.block_size * cfg.logical_context_chunks,
+            "muon_ns_algo": os.environ.get("MUON_NS_ALGO", "turbo_aol"),
+            "muon_turbo_steps": os.environ.get("MUON_TURBO_STEPS", "auto"),
             "seq_len": cfg.block_size,
             "real_seq_len": cfg.training_real_context_size,
             "logical_chunks": cfg.logical_context_chunks,
@@ -1905,7 +1928,7 @@ def run_e2e_anatomy(
         muon_params, aux_params, muon_names, _aux_names = split_muon_aux_params(model)
         opt_kind = "gpu_muon_triton_ns5_aux"
         opt_pinned_host_bytes = 0
-        if (gpu.cc_major, gpu.cc_minor) == (12, 0):
+        if use_muon_offload:
             try:
                 from speed.optim.composite import CompositeOptimizer
                 from speed.optim.muon_offload import R17PinnedHostMuon
@@ -1921,6 +1944,8 @@ def run_e2e_anatomy(
                     nesterov=cfg.muon_nesterov,
                     allow_dynamic_inventory=True,
                 )
+                r17.param_groups[0]["role"] = "muon"
+                r17.param_groups[0]["base_lr"] = float(cfg.muon_lr)
                 try:
                     import bitsandbytes as bnb  # type: ignore[import-not-found]
                     aux_opt = bnb.optim.Lion8bit(aux_params, lr=1e-4, betas=(0.9, 0.99), min_8bit_size=4096)
@@ -1931,6 +1956,8 @@ def run_e2e_anatomy(
                 optimizer = CompositeOptimizer([("muon", r17), ("aux_lion8bit", aux_opt)])
                 opt_pinned_host_bytes = sum(p.numel() * p.element_size() for p in muon_params)
             except Exception as exc:
+                if muon_offload_mode == "1":
+                    raise RuntimeError(f"--muon-offload 1 requested but R17PinnedHostMuon failed: {exc!r}") from exc
                 res["errors"].append(f"r17_muon_fallback: {exc!r}")
                 optimizer = _SimpleGPUMuonAdamW(torch_mod, muon_params, aux_params, group_size=4)
                 opt_kind = f"gpu_muon_triton_ns5_{optimizer.aux_opt_kind}"
@@ -2057,7 +2084,13 @@ def run_e2e_anatomy(
             checkpoint_linear_attn=cfg.kda_block_checkpoint,
             checkpoint_linear_attn_stride=cfg.kda_block_checkpoint_stride,
             checkpoint_linear_attn_offset=cfg.kda_block_checkpoint_offset,
+            checkpoint_linear_attn_count=(
+                len(cfg.gdn2_outer_ckpt_ordinals)
+                if getattr(cfg, "gdn2_outer_ckpt_ordinals", None) is not None
+                else None
+            ),
             checkpoint_mla_mlp=(cfg.fp8_enabled and cfg.activation_checkpoint_mode != "off"),
+            grad_accum=grad_accum,
         )
         res["flops_model"] = flops_info
 
@@ -2082,109 +2115,113 @@ def run_e2e_anatomy(
             total_valid = 0
             chunk_events: list[tuple[Any, Any]] = []
 
-            for c_idx in range(cfg.logical_context_chunks):
-                cs_ev = torch_mod.cuda.Event(enable_timing=True) if ev_log is not None else None
-                if cs_ev is not None:
-                    cs_ev.record()
+            for _ga_idx in range(grad_accum):
+                logical_state = None
+                for c_idx in range(cfg.logical_context_chunks):
+                    cs_ev = torch_mod.cuda.Event(enable_timing=True) if (ev_log is not None and _ga_idx == 0) else None
+                    if cs_ev is not None:
+                        cs_ev.record()
 
-                if data_iter is not None:
-                    t_data0 = time.perf_counter()
-                    bx, by, bvalid, _, _ = next(data_iter)
-                    t_data_ms = (time.perf_counter() - t_data0) * 1000.0
-                    if ev_log is not None:
-                        data_wait_ms_samples.append(t_data_ms)
-                    chunk_valid = max(1, int(bvalid.sum().item()))
-                else:
-                    bx = host_batches_x[c_idx]
-                    by = host_batches_y[c_idx]
-                    chunk_valid = int(by.numel())
-
-                t_h2d = _mark("h2d")
-                x_dev = bx.to("cuda", non_blocking=True)
-                y_dev = by.to("cuda", non_blocking=True)
-                _end(t_h2d)
-
-                if state_flags is not None:
-                    state_flags["in_backward"] = False
-
-                is_first = (c_idx == 0)
-                t_fwd = _mark("trunk_fwd_total")
-                with fp8_ctx_factory():
-                    if use_logical:
-                        hidden, logical_state = model.forward_logical_chunk(
-                            x_dev, state=logical_state, is_first_microbatch=is_first
-                        )
+                    if data_iter is not None:
+                        t_data0 = time.perf_counter()
+                        bx, by, bvalid, _, _ = next(data_iter)
+                        t_data_ms = (time.perf_counter() - t_data0) * 1000.0
+                        if ev_log is not None:
+                            data_wait_ms_samples.append(t_data_ms)
+                        chunk_valid = max(1, int(bvalid.sum().item()))
                     else:
-                        hidden = model.forward(x_dev, is_first_microbatch=is_first)
-                _end(t_fwd)
+                        bx = host_batches_x[c_idx]
+                        by = host_batches_y[c_idx]
+                        chunk_valid = int(by.numel())
 
-                # MTP + Loss (matching train.py fused main+MTP CutCE when available)
-                mtp_hidden = None
-                mtp_targets = None
-                mtp_valid = None
-                if cfg.mtp_enabled and getattr(model, "mtp_modules", None):
-                    t_mtp = _mark("mtp_fwd")
+                    t_h2d = _mark("h2d")
+                    x_dev = bx.to("cuda", non_blocking=True)
+                    y_dev = by.to("cuda", non_blocking=True)
+                    _end(t_h2d)
+
+                    if state_flags is not None:
+                        state_flags["in_backward"] = False
+
+                    is_first = (_ga_idx == 0 and c_idx == 0)
+                    t_fwd = _mark("trunk_fwd_total")
                     with fp8_ctx_factory():
-                        mtp_hidden, mtp_targets, mtp_valid = model.compute_mtp_dense_targets(
-                            x_dev, hidden, y_dev, ignore_index=-1, bos_token_id=bos_token_id
-                        )
-                    _end(t_mtp)
+                        if use_logical:
+                            hidden, logical_state = model.forward_logical_chunk(
+                                x_dev, state=logical_state, is_first_microbatch=is_first
+                            )
+                        else:
+                            hidden = model.forward(x_dev, is_first_microbatch=is_first)
+                    _end(t_fwd)
 
-                t_loss = _mark("loss_ce_fwd")
-                if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0 and cfg.loss_backend in ("cut", "fused_chunked"):
-                    loss, main_loss, mtp_loss = compute_main_mtp_cutce_eager(
-                        model,
-                        hidden,
-                        y_dev,
-                        mtp_hidden,
-                        mtp_targets,
-                        loss_backend=cfg.loss_backend,
-                        ignore_index=-1,
-                        sanity_max=cfg.loss_sanity_max,
-                        mtp_loss_weight=float(cfg.mtp_loss_weight),
-                    )
-                else:
-                    main_loss = compute_lm_loss_eager(
-                        model,
-                        hidden,
-                        y_dev,
-                        loss_backend=cfg.loss_backend,
-                        liger_flce_loss=liger_flce_loss,
-                        ignore_index=-1,
-                        sanity_max=cfg.loss_sanity_max,
-                    )
-                    if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0:
-                        mtp_loss_sum = compute_lm_loss_eager(
+                    # MTP + Loss (matching train.py fused main+MTP CutCE when available)
+                    mtp_hidden = None
+                    mtp_targets = None
+                    mtp_valid = None
+                    if cfg.mtp_enabled and getattr(model, "mtp_modules", None):
+                        t_mtp = _mark("mtp_fwd")
+                        with fp8_ctx_factory():
+                            mtp_hidden, mtp_targets, mtp_valid = model.compute_mtp_dense_targets(
+                                x_dev, hidden, y_dev, ignore_index=-1, bos_token_id=bos_token_id
+                            )
+                        _end(t_mtp)
+
+                    t_loss = _mark("loss_ce_fwd")
+                    if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0 and cfg.loss_backend in ("cut", "fused_chunked"):
+                        loss, main_loss, mtp_loss = compute_main_mtp_cutce_eager(
                             model,
+                            hidden,
+                            y_dev,
                             mtp_hidden,
                             mtp_targets,
+                            loss_backend=cfg.loss_backend,
+                            ignore_index=-1,
+                            sanity_max=cfg.loss_sanity_max,
+                            mtp_loss_weight=float(cfg.mtp_loss_weight),
+                        )
+                    else:
+                        main_loss = compute_lm_loss_eager(
+                            model,
+                            hidden,
+                            y_dev,
                             loss_backend=cfg.loss_backend,
                             liger_flce_loss=liger_flce_loss,
                             ignore_index=-1,
                             sanity_max=cfg.loss_sanity_max,
-                            reduction="sum",
                         )
-                        mtp_loss = mtp_loss_sum / mtp_valid.clamp_min(1).to(mtp_loss_sum.dtype)
-                        loss = main_loss + float(cfg.mtp_loss_weight) * mtp_loss
-                    else:
-                        loss = main_loss
-                _end(t_loss)
+                        if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0:
+                            mtp_loss_sum = compute_lm_loss_eager(
+                                model,
+                                mtp_hidden,
+                                mtp_targets,
+                                loss_backend=cfg.loss_backend,
+                                liger_flce_loss=liger_flce_loss,
+                                ignore_index=-1,
+                                sanity_max=cfg.loss_sanity_max,
+                                reduction="sum",
+                            )
+                            mtp_loss = mtp_loss_sum / mtp_valid.clamp_min(1).to(mtp_loss_sum.dtype)
+                            loss = main_loss + float(cfg.mtp_loss_weight) * mtp_loss
+                        else:
+                            loss = main_loss
+                    _end(t_loss)
 
-                total_valid += chunk_valid
-                scaled_loss = loss * (float(chunk_valid) / float(batch_size * real_T * cfg.logical_context_chunks))
+                    total_valid += chunk_valid
+                    scaled_loss = loss * (
+                        float(chunk_valid) / float(grad_accum * batch_size * real_T * cfg.logical_context_chunks)
+                    )
 
-                if state_flags is not None:
-                    state_flags["in_backward"] = True
-                t_bwd = _mark("trunk_bwd_total")
-                scaled_loss.backward()
-                _end(t_bwd)
-                if state_flags is not None:
-                    state_flags["in_backward"] = False
+                    if state_flags is not None:
+                        state_flags["in_backward"] = True
+                    t_bwd = _mark("trunk_bwd_total")
+                    scaled_loss.backward()
+                    _end(t_bwd)
+                    if state_flags is not None:
+                        state_flags["in_backward"] = False
 
-                if cs_ev is not None:
-                    ce_ev = torch_mod.cuda.Event(enable_timing=True)
-                    ce_ev.record()
-                    chunk_events.append((cs_ev, ce_ev))
+                    if cs_ev is not None:
+                        ce_ev = torch_mod.cuda.Event(enable_timing=True)
+                        ce_ev.record()
+                        chunk_events.append((cs_ev, ce_ev))
 
             logical_state = None
             t_clip = _mark("grad_clip_scale")
@@ -2318,6 +2355,15 @@ def run_e2e_anatomy(
 
                 setattr(blk.attn, mname, _make_attn_wrap(orig, attn_tag, attn_depth))
 
+            # Also wrap blk.attn.o_proj.forward under the SAME attn_depth guard so
+            # GDN2 exclude_o_proj=True attributes o_proj to linear_attn_fwd (not embed_misc)
+            # without double-counting when o_proj executes inside forward_logical_chunk.
+            o_proj_mod = getattr(blk.attn, "o_proj", None)
+            if is_lin and o_proj_mod is not None and hasattr(o_proj_mod, "forward"):
+                had_op = "forward" in o_proj_mod.__dict__
+                orig_methods.append((o_proj_mod, "forward", had_op, o_proj_mod.__dict__.get("forward")))
+                setattr(o_proj_mod, "forward", _make_attn_wrap(o_proj_mod.forward, attn_tag, attn_depth))
+
             # Wrap blk._mlp_residual
             orig_mlp = getattr(blk, "_mlp_residual", None)
             if orig_mlp is not None:
@@ -2399,8 +2445,8 @@ def run_e2e_anatomy(
         phases_ms["recompute_total"] = recompute_total_ms
         phases_ms["trunk_bwd_net"] = trunk_bwd_net_ms
 
-        total_model_tokens = batch_size * cfg.block_size * cfg.logical_context_chunks
-        total_real_tokens = batch_size * real_T * cfg.logical_context_chunks
+        total_model_tokens = grad_accum * batch_size * cfg.block_size * cfg.logical_context_chunks
+        total_real_tokens = grad_accum * batch_size * real_T * cfg.logical_context_chunks
         step_sec = max(1e-6, med_step_ms * 1e-3)
         model_tok_s = total_model_tokens / step_sec
         real_tok_s = total_real_tokens / step_sec
@@ -4582,7 +4628,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--checkpoint-mode", type=str, default="auto", choices=["auto", "block", "off"], help="E2E activation checkpoint mode")
     p.add_argument("--precision", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp8", "nvfp4"], help="E2E precision mode")
     p.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True, help="Enable/disable MTP in E2E anatomy")
-    p.add_argument("--batch-size", type=int, default=1, help="Batch size (default: 1)")
+    p.add_argument("--batch-size", type=int, default=1, help="Micro-batch size (default: 1)")
+    p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-steps per optimizer step (default: 1)")
+    p.add_argument("--muon-offload", type=str, default="auto", choices=["auto", "0", "1"], help="Offload Muon momentum buffers to pinned CPU RAM via R17 (auto=SM120 only, 1=force on)")
     p.add_argument("--seq-len", type=int, default=0, help="Physical chunk seq length (0 = auto by VRAM, max 16384)")
     p.add_argument("--prefix-len", type=int, default=0, help="Landmark remote prefix length NP (0 = auto by VRAM, max 49152)")
     p.add_argument("--d-model", type=int, default=1280, help="Model hidden dim (default: 1280)")
@@ -4711,6 +4759,8 @@ def main(argv: list[str] | None = None) -> int:
             n_embd=args.d_model,
             n_head=args.heads,
             batch_size=args.batch_size,
+            grad_accum=args.grad_accum,
+            muon_offload=args.muon_offload,
             seq_len=seq_len,
             logical_chunks=logical_chunks,
             loop_steps=args.loop_steps,

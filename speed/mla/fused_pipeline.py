@@ -660,45 +660,44 @@ if _HAS_TRITON:
         q_base = Q + b_nq * sqt + h * D
         do_base = DO_BHTD + bh_nq * D
 
-        # 1. Local causal query block
+        # 1. Local causal query block (serialized s -> p -> dv -> dp -> ds -> dk for 0 spills!)
         for part in range(0, BLK, QT):
             rows = kb * BLK + part + qr
             q = tl.load(q_base + rows[:, None] * sqt + dims[None, :])
-            do = tl.load(do_base + rows[:, None] * D + dims[None, :])
             lse_log2 = tl.load(LSE_in + bh_nq + rows).to(tl.float32)
-            delta = tl.load(Delta + bh_nq + rows).to(tl.float32)
             local_r = part + qr
             effective = local_r - tl.where(local_r == BLK - 1, 1, 0)
-            s = tl.dot(q, kt, allow_tf32=False)
-            dp = tl.dot(do, vt, allow_tf32=False)
+            s = tl.dot(q, kt, allow_tf32=False) * SCALE_LOG2
             s = tl.where(effective[:, None] >= cols[None, :], s, -float("inf"))
-            p = tl.math.exp2(s * SCALE_LOG2 - lse_log2[:, None])
+            p = tl.math.exp2(s - lse_log2[:, None])
+            do = tl.load(do_base + rows[:, None] * D + dims[None, :])
             dv += tl.dot(tl.trans(p.to(Q.dtype.element_ty)), do, allow_tf32=False)
+            dp = tl.dot(do, vt, allow_tf32=False)
+            delta = tl.load(Delta + bh_nq + rows).to(tl.float32)
             ds = p * (dp - delta[:, None])
             dk += tl.dot(tl.trans(ds.to(Q.dtype.element_ty)), q, allow_tf32=False)
 
-        # 2. Strictly later query blocks treat kb as historical (hoisted dp + single-p pdp reuse)
+        # 2. Strictly later query blocks treat kb as historical (serialized lifetimes -> 0 spills!)
         start = (kb + 1) * BLK
         for row_start in range(start, NQ, QT):
             rows = row_start + qr
             q = tl.load(q_base + rows[:, None] * sqt + dims[None, :])
-            do = tl.load(do_base + rows[:, None] * D + dims[None, :])
             lse_log2 = tl.load(LSE_in + bh_nq + rows).to(tl.float32)
-            delta = tl.load(Delta + bh_nq + rows).to(tl.float32)
-            s = tl.dot(q, kt, allow_tf32=False)
-            dp = tl.dot(do, vt, allow_tf32=False)
-            lm = tl.max(tl.where(is_lm, s, -float("inf")), axis=1) * SCALE_LOG2
-            s_n = tl.where(is_lm, -float("inf"), s)
-            s_m = tl.max(s_n, axis=1) * SCALE_LOG2
-            p = tl.math.exp2(s_n * SCALE_LOG2 - s_m[:, None])
+            s = tl.dot(q, kt, allow_tf32=False) * SCALE_LOG2
+            lm = tl.max(tl.where(is_lm, s, -float("inf")), axis=1)
+            s = tl.where(is_lm, -float("inf"), s)
+            s_m = tl.max(s, axis=1)
+            p = tl.math.exp2(s - s_m[:, None])
             gate = tl.math.exp2(lm - lse_log2)
             p = p * (gate / tl.sum(p, axis=1))[:, None]
+            do = tl.load(do_base + rows[:, None] * D + dims[None, :])
             dv += tl.dot(tl.trans(p.to(Q.dtype.element_ty)), do, allow_tf32=False)
-            pdp = p * dp
-            gate_avg = tl.sum(pdp, axis=1)
+            dp = tl.dot(do, vt, allow_tf32=False)
+            gate_avg = tl.sum(p * dp, axis=1)
             inv_g = tl.where(gate > 1.0e-30, 1.0 / gate, 0.0)
             avg = gate_avg * inv_g
-            ds = tl.where(is_lm, (gate_avg - gate * delta)[:, None], pdp - p * avg[:, None])
+            delta = tl.load(Delta + bh_nq + rows).to(tl.float32)
+            ds = tl.where(is_lm, (gate_avg - gate * delta)[:, None], p * (dp - avg[:, None]))
             dk += tl.dot(tl.trans(ds.to(Q.dtype.element_ty)), q, allow_tf32=False)
 
         # Store dK_nope & dV directly into dKV [B, T, H, 112], and dK_rope into [B, H, T, 16]
@@ -790,9 +789,9 @@ def _resolve_dkdv_bshd_cfg(device: torch.device) -> tuple[int, int, int]:
     override = _parse_dkdv_override(os.environ.get("MLA_DKDV_CONFIG", "auto"))
     if override is not None:
         return override
-    # Verified on NVIDIA L4: QT=64, W=4, S=2 achieves 5.66 ms with 0 spills
-    # (3.01x faster than legacy 17.03ms W=8; SMEM=41 KiB <= 48 KiB SM120 safe).
-    return (64, 4, 2)
+    # QT=32, W=4, S=2 eliminates the 42-56 register spills observed on Triton 3.9+
+    # at QT=64 (keeping 0 spills across Triton 3.2-3.9, <=24 KiB SMEM, 2-CTA SM89/SM120 safe).
+    return (32, 4, 2)
 
 
 class _FusedNoPEMLAFunc(torch.autograd.Function):
