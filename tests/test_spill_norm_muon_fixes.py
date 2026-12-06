@@ -2081,6 +2081,7 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
         "_muon_aol_apply_X_3d_kernel",
     }
     spilled = []
+    violations: list[str] = []
     for row in cache_rows:
         sym = row.get("symbol", "")
         if sym in target_syms:
@@ -2090,33 +2091,36 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
                 "_silu_fwd_kernel", "_silu_bwd_recompute_a_kernel", "_combine_scaled_dw_inplace_kernel",
                 "_muon_finalize_inv_norm_kernel", "_muon_scale_inplace_3d_kernel",
                 "_muon_aol_row_scale_3d_kernel", "_muon_aol_apply_A_3d_kernel", "_muon_aol_apply_X_3d_kernel",
-            ):
-                assert int(row.get("n_regs", 999)) <= 64, f"{sym} regs too high: {row}"
+            ) and int(row.get("n_regs", 999)) > 64:
+                violations.append(f"{sym} regs>64: {row}")
             if sym in (
                 "_muon_momentum_nesterov_prep_2d_kernel",
                 "_muon_cast_transpose_sqnorm_3d_kernel",
                 "_muon_param_update_2d_kernel",
-            ):
-                assert int(row.get("n_regs", 999)) <= 80, f"{sym} regs too high: {row}"
-            if sym == "_mla_pack_k_bhtd_fwd_kernel":
-                assert int(row.get("n_regs", 999)) <= 48, f"{sym} regs too high (Wave 6 2D pack): {row}"
+            ) and int(row.get("n_regs", 999)) > 80:
+                violations.append(f"{sym} regs>80: {row}")
+            if sym == "_mla_pack_k_bhtd_fwd_kernel" and int(row.get("n_regs", 999)) > 48:
+                violations.append(f"{sym} regs>48 (Wave 6 2D pack): {row}")
             if sym == "_mla_landmark_bshd_fwd_kernel" and props.major >= 8:
-                assert int(row.get("n_regs", 999)) <= 168, f"{sym} missed 3-CTA <=168 reg budget: {row}"
-                assert int(row.get("shared_bytes", 999999)) <= 32768, f"{sym} SMEM > 32 KiB: {row}"
+                if int(row.get("n_regs", 999)) > 168:
+                    violations.append(f"{sym} missed 3-CTA <=168 reg budget: {row}")
+                if int(row.get("shared_bytes", 999999)) > 32768:
+                    violations.append(f"{sym} SMEM > 32 KiB: {row}")
             if sym in ("_mla_landmark_bshd_dq_kernel", "_mla_landmark_bshd_dkdv_kernel", "_dq_kernel", "_dkdv_kernel"):
-                assert int(row.get("shared_bytes", 999999)) <= 49152, f"{sym} SMEM > 48 KiB (SM120 2-CTA unsafe): {row}"
+                if int(row.get("shared_bytes", 999999)) > 49152:
+                    violations.append(f"{sym} SMEM > 48 KiB (SM120 2-CTA unsafe): {row}")
             if sym in (
                 "chunk_gdn2_bwd_kernel_wy_kv_dA",
                 "chunk_gdn2_bwd_kernel_intra_gate_dqkg",
                 "chunk_gdn2_fwd_kernel_intra_wy_fused",
                 "recompute_w_u_fwd_gdn2_kernel",
-            ) and props.major == 8:
-                assert int(row.get("shared_bytes", 999999)) <= 49152, f"{sym} SMEM > 48 KiB (Ada/SM120 2-CTA unsafe): {row}"
-            if sym == "_mla_landmark_bshd_dkdv_kernel":
-                assert int(row.get("n_spills", 999)) == 0, f"{sym} spilled registers: {row}"
+            ) and props.major == 8 and int(row.get("shared_bytes", 999999)) > 49152:
+                violations.append(f"{sym} SMEM > 48 KiB (Ada/SM120 2-CTA unsafe): {row}")
             if int(row.get("n_spills", 0)) != 0:
                 spilled.append((sym, row))
-    assert not spilled, f"Register spills detected in target kernels: {spilled}"
+    if spilled:
+        violations.append(f"Register spills detected in {len(spilled)} target kernel(s): {spilled}")
+    assert not violations, "Gate 3 kernel ledger violations:\n  - " + "\n  - ".join(violations)
     print(
         f"[Gate 3] PASS: add_rmsnorm launches {n_eager}->{n_fused} | "
         f"conv_bwd launches {n_conv_u}->{n_conv_f} | "
@@ -3342,25 +3346,42 @@ def test_gate1_gpu_turbo_muon_aol_polar_and_zero_spill() -> None:
 
 
 if __name__ == "__main__":
-    test_gate0_muon_threshold_and_single_source_of_truth()
-    test_gate0_triton_spill_free_config_contracts()
-    test_gate0_block_state_dict_and_native_isolation()
-    test_gate0_gdn2_split_linear_and_g_up_cpu_parity()
-    test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity()
-    test_gate0_fine_grained_recompute_planner_and_switches()
-    test_gate1_gpu_fused_add_rmsnorm_parity()
-    test_gate1_gpu_fused_gate_linear_bwd_parity()
-    test_gate1_gpu_gdn2_fused_gates_and_conv_bwd_parity()
-    test_gate1_gpu_rope_packed_and_hisa_router_parity()
-    test_gate1_gpu_wave2_mlp_ce_and_gdn2_gate_bwd_parity()
-    test_gate1_gpu_wave3_gdn2_intra_fusions_and_stride_parity()
-    test_gate1_gpu_wave5_gdn2_comprehensive_parity()
-    test_gate1_gpu_wave4_mla_fused_pipeline_parity()
-    test_gate1_gpu_wave7_p0_muon_clip_gdn2_parity()
-    test_gate1_gpu_turbo_muon_aol_polar_and_zero_spill()
-    test_gate1_gpu_wave8_gdn2_factored_wy_parity()
-    test_gate1_gpu_wave9_gdn2_bf16_and_all_fusions_parity()
-    test_gate1_gpu_fine_grained_recompute_parity_and_vram()
-    test_gate3_gpu_wave9_gdn2_launch_vram_and_zero_spill()
-    test_gate3_gpu_kernel_ledger_and_zero_spills()
-    print("ALL TESTS PASSED")
+    _ALL_TESTS = [
+        test_gate0_muon_threshold_and_single_source_of_truth,
+        test_gate0_triton_spill_free_config_contracts,
+        test_gate0_block_state_dict_and_native_isolation,
+        test_gate0_gdn2_split_linear_and_g_up_cpu_parity,
+        test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity,
+        test_gate0_fine_grained_recompute_planner_and_switches,
+        test_gate1_gpu_fused_add_rmsnorm_parity,
+        test_gate1_gpu_fused_gate_linear_bwd_parity,
+        test_gate1_gpu_gdn2_fused_gates_and_conv_bwd_parity,
+        test_gate1_gpu_rope_packed_and_hisa_router_parity,
+        test_gate1_gpu_wave2_mlp_ce_and_gdn2_gate_bwd_parity,
+        test_gate1_gpu_wave3_gdn2_intra_fusions_and_stride_parity,
+        test_gate1_gpu_wave5_gdn2_comprehensive_parity,
+        test_gate1_gpu_wave4_mla_fused_pipeline_parity,
+        test_gate1_gpu_wave7_p0_muon_clip_gdn2_parity,
+        test_gate1_gpu_turbo_muon_aol_polar_and_zero_spill,
+        test_gate1_gpu_wave8_gdn2_factored_wy_parity,
+        test_gate1_gpu_wave9_gdn2_bf16_and_all_fusions_parity,
+        test_gate1_gpu_fine_grained_recompute_parity_and_vram,
+        test_gate3_gpu_wave9_gdn2_launch_vram_and_zero_spill,
+        test_gate3_gpu_kernel_ledger_and_zero_spills,
+    ]
+    _only_arg = None
+    if "--only" in sys.argv:
+        _idx = sys.argv.index("--only")
+        if _idx + 1 >= len(sys.argv):
+            raise SystemExit("--only requires a comma-separated substring filter")
+        _only_arg = [tok.strip().lower() for tok in sys.argv[_idx + 1].split(",") if tok.strip()]
+    _selected = (
+        [fn for fn in _ALL_TESTS if any(tok in fn.__name__.lower() for tok in _only_arg)]
+        if _only_arg
+        else _ALL_TESTS
+    )
+    if not _selected:
+        raise SystemExit(f"--only={_only_arg!r} matched 0 tests")
+    for _fn in _selected:
+        _fn()
+    print(f"ALL TESTS PASSED ({len(_selected)}/{len(_ALL_TESTS)})")
