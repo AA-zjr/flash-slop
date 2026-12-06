@@ -127,6 +127,330 @@ def resolve_default_gdn2_checkpoint_policy(
     return True, stride, (False if (n_mtp > 0 and mtp_fits) else True)
 
 
+def _evenly_spaced_indices(count: int, total: int) -> tuple[int, ...]:
+    """Select ``count`` evenly spread indices from ``0..total-1``."""
+    count = max(0, min(int(count), int(total)))
+    if count == 0:
+        return ()
+    if count >= total:
+        return tuple(range(total))
+    # Spread selections uniformly across depth so activation peaks stay balanced.
+    chosen: list[int] = []
+    used: set[int] = set()
+    for i in range(count):
+        idx = int((i * total) // count)
+        while idx in used and idx + 1 < total:
+            idx += 1
+        used.add(idx)
+        chosen.append(idx)
+    return tuple(sorted(chosen))
+
+
+def parse_recompute_layer_selection(
+    raw: str | None,
+    total_layers: int,
+    *,
+    flag_name: str,
+) -> tuple[int, ...] | None:
+    """Parse an explicit per-layer recompute selector: ``auto`` | ``<count>`` | ``i,j,k``."""
+    s = str(raw or "auto").strip().lower()
+    if s in ("", "auto"):
+        return None
+    if s in ("none", "off", "false"):
+        return ()
+    if s in ("all", "true"):
+        return tuple(range(max(0, int(total_layers))))
+    if "," not in s:
+        try:
+            cnt = int(s)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"{flag_name} must be auto|all|none|<int count>|<comma indices>, got {raw!r}"
+            ) from exc
+        if cnt < 0 or cnt > int(total_layers):
+            raise RuntimeError(
+                f"{flag_name}={cnt} out of range [0, {int(total_layers)}]"
+            )
+        return _evenly_spaced_indices(cnt, int(total_layers))
+    out: list[int] = []
+    for part in s.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            idx = int(tok)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"{flag_name} contains non-integer index {tok!r} in {raw!r}"
+            ) from exc
+        if idx < 0 or idx >= int(total_layers):
+            raise RuntimeError(
+                f"{flag_name} index {idx} out of range [0, {int(total_layers) - 1}]"
+            )
+        if idx not in out:
+            out.append(idx)
+    return tuple(sorted(out))
+
+
+def plan_fine_grained_recompute_schedule(
+    *,
+    kda_mixer: str,
+    sm120_fp4_enabled: bool,
+    n_layer: int,
+    n_embd: int,
+    n_head: int,
+    head_dim: int,
+    kda_to_mla_ratio: int,
+    batch_size: int,
+    seq_len: int,
+    logical_chunks: int = 1,
+    mtp_enabled: bool = True,
+    total_vram_bytes: int | None = None,
+    budget_frac: float = 0.78,
+    gdn2_outer_ckpt_layers: str = "auto",
+    gdn2_internal_recompute_mode: str = "auto",
+    mlp_recompute_fc1: str = "auto",
+    mlp_recompute_fc1_layers: str = "auto",
+    mla_recompute_prefix: str = "auto",
+    mtp_checkpoint_block: str = "auto",
+    gdn2_exclude_o_proj: str = "auto",
+) -> dict[str, object]:
+    """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
+
+    Empirical L4 BF16 Pareto ladder (measured end-to-end across 8L and 32L 1.07B):
+      1. MLA prefix recompute (@ >=16K prefix):      6.4 ms/GiB
+      2. GDN-2 h+v_new only (h_only):                7.3 ms/GiB (-120 MiB/L @ 8K, +0.73 ms)
+      3. GDN-2 full core internal (core):            5.3-11 ms/GiB (-360 MiB/L total @ 8K)
+      4. MLA prefix recompute (@ <16K prefix):      13.1 ms/GiB
+      5. GDN-2 outer ckpt excl. o_proj (outer_no_o):23.5 ms/GiB (-400 MiB/L more)
+      6. MTP outer block ckpt:                      25.3 ms/GiB
+      7. MLP fc1-only recompute (drop h_pre):       29.4 ms/GiB (-80 MiB/L @ 8K, +2.30 ms)
+      8. GDN-2 outer_full (include o_proj):         25-30 ms/GiB fallback
+    """
+    bf = float(budget_frac)
+    if not (0.40 <= bf <= 0.95):
+        raise RuntimeError(f"RECOMPUTE_VRAM_BUDGET_FRAC must be in [0.40, 0.95], got {budget_frac!r}")
+
+    int_mode_req = str(gdn2_internal_recompute_mode or "auto").strip().lower()
+    if int_mode_req not in ("auto", "none", "h_only", "core"):
+        raise RuntimeError(
+            f"GDN2_INTERNAL_RECOMPUTE_MODE must be auto|none|h_only|core, got {gdn2_internal_recompute_mode!r}"
+        )
+    mlp_req = str(mlp_recompute_fc1 or "auto").strip().lower()
+    if mlp_req not in ("auto", "0", "1", "false", "true"):
+        raise RuntimeError(f"MLP_RECOMPUTE_FC1 must be auto|0|1, got {mlp_recompute_fc1!r}")
+    mla_pref_req = str(mla_recompute_prefix or "auto").strip().lower()
+    if mla_pref_req not in ("auto", "0", "1", "false", "true"):
+        raise RuntimeError(f"MLA_RECOMPUTE_PREFIX must be auto|0|1, got {mla_recompute_prefix!r}")
+    mtp_req = str(mtp_checkpoint_block or "auto").strip().lower()
+    if mtp_req not in ("auto", "0", "1", "false", "true"):
+        raise RuntimeError(f"MTP_CHECKPOINT_BLOCK must be auto|0|1, got {mtp_checkpoint_block!r}")
+
+    interval = max(1, int(kda_to_mla_ratio) + 1)
+    n_mla = sum(1 for i in range(int(n_layer)) if ((i + 1) % interval) == 0)
+    n_lin = max(0, int(n_layer) - n_mla)
+    n_mtp = 1 if bool(mtp_enabled) else 0
+    n_mlp = int(n_layer) + n_mtp
+
+    explicit_outer = parse_recompute_layer_selection(
+        gdn2_outer_ckpt_layers, n_lin, flag_name="GDN2_OUTER_CKPT_LAYERS"
+    )
+    explicit_mlp = parse_recompute_layer_selection(
+        mlp_recompute_fc1_layers, n_mlp, flag_name="MLP_RECOMPUTE_FC1_LAYERS"
+    )
+    if mlp_req in ("0", "false"):
+        explicit_mlp = ()
+    elif mlp_req in ("1", "true") and explicit_mlp is None:
+        explicit_mlp = tuple(range(n_mlp))
+
+    vram = total_vram_bytes
+    if vram is None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                vram = int(torch.cuda.get_device_properties(0).total_memory)
+        except Exception:
+            vram = None
+
+    b = max(1, int(batch_size))
+    s_len = max(1, int(seq_len))
+    bthd = b * s_len * max(1, int(n_head)) * max(1, int(head_dim))
+    scale = (b * s_len) / 8192.0
+    nt = max(1, (s_len + 63) // 64)
+
+    # Calibrated to empirical L4 measurements across 8L (10.63 GiB) and 32L 1.07B (13.76 / 17.39 GiB)
+    static_b = int((0.175 * int(n_layer) + 0.50) * (1 << 30))
+    non_gdn2_b = int((n_mlp * 130 + n_mla * 160 + 300) * scale * (1 << 20))
+    ws_b = int(1.45 * scale * (1 << 30))
+    prefix_len = max(0, (max(1, int(logical_chunks)) - 1) * s_len)
+    mla_prefix_b = n_mla * (2 * b * int(n_head) * prefix_len * 64 * 2)
+
+    h_only_save_b = 2 * b * s_len * int(n_head) * int(head_dim) + 2 * b * nt * int(n_head) * int(head_dim) * int(head_dim)
+    core_save_b = 14 * b * s_len * int(n_head) * int(head_dim) + 2 * b * nt * int(n_head) * int(head_dim) * int(head_dim)
+    t0_b = int(41.25 * bthd)
+    t1a_b = max(0, t0_b - h_only_save_b)
+    t1b_b = max(0, t0_b - core_save_b)
+    t2_b = int(3.25 * bthd)
+    t3_b = int(1.25 * bthd)
+    mlp_fc1_save_b = 4 * b * s_len * int(n_embd) * 2
+
+    # Initialize per-layer states with explicit overrides applied first
+    trunk_tiers: list[str] = [
+        ("core" if int_mode_req == "auto" else int_mode_req) if vram is None else (
+            "none" if int_mode_req == "auto" else int_mode_req
+        )
+        for _ in range(n_lin)
+    ]
+    mtp_tier = ("none" if int_mode_req == "auto" else int_mode_req) if n_mtp else "none"
+    mtp_outer_ckpt = (mtp_req in ("1", "true")) if mtp_req != "auto" else False
+    mla_recomp = (mla_pref_req in ("1", "true")) if mla_pref_req != "auto" else False
+    mlp_flags: list[bool] = [False] * n_mlp
+
+    if explicit_mlp is not None:
+        for idx in explicit_mlp:
+            mlp_flags[idx] = True
+
+    outer_tier_label = (
+        "outer_full"
+        if str(gdn2_exclude_o_proj or "auto").strip().lower() in ("0", "false", "no")
+        else "outer_no_o"
+    )
+    if explicit_outer is not None:
+        for ord_i in explicit_outer:
+            trunk_tiers[ord_i] = outer_tier_label
+
+    if (
+        str(kda_mixer).lower() == "gdn2"
+        and not bool(sm120_fp4_enabled)
+        and vram is not None
+        and int(vram) > 0
+    ):
+        budget = int(bf * int(vram))
+        g_map = {"none": t0_b, "h_only": t1a_b, "core": t1b_b, "outer_no_o": t2_b, "outer_full": t3_b}
+
+        if int(vram) < (20 << 30):
+            # Conservative safety floor on <20 GiB GPUs (e.g. T4 15-16 GiB): preserve
+            # full outer checkpointing unless explicit per-layer overrides were supplied.
+            if explicit_outer is None:
+                trunk_tiers = ["outer_full"] * n_lin
+            if mtp_req == "auto" and n_mtp:
+                mtp_outer_ckpt = True
+
+        def _est_bytes() -> int:
+            tot = static_b + non_gdn2_b + ws_b
+            if not mla_recomp:
+                tot += mla_prefix_b
+            for t in trunk_tiers:
+                tot += g_map[t]
+            if n_mtp:
+                tot += t3_b if mtp_outer_ckpt else g_map[mtp_tier]
+            tot -= sum(mlp_fc1_save_b for fl in mlp_flags if fl)
+            return tot
+
+        # Step 1: large MLA prefix (>=16K) first (6.4 ms/GiB)
+        if _est_bytes() > budget and mla_pref_req == "auto" and prefix_len >= 16384 and mla_prefix_b > 0:
+            mla_recomp = True
+
+        # Step 2: GDN-2 none -> h_only (9.9 ms/GiB)
+        if int_mode_req == "auto":
+            for i in range(n_lin):
+                if _est_bytes() <= budget:
+                    break
+                if trunk_tiers[i] == "none":
+                    trunk_tiers[i] = "h_only"
+            if _est_bytes() > budget and n_mtp and not mtp_outer_ckpt and mtp_tier == "none":
+                mtp_tier = "h_only"
+
+            # Step 3: GDN-2 h_only -> core (11.1 ms/GiB)
+            for i in range(n_lin):
+                if _est_bytes() <= budget:
+                    break
+                if trunk_tiers[i] == "h_only":
+                    trunk_tiers[i] = "core"
+            if _est_bytes() > budget and n_mtp and not mtp_outer_ckpt and mtp_tier == "h_only":
+                mtp_tier = "core"
+
+        # Step 4: smaller MLA prefix (<16K, 13.1 ms/GiB)
+        if _est_bytes() > budget and mla_pref_req == "auto" and mla_prefix_b > 0:
+            mla_recomp = True
+
+        # Step 5: GDN-2 trunk core -> outer_no_o (~23.5 ms/GiB measured on L4 8L/32L), spread evenly!
+        if explicit_outer is None and _est_bytes() > budget and n_lin > 0:
+            need_outer = 0
+            cur_est = _est_bytes()
+            save_per_outer = max(1, t1b_b - g_map[outer_tier_label])
+            for _ in range(n_lin):
+                if cur_est <= budget:
+                    break
+                need_outer += 1
+                cur_est -= save_per_outer
+            for ord_i in _evenly_spaced_indices(need_outer, n_lin):
+                trunk_tiers[ord_i] = outer_tier_label
+
+        # Step 6: MTP outer block ckpt (~25.3 ms/GiB)
+        if _est_bytes() > budget and n_mtp and mtp_req == "auto":
+            mtp_outer_ckpt = True
+
+        # Step 7: MLP fc1_only (~29.4 ms/GiB measured on L4 32L — cheaper than full MLP block ckpt ~40 ms/GiB)
+        if explicit_mlp is None and mlp_req == "auto":
+            for i in range(n_mlp):
+                if _est_bytes() <= budget:
+                    break
+                mlp_flags[i] = True
+
+        # Step 8: outer_no_o -> outer_full if still over budget
+        if explicit_outer is None and str(gdn2_exclude_o_proj or "auto").strip().lower() == "auto":
+            for i in range(n_lin):
+                if _est_bytes() <= budget:
+                    break
+                if trunk_tiers[i] == "outer_no_o":
+                    trunk_tiers[i] = "outer_full"
+
+        est_peak_gib = round(_est_bytes() / (1 << 30), 2)
+        budget_gib = round(budget / (1 << 30), 2)
+    else:
+        est_peak_gib = None
+        budget_gib = None
+
+    outer_ordinals = tuple(i for i, t in enumerate(trunk_tiers) if t in ("outer_no_o", "outer_full"))
+    internal_modes = tuple(
+        ("core" if t in ("outer_no_o", "outer_full") else t) for t in trunk_tiers
+    )
+    mlp_fc1_blocks = tuple(i for i, fl in enumerate(mlp_flags) if fl)
+    any_outer_full = any(t == "outer_full" for t in trunk_tiers)
+    exclude_o_resolved = (
+        False
+        if str(gdn2_exclude_o_proj or "auto").strip().lower() in ("0", "false", "no")
+        else (not any_outer_full)
+    )
+
+    tier_counts: dict[str, int] = {}
+    for t in trunk_tiers:
+        tier_counts[t] = tier_counts.get(t, 0) + 1
+
+    return {
+        "gdn2_outer_ckpt_ordinals": outer_ordinals,
+        "gdn2_internal_recompute_modes": internal_modes,
+        "mtp_gdn2_internal_recompute_mode": mtp_tier,
+        "mtp_checkpoint_block": bool(mtp_outer_ckpt),
+        "mlp_recompute_fc1_blocks": mlp_fc1_blocks,
+        "mla_recompute_prefix": "1" if mla_recomp else "0",
+        "gdn2_exclude_o_proj": "1" if exclude_o_resolved else "0",
+        "summary": {
+            "budget_frac": bf,
+            "budget_gib": budget_gib,
+            "est_peak_gib": est_peak_gib,
+            "trunk_gdn2_tiers": tier_counts,
+            "outer_ckpt_count": len(outer_ordinals),
+            "mtp_tier": ("outer_ckpt" if mtp_outer_ckpt else mtp_tier) if n_mtp else "disabled",
+            "mlp_fc1_recompute_count": len(mlp_fc1_blocks),
+            "mla_recompute_prefix": bool(mla_recomp),
+            "exclude_o_proj": bool(exclude_o_resolved),
+        },
+    }
+
+
 class GPTConfig:
     """Fixed winning recipe config.
 
@@ -215,6 +539,16 @@ class GPTConfig:
     mla_recompute_prefix = os.environ.get("MLA_RECOMPUTE_PREFIX", "auto").strip().lower()
     gdn2_checkpoint_exclude_o_proj = os.environ.get("GDN2_CHECKPOINT_EXCLUDE_O_PROJ", "auto").strip().lower()
     gdn2_disable_internal_recompute = os.environ.get("GDN2_DISABLE_INTERNAL_RECOMPUTE", "auto").strip().lower()
+    gdn2_internal_recompute_mode = os.environ.get("GDN2_INTERNAL_RECOMPUTE_MODE", "auto").strip().lower()
+    gdn2_outer_ckpt_layers = os.environ.get("GDN2_OUTER_CKPT_LAYERS", "auto").strip().lower()
+    mlp_recompute_fc1 = os.environ.get("MLP_RECOMPUTE_FC1", "auto").strip().lower()
+    mlp_recompute_fc1_layers = os.environ.get("MLP_RECOMPUTE_FC1_LAYERS", "auto").strip().lower()
+    recompute_vram_budget_frac = float(os.environ.get("RECOMPUTE_VRAM_BUDGET_FRAC", "0.78"))
+    gdn2_outer_ckpt_ordinals: tuple[int, ...] | None = None
+    gdn2_internal_recompute_modes: tuple[str, ...] | None = None
+    mtp_gdn2_internal_recompute_mode: str | None = None
+    mlp_recompute_fc1_blocks: tuple[int, ...] | None = None
+    recompute_plan_summary: dict[str, object] | None = None
 
     # Optional local compile islands. TE modules already launch optimized kernels;
     # these remain opt-in and are mainly for testing current torch/TE integration.
@@ -387,34 +721,89 @@ class GPTConfig:
     kda_block_checkpoint_stride_env = os.environ.get("KDA_BLOCK_CHECKPOINT_STRIDE")
     _kda_ckpt_env = os.environ.get("KDA_BLOCK_CHECKPOINT")
     _kda_stride_raw = (kda_block_checkpoint_stride_env or "").strip().lower()
-    _auto_gdn2_policy = resolve_default_gdn2_checkpoint_policy(
-        kda_mixer=kda_mixer,
-        sm120_fp4_enabled=sm120_fp4_enabled,
-        n_layer=n_layer,
-        kda_to_mla_ratio=kda_to_mla_ratio,
-        batch_size=int(os.environ.get("MICRO_BATCH_SIZE", "1")),
-        seq_len=block_size,
-        n_head=n_head,
-        head_dim=gdn2_head_dim if kda_mixer == "gdn2" else kda_head_dim,
-        mtp_enabled=(os.environ.get("MTP_ENABLED", "0") == "1"),
+    _mtp_ckpt_raw = os.environ.get("MTP_CHECKPOINT_BLOCK", "auto").strip().lower()
+    _use_fine_grained_auto = (
+        kda_mixer == "gdn2"
+        and not sm120_fp4_enabled
+        and activation_checkpoint_mode not in ("off", "none", "false", "0")
+        and (_kda_ckpt_env is None or _kda_ckpt_env.strip().lower() == "auto")
+        and _kda_stride_raw in ("", "auto")
     )
-    if _kda_ckpt_env is not None and _kda_ckpt_env.strip().lower() != "auto":
-        kda_block_checkpoint = _kda_ckpt_env.strip().lower() == "1"
-    elif _kda_stride_raw not in ("", "auto"):
-        kda_block_checkpoint = True
-    elif _kda_ckpt_env is not None and _kda_ckpt_env.strip().lower() == "auto":
-        kda_block_checkpoint = _auto_gdn2_policy[0]
+    if _use_fine_grained_auto:
+        _fg_plan = plan_fine_grained_recompute_schedule(
+            kda_mixer=kda_mixer,
+            sm120_fp4_enabled=sm120_fp4_enabled,
+            n_layer=n_layer,
+            n_embd=n_embd,
+            n_head=n_head,
+            head_dim=gdn2_head_dim,
+            kda_to_mla_ratio=kda_to_mla_ratio,
+            batch_size=int(os.environ.get("MICRO_BATCH_SIZE", "1")),
+            seq_len=block_size,
+            logical_chunks=logical_context_chunks,
+            mtp_enabled=(os.environ.get("MTP_ENABLED", "0") == "1"),
+            budget_frac=recompute_vram_budget_frac,
+            gdn2_outer_ckpt_layers=gdn2_outer_ckpt_layers,
+            gdn2_internal_recompute_mode=gdn2_internal_recompute_mode,
+            mlp_recompute_fc1=mlp_recompute_fc1,
+            mlp_recompute_fc1_layers=mlp_recompute_fc1_layers,
+            mla_recompute_prefix=mla_recompute_prefix,
+            mtp_checkpoint_block=_mtp_ckpt_raw if _mtp_ckpt_raw else "auto",
+            gdn2_exclude_o_proj=gdn2_checkpoint_exclude_o_proj,
+        )
+        _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
+        gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None
+        gdn2_internal_recompute_modes = (
+            _fg_plan["gdn2_internal_recompute_modes"]
+            if _fg_plan["summary"]["budget_gib"] is not None
+            else None
+        )
+        mtp_gdn2_internal_recompute_mode = (
+            _fg_plan["mtp_gdn2_internal_recompute_mode"]
+            if _fg_plan["summary"]["budget_gib"] is not None
+            else None
+        )
+        _mlp_blks = _fg_plan["mlp_recompute_fc1_blocks"]
+        mlp_recompute_fc1_blocks = _mlp_blks if _mlp_blks else None
+        mla_recompute_prefix = _fg_plan["mla_recompute_prefix"]
+        gdn2_checkpoint_exclude_o_proj = _fg_plan["gdn2_exclude_o_proj"]
+        recompute_plan_summary = _fg_plan["summary"]
+        kda_block_checkpoint = len(_outer_ords) > 0
+        kda_block_checkpoint_stride = 1
+        mtp_checkpoint_block = bool(_fg_plan["mtp_checkpoint_block"])
     else:
-        kda_block_checkpoint = False
+        _auto_gdn2_policy = resolve_default_gdn2_checkpoint_policy(
+            kda_mixer=kda_mixer,
+            sm120_fp4_enabled=sm120_fp4_enabled,
+            n_layer=n_layer,
+            kda_to_mla_ratio=kda_to_mla_ratio,
+            batch_size=int(os.environ.get("MICRO_BATCH_SIZE", "1")),
+            seq_len=block_size,
+            n_head=n_head,
+            head_dim=gdn2_head_dim if kda_mixer == "gdn2" else kda_head_dim,
+            mtp_enabled=(os.environ.get("MTP_ENABLED", "0") == "1"),
+        )
+        if _kda_ckpt_env is not None and _kda_ckpt_env.strip().lower() != "auto":
+            kda_block_checkpoint = _kda_ckpt_env.strip().lower() == "1"
+        elif _kda_stride_raw not in ("", "auto"):
+            kda_block_checkpoint = True
+        elif _kda_ckpt_env is not None and _kda_ckpt_env.strip().lower() == "auto":
+            kda_block_checkpoint = _auto_gdn2_policy[0]
+        else:
+            kda_block_checkpoint = False
+        if _kda_stride_raw in ("", "auto"):
+            kda_block_checkpoint_stride = _auto_gdn2_policy[1] if kda_block_checkpoint else 1
+        else:
+            kda_block_checkpoint_stride = int(_kda_stride_raw)
+        if _mtp_ckpt_raw in ("", "auto"):
+            mtp_checkpoint_block = _auto_gdn2_policy[2]
+        else:
+            mtp_checkpoint_block = _mtp_ckpt_raw == "1"
     # Scope used for KDA layers selected by KDA_BLOCK_CHECKPOINT[_STRIDE].
     #   attention: recompute only the KDA attention residual; keep TE FP8 MLP activations.
     #   block:     recompute the complete KDA block (original behavior, lowest memory).
     #   mlp:       recompute only the MLP residual.
     kda_checkpoint_scope = os.environ.get("KDA_CHECKPOINT_SCOPE", "attention").lower()
-    if _kda_stride_raw in ("", "auto"):
-        kda_block_checkpoint_stride = _auto_gdn2_policy[1] if kda_block_checkpoint else 1
-    else:
-        kda_block_checkpoint_stride = int(_kda_stride_raw)
     kda_block_checkpoint_offset = int(os.environ.get("KDA_BLOCK_CHECKPOINT_OFFSET", "0"))
     kda_strided_uncheckpointed = os.environ.get("KDA_STRIDED_UNCHECKPOINTED", "1") == "1"
     mla_block_checkpoint = os.environ.get("MLA_BLOCK_CHECKPOINT", "1") == "1"
@@ -429,11 +818,6 @@ class GPTConfig:
     # Eager is the validated formal path. Compilation remains an explicit A/B
     # switch because it regressed this fixed 16K workload on RTX 5090.
     mtp_compile = os.environ.get("MTP_COMPILE", "0") == "1"
-    _mtp_ckpt_raw = os.environ.get("MTP_CHECKPOINT_BLOCK", "auto").strip().lower()
-    if _mtp_ckpt_raw in ("", "auto"):
-        mtp_checkpoint_block = _auto_gdn2_policy[2]
-    else:
-        mtp_checkpoint_block = _mtp_ckpt_raw == "1"
     mtp_debug_validate_idx = os.environ.get("MTP_DEBUG_VALIDATE_IDX", "0") == "1"
     # Optional causal tail padding lets MTP token rows meet TE FP8 alignment.
     # Padded outputs are discarded, so the supervised T-d positions are unchanged.

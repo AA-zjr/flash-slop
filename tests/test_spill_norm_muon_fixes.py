@@ -559,6 +559,8 @@ def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
         "GDN2_INTRA_BF16_DOT", "GDN2_BWD_DA_BF16", "GDN2_BWD_INTERMEDIATE_BF16",
         "GDN2_BWD_FACTORED_WY", "GDN2_REQUIRE_BWD_FACTORED_WY", "GDN2_BWD_WY_TILE", "GDN2_REQUIRE_FUSED",
         "GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE",
+        "GDN2_INTERNAL_RECOMPUTE_MODE", "GDN2_OUTER_CKPT_LAYERS",
+        "MLP_RECOMPUTE_FC1", "MLP_RECOMPUTE_FC1_LAYERS", "RECOMPUTE_VRAM_BUDGET_FRAC",
         "KDA_BLOCK_CHECKPOINT_STRIDE", "MTP_CHECKPOINT_BLOCK",
         "MUON_TRITON_FUSED", "MUON_REQUIRE_TRITON_FUSED",
         "MLA_FUSED_PIPELINE", "MLA_GATE_O_MODE", "MLA_DKDV_CONFIG", "MLA_REQUIRE_FUSED",
@@ -2897,12 +2899,239 @@ def test_gate3_gpu_wave9_gdn2_launch_vram_and_zero_spill() -> None:
                 os.environ[k] = v
 
 
+def test_gate0_fine_grained_recompute_planner_and_switches() -> None:
+    """Gate 0 CPU verification for fine-grained recomputation switches, Pareto planner, and MLP fc1 recompute."""
+    from speed.mlp.fused_silu_mlp import fused_silu_mlp, get_fused_mlp_stats
+    from speed.model.config import parse_recompute_layer_selection, plan_fine_grained_recompute_schedule
+
+    # 1. Layer selection parser & fail-closed validation
+    assert parse_recompute_layer_selection("auto", 24, flag_name="T") is None
+    assert parse_recompute_layer_selection("0", 24, flag_name="T") == ()
+    assert parse_recompute_layer_selection("none", 24, flag_name="T") == ()
+    assert parse_recompute_layer_selection("all", 6, flag_name="T") == (0, 1, 2, 3, 4, 5)
+    assert parse_recompute_layer_selection("4", 8, flag_name="T") == (0, 2, 4, 6)
+    assert parse_recompute_layer_selection("5,1,3", 8, flag_name="T") == (1, 3, 5)
+    for bad in ("-1", "25", "0,99", "bogus"):
+        try:
+            parse_recompute_layer_selection(bad, 24, flag_name="T")
+            raise AssertionError(f"Expected RuntimeError for {bad!r}")
+        except RuntimeError:
+            pass
+
+    # 2. Pareto planner across GPU & depth envelopes
+    p_l4_8l = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=8, n_embd=1280, n_head=20, head_dim=128,
+        kda_to_mla_ratio=3, batch_size=1, seq_len=8192, logical_chunks=2, mtp_enabled=True,
+        total_vram_bytes=22 << 30,
+    )
+    assert p_l4_8l["gdn2_outer_ckpt_ordinals"] == ()
+    assert all(m == "none" for m in p_l4_8l["gdn2_internal_recompute_modes"])
+    assert p_l4_8l["mlp_recompute_fc1_blocks"] == ()
+    assert p_l4_8l["mla_recompute_prefix"] == "0"
+
+    p_5090_32l = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, n_embd=1280, n_head=20, head_dim=128,
+        kda_to_mla_ratio=3, batch_size=1, seq_len=8192, logical_chunks=4, mtp_enabled=True,
+        total_vram_bytes=32 << 30,
+    )
+    assert p_5090_32l["gdn2_outer_ckpt_ordinals"] == (), f"5090 32G @ 8K should avoid outer ckpt: {p_5090_32l}"
+    assert not p_5090_32l["mtp_checkpoint_block"]
+
+    p_a100_40g = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, n_embd=1280, n_head=20, head_dim=128,
+        kda_to_mla_ratio=3, batch_size=1, seq_len=8192, logical_chunks=4, mtp_enabled=True,
+        total_vram_bytes=40 << 30,
+    )
+    assert p_a100_40g["gdn2_outer_ckpt_ordinals"] == ()
+    assert "h_only" in p_a100_40g["gdn2_internal_recompute_modes"]
+
+    p_h100_16k = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, n_embd=1280, n_head=20, head_dim=128,
+        kda_to_mla_ratio=3, batch_size=1, seq_len=16384, logical_chunks=4, mtp_enabled=True,
+        total_vram_bytes=80 << 30,
+    )
+    assert p_h100_16k["gdn2_outer_ckpt_ordinals"] == (), f"H100 80G @ 16K should need 0 outer ckpt: {p_h100_16k}"
+
+    # Fail-closed validation on invalid switches
+    for kwargs in (
+        {"gdn2_internal_recompute_mode": "invalid"},
+        {"mlp_recompute_fc1": "maybe"},
+        {"budget_frac": 0.10},
+    ):
+        try:
+            plan_fine_grained_recompute_schedule(
+                kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=8, n_embd=1280, n_head=20, head_dim=128,
+                kda_to_mla_ratio=3, batch_size=1, seq_len=8192, total_vram_bytes=22 << 30, **kwargs,
+            )
+            raise AssertionError(f"Expected RuntimeError for {kwargs}")
+        except RuntimeError:
+            pass
+
+    # 3. CPU parity of FusedSiLUMLP recompute_fc1=True vs False
+    torch.manual_seed(910)
+    x0 = torch.randn((1, 64, 64), dtype=torch.float32) * 0.25
+    w10 = torch.randn((256, 64), dtype=torch.float32) * 0.1
+    w20 = torch.randn((64, 256), dtype=torch.float32) * 0.1
+    dy0 = torch.randn_like(x0) * 0.25
+
+    x_a, w1_a, w2_a = (t.clone().requires_grad_(True) for t in (x0, w10, w20))
+    y_a = fused_silu_mlp(x_a, w1_a, w2_a, recompute_fc1=False)
+    y_a.backward(dy0)
+
+    get_fused_mlp_stats(reset=True)
+    x_b, w1_b, w2_b = (t.clone().requires_grad_(True) for t in (x0, w10, w20))
+    y_b = fused_silu_mlp(x_b, w1_b, w2_b, recompute_fc1=True)
+    y_b.backward(dy0)
+    st = get_fused_mlp_stats()
+    assert st["fc1_recompute_hits"] == 1, st
+    for nm, a, b in (("y", y_a, y_b), ("dx", x_a.grad, x_b.grad), ("dw1", w1_a.grad, w1_b.grad), ("dw2", w2_a.grad, w2_b.grad)):
+        assert_tensor_close(a, b, name=f"mlp_fc1_recomp_cpu.{nm}", max_rel_l2=1e-5, min_cos=0.999999)
+    print("[Gate 0] PASS: Fine-grained recompute planner, switches, fail-closed & MLP fc1 recompute CPU parity")
+
+
+def test_gate1_gpu_fine_grained_recompute_parity_and_vram() -> None:
+    """Gate 1 + Gate 3 GPU verification for fine-grained recomputation modes:
+    - GDN-2 internal_recompute_mode in ('none', 'h_only', 'core'): exact parity, monotonic VRAM drop,
+      exact hit counters, and h_only launches ONLY fwd_h in backward (no gate_cumsum / recompute_w_u).
+    - FusedSiLUMLP recompute_fc1=True vs False: exact BF16 parity + -h_pre saved VRAM + counter.
+    """
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        print("[Gate 1 FineRecomp] SKIP (no CUDA BF16)")
+        return
+
+    from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats
+    from speed.gdn2 import GDN2Attention, get_gdn2_runtime_stats, install_gdn2_optimizations
+    from speed.mlp.fused_silu_mlp import fused_silu_mlp, get_fused_mlp_stats
+    from speed.model.config import GPTConfig
+
+    dev = torch.device("cuda")
+    dtype = torch.bfloat16
+    B, T, H, K = 1, 2048, 20, 128
+
+    cfg = GPTConfig()
+    for attr, val in (
+        ("n_layer", 8), ("n_embd", 1280), ("n_head", H), ("block_size", T),
+        ("kimi_linear_enabled", True), ("kda_to_mla_ratio", 3), ("kda_mixer", "gdn2"),
+        ("gdn2_head_dim", K), ("gdn2_expand_v", 1.0), ("gdn2_num_v_heads", H),
+        ("gdn2_short_conv_kernel_size", 4), ("gdn2_use_short_conv", True),
+        ("gdn2_allow_neg_eigval", False), ("gdn2_safe_gate", True),
+        ("gdn2_gate_lower_bound", -5.0), ("gdn2_fused", True),
+        ("gdn2_fuse_in_norm", False), ("gdn2_decay_precision", "bf16"),
+        ("gdn2_bw_precision", "bf16"), ("gdn2_out_gate_precision", "bf16"),
+        ("fp8_enabled", False), ("sm120_fp4_enabled", False),
+        ("activation_checkpoint_mode", "none"), ("kda_block_checkpoint", False),
+        ("gdn2_disable_internal_recompute", "auto"),
+    ):
+        setattr(cfg, attr, val)
+
+    torch.manual_seed(920)
+    mod = GDN2Attention(cfg, layer_idx=0).to(device=dev, dtype=dtype)
+    mod.A_log.data = mod.A_log.data.float()
+    mod.dt_bias.data = mod.dt_bias.data.float()
+    install_gdn2_optimizations(mod, cfg)
+
+    x0 = (torch.randn((B, T, 1280), device=dev, dtype=torch.float32) * 0.2).to(dtype)
+    dy0 = (torch.randn((B, T, 1280), device=dev, dtype=torch.float32) * 0.2).to(dtype)
+
+    def _run_gdn2_mode(mode_name: str):
+        mod.internal_recompute_mode = mode_name
+        mod.disable_internal_recompute = (mode_name == "none")
+        poison_cuda_allocator()
+        get_gdn2_runtime_stats(reset=True)
+        get_gdn2_bwd_stats(reset=True)
+        seen: set[int] = set()
+        saved_b = 0
+
+        def _pack(t):
+            nonlocal saved_b
+            if isinstance(t, torch.Tensor) and t.is_cuda:
+                ptr = t.untyped_storage().data_ptr()
+                if ptr not in seen:
+                    seen.add(ptr)
+                    saved_b += int(t.untyped_storage().nbytes())
+            return t
+
+        xt = x0.detach().clone().requires_grad_(True)
+        mod.zero_grad(set_to_none=True)
+        with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
+            yt = mod(xt)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as pf_bwd:
+            yt.backward(dy0)
+            torch.cuda.synchronize()
+        bwd_names = [e.key for e in pf_bwd.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+        grads = (yt.detach(), xt.grad.detach(), mod.in_proj.weight.grad.detach(), mod.A_log.grad.detach())
+        return grads, saved_b, get_gdn2_runtime_stats(), get_gdn2_bwd_stats(), bwd_names
+
+    g_none, b_none, st_none, sb_none, kn_none = _run_gdn2_mode("none")
+    g_honly, b_honly, st_honly, sb_honly, kn_honly = _run_gdn2_mode("h_only")
+    g_core, b_core, st_core, sb_core, kn_core = _run_gdn2_mode("core")
+
+    assert st_none["direct_retain_hits"] == 1 and st_none["h_only_recompute_calls"] == 0, st_none
+    assert st_honly["h_only_recompute_calls"] == 1 and sb_honly["partial_h_only_recompute_hits"] == 1 and sb_honly["full_core_recompute_hits"] == 0, (st_honly, sb_honly)
+    assert st_core["core_recompute_calls"] == 1 and sb_core["full_core_recompute_hits"] == 1, (st_core, sb_core)
+
+    # Verify h_only backward recomputes ONLY fwd_h (no kda_gate_chunk_cumsum or recompute_w_u!)
+    assert any("chunk_gated_delta_rule_fwd_kernel_h" in n for n in kn_honly), f"h_only missing fwd_h in bwd: {kn_honly}"
+    assert not any("kda_gate_chunk_cumsum" in n for n in kn_honly), f"h_only must NOT run gate_cumsum in bwd: {kn_honly}"
+    assert not any("recompute_w_u_fwd_gdn2" in n for n in kn_honly), f"h_only must NOT run recompute_w_u in bwd: {kn_honly}"
+    assert not any("chunk_gated_delta_rule_fwd_kernel_h" in n for n in kn_none), f"none must NOT run fwd_h in bwd: {kn_none}"
+
+    # Verify exact saved VRAM reductions: h_only saves 30 MiB @ T=2048; core saves 90 MiB @ T=2048
+    assert (b_none - b_honly) >= 29 * (1 << 20), f"h_only VRAM drop too small: {(b_none - b_honly)/(1<<20):.1f} MiB"
+    assert (b_none - b_core) >= 88 * (1 << 20), f"core VRAM drop too small: {(b_none - b_core)/(1<<20):.1f} MiB"
+
+    for mode_tag, gs in (("h_only", g_honly), ("core", g_core)):
+        for nm, a, b in zip(("y", "dx", "dW_in", "dA"), g_none, gs):
+            assert_tensor_close(a, b, name=f"gdn2_recomp_{mode_tag}.{nm}", max_rel_l2=2e-3, min_cos=0.9999)
+
+    # Verify FusedSiLUMLP recompute_fc1=True on CUDA BF16: exact parity + exact -h_pre VRAM saving
+    xm = (torch.randn((1, 4096, 1280), device=dev, dtype=torch.float32) * 0.2).to(dtype)
+    w1m = (torch.randn((5120, 1280), device=dev, dtype=torch.float32) * 0.05).to(dtype)
+    w2m = (torch.randn((1280, 5120), device=dev, dtype=torch.float32) * 0.05).to(dtype)
+    dym = (torch.randn_like(xm) * 0.2).to(dtype)
+
+    def _run_mlp(recomp: bool):
+        get_fused_mlp_stats(reset=True)
+        seen_m: set[int] = set()
+        sb_m = 0
+
+        def _pack_m(t):
+            nonlocal sb_m
+            if isinstance(t, torch.Tensor) and t.is_cuda:
+                p = t.untyped_storage().data_ptr()
+                if p not in seen_m:
+                    seen_m.add(p)
+                    sb_m += int(t.untyped_storage().nbytes())
+            return t
+
+        xa, w1a, w2a = (t.detach().clone().requires_grad_(True) for t in (xm, w1m, w2m))
+        with torch.autograd.graph.saved_tensors_hooks(_pack_m, lambda t: t):
+            ya = fused_silu_mlp(xa, w1a, w2a, recompute_fc1=recomp)
+        ya.backward(dym)
+        return (ya.detach(), xa.grad.detach(), w1a.grad.detach(), w2a.grad.detach()), sb_m, get_fused_mlp_stats()
+
+    m_off, mb_off, mst_off = _run_mlp(False)
+    m_on, mb_on, mst_on = _run_mlp(True)
+    assert mst_off["fc1_recompute_hits"] == 0 and mst_on["fc1_recompute_hits"] == 1, (mst_off, mst_on)
+    # 4096 * 5120 * 2 bytes = 40 MiB h_pre eliminated!
+    assert (mb_off - mb_on) >= 39 * (1 << 20), f"MLP fc1 recompute VRAM drop too small: {(mb_off - mb_on)/(1<<20):.1f} MiB"
+    for nm, a, b in zip(("y", "dx", "dw1", "dw2"), m_off, m_on):
+        assert_tensor_close(a, b, name=f"mlp_fc1_recomp_gpu.{nm}", max_rel_l2=1e-3, min_cos=0.99999)
+
+    print(
+        f"[Gate 1+3 FineRecomp] PASS: GDN2 VRAM none={b_none/(1<<20):.1f} -> h_only={b_honly/(1<<20):.1f} -> "
+        f"core={b_core/(1<<20):.1f} MiB (parity <2e-3, h_only bwd runs fwd_h only) | "
+        f"MLP fc1_recomp VRAM {mb_off/(1<<20):.1f} -> {mb_on/(1<<20):.1f} MiB (-{(mb_off-mb_on)/(1<<20):.1f} MiB)"
+    )
+
+
 if __name__ == "__main__":
     test_gate0_muon_threshold_and_single_source_of_truth()
     test_gate0_triton_spill_free_config_contracts()
     test_gate0_block_state_dict_and_native_isolation()
     test_gate0_gdn2_split_linear_and_g_up_cpu_parity()
     test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity()
+    test_gate0_fine_grained_recompute_planner_and_switches()
     test_gate1_gpu_fused_add_rmsnorm_parity()
     test_gate1_gpu_fused_gate_linear_bwd_parity()
     test_gate1_gpu_gdn2_fused_gates_and_conv_bwd_parity()
@@ -2914,6 +3143,7 @@ if __name__ == "__main__":
     test_gate1_gpu_wave7_p0_muon_clip_gdn2_parity()
     test_gate1_gpu_wave8_gdn2_factored_wy_parity()
     test_gate1_gpu_wave9_gdn2_bf16_and_all_fusions_parity()
+    test_gate1_gpu_fine_grained_recompute_parity_and_vram()
     test_gate3_gpu_wave9_gdn2_launch_vram_and_zero_spill()
     test_gate3_gpu_kernel_ledger_and_zero_spills()
     print("ALL TESTS PASSED")

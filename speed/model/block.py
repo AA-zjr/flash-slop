@@ -45,6 +45,17 @@ class Block(nn.Module):
         self._gdn2_ckpt_exclude_o_policy = str(
             getattr(config, "gdn2_checkpoint_exclude_o_proj", "auto")
         ).lower()
+        _outer_ords = getattr(config, "gdn2_outer_ckpt_ordinals", None)
+        self._gdn2_outer_ckpt_ordinals = (
+            frozenset(int(i) for i in _outer_ords) if _outer_ords is not None else None
+        )
+        _mlp_fc1_blocks = getattr(config, "mlp_recompute_fc1_blocks", None)
+        if _mlp_fc1_blocks is not None:
+            self._mlp_recompute_fc1 = self.layer_idx in set(int(i) for i in _mlp_fc1_blocks)
+        else:
+            self._mlp_recompute_fc1 = str(
+                getattr(config, "mlp_recompute_fc1", "auto")
+            ).strip().lower() in ("1", "true")
 
         self.mixer_kind = "MLA"
         if self.is_kda_layer and str(getattr(config, "kda_mixer", "kda")).lower() == "gdn2":
@@ -75,6 +86,8 @@ class Block(nn.Module):
             return False
         if not self._kda_block_checkpoint:
             return False
+        if self._gdn2_outer_ckpt_ordinals is not None:
+            return self._kda_ordinal in self._gdn2_outer_ckpt_ordinals
         if self._kda_block_checkpoint_stride > 1 and self._kda_ordinal >= 0:
             return (self._kda_ordinal % self._kda_block_checkpoint_stride) == self._kda_block_checkpoint_offset
         return True
@@ -92,7 +105,7 @@ class Block(nn.Module):
             raise RuntimeError(f"GDN2_CHECKPOINT_EXCLUDE_O_PROJ must be auto|0|1, got {p!r}")
         if x.is_cuda and torch.cuda.is_available():
             total_mem = torch.cuda.get_device_properties(x.device).total_memory
-            if total_mem >= (40 << 30):
+            if total_mem >= (20 << 30) and self._loop_steps <= 1:
                 return True
         return bool(self._fp8_enabled and self._loop_steps <= 1)
 
@@ -110,7 +123,12 @@ class Block(nn.Module):
         from speed.mlp import can_fuse_silu_mlp, fused_silu_mlp
 
         if not self.mlp_fuses_norm and can_fuse_silu_mlp(self.mlp):
-            return fused_silu_mlp(h, self.mlp[0].weight, self.mlp[2].weight)
+            return fused_silu_mlp(
+                h,
+                self.mlp[0].weight,
+                self.mlp[2].weight,
+                recompute_fc1=bool(self.training and self._mlp_recompute_fc1),
+            )
         return self.mlp(h)
 
     def _mlp_residual(self, x, attn_delta=None):

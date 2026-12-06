@@ -68,6 +68,7 @@ _FUSED_MLP_STATS: dict[str, int] = {
     "bwd_hits": 0,
     "triton_fwd_hits": 0,
     "triton_bwd_hits": 0,
+    "fc1_recompute_hits": 0,
     "fallback_hits": 0,
 }
 
@@ -193,6 +194,7 @@ class FusedSiLUMLPFunc(torch.autograd.Function):
         x: torch.Tensor,
         w1: torch.Tensor,
         w2: torch.Tensor,
+        recompute_fc1: bool = False,
     ) -> torch.Tensor:
         orig_shape = x.shape
         D = orig_shape[-1]
@@ -210,6 +212,7 @@ class FusedSiLUMLPFunc(torch.autograd.Function):
         w2_run = w2 if w2.dtype == run_dtype else w2.to(run_dtype)
 
         need_any_grad = any(ctx.needs_input_grad)
+        do_recompute_fc1 = bool(recompute_fc1) and need_any_grad
         fwd_chunk_t = _mlp_chunk_rows(
             M, H_ff, x_2d.element_size(), target_bytes=_TARGET_FWD_CHUNK_BYTES
         )
@@ -217,14 +220,15 @@ class FusedSiLUMLPFunc(torch.autograd.Function):
             M, H_ff, x_2d.element_size(), target_bytes=_TARGET_BWD_CHUNK_BYTES
         )
 
+        save_h_pre = need_any_grad and not do_recompute_fc1
         h_pre = (
             torch.empty((M, H_ff), device=x_2d.device, dtype=run_dtype)
-            if need_any_grad
+            if save_h_pre
             else None
         )
         h_scratch = (
             None
-            if need_any_grad
+            if save_h_pre
             else torch.empty((fwd_chunk_t, H_ff), device=x_2d.device, dtype=run_dtype)
         )
         a_buf = torch.empty((fwd_chunk_t, H_ff), device=x_2d.device, dtype=run_dtype)
@@ -244,7 +248,6 @@ class FusedSiLUMLPFunc(torch.autograd.Function):
         del a_buf, h_scratch
 
         if need_any_grad:
-            assert h_pre is not None
             ctx.save_for_backward(x_2d, h_pre, w1_run, w2_run)
         ctx.orig_shape = orig_shape
         ctx.chunk_t = bwd_chunk_t
@@ -256,9 +259,9 @@ class FusedSiLUMLPFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        need_dx, need_dw1, need_dw2 = ctx.needs_input_grad
+        need_dx, need_dw1, need_dw2 = ctx.needs_input_grad[:3]
         if not (need_dx or need_dw1 or need_dw2):
-            return None, None, None
+            return None, None, None, None
 
         x_2d, h_pre, w1_run, w2_run = ctx.saved_tensors
         M, D = x_2d.shape
@@ -290,13 +293,27 @@ class FusedSiLUMLPFunc(torch.autograd.Function):
             if need_dw2
             else None
         )
+        recompute_fc1 = h_pre is None
+        h_buf = (
+            torch.empty((chunk_t, H_ff), device=x_2d.device, dtype=run_dtype)
+            if recompute_fc1
+            else None
+        )
+        w1_t = w1_run.t() if recompute_fc1 else None
+        if recompute_fc1:
+            _FUSED_MLP_STATS["fc1_recompute_hits"] += 1
 
         for start in range(0, M, chunk_t):
             end = min(start + chunk_t, M)
             m = end - start
             is_first = start == 0
             dout_c = dout_2d[start:end]
-            h_c = h_pre[start:end]
+            if recompute_fc1:
+                assert h_buf is not None and w1_t is not None
+                h_c = h_buf[:m]
+                torch.mm(x_2d[start:end], w1_t, out=h_c)
+            else:
+                h_c = h_pre[start:end]
             a_c = a_buf[:m] if a_buf is not None else None
 
             if need_dh:
@@ -333,7 +350,7 @@ class FusedSiLUMLPFunc(torch.autograd.Function):
                     else:
                         dw1.addmm_(dh_c.t(), x_c, beta=1.0, alpha=dw_alpha)
 
-        del da_buf, a_buf
+        del da_buf, a_buf, h_buf
 
         if dx is not None:
             dx = dx.view(ctx.orig_shape)
@@ -351,7 +368,7 @@ class FusedSiLUMLPFunc(torch.autograd.Function):
                 dw2 = dw2.to(ctx.w2_dtype)
 
         _FUSED_MLP_STATS["bwd_hits"] += 1
-        return dx, dw1, dw2
+        return dx, dw1, dw2, None
 
 
 def can_fuse_silu_mlp(mlp: nn.Module) -> bool:
@@ -370,5 +387,7 @@ def fused_silu_mlp(
     x: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
+    *,
+    recompute_fc1: bool = False,
 ) -> torch.Tensor:
-    return FusedSiLUMLPFunc.apply(x, w1, w2)
+    return FusedSiLUMLPFunc.apply(x, w1, w2, bool(recompute_fc1))

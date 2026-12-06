@@ -135,11 +135,8 @@ class GPT(nn.Module):
             if self.training:
                 if checkpoint_mode == "block":
                     if block.is_kda_layer:
-                        kda_block_checkpoint = bool(getattr(self.config, "kda_block_checkpoint", False))
                         kda_stride = max(1, int(getattr(self.config, "kda_block_checkpoint_stride", 1)))
-                        kda_offset = int(getattr(self.config, "kda_block_checkpoint_offset", 0)) % kda_stride
-                        if kda_block_checkpoint and kda_stride > 1:
-                            kda_block_checkpoint = (int(kda_ordinal) % kda_stride) == kda_offset
+                        kda_block_checkpoint = bool(block.is_linear_attn_checkpointed())
                         if kda_block_checkpoint:
                             checkpoint_scope = str(
                                 getattr(self.config, "kda_checkpoint_scope", "attention")

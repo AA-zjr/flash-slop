@@ -70,6 +70,8 @@ _GDN2_BWD_STATS: dict[str, int] = {
     "dA_bf16_hits": 0,
     "dA_fp32_hits": 0,
     "wy_bw_sigmoid_fused_hits": 0,
+    "partial_h_only_recompute_hits": 0,
+    "full_core_recompute_hits": 0,
 }
 
 
@@ -618,7 +620,7 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
         tl.store(dA + base_a + a_off, b_dA.to(dA.dtype.element_ty), mask=m_dA)
 
     # Phase 2: K-V state contractions + s_last carry + WY dkgb + finalized dAkk.
-    NK_K: tl.constexpr = tl.cdiv(K, BK)
+    NK_K: tl.constexpr = (K + BK - 1) // BK
     for i_k in range(NK_K):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
@@ -843,7 +845,10 @@ def chunk_gdn2_bwd(
         initial_state = expand_h0(initial_state, context=cp_context)
 
     if not disable_recompute:
-        if use_gate_in_kernel:
+        need_g = (g is None) and bool(use_gate_in_kernel)
+        need_wu = (w_wy is None) or (u_wy is None) or (qg is None) or (kg is None)
+        need_h = (h is None) or (v_new is None)
+        if need_g:
             g = kda_gate_chunk_cumsum(
                 g=g_org,
                 A_log=A_log,
@@ -854,31 +859,37 @@ def chunk_gdn2_bwd(
                 chunk_indices=chunk_indices,
                 lower_bound=lower_bound,
             )
-        w_wy, u_wy, qg, kg = recompute_w_u_fwd_gdn2(
-            k=k,
-            v=v,
-            b=b,
-            w_gate=w_gate,
-            A=Akk,
-            q=q,
-            gk=g,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
-            b_scale=b_scale,
-        )
-        h, v_new, _ = chunk_gated_delta_rule_fwd_h(
-            k=kg,
-            w=w_wy,
-            u=u_wy,
-            gk=g,
-            initial_state=initial_state,
-            output_final_state=False,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            chunk_size=chunk_size,
-            state_v_first=state_v_first,
-        )
+        if need_wu:
+            w_wy, u_wy, qg, kg = recompute_w_u_fwd_gdn2(
+                k=k,
+                v=v,
+                b=b,
+                w_gate=w_gate,
+                A=Akk,
+                q=q,
+                gk=g,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+                b_scale=b_scale,
+            )
+        if need_h:
+            h, v_new, _ = chunk_gated_delta_rule_fwd_h(
+                k=kg,
+                w=w_wy,
+                u=u_wy,
+                gk=g,
+                initial_state=initial_state,
+                output_final_state=False,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_size=chunk_size,
+                state_v_first=state_v_first,
+            )
+        if need_h and not need_wu and not need_g:
+            _GDN2_BWD_STATS["partial_h_only_recompute_hits"] += 1
+        elif need_wu or need_g:
+            _GDN2_BWD_STATS["full_core_recompute_hits"] += 1
 
     _want_factored_wy = os.environ.get("GDN2_BWD_FACTORED_WY", "1") == "1"
     _req_factored_wy = os.environ.get("GDN2_REQUIRE_BWD_FACTORED_WY", "0") == "1"

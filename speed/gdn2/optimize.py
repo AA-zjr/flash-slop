@@ -161,6 +161,19 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
     unckpt_layers = 0
     direct_retain_layers = 0
     unckpt_trunk_rank = 0
+    trunk_ordinal = 0
+    tier_counts: dict[str, int] = {"none": 0, "h_only": 0, "core": 0, "outer_ckpt": 0}
+    total_trunk_gdn2 = sum(1 for _, a in pairs if not (n_layer > 0 and a.layer_idx >= n_layer))
+    per_layer_modes = getattr(config, "gdn2_internal_recompute_modes", None)
+    if per_layer_modes is not None and len(per_layer_modes) != total_trunk_gdn2:
+        per_layer_modes = None
+    mtp_mode_cfg = getattr(config, "mtp_gdn2_internal_recompute_mode", None)
+    global_int_mode = str(getattr(config, "gdn2_internal_recompute_mode", "auto") or "auto").strip().lower()
+    if global_int_mode not in ("auto", "none", "h_only", "core"):
+        raise RuntimeError(
+            f"GDN2_INTERNAL_RECOMPUTE_MODE must be auto|none|h_only|core, got {global_int_mode!r}"
+        )
+
     for (block, attn), outer_ckpt in zip(pairs, layer_outer_flags):
         attn.fp8_enabled = fp8_enabled
         attn.decay_precision = decay_prec
@@ -188,23 +201,43 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
 
         attn_device = attn.o_proj.weight.device
         cur_rank = unckpt_trunk_rank if (not is_mtp and not outer_ckpt) else 0
-        attn.disable_internal_recompute = _resolve_gdn2_disable_internal_recompute(
-            internal_recompute_policy,
-            is_mtp=is_mtp,
-            outer_checkpoint_active=outer_ckpt,
-            device=attn_device,
-            unckpt_trunk_layers=unckpt_trunk_layers,
-            unckpt_trunk_rank=cur_rank,
-            seq_len=seq_len_est,
-            num_heads=int(getattr(attn, "num_v_heads", getattr(attn, "num_heads", 20))),
-            head_dim=int(getattr(attn, "head_k_dim", 128)),
-        )
+        if outer_ckpt:
+            resolved_mode = "core"
+        elif global_int_mode != "auto":
+            resolved_mode = global_int_mode
+        elif internal_recompute_policy in ("1", "true", "yes"):
+            resolved_mode = "none"
+        elif internal_recompute_policy in ("0", "false", "no"):
+            resolved_mode = "core"
+        elif is_mtp and mtp_mode_cfg in ("none", "h_only", "core"):
+            resolved_mode = str(mtp_mode_cfg)
+        elif not is_mtp and per_layer_modes is not None and trunk_ordinal < len(per_layer_modes):
+            resolved_mode = str(per_layer_modes[trunk_ordinal])
+        else:
+            dis_int = _resolve_gdn2_disable_internal_recompute(
+                internal_recompute_policy,
+                is_mtp=is_mtp,
+                outer_checkpoint_active=outer_ckpt,
+                device=attn_device,
+                unckpt_trunk_layers=unckpt_trunk_layers,
+                unckpt_trunk_rank=cur_rank,
+                seq_len=seq_len_est,
+                num_heads=int(getattr(attn, "num_v_heads", getattr(attn, "num_heads", 20))),
+                head_dim=int(getattr(attn, "head_k_dim", 128)),
+            )
+            resolved_mode = "none" if dis_int else "core"
+
+        attn.internal_recompute_mode = resolved_mode
+        attn.disable_internal_recompute = (resolved_mode == "none")
         if not is_mtp:
+            trunk_ordinal += 1
             if outer_ckpt:
                 ckpt_layers += 1
+                tier_counts["outer_ckpt"] += 1
             else:
                 unckpt_layers += 1
                 unckpt_trunk_rank += 1
+                tier_counts[resolved_mode] = tier_counts.get(resolved_mode, 0) + 1
         if attn.disable_internal_recompute:
             direct_retain_layers += 1
 
@@ -229,4 +262,5 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
         "ckpt_trunk_layers": ckpt_layers,
         "unckpt_trunk_layers": unckpt_layers,
         "direct_retain_layers": direct_retain_layers,
+        "internal_recompute_tiers": tier_counts,
     }

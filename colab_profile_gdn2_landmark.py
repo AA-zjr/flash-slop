@@ -1484,38 +1484,84 @@ def _build_e2e_config(
     cfg.compile_dense_mlp = False
     cfg.compile_fp8_attention_linears = False
 
-    # Activation checkpointing (VRAM-aware adaptive policy when checkpoint_mode='auto')
+    # Activation checkpointing (fine-grained Pareto recompute planner when checkpoint_mode='auto')
     ckpt_req = checkpoint_mode.strip().lower()
     ckpt_on = ckpt_req not in ("off", "none", "0", "false")
     _stride_env = (os.environ.get("KDA_BLOCK_CHECKPOINT_STRIDE") or "").strip().lower()
     _kda_ckpt_env = (os.environ.get("KDA_BLOCK_CHECKPOINT") or "").strip().lower()
     _mtp_ckpt_env = (os.environ.get("MTP_CHECKPOINT_BLOCK") or "").strip().lower()
+    _gdn2_outer_env = (os.environ.get("GDN2_OUTER_CKPT_LAYERS") or "auto").strip().lower()
+    _gdn2_int_mode_env = (os.environ.get("GDN2_INTERNAL_RECOMPUTE_MODE") or "auto").strip().lower()
+    _mlp_fc1_env = (os.environ.get("MLP_RECOMPUTE_FC1") or "auto").strip().lower()
+    _mlp_fc1_layers_env = (os.environ.get("MLP_RECOMPUTE_FC1_LAYERS") or "auto").strip().lower()
+    _mla_pref_env = (os.environ.get("MLA_RECOMPUTE_PREFIX") or "auto").strip().lower()
+    _excl_o_env = (os.environ.get("GDN2_CHECKPOINT_EXCLUDE_O_PROJ") or "auto").strip().lower()
+    _budget_frac = float(os.environ.get("RECOMPUTE_VRAM_BUDGET_FRAC", "0.78"))
+
+    cfg.gdn2_internal_recompute_mode = _gdn2_int_mode_env
+    cfg.gdn2_outer_ckpt_layers = _gdn2_outer_env
+    cfg.mlp_recompute_fc1 = _mlp_fc1_env
+    cfg.mlp_recompute_fc1_layers = _mlp_fc1_layers_env
+    cfg.recompute_vram_budget_frac = _budget_frac
+    cfg.gdn2_outer_ckpt_ordinals = None
+    cfg.gdn2_internal_recompute_modes = None
+    cfg.mtp_gdn2_internal_recompute_mode = None
+    cfg.mlp_recompute_fc1_blocks = None
+    cfg.recompute_plan_summary = None
 
     if not ckpt_on:
         cfg.activation_checkpoint_mode = "off"
         cfg.kda_block_checkpoint = False
         cfg.kda_block_checkpoint_stride = 1
         cfg.mtp_checkpoint_block = False
-    elif ckpt_req in ("auto", "block") and _stride_env in ("", "auto") and _kda_ckpt_env in ("", "auto") and mixer.lower() == "gdn2" and eff_prec != "nvfp4":
-        from speed.model.config import resolve_default_gdn2_checkpoint_policy
-        kda_ckpt_auto, stride_auto, mtp_ckpt_auto = resolve_default_gdn2_checkpoint_policy(
+        cfg.mla_recompute_prefix = "0" if _mla_pref_env in ("", "auto") else _mla_pref_env
+        cfg.mlp_recompute_fc1 = "0" if _mlp_fc1_env in ("", "auto") else _mlp_fc1_env
+    elif (
+        ckpt_req in ("auto", "block")
+        and _stride_env in ("", "auto")
+        and _kda_ckpt_env in ("", "auto")
+        and mixer.lower() == "gdn2"
+        and eff_prec != "nvfp4"
+    ):
+        from speed.model.config import plan_fine_grained_recompute_schedule
+
+        plan = plan_fine_grained_recompute_schedule(
             kda_mixer=mixer,
             sm120_fp4_enabled=(eff_prec == "nvfp4"),
             n_layer=cfg.n_layer,
+            n_embd=cfg.n_embd,
+            n_head=cfg.n_head,
+            head_dim=cfg.gdn2_head_dim,
             kda_to_mla_ratio=cfg.kda_to_mla_ratio,
             batch_size=batch_size,
             seq_len=seq_len,
-            n_head=cfg.n_head,
-            head_dim=cfg.gdn2_head_dim,
+            logical_chunks=cfg.logical_context_chunks,
             mtp_enabled=bool(mtp_enabled),
             total_vram_bytes=int(gpu.vram_gib * (1 << 30)),
+            budget_frac=_budget_frac,
+            gdn2_outer_ckpt_layers=_gdn2_outer_env,
+            gdn2_internal_recompute_mode=_gdn2_int_mode_env,
+            mlp_recompute_fc1=_mlp_fc1_env,
+            mlp_recompute_fc1_layers=_mlp_fc1_layers_env,
+            mla_recompute_prefix=_mla_pref_env,
+            mtp_checkpoint_block=_mtp_ckpt_env if _mtp_ckpt_env else "auto",
+            gdn2_exclude_o_proj=_excl_o_env,
         )
-        cfg.activation_checkpoint_mode = "block" if (kda_ckpt_auto or mtp_ckpt_auto) else "off"
-        cfg.kda_block_checkpoint = bool(kda_ckpt_auto)
-        cfg.kda_block_checkpoint_stride = int(stride_auto)
-        cfg.mtp_checkpoint_block = (
-            bool(mtp_ckpt_auto) if _mtp_ckpt_env in ("", "auto") else (_mtp_ckpt_env == "1")
+        outer_ords = plan["gdn2_outer_ckpt_ordinals"]
+        cfg.gdn2_outer_ckpt_ordinals = outer_ords if outer_ords else None
+        cfg.gdn2_internal_recompute_modes = plan["gdn2_internal_recompute_modes"]
+        cfg.mtp_gdn2_internal_recompute_mode = plan["mtp_gdn2_internal_recompute_mode"]
+        mlp_blks = plan["mlp_recompute_fc1_blocks"]
+        cfg.mlp_recompute_fc1_blocks = mlp_blks if mlp_blks else None
+        cfg.mla_recompute_prefix = plan["mla_recompute_prefix"]
+        cfg.gdn2_checkpoint_exclude_o_proj = plan["gdn2_exclude_o_proj"]
+        cfg.mtp_checkpoint_block = bool(plan["mtp_checkpoint_block"])
+        cfg.kda_block_checkpoint = len(outer_ords) > 0
+        cfg.kda_block_checkpoint_stride = 1
+        cfg.activation_checkpoint_mode = (
+            "block" if (cfg.kda_block_checkpoint or cfg.mtp_checkpoint_block) else "off"
         )
+        cfg.recompute_plan_summary = plan["summary"]
     else:
         cfg.activation_checkpoint_mode = "block"
         cfg.kda_block_checkpoint = True if _kda_ckpt_env in ("", "auto") else (_kda_ckpt_env == "1")
@@ -1536,6 +1582,8 @@ def _build_e2e_config(
         else:
             cfg.kda_block_checkpoint_stride = 1
         cfg.mtp_checkpoint_block = True if _mtp_ckpt_env in ("", "auto") else (_mtp_ckpt_env == "1")
+        cfg.mla_recompute_prefix = _mla_pref_env if _mla_pref_env else "auto"
+        cfg.gdn2_checkpoint_exclude_o_proj = _excl_o_env if _excl_o_env else "auto"
     cfg.kda_block_checkpoint_offset = int(os.environ.get("KDA_BLOCK_CHECKPOINT_OFFSET", "0")) % cfg.kda_block_checkpoint_stride
     cfg.mla_block_checkpoint = bool(cfg.activation_checkpoint_mode != "off")
     cfg.fp8_mlp_checkpoint = "auto" if cfg.activation_checkpoint_mode != "off" else "0"
@@ -1565,6 +1613,7 @@ def _build_e2e_config(
         "kda_block_checkpoint": cfg.kda_block_checkpoint,
         "kda_block_checkpoint_stride": cfg.kda_block_checkpoint_stride,
         "mtp_checkpoint_block": cfg.mtp_checkpoint_block,
+        "recompute_plan": cfg.recompute_plan_summary,
     }
     return cfg, meta
 
