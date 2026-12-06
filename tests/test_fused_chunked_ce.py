@@ -25,7 +25,9 @@ from gate_templates import (  # noqa: E402
     poison_cuda_allocator,
 )
 from speed.loss.backends import (  # noqa: E402
+    CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE,
     FUSED_CHUNKED_CE_CHUNK_SIZE,
+    USE_CUT_CE,
     USE_FUSED_CHUNKED_CE,
     resolve_default_fused_chunked_ce_chunk_size,
     validate_loss_backend_config,
@@ -39,6 +41,7 @@ from speed.loss.fused_chunked_ce import (  # noqa: E402
 from speed.loss.linear_ce import (  # noqa: E402
     compute_lm_loss_eager,
     compute_main_mtp_cutce_eager,
+    get_cutce_stats,
     get_loss_backend_state,
     reset_loss_backend_state,
 )
@@ -192,11 +195,17 @@ def test_gate0_static_contract_and_fail_closed() -> None:
     # Single-registry check across bootstrap.py and config.py
     boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text()
     cfg_src = (REPO_ROOT / "speed" / "model" / "config.py").read_text()
-    assert '"LOSS_BACKEND": "fused_chunked"' in boot_src
+    assert '"LOSS_BACKEND": "cut"' in boot_src
+    assert '"CUTCE_DENSE_IGNORE": "auto"' in boot_src
+    assert '"CUTCE_FILTER_EPS": "auto"' in boot_src
     assert '"FUSED_CHUNKED_CE_CHUNK_SIZE": "auto"' in boot_src
     assert '"FUSED_CHUNKED_CE_REQUIRE_TRITON": "1"' in boot_src
     assert '"LOSS_BACKEND"' in boot_src.split("caller_overrides = {")[1]
-    assert 'os.environ.get("LOSS_BACKEND", "fused_chunked")' in cfg_src
+    assert 'os.environ.get("LOSS_BACKEND", "cut")' in cfg_src
+    if (REPO_ROOT / "speed" / "overlays" / "cutce" / "cut_cross_entropy" / "__init__.py").is_file():
+        if TRITON_AVAILABLE:
+            assert USE_CUT_CE is True, "Bundled Apple CutCE overlay failed to load"
+            assert CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE is True, "Bundled dense_ignore adapter missing"
 
     # Adaptive chunk_size resolver matrix across real GPU VRAM envelopes
     _GiB = 1 << 30
@@ -212,7 +221,7 @@ def test_gate0_static_contract_and_fail_closed() -> None:
     except RuntimeError:
         pass
 
-    for valid_name in ("fused_chunked", "cut", "liger", "chunked"):
+    for valid_name in ("auto", "fused_chunked", "cut", "liger", "chunked"):
         validate_loss_backend_config(valid_name)
     try:
         validate_loss_backend_config("bogus_backend")
@@ -469,9 +478,113 @@ def test_gate1_and_gate3_cuda_triton() -> None:
     )
 
 
+def test_gate1_and_gate3_cuda_apple_cutce() -> None:
+    if not (torch.cuda.is_available() and TRITON_AVAILABLE):
+        print("[SKIP] test_gate1_and_gate3_cuda_apple_cutce (requires CUDA + Triton)")
+        return
+    assert USE_CUT_CE is True, "Apple CutCE overlay must be available on CUDA + Triton"
+    assert CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE is True, "Bundled dense_ignore CutCE missing"
+
+    torch.manual_seed(123)
+    D, V = 128, 5003
+    lm_head = nn.Linear(D, V, bias=False, device="cuda", dtype=torch.bfloat16)
+    nn.init.normal_(lm_head.weight, std=0.05)
+    mock_model = SimpleNamespace(
+        lm_head=lm_head,
+        config=SimpleNamespace(lm_head_chunk_size=64, loss_sanity_max=50.0),
+    )
+
+    h_main = (torch.randn(2, 97, D, device="cuda") * 0.25).to(torch.bfloat16)
+    y_main = torch.randint(0, V, (2, 97), device="cuda")
+    y_main[:, :11] = -1
+    h_main[:, :11, :] = float("nan")  # Dirty NaN on ignored rows must not poison grads
+    h_main = h_main.detach().requires_grad_(True)
+
+    h_mtp = (torch.randn(2, 96, D, device="cuda") * 0.25).to(torch.bfloat16)
+    y_mtp = torch.randint(0, V, (2, 96), device="cuda")
+    y_mtp[:, -17:] = -1
+    h_mtp[:, -17:, :] = float("nan")
+    h_mtp = h_mtp.detach().requires_grad_(True)
+
+    # Golden FP32 reference (with ignored rows zeroed so NaN*0 cannot occur)
+    hm_r = torch.where((y_main != -1).unsqueeze(-1), h_main.detach().float(), 0.0).detach().requires_grad_(True)
+    ht_r = torch.where((y_mtp != -1).unsqueeze(-1), h_mtp.detach().float(), 0.0).detach().requires_grad_(True)
+    w_r = lm_head.weight.detach().float().requires_grad_(True)
+    l_main_r = F.cross_entropy(F.linear(hm_r.reshape(-1, D), w_r), y_main.reshape(-1), ignore_index=-1)
+    l_mtp_r = F.cross_entropy(F.linear(ht_r.reshape(-1, D), w_r), y_mtp.reshape(-1), ignore_index=-1)
+    ((l_main_r + 0.3 * l_mtp_r) * 4.0).backward()
+
+    # Test single-head + Main+MTP combined through compute_lm_loss_eager & compute_main_mtp_cutce_eager
+    reset_loss_backend_state()
+    get_cutce_stats(reset=True)
+    lm_head.zero_grad(set_to_none=True)
+    l_single = compute_lm_loss_eager(mock_model, h_main, y_main, loss_backend="cut", ignore_index=-1)
+    l_single.backward()
+    assert torch.isfinite(l_single) and torch.isfinite(h_main.grad).all() and torch.isfinite(lm_head.weight.grad).all()
+    assert (l_single.float() - l_main_r).abs().item() < 2e-2
+
+    h_main.grad = None
+    h_mtp.grad = None
+    lm_head.zero_grad(set_to_none=True)
+    comb, l1_d, l2_d = compute_main_mtp_cutce_eager(
+        mock_model,
+        h_main,
+        y_main,
+        h_mtp,
+        y_mtp,
+        loss_backend="cut",
+        ignore_index=-1,
+        mtp_loss_weight=0.3,
+    )
+    (comb * 4.0).backward()
+    st_lb = get_loss_backend_state()
+    assert st_lb["validated"] is True and st_lb["active"] == "cut", st_lb
+    cst = get_cutce_stats()
+    assert cst["single_hits"] == 1 and cst["main_mtp_hits"] == 1 and cst["dense_ignore_hits"] == 2 and cst["fallback_hits"] == 0, cst
+    assert_fwd_bwd_parity(
+        {"comb": comb, "l1": l1_d, "l2": l2_d, "dhm": h_main.grad, "dht": h_mtp.grad, "dw": lm_head.weight.grad},
+        {"comb": l_main_r + 0.3 * l_mtp_r, "l1": l_main_r, "l2": l_mtp_r, "dhm": hm_r.grad, "dht": ht_r.grad, "dw": w_r.grad},
+        max_rel_l2=2.5e-2,
+        min_cosine=0.999,
+    )
+
+    # Gate 3: Production shape V=65536, D=1280, N=2048 zero-logits peak VRAM check
+    lm_big = nn.Linear(1280, 65536, bias=False, device="cuda", dtype=torch.bfloat16)
+    nn.init.normal_(lm_big.weight, std=0.02)
+    big_model = SimpleNamespace(lm_head=lm_big, config=SimpleNamespace(lm_head_chunk_size=512, loss_sanity_max=50.0))
+    h_big = torch.randn(2048, 1280, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    t_big = torch.randint(0, 65536, (2048,), device="cuda")
+    t_big[::16] = -1
+    # Warmup
+    compute_lm_loss_eager(big_model, h_big, t_big, loss_backend="cut", ignore_index=-1).backward()
+    h_big.grad = None
+    lm_big.zero_grad(set_to_none=True)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base_mem = torch.cuda.memory_allocated()
+
+    def _one_cutce():
+        h_big.grad = None
+        lm_big.zero_grad(set_to_none=True)
+        compute_lm_loss_eager(big_model, h_big, t_big, loss_backend="cut", ignore_index=-1).backward()
+
+    ledger = capture_kernel_ledger(_one_cutce)
+    peak_delta_mib = (torch.cuda.max_memory_allocated() - base_mem) / (1024**2)
+    ledger.assert_contains("_cce_lse_forward_kernel", min_count=1)
+    ledger.assert_contains("_cce_backward_kernel", min_count=1)
+    # Bundled CutCE accumulates dC in FP32 (320 MiB at V=65536, D=1280) + BF16 w.grad (160 MiB)
+    # + dE (~20 MiB) = ~500 MiB fixed wrt N (zero [N, V] logits materialization).
+    assert peak_delta_mib < 540.0, f"Apple CutCE peak VRAM delta too high: {peak_delta_mib:.1f} MiB"
+    print(
+        f"[PASS] test_gate1_and_gate3_cuda_apple_cutce "
+        f"(stats={cst}, launches={ledger.total_launches}, peak_delta={peak_delta_mib:.1f} MiB)"
+    )
+
+
 if __name__ == "__main__":
     test_gate0_static_contract_and_fail_closed()
     test_gate0_cpu_parity_matrix()
     test_gate0_linear_ce_and_main_mtp_integration()
     test_gate1_and_gate3_cuda_triton()
+    test_gate1_and_gate3_cuda_apple_cutce()
     print("ALL TESTS PASSED")

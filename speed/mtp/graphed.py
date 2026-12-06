@@ -60,7 +60,7 @@ class GraphedMTPAndCutCELoss(nn.Module):
             targets,
             mtp_hidden,
             mtp_targets,
-            loss_backend=getattr(self.model.config, "loss_backend", "fused_chunked"),
+            loss_backend=getattr(self.model.config, "loss_backend", "cut"),
             liger_flce_loss=None,
             ignore_index=self.ignore_index,
             sanity_max=self.sanity_max,

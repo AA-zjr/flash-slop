@@ -11,6 +11,8 @@ from __future__ import annotations
 import importlib.metadata as importlib_metadata
 import inspect
 import os
+import sys
+from pathlib import Path
 from typing import Any
 
 from .fused_chunked_ce import (
@@ -105,6 +107,44 @@ CUTCE_SM120_STATIC_TUNED: bool = False
 CUTCE_SM120_STATIC_TUNING_ID: str | None = None
 linear_cross_entropy: Any = None
 LinearCrossEntropyImpl: Any = None
+
+
+def _should_prefer_cutce_overlay() -> bool:
+    """Use bundled SM120 overlay on RTX 5090 (or explicit opt-in); prefer official PyPI elsewhere."""
+    if os.environ.get("CUTCE_DISABLE_OVERLAY", "0") == "1":
+        return False
+    raw = os.environ.get("CUTCE_USE_OVERLAY", "auto").strip().lower()
+    if raw == "1":
+        return True
+    if raw == "0":
+        return False
+    if os.environ.get("CUTCE_REQUIRE_SM120_STATIC", "0") == "1":
+        return True
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (12, 0):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+_bundled_cutce_overlay = Path(__file__).resolve().parents[1] / "overlays" / "cutce"
+_has_bundled_cutce_overlay = (
+    _bundled_cutce_overlay / "cut_cross_entropy" / "__init__.py"
+).is_file()
+_overlay_str = str(_bundled_cutce_overlay)
+
+if _has_bundled_cutce_overlay and _should_prefer_cutce_overlay():
+    if _overlay_str not in sys.path:
+        sys.path.insert(0, _overlay_str)
+elif _has_bundled_cutce_overlay and os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1":
+    # Prefer official PyPI cut-cross-entropy (faster tile-lock BF16 bwd on non-SM120),
+    # keeping bundled overlay at the tail as an automatic zero-dep fallback.
+    if _overlay_str not in sys.path:
+        sys.path.append(_overlay_str)
+
 try:
     from cut_cross_entropy import (
         LinearCrossEntropyImpl as _LinearCrossEntropyImpl,
@@ -117,7 +157,7 @@ try:
     try:
         CUT_CE_VERSION = importlib_metadata.version("cut-cross-entropy")
     except Exception:
-        CUT_CE_VERSION = "unknown"
+        CUT_CE_VERSION = "bundled-overlay"
     CUT_CE_SOURCE = inspect.getsourcefile(linear_cross_entropy)
     CUTCE_SM120_STATIC_TUNED = bool(
         getattr(_cutce_tl_autotune, "SM120_STATIC_TUNED", False)
@@ -140,18 +180,60 @@ except Exception as _exc:
 dense_ignore_linear_cross_entropy: Any = None
 CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE: bool = False
 CUTCE_DENSE_IGNORE_GRAPH_ERROR: str | None = None
-try:
-    from cut_cross_entropy.dense import (
-        dense_ignore_linear_cross_entropy as _dense_ignore_lce,
-    )
+if USE_CUT_CE:
+    try:
+        from cut_cross_entropy.dense import (
+            dense_ignore_linear_cross_entropy as _dense_ignore_lce,
+        )
 
-    dense_ignore_linear_cross_entropy = _dense_ignore_lce
-    CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE = True
-    CUTCE_DENSE_IGNORE_GRAPH_ERROR = None
-except Exception as _exc:
-    dense_ignore_linear_cross_entropy = None
-    CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE = False
-    CUTCE_DENSE_IGNORE_GRAPH_ERROR = repr(_exc)
+        dense_ignore_linear_cross_entropy = _dense_ignore_lce
+        CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE = True
+        CUTCE_DENSE_IGNORE_GRAPH_ERROR = None
+    except Exception as _exc:
+        # Universal sync-free dense-ignore wrapper over official PyPI Apple CutCE:
+        # masks ignored labels + zeroes ignored hidden rows (prevents NaN*0 poisoning)
+        # without host scalar reads or dynamic compaction.
+        try:
+            from speed.losses.dense_mask import prepare_dense_inputs, reduce_dense_losses
+
+            def _dense_ignore_pypi_adapter(
+                e: Any,
+                c: Any,
+                targets: Any,
+                *,
+                ignore_index: int = -1,
+                reduction: str = "none",
+                filter_eps: Any = "auto",
+                softcap: float | None = None,
+                shift: bool = False,
+            ) -> Any:
+                if shift:
+                    raise ValueError("Dense adapter expects pre-shifted targets (shift=False)")
+                orig_shape = targets.shape
+                safe_e, safe_t, valid = prepare_dense_inputs(
+                    e.reshape(-1, e.shape[-1]), targets.reshape(-1), ignore_index
+                )
+                losses = linear_cross_entropy(
+                    safe_e.contiguous(),
+                    c,
+                    safe_t,
+                    ignore_index=-100,
+                    softcap=softcap,
+                    reduction="none",
+                    shift=False,
+                    filter_eps=filter_eps,
+                    impl=CUTCE_IMPL,
+                )
+                result = reduce_dense_losses(losses.float().reshape(-1), valid, reduction)
+                return result.reshape(orig_shape) if reduction == "none" else result
+
+            dense_ignore_linear_cross_entropy = _dense_ignore_pypi_adapter
+            CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE = True
+            CUTCE_DENSE_IGNORE_GRAPH_ERROR = None
+        except Exception as _exc2:
+            dense_ignore_linear_cross_entropy = None
+            CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE = False
+            CUTCE_DENSE_IGNORE_GRAPH_ERROR = f"{_exc!r}; adapter={_exc2!r}"
 
 CUTCE_IMPL: str = os.environ.get("CUTCE_IMPL", "cce").strip().lower()
 CUTCE_REQUIRE_SM120_STATIC: bool = (
@@ -162,15 +244,22 @@ CUTCE_REQUIRED_SM120_TUNING_ID: str = os.environ.get(
 ).strip()
 CUTCE_FUSE_MAIN_MTP: bool = os.environ.get("CUTCE_FUSE_MAIN_MTP", "0") == "1"
 
-_CUTCE_DENSE_IGNORE_RAW: str = os.environ.get("CUTCE_DENSE_IGNORE", "1")
-if _CUTCE_DENSE_IGNORE_RAW not in ("0", "1"):
-    raise RuntimeError("CUTCE_DENSE_IGNORE must be 0 or 1")
-CUTCE_DENSE_IGNORE: bool = _CUTCE_DENSE_IGNORE_RAW == "1"
+_CUTCE_DENSE_IGNORE_RAW: str = (
+    os.environ.get("CUTCE_DENSE_IGNORE", "auto").strip().lower()
+)
+if _CUTCE_DENSE_IGNORE_RAW not in ("auto", "0", "1"):
+    raise RuntimeError("CUTCE_DENSE_IGNORE must be auto, 0, or 1")
+CUTCE_DENSE_IGNORE_REQUIRED: bool = _CUTCE_DENSE_IGNORE_RAW == "1"
+CUTCE_DENSE_IGNORE: bool = (
+    CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE
+    if _CUTCE_DENSE_IGNORE_RAW == "auto"
+    else (_CUTCE_DENSE_IGNORE_RAW == "1")
+)
 
 
 def _validate_cutce_contracts() -> None:
     """Enforce fail-closed CutCE overlay contracts whenever CutCE is selected."""
-    if CUTCE_DENSE_IGNORE and not CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE:
+    if CUTCE_DENSE_IGNORE_REQUIRED and not CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE:
         raise RuntimeError(
             f"Dense-ignore CutCE required but unavailable: {CUTCE_DENSE_IGNORE_GRAPH_ERROR}"
         )
@@ -190,7 +279,7 @@ def _validate_cutce_contracts() -> None:
             f"actual={CUTCE_SM120_STATIC_TUNING_ID!r}"
         )
 
-_cutce_filter_raw: str = os.environ.get("CUTCE_FILTER_EPS", "high").strip().lower()
+_cutce_filter_raw: str = os.environ.get("CUTCE_FILTER_EPS", "auto").strip().lower()
 CUTCE_FILTER_EPS: str | float | None
 if _cutce_filter_raw in ("high", "auto"):
     CUTCE_FILTER_EPS = _cutce_filter_raw
@@ -253,9 +342,9 @@ def build_liger_flce_loss(ignore_index: int = -1) -> Any:
 def validate_loss_backend_config(loss_backend: str) -> None:
     """Fail closed at startup if the requested loss backend is invalid or unavailable."""
     backend = str(loss_backend).lower()
-    if backend not in ("cut", "fused_chunked", "liger", "chunked"):
+    if backend not in ("auto", "cut", "fused_chunked", "liger", "chunked"):
         raise RuntimeError(
-            "LOSS_BACKEND must be one of: cut, fused_chunked, liger, chunked"
+            "LOSS_BACKEND must be one of: auto, cut, fused_chunked, liger, chunked"
         )
     if LOSS_REQUIRE_BACKEND:
         if backend == "cut" and not USE_CUT_CE:

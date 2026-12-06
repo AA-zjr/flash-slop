@@ -823,9 +823,23 @@ def setup_repo_paths(repo_root: Path) -> dict[str, Any]:
             )
 
     ordered_paths = [str(repo_root)]
-    for d in (overlay_fla, overlay_cutce, overlay_flash, local_fla_dir):
+    prefer_cutce_overlay = os.environ.get("CUTCE_USE_OVERLAY", "auto").strip().lower() == "1"
+    if not prefer_cutce_overlay and os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1":
+        try:
+            import torch as _t_probe
+            if _t_probe.cuda.is_available() and _t_probe.cuda.get_device_capability(0) == (12, 0):
+                prefer_cutce_overlay = True
+        except Exception:
+            pass
+    for d in (overlay_fla, overlay_flash, local_fla_dir):
         if d.is_dir():
             ordered_paths.append(str(d))
+    if overlay_cutce.is_dir() and os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1":
+        if prefer_cutce_overlay:
+            ordered_paths.insert(2, str(overlay_cutce))
+        elif str(overlay_cutce) not in sys.path:
+            # Prefer official PyPI cut-cross-entropy on non-SM120; keep overlay as fallback
+            sys.path.append(str(overlay_cutce))
     for p in reversed(ordered_paths):
         if p in sys.path:
             sys.path.remove(p)
@@ -1531,7 +1545,7 @@ def _build_e2e_config(
     cfg.mtp_depth = 1
     cfg.mtp_loss_weight = 0.1
     cfg.mtp_compile = False
-    req_loss = os.environ.get("LOSS_BACKEND", "fused_chunked").strip().lower()
+    req_loss = os.environ.get("LOSS_BACKEND", "cut").strip().lower()
     if req_loss == "cut" and not use_cutce:
         req_loss = "fused_chunked"
     elif req_loss == "liger" and not use_liger:
@@ -2143,6 +2157,16 @@ def run_e2e_anatomy(
         try:
             from speed.gdn2 import get_gdn2_runtime_stats
             get_gdn2_runtime_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from speed.loss.linear_ce import get_cutce_stats
+            get_cutce_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from speed.loss.fused_chunked_ce import get_fused_chunked_ce_stats
+            get_fused_chunked_ce_stats(reset=True)
         except Exception:
             pass
         try:

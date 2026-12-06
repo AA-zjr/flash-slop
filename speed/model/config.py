@@ -160,9 +160,10 @@ class GPTConfig:
     tie_embeddings = True
     init_std = float(os.environ.get("INIT_STD", "0.02"))
 
-    # Large-vocab CE. Default is zero-atomic in-place fused_chunked CE (cuBLAS + Triton),
-    # with cut / liger / chunked overrides available via LOSS_BACKEND.
-    loss_backend = os.environ.get("LOSS_BACKEND", "fused_chunked").lower()
+    # Large-vocab CE. Default is Apple Cut Cross-Entropy (zero logits materialization,
+    # bundled overlay with sync-free dense_ignore), with fused_chunked / liger / chunked
+    # overrides available via LOSS_BACKEND.
+    loss_backend = os.environ.get("LOSS_BACKEND", "cut").lower()
     lm_head_chunk_size = int(os.environ.get("LM_HEAD_CHUNK_SIZE", "512"))
     loss_sanity_max = float(os.environ.get("LOSS_SANITY_MAX", "50.0"))
 

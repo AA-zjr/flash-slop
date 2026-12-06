@@ -89,9 +89,27 @@ _LOSS_BACKEND_STATE: dict[str, Any] = {
     "disabled_reason": None,
 }
 
+_CUTCE_STATS: dict[str, Any] = {
+    "single_hits": 0,
+    "main_mtp_hits": 0,
+    "dense_ignore_hits": 0,
+    "standard_hits": 0,
+    "fallback_hits": 0,
+    "last_fallback_reason": None,
+}
+
+
+def get_cutce_stats(reset: bool = False) -> dict[str, Any]:
+    stats = dict(_CUTCE_STATS)
+    if reset:
+        for k in list(_CUTCE_STATS):
+            _CUTCE_STATS[k] = None if k == "last_fallback_reason" else 0
+    return stats
+
 
 def get_loss_backend_state() -> dict[str, Any]:
     state = dict(_LOSS_BACKEND_STATE)
+    state["cutce"] = get_cutce_stats()
     state["fused_chunked_ce"] = get_fused_chunked_ce_stats()
     return state
 
@@ -152,8 +170,13 @@ def _validate_linear_ce_backend_once(
 
         requested = str(requested_backend).lower()
         if requested == "auto":
-            requested = "fused_chunked"
-        candidates = [requested]
+            candidates = ["cut", "fused_chunked"] if (USE_CUT_CE and h_ce.is_cuda) else ["fused_chunked"]
+        elif requested == "cut" and (not h_ce.is_cuda) and (not LOSS_REQUIRE_BACKEND):
+            _CUTCE_STATS["fallback_hits"] += 1
+            _CUTCE_STATS["last_fallback_reason"] = f"non_cuda_device:{h_ce.device.type}"
+            candidates = ["fused_chunked"]
+        else:
+            candidates = [requested]
         failure_reasons: list[str] = []
         for name in candidates:
             try:
@@ -166,10 +189,30 @@ def _validate_linear_ce_backend_once(
                 elif name == "cut":
                     if not USE_CUT_CE:
                         raise RuntimeError("cut-cross-entropy is not available")
+                    if not h_ce.is_cuda:
+                        raise RuntimeError(
+                            f"cut-cross-entropy Triton kernel requires CUDA, got {h_ce.device}"
+                        )
                     kwargs = cutce_call_kwargs(ignore_index, "mean")
-                    cand = _as_loss_scalar(
-                        linear_cross_entropy(h_ce, w_ce, t, **kwargs)
-                    ).float()
+                    if (
+                        CUTCE_DENSE_IGNORE
+                        and CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE
+                        and dense_ignore_linear_cross_entropy is not None
+                    ):
+                        cand = _as_loss_scalar(
+                            dense_ignore_linear_cross_entropy(
+                                h_ce,
+                                w_ce,
+                                t,
+                                ignore_index=ignore_index,
+                                reduction="mean",
+                                filter_eps=CUTCE_FILTER_EPS,
+                            )
+                        ).float()
+                    else:
+                        cand = _as_loss_scalar(
+                            linear_cross_entropy(h_ce, w_ce, t, **kwargs)
+                        ).float()
                 elif name == "fused_chunked":
                     if not USE_FUSED_CHUNKED_CE:
                         raise RuntimeError("fused_chunked CE is not available")
@@ -285,9 +328,28 @@ def compute_lm_loss_eager(
             require_triton=FUSED_CHUNKED_CE_REQUIRE_TRITON and hidden_ce.is_cuda,
         )
 
-    # 3) Cut Cross Entropy.
+    # 3) Cut Cross Entropy (Apple CutCE — zero logits materialization).
     if active_backend == "cut" and USE_CUT_CE:
         kwargs = cutce_call_kwargs(ignore_index, reduction)
+        _CUTCE_STATS["single_hits"] += 1
+        if (
+            CUTCE_DENSE_IGNORE
+            and CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE
+            and dense_ignore_linear_cross_entropy is not None
+            and hidden_ce.is_cuda
+        ):
+            _CUTCE_STATS["dense_ignore_hits"] += 1
+            return _as_loss_scalar(
+                dense_ignore_linear_cross_entropy(
+                    hidden_ce,
+                    weight_ce,
+                    targets_flat,
+                    ignore_index=ignore_index,
+                    reduction=reduction,
+                    filter_eps=CUTCE_FILTER_EPS,
+                )
+            )
+        _CUTCE_STATS["standard_hits"] += 1
         return _as_loss_scalar(
             linear_cross_entropy(hidden_ce, weight_ce, targets_flat, **kwargs)
         )
@@ -399,6 +461,7 @@ def compute_main_mtp_cutce_eager(
     combined_hidden = torch.cat((main_hidden_ce, mtp_hidden_ce), dim=0)
     combined_targets = torch.cat((main_targets_flat, mtp_targets_flat), dim=0)
     kwargs = cutce_call_kwargs(ignore_index, "none")
+    _CUTCE_STATS["main_mtp_hits"] += 1
     if dense_ignore_graph or CUTCE_DENSE_IGNORE:
         if (
             not CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE
@@ -408,6 +471,7 @@ def compute_main_mtp_cutce_eager(
                 "Graph-safe dense-ignore CutCE is unavailable: "
                 f"{CUTCE_DENSE_IGNORE_GRAPH_ERROR}"
             )
+        _CUTCE_STATS["dense_ignore_hits"] += 1
         token_losses = dense_ignore_linear_cross_entropy(
             combined_hidden,
             weight_ce,
@@ -417,6 +481,7 @@ def compute_main_mtp_cutce_eager(
             reduction="none",
         ).reshape(-1)
     else:
+        _CUTCE_STATS["standard_hits"] += 1
         token_losses = _as_loss_scalar(
             linear_cross_entropy(combined_hidden, weight_ce, combined_targets, **kwargs)
         ).reshape(-1)
@@ -430,8 +495,9 @@ def compute_main_mtp_cutce_eager(
     main_rows = main_targets_flat.numel()
     main_valid = main_targets_flat.ne(ignore_index).sum().clamp_min(1)
     mtp_valid = mtp_targets_flat.ne(ignore_index).sum().clamp_min(1)
-    main_loss = token_losses[:main_rows].sum() / main_valid.to(token_losses.dtype)
-    mtp_loss = token_losses[main_rows:].sum() / mtp_valid.to(token_losses.dtype)
+    token_losses_f32 = token_losses.float()
+    main_loss = token_losses_f32[:main_rows].sum() / main_valid.to(torch.float32)
+    mtp_loss = token_losses_f32[main_rows:].sum() / mtp_valid.to(torch.float32)
     if mtp_loss_weight is not None:
         return main_loss + float(mtp_loss_weight) * mtp_loss, main_loss.detach(), mtp_loss.detach()
     return main_loss, mtp_loss
