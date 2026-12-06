@@ -408,7 +408,7 @@ def zeropower_via_newtonschulz5(
     G: torch.Tensor, steps: int = 5, eps: float = 1e-7, *, out_dtype: torch.dtype | None = None
 ) -> torch.Tensor:
     assert G.ndim == 2, f"Muon zeropower expects a 2D tensor, got {tuple(G.shape)}"
-    if _zeropower_via_newtonschulz5_compiled is not None and G.is_cuda:
+    if _zeropower_via_newtonschulz5_compiled is not None and G.is_cuda and not _muon_triton_enabled():
         return _zeropower_via_newtonschulz5_compiled(G, steps=steps, eps=eps, out_dtype=out_dtype)
     return _zeropower_via_newtonschulz5_impl(G, steps=steps, eps=eps, out_dtype=out_dtype)
 

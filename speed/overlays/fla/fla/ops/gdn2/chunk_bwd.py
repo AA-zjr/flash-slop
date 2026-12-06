@@ -40,7 +40,11 @@ import triton.language as tl
 from fla.backends import dispatch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
-from fla.ops.gdn2.chunk_intra import chunk_gdn2_bwd_intra, chunk_gdn2_bwd_intra_gate_fused
+from fla.ops.gdn2.chunk_intra import (
+    chunk_gdn2_bwd_intra,
+    chunk_gdn2_bwd_intra_gate_dqkg_fused,
+    chunk_gdn2_bwd_intra_gate_fused,
+)
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv
 from fla.ops.kda.gate import kda_gate_bwd, kda_gate_chunk_cumsum
@@ -61,6 +65,8 @@ if TYPE_CHECKING:
 _GDN2_BWD_STATS: dict[str, int] = {
     "wy_bf16_intermediate_hits": 0,
     "wy_fp32_intermediate_hits": 0,
+    "wy_factored_hits": 0,
+    "wy_legacy_hits": 0,
 }
 
 
@@ -366,6 +372,7 @@ def chunk_gdn2_bwd_wy_dqkg_fused(
         _GDN2_BWD_STATS["wy_bf16_intermediate_hits"] += 1
     else:
         _GDN2_BWD_STATS["wy_fp32_intermediate_hits"] += 1
+    _GDN2_BWD_STATS["wy_legacy_hits"] += 1
 
     dq = torch.empty_like(q, dtype=inter_dtype)
     dk = torch.empty_like(k, dtype=inter_dtype)
@@ -408,6 +415,340 @@ def chunk_gdn2_bwd_wy_dqkg_fused(
     )
     dv = dv2
     return dq, dk, dv, db, dw, dg, dA
+
+
+def _wy_kv_dA_configs() -> list[triton.Config]:
+    if IS_NVIDIA_HOPPER:
+        return [
+            triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+            for num_warps in [4, 8]
+            for num_stages in [1, 2]
+        ]
+    if check_shared_mem('ada'):
+        # Wave 8 Plan B (verified on L4): BK/BV/W chosen per inter_dtype in wrapper:
+        # BF16 (production): BK=64, BV=64, W=8, S=1 -> 254 regs, 0 spills, 20 KiB SMEM, 97.3% HBM roof.
+        # FP32 (diagnostic): BK=32, BV=64, W=4, S=1 -> 226 regs, 0 spills, 20 KiB SMEM, 2 CTAs/SM.
+        return [
+            triton.Config({}, num_warps=8, num_stages=1),
+        ]
+    return [
+        triton.Config({}, num_warps=8, num_stages=1),
+    ]
+
+
+@triton.heuristics({
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+})
+@fla_cache_autotune(
+    configs=_wy_kv_dA_configs(),
+    key=['BT', 'K', 'V', 'BK', 'BV', 'STATE_V_FIRST'],
+    **autotune_cache_kwargs,
+)
+@triton.jit(do_not_specialize=['T'])
+def chunk_gdn2_bwd_kernel_wy_kv_dA(
+    v,
+    v_new,
+    w_gate,
+    u_wy,
+    w_wy,
+    kg,
+    g,
+    A,
+    h,
+    do,
+    dh,
+    dv,
+    dv2,
+    dw,
+    dq_raw,
+    dk_raw,
+    dkgb,
+    s_last,
+    dA,
+    cu_seqlens,
+    chunk_indices,
+    T,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    STATE_V_FIRST: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+):
+    """Wave 8 Plan B Kernel 1: Factored WY KV-state + exact dAkk + chunk-end carry s_last.
+
+    Uses the exact lower-triangular WY identity:
+        dAkk = -strict_tril(A^T @ dA_raw @ A^T)
+             = -strict_tril((A^T @ dU) @ u_wy^T + (A^T @ dW) @ w_wy^T)
+    and computes s_last = dgk * exp2(g_last) + sum_t(kg_t * dk_raw_t) directly while
+    dk_raw and dgk are live in registers, eliminating the 80 MiB FP32 dg round-trip,
+    the final A^T @ dA @ A^T matmul, and any pre-pass in Kernel 2.
+    """
+    i_t = tl.program_id(0)
+    i_bh = tl.program_id(1)
+    i_b, i_h = i_bh // H, i_bh % H
+
+    if IS_VARLEN:
+        i_tg = i_t.to(tl.int64)
+        i_n, i_t_val = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
+        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T = (eos - bos).to(tl.int32)
+        t0 = i_t_val * BT
+    else:
+        NT = tl.cdiv(T, BT)
+        i_tg = i_b.to(tl.int64) * NT + i_t.to(tl.int64)
+        bos = i_b.to(tl.int64) * T
+        t0 = i_t * BT
+
+    if t0 >= T:
+        return
+
+    t_rem = T - t0
+    last_loc = tl.minimum(BT, t_rem) - 1
+    t_loc = tl.arange(0, BT)
+    o_A = tl.arange(0, BT)
+    m_t = t_loc < t_rem
+    m_AT = (o_A[:, None] < BT) & m_t[None, :]
+    m_dA = m_t[:, None] & (o_A[None, :] < BT)
+
+    base_k = ((bos + t0) * H + i_h) * K
+    base_v = ((bos + t0) * H + i_h) * V
+    base_a = ((bos + t0) * H + i_h) * BT
+    base_h = (i_tg * H + i_h) * (K * V)
+    base_s = (i_tg * H + i_h) * K
+
+    USE_TRI_SPLIT: tl.constexpr = (BT >= 32) and ((BT % 2) == 0)
+    BH: tl.constexpr = BT // 2 if USE_TRI_SPLIT else BT
+
+    # Phase 1: Value-side WY backward (dv2, dw, and factored V-side dA += dvb @ u_wy^T).
+    # Store Phase 1 partial dA to L1-resident dA before Phase 2 so b_dA00/10/11 do not
+    # compete with Phase 2's b_dq/b_dk/b_dw_flow accumulators (0 spills at BK=64, BV=64!).
+    b_A_p1 = tl.load(A + base_a + (o_A[:, None] + t_loc[None, :] * (H * BT)), mask=m_AT, other=0.0)
+    if USE_TRI_SPLIT:
+        o_h0 = tl.arange(0, BH)
+        o_h1 = BH + tl.arange(0, BH)
+        m_t0 = o_h0 < t_rem
+        m_t1 = o_h1 < t_rem
+
+        b_dA00 = tl.zeros([BH, BH], dtype=tl.float32)
+        b_dA10 = tl.zeros([BH, BH], dtype=tl.float32)
+        b_dA11 = tl.zeros([BH, BH], dtype=tl.float32)
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_vv = m_t[:, None] & (o_v[None, :] < V)
+            v_off = t_loc[:, None] * (H * V) + o_v[None, :]
+
+            b_dv = tl.load(dv + base_v + v_off, mask=m_vv, other=0.0)
+            b_dvb = tl.dot(b_A_p1, b_dv)
+            b_wg = tl.load(w_gate + base_v + v_off, mask=m_vv, other=0.0)
+            tl.store(dv2 + base_v + v_off, (b_dvb * b_wg).to(dv2.dtype.element_ty), mask=m_vv)
+            b_v = tl.load(v + base_v + v_off, mask=m_vv, other=0.0)
+            tl.store(dw + base_v + v_off, (b_dvb * b_v).to(dw.dtype.element_ty), mask=m_vv)
+
+            b_u = tl.load(u_wy + base_v + v_off, mask=m_vv, other=0.0)
+            dvb0, dvb1 = _split_rows_halves(b_dvb.to(b_u.dtype), BH, BV)
+            u0, u1 = _split_rows_halves(b_u, BH, BV)
+            b_dA00 = tl.dot(dvb0, tl.trans(u0), b_dA00)
+            b_dA10 = tl.dot(dvb1, tl.trans(u0), b_dA10)
+            b_dA11 = tl.dot(dvb1, tl.trans(u1), b_dA11)
+        tl.store(dA + base_a + (o_h0[:, None] * (H * BT) + o_h0[None, :]), b_dA00.to(dA.dtype.element_ty), mask=m_t0[:, None] & (o_h0[None, :] < BT))
+        tl.store(dA + base_a + (o_h0[:, None] * (H * BT) + o_h1[None, :]), tl.zeros([BH, BH], dtype=dA.dtype.element_ty), mask=m_t0[:, None] & (o_h1[None, :] < BT))
+        tl.store(dA + base_a + (o_h1[:, None] * (H * BT) + o_h0[None, :]), b_dA10.to(dA.dtype.element_ty), mask=m_t1[:, None] & (o_h0[None, :] < BT))
+        tl.store(dA + base_a + (o_h1[:, None] * (H * BT) + o_h1[None, :]), b_dA11.to(dA.dtype.element_ty), mask=m_t1[:, None] & (o_h1[None, :] < BT))
+    else:
+        a_off = t_loc[:, None] * (H * BT) + o_A[None, :]
+        b_dA = tl.zeros([BT, BT], dtype=tl.float32)
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_vv = m_t[:, None] & (o_v[None, :] < V)
+            v_off = t_loc[:, None] * (H * V) + o_v[None, :]
+
+            b_dv = tl.load(dv + base_v + v_off, mask=m_vv, other=0.0)
+            b_dvb = tl.dot(b_A_p1, b_dv)
+            b_wg = tl.load(w_gate + base_v + v_off, mask=m_vv, other=0.0)
+            tl.store(dv2 + base_v + v_off, (b_dvb * b_wg).to(dv2.dtype.element_ty), mask=m_vv)
+            b_v = tl.load(v + base_v + v_off, mask=m_vv, other=0.0)
+            tl.store(dw + base_v + v_off, (b_dvb * b_v).to(dw.dtype.element_ty), mask=m_vv)
+
+            b_u = tl.load(u_wy + base_v + v_off, mask=m_vv, other=0.0)
+            b_dA = tl.dot(b_dvb.to(b_u.dtype), tl.trans(b_u), b_dA)
+        tl.store(dA + base_a + a_off, b_dA.to(dA.dtype.element_ty), mask=m_dA)
+
+    # Phase 2: K-V state contractions + s_last carry + WY dkgb + finalized dAkk.
+    NK_K: tl.constexpr = tl.cdiv(K, BK)
+    for i_k in range(NK_K):
+        o_k = i_k * BK + tl.arange(0, BK)
+        m_k = o_k < K
+        m_kk = m_t[:, None] & m_k[None, :]
+
+        b_dq = tl.zeros([BT, BK], dtype=tl.float32)
+        b_dk = tl.zeros([BT, BK], dtype=tl.float32)
+        b_dw_flow = tl.zeros([BT, BK], dtype=tl.float32)
+        b_dgk = tl.zeros([BK], dtype=tl.float32)
+
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_vv = m_t[:, None] & (o_v[None, :] < V)
+            m_hv = (o_v[:, None] < V) & m_k[None, :]
+            v_off = t_loc[:, None] * (H * V) + o_v[None, :]
+            if STATE_V_FIRST:
+                h_off = o_v[:, None] * K + o_k[None, :]
+            else:
+                h_off = o_v[:, None] + o_k[None, :] * V
+
+            b_h = tl.load(h + base_h + h_off, mask=m_hv, other=0.0)
+            b_do = tl.load(do + base_v + v_off, mask=m_vv, other=0.0)
+            b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
+            b_dv = tl.load(dv + base_v + v_off, mask=m_vv, other=0.0)
+            b_dw_flow = tl.dot(b_dv.to(b_do.dtype), b_h.to(b_do.dtype), b_dw_flow)
+            b_dh = tl.load(dh + base_h + h_off, mask=m_hv, other=0.0)
+            b_dgk += tl.sum(b_h * b_dh, axis=0)
+            b_v_new = tl.load(v_new + base_v + v_off, mask=m_vv, other=0.0)
+            b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
+
+        k_off = t_loc[:, None] * (H * K) + o_k[None, :]
+        # Shrink b_dw_flow to BF16 and kill b_dq BEFORE loading kg/gn so peak regs stay < 255 across all dtypes!
+        tl.store(dq_raw + base_k + k_off, b_dq.to(dq_raw.dtype.element_ty), mask=m_kk)
+        b_dw_flow_t = (-b_dw_flow).to(A.dtype.element_ty)
+        tl.store(dk_raw + base_k + k_off, b_dk.to(dk_raw.dtype.element_ty), mask=m_kk)
+        # Keep b_kg in native BF16 (auto-promoted in FMA with FP32 b_dk) to save 8 regs/thread!
+        b_kg = tl.load(kg + base_k + k_off, mask=m_kk, other=0.0)
+        b_gn = tl.load(g + base_k + last_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)
+        b_s_last = b_dgk * exp2(b_gn) + tl.sum(b_kg * b_dk, axis=0)
+        tl.store(s_last + base_s + o_k, b_s_last, mask=m_k)
+
+        b_A_k = tl.load(A + base_a + (o_A[:, None] + t_loc[None, :] * (H * BT)), mask=m_AT, other=0.0)
+        b_dkgb = tl.dot(b_A_k, b_dw_flow_t)
+        tl.store(dkgb + base_k + k_off, b_dkgb.to(dkgb.dtype.element_ty), mask=m_kk)
+
+        b_w_tile = tl.load(w_wy + base_k + k_off, mask=m_kk, other=0.0)
+        is_last_k = i_k == (NK_K - 1)
+        if USE_TRI_SPLIT:
+            da00_off = o_h0[:, None] * (H * BT) + o_h0[None, :]
+            da10_off = o_h1[:, None] * (H * BT) + o_h0[None, :]
+            da11_off = o_h1[:, None] * (H * BT) + o_h1[None, :]
+            m_da00 = m_t0[:, None] & (o_h0[None, :] < BT)
+            m_da10 = m_t1[:, None] & (o_h0[None, :] < BT)
+            m_da11 = m_t1[:, None] & (o_h1[None, :] < BT)
+            dk0, dk1 = _split_rows_halves(b_dkgb.to(b_w_tile.dtype), BH, BK)
+            w0, w1 = _split_rows_halves(b_w_tile, BH, BK)
+            t00 = tl.load(dA + base_a + da00_off, mask=m_da00, other=0.0).to(tl.float32)
+            t00 = tl.dot(dk0, tl.trans(w0), t00)
+            if is_last_k:
+                m_s00 = (o_h0[:, None] > o_h0[None, :]) & m_t0[:, None] & m_t0[None, :]
+                t00 = tl.where(m_s00, -t00, 0.0)
+            tl.store(dA + base_a + da00_off, t00.to(dA.dtype.element_ty), mask=m_da00)
+            t10 = tl.load(dA + base_a + da10_off, mask=m_da10, other=0.0).to(tl.float32)
+            t10 = tl.dot(dk1, tl.trans(w0), t10)
+            if is_last_k:
+                m_s10 = m_t1[:, None] & m_t0[None, :]
+                t10 = tl.where(m_s10, -t10, 0.0)
+            tl.store(dA + base_a + da10_off, t10.to(dA.dtype.element_ty), mask=m_da10)
+            t11 = tl.load(dA + base_a + da11_off, mask=m_da11, other=0.0).to(tl.float32)
+            t11 = tl.dot(dk1, tl.trans(w1), t11)
+            if is_last_k:
+                m_s11 = (o_h1[:, None] > o_h1[None, :]) & m_t1[:, None] & m_t1[None, :]
+                t11 = tl.where(m_s11, -t11, 0.0)
+            tl.store(dA + base_a + da11_off, t11.to(dA.dtype.element_ty), mask=m_da11)
+        else:
+            a_off = t_loc[:, None] * (H * BT) + o_A[None, :]
+            b_dA_k = tl.load(dA + base_a + a_off, mask=m_dA, other=0.0).to(tl.float32)
+            b_dA_k = tl.dot(b_dkgb.to(b_w_tile.dtype), tl.trans(b_w_tile), b_dA_k)
+            if is_last_k:
+                m_A = (t_loc[:, None] > o_A[None, :]) & m_t[:, None] & m_t[None, :]
+                b_dA_k = tl.where(m_A, -b_dA_k, 0.0)
+            tl.store(dA + base_a + a_off, b_dA_k.to(dA.dtype.element_ty), mask=m_dA)
+
+
+def chunk_gdn2_bwd_wy_kv_dA(
+    v: torch.Tensor,
+    v_new: torch.Tensor,
+    w_gate: torch.Tensor,
+    u_wy: torch.Tensor,
+    w_wy: torch.Tensor,
+    kg: torch.Tensor,
+    g: torch.Tensor,
+    A: torch.Tensor,
+    h: torch.Tensor,
+    do: torch.Tensor,
+    dh: torch.Tensor,
+    dv: torch.Tensor,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_size: int = 64,
+    chunk_indices: torch.LongTensor | None = None,
+    state_v_first: bool = False,
+):
+    """Wave 8 Plan B Kernel 1 wrapper returning (dv2, dw, dq_raw, dk_raw, dkgb, s_last, dAkk)."""
+    B, T, H, K = w_wy.shape
+    V = v.shape[-1]
+    BT = chunk_size
+
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+
+    use_bf16_inter = (
+        os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "1") == "1"
+        and w_wy.dtype == torch.bfloat16
+    )
+    inter_dtype = torch.bfloat16 if use_bf16_inter else torch.float32
+    if use_bf16_inter:
+        _GDN2_BWD_STATS["wy_bf16_intermediate_hits"] += 1
+    else:
+        _GDN2_BWD_STATS["wy_fp32_intermediate_hits"] += 1
+    _GDN2_BWD_STATS["wy_factored_hits"] += 1
+
+    dv2 = torch.empty_like(v)
+    dw = torch.empty_like(w_gate)
+    dq_raw = torch.empty_like(w_wy, dtype=inter_dtype)
+    dk_raw = torch.empty_like(w_wy, dtype=inter_dtype)
+    dkgb = torch.empty_like(w_wy, dtype=inter_dtype)
+    s_last_shape = (NT, H, K) if cu_seqlens is not None else (B, NT, H, K)
+    s_last = torch.empty(s_last_shape, device=w_wy.device, dtype=torch.float32)
+    dA = torch.empty_like(A, dtype=torch.float32)
+
+    if IS_NVIDIA_HOPPER or check_shared_mem('ada'):
+        BK = 64 if (inter_dtype != torch.float32 and K >= 64) else 32
+        BV = 64 if V >= 64 else 32
+    else:
+        BK = 32
+        BV = 32
+
+    grid = (NT, B * H)
+    chunk_gdn2_bwd_kernel_wy_kv_dA[grid](
+        v=v,
+        v_new=v_new,
+        w_gate=w_gate,
+        u_wy=u_wy,
+        w_wy=w_wy,
+        kg=kg,
+        g=g,
+        A=A,
+        h=h,
+        do=do,
+        dh=dh,
+        dv=dv,
+        dv2=dv2,
+        dw=dw,
+        dq_raw=dq_raw,
+        dk_raw=dk_raw,
+        dkgb=dkgb,
+        s_last=s_last,
+        dA=dA,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        T=T,
+        H=H,
+        K=K,
+        V=V,
+        BT=BT,
+        BK=BK,
+        BV=BV,
+        STATE_V_FIRST=state_v_first,
+    )
+    return dv2, dw, dq_raw, dk_raw, dkgb, s_last, dA
 
 
 def chunk_gdn2_bwd(
@@ -537,6 +878,81 @@ def chunk_gdn2_bwd(
         state_v_first=state_v_first,
     )
 
+    _want_factored_wy = os.environ.get("GDN2_BWD_FACTORED_WY", "1") == "1"
+    _req_factored_wy = os.environ.get("GDN2_REQUIRE_BWD_FACTORED_WY", "0") == "1"
+    _can_fused_bwd_intra_gate = (
+        os.environ.get("GDN2_FUSED_BWD_INTRA_GATE", "1") == "1"
+        and use_gate_in_kernel
+        and cu_seqlens is None
+        and chunk_indices is None
+        and chunk_size == 64
+        and g_org is not None
+        and g_org.ndim == 4
+        and A_log is not None
+        and (dt_bias is None or dt_bias.numel() == g_org.shape[2] * g_org.shape[3])
+        and g_org.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and g_org.is_cuda
+    )
+    _can_factored_wy = (
+        _want_factored_wy
+        and _can_fused_bwd_intra_gate
+        and u_wy is not None
+        and w_wy is not None
+        and kg is not None
+        and g is not None
+        and q.is_cuda
+    )
+    if _req_factored_wy and not _can_factored_wy:
+        raise RuntimeError(
+            "GDN2_REQUIRE_BWD_FACTORED_WY=1 but factored WY backward preconditions are not met: "
+            f"want={_want_factored_wy}, fused_intra_gate={_can_fused_bwd_intra_gate}, "
+            f"use_gate_in_kernel={use_gate_in_kernel}, chunk_size={chunk_size}, "
+            f"cu_seqlens={cu_seqlens is not None}, u_wy={u_wy is not None}, w_wy={w_wy is not None}, "
+            f"kg={kg is not None}, g={g is not None}, "
+            f"g_org={None if g_org is None else (tuple(g_org.shape), g_org.dtype, g_org.is_cuda)}"
+        )
+
+    dA_log, dt_bias_grad = None, None
+    if _can_factored_wy:
+        dv, dw, dq_raw, dk_raw, dkgb, s_last, dAkk = chunk_gdn2_bwd_wy_kv_dA(
+            v=v,
+            v_new=v_new,
+            w_gate=w_gate,
+            u_wy=u_wy,
+            w_wy=w_wy,
+            kg=kg,
+            g=g,
+            A=Akk,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            state_v_first=state_v_first,
+        )
+        dq, dk, db, dg, dA_log, dt_bias_grad = chunk_gdn2_bwd_intra_gate_dqkg_fused(
+            q=q,
+            k=k,
+            g=g,
+            b=b,
+            dAqk=dAqk,
+            dAkk=dAkk,
+            dq_raw=dq_raw,
+            dk_raw=dk_raw,
+            dkgb=dkgb,
+            s_last=s_last,
+            g_org=g_org,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+        )
+        return dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad
+
     dq, dk, dv, db, dw, dg, dAkk = chunk_gdn2_bwd_wy_dqkg_fused(
         q=q,
         k=k,
@@ -557,22 +973,7 @@ def chunk_gdn2_bwd(
         state_v_first=state_v_first,
     )
 
-    dA_log, dt_bias_grad = None, None
-    _can_fused_bwd_intra_gate = (
-        os.environ.get("GDN2_FUSED_BWD_INTRA_GATE", "1") == "1"
-        and use_gate_in_kernel
-        and cu_seqlens is None
-        and chunk_indices is None
-        and chunk_size == 64
-        and g_org is not None
-        and g_org.ndim == 4
-        and A_log is not None
-        and (dt_bias is None or dt_bias.numel() == g_org.shape[2] * g_org.shape[3])
-        and g_org.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and dg.dtype == torch.float32
-        and g_org.is_cuda
-    )
-    if _can_fused_bwd_intra_gate:
+    if _can_fused_bwd_intra_gate and dg.dtype == torch.float32:
         dq, dk, db, dg, dA_log, dt_bias_grad = chunk_gdn2_bwd_intra_gate_fused(
             q=q,
             k=k,

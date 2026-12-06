@@ -555,7 +555,8 @@ def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
     for flag in (
         "GDN2_FUSED_FWD_INTRA", "GDN2_FUSED_BWD_INTRA_GATE", "GDN2_BWD_INTRA_BK",
         "GDN2_FUSED_CONV_BWD", "GDN2_CONV_BWD_WARPS",
-        "GDN2_INTRA_BF16_DOT", "GDN2_BWD_INTERMEDIATE_BF16", "GDN2_REQUIRE_FUSED",
+        "GDN2_INTRA_BF16_DOT", "GDN2_BWD_INTERMEDIATE_BF16",
+        "GDN2_BWD_FACTORED_WY", "GDN2_REQUIRE_BWD_FACTORED_WY", "GDN2_REQUIRE_FUSED",
         "GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE",
         "KDA_BLOCK_CHECKPOINT_STRIDE", "MTP_CHECKPOINT_BLOCK",
         "MUON_TRITON_FUSED", "MUON_REQUIRE_TRITON_FUSED",
@@ -1915,7 +1916,10 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
     n_gdn_f, gdn_f_names = _count_kernels(lambda: _run_gdn2_ledger("1"))
     assert n_gdn_f < n_gdn_u, f"Wave 3-P1 did not reduce GDN-2 launches: fused={n_gdn_f} vs unfused={n_gdn_u}"
     assert any("chunk_gdn2_fwd_kernel_intra_fused" in n for n in gdn_f_names), f"Missing fwd_intra_fused in {gdn_f_names}"
-    assert any("chunk_gdn2_bwd_kernel_intra_gate_fused" in n for n in gdn_f_names), f"Missing bwd_intra_gate_fused in {gdn_f_names}"
+    assert any("chunk_gdn2_bwd_kernel_wy_kv_dA" in n for n in gdn_f_names), f"Missing bwd_wy_kv_dA in {gdn_f_names}"
+    assert any("chunk_gdn2_bwd_kernel_intra_gate_dqkg" in n for n in gdn_f_names), f"Missing bwd_intra_gate_dqkg in {gdn_f_names}"
+    assert not any("chunk_gdn2_bwd_kernel_wy_dqkg_fused" in n for n in gdn_f_names), f"Leaked legacy wy_dqkg_fused: {gdn_f_names}"
+    assert not any("chunk_gdn2_bwd_kernel_intra_gate_fused" in n for n in gdn_f_names), f"Leaked legacy bwd_intra_gate_fused: {gdn_f_names}"
     assert not any("chunk_gdn2_fwd_kernel_intra_sub_chunk" in n for n in gdn_f_names), f"Leaked old intra_sub_chunk: {gdn_f_names}"
     assert not any("kda_gate_cumsum_bwd_d128_kernel" in n for n in gdn_f_names), f"Leaked separate gate_cumsum_bwd: {gdn_f_names}"
 
@@ -2027,6 +2031,7 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
         "_qkv_conv_dx_bwd_kernel",
         "_qkv_conv_silu_l2norm_bwd_w4_fused_kernel",
         "chunk_gdn2_bwd_kernel_wy_dqkg_fused",
+        "chunk_gdn2_bwd_kernel_wy_kv_dA",
         "chunk_gdn2_fwd_kernel_inter_solve_fused",
         "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64",
         "chunk_gla_fwd_kernel_o",
@@ -2039,6 +2044,7 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
         "kda_gate_cumsum_bwd_d128_kernel",
         "chunk_gdn2_fwd_kernel_intra_fused",
         "chunk_gdn2_bwd_kernel_intra_gate_fused",
+        "chunk_gdn2_bwd_kernel_intra_gate_dqkg",
         "_fwd_kernel",
         "_dq_kernel",
         "_dkdv_kernel",
@@ -2083,6 +2089,8 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
                 assert int(row.get("shared_bytes", 999999)) <= 32768, f"{sym} SMEM > 32 KiB: {row}"
             if sym in ("_mla_landmark_bshd_dq_kernel", "_mla_landmark_bshd_dkdv_kernel", "_dq_kernel", "_dkdv_kernel"):
                 assert int(row.get("shared_bytes", 999999)) <= 49152, f"{sym} SMEM > 48 KiB (SM120 2-CTA unsafe): {row}"
+            if sym in ("chunk_gdn2_bwd_kernel_wy_kv_dA", "chunk_gdn2_bwd_kernel_intra_gate_dqkg") and props.major == 8:
+                assert int(row.get("shared_bytes", 999999)) <= 49152, f"{sym} SMEM > 48 KiB (Ada/SM120 2-CTA unsafe): {row}"
             if sym == "_mla_landmark_bshd_dkdv_kernel":
                 assert int(row.get("n_regs", 999)) <= 240, f"{sym} regs regressed toward 255: {row}"
             if int(row.get("n_spills", 0)) != 0:
@@ -2290,6 +2298,213 @@ def test_gate1_gpu_wave7_p0_muon_clip_gdn2_parity() -> None:
     )
 
 
+def test_gate1_gpu_wave8_gdn2_factored_wy_parity() -> None:
+    """Gate 1 + Fail-Closed GPU verification for Wave 8 Plan B factored WY backward:
+    1. Independent FP32 golden recurrent reference (gdn2_recurrent_reference) parity across
+       dirty partial chunks (t_rem<=32 and t_rem>32), B>1, initial_state+dht, lower_bound=-5/None,
+       dt_bias present/None, safe_gate=True/False, disable_recompute=False/True, and NaN poisoning.
+    2. Long-context T=2048 differential ON (factored WY) vs OFF (legacy wy_dqkg + intra_gate)
+       under both BF16 and FP32 intermediates.
+    3. Fail-closed GDN2_REQUIRE_BWD_FACTORED_WY=1 enforcement (positive hit counters + negative raises).
+    """
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        print("[Gate 1 Wave8] SKIP (no CUDA BF16): Plan B factored WY backward")
+        return
+
+    from fla.ops.gdn2 import chunk_gdn2
+    from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats
+    from fla.ops.gdn2.chunk_intra import get_gdn2_intra_stats
+    from speed.gdn2.native import gdn2_log_gate, gdn2_recurrent_reference
+
+    dtype = torch.bfloat16
+    dev = torch.device("cuda")
+    torch.manual_seed(808)
+
+    prev_env = {
+        k: os.environ.get(k)
+        for k in (
+            "GDN2_FUSED_FWD_INTRA",
+            "GDN2_FUSED_BWD_INTRA_GATE",
+            "GDN2_BWD_FACTORED_WY",
+            "GDN2_REQUIRE_BWD_FACTORED_WY",
+            "GDN2_BWD_INTERMEDIATE_BF16",
+            "GDN2_INTRA_BF16_DOT",
+        )
+    }
+    try:
+        os.environ["GDN2_FUSED_FWD_INTRA"] = "1"
+        os.environ["GDN2_FUSED_BWD_INTRA_GATE"] = "1"
+        os.environ["GDN2_INTRA_BF16_DOT"] = "0"
+
+        # 1. Golden recurrent FP32 parity across dirty edge-case matrix
+        cases = [
+            # (B, T, H, K, safe_gate, lower_bound, use_bias, use_h0_dht, dis_rec)
+            (1, 73, 4, 128, True, -5.0, True, True, False),   # t_rem=9 (<=32), h0+dht, recompute
+            (2, 197, 4, 128, True, -5.0, False, True, True),  # B=2, t_rem=5, no bias, direct retain
+            (1, 137, 4, 128, False, None, True, False, True), # lower_bound=None (softplus branch; safe_gate requires lb)
+            (1, 109, 4, 128, False, -5.0, True, False, True), # safe_gate=False, t_rem=45 (>32)
+        ]
+        for B, T, H, K, safe_g, lb, use_bias, use_h0, dis_rec in cases:
+            base = torch.randn((B, 1, H, K), device=dev, dtype=torch.float32)
+            q0 = F.normalize(torch.randn((B, T, H, K), device=dev, dtype=torch.float32) + 1.2 * base, dim=-1).to(dtype)
+            k0 = F.normalize(torch.randn((B, T, H, K), device=dev, dtype=torch.float32) + 1.2 * base, dim=-1).to(dtype)
+            v0 = (torch.randn((B, T, H, K), device=dev, dtype=torch.float32) * 0.5).to(dtype)
+            g0 = (torch.randn((B, T, H, K), device=dev, dtype=torch.float32) * 0.5 - (3.5 if lb is not None else 2.5)).to(dtype)
+            b0 = (0.5 + 0.4 * torch.sigmoid(torch.randn((B, T, H, K), device=dev, dtype=torch.float32))).to(dtype)
+            w0 = (0.5 + 0.4 * torch.sigmoid(torch.randn((B, T, H, K), device=dev, dtype=torch.float32))).to(dtype)
+            A0 = torch.randn((H,), device=dev, dtype=torch.float32) * 0.25 - 0.5
+            dt0 = (torch.randn((H * K,), device=dev, dtype=torch.float32) * 0.1) if use_bias else None
+            h0 = (torch.randn((B, H, K, K), device=dev, dtype=torch.float32) * 0.2) if use_h0 else None
+            do0 = (torch.randn((B, T, H, K), device=dev, dtype=torch.float32) * 0.5).to(dtype)
+            dht0 = (torch.randn((B, H, K, K), device=dev, dtype=torch.float32) * 0.2) if use_h0 else None
+
+            # Golden FP32 recurrent reference
+            qr = q0.float().detach().clone().requires_grad_(True)
+            kr = k0.float().detach().clone().requires_grad_(True)
+            vr = v0.float().detach().clone().requires_grad_(True)
+            gr = g0.float().detach().clone().requires_grad_(True)
+            br = b0.float().detach().clone().requires_grad_(True)
+            wr = w0.float().detach().clone().requires_grad_(True)
+            Ar = A0.float().detach().clone().requires_grad_(True)
+            dtr = dt0.float().detach().clone().requires_grad_(True) if use_bias else None
+            h0r = h0.float().detach().clone().requires_grad_(True) if use_h0 else None
+            g_log_r = gdn2_log_gate(gr, Ar, dtr, lower_bound=lb)
+            o_r, ht_r = gdn2_recurrent_reference(
+                qr, kr, vr, g_log_r, br, wr,
+                scale=K ** -0.5, initial_state=h0r, output_final_state=use_h0, qk_l2normed=True,
+            )
+            loss_r = (o_r * do0.float()).sum()
+            if use_h0:
+                loss_r = loss_r + (ht_r * dht0.float()).sum()
+            loss_r.backward()
+
+            # Plan B factored WY under strict GDN2_REQUIRE_BWD_FACTORED_WY=1 + NaN allocator poison
+            os.environ["GDN2_BWD_FACTORED_WY"] = "1"
+            os.environ["GDN2_REQUIRE_BWD_FACTORED_WY"] = "1"
+            os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = "1"
+            poison_cuda_allocator()
+            get_gdn2_bwd_stats(reset=True)
+            get_gdn2_intra_stats(reset=True)
+            qt = q0.detach().clone().requires_grad_(True)
+            kt = k0.detach().clone().requires_grad_(True)
+            vt = v0.detach().clone().requires_grad_(True)
+            gt = g0.detach().clone().requires_grad_(True)
+            bt = b0.detach().clone().requires_grad_(True)
+            wt = w0.detach().clone().requires_grad_(True)
+            At = A0.detach().clone().requires_grad_(True)
+            dtt = dt0.detach().clone().requires_grad_(True) if use_bias else None
+            h0t = h0.detach().clone().requires_grad_(True) if use_h0 else None
+            o_t, ht_t = chunk_gdn2(
+                q=qt, k=kt, v=vt, g=gt, b=bt, w=wt,
+                scale=K ** -0.5, initial_state=h0t, output_final_state=use_h0,
+                chunk_size=64, safe_gate=safe_g, lower_bound=lb,
+                use_gate_in_kernel=True, A_log=At, dt_bias=dtt,
+                disable_recompute=dis_rec,
+            )
+            if use_h0:
+                torch.autograd.backward((o_t, ht_t), (do0, dht0))
+            else:
+                o_t.backward(do0)
+
+            st_b = get_gdn2_bwd_stats()
+            st_i = get_gdn2_intra_stats()
+            assert st_b["wy_factored_hits"] == 1 and st_b["wy_legacy_hits"] == 0, st_b
+            assert st_i["bwd_intra_gate_dqkg_hits"] == 1, st_i
+
+            tag = f"w8_golden.B{B}_T{T}_sg{int(safe_g)}_lb{lb}_b{int(use_bias)}_h0{int(use_h0)}"
+            checks = [
+                ("o", o_r, o_t), ("dq", qr.grad, qt.grad), ("dk", kr.grad, kt.grad),
+                ("dv", vr.grad, vt.grad), ("dg", gr.grad, gt.grad), ("db", br.grad, bt.grad),
+                ("dw", wr.grad, wt.grad), ("dA", Ar.grad, At.grad),
+            ]
+            if use_bias:
+                checks.append(("dbias", dtr.grad, dtt.grad))
+            if use_h0:
+                checks.extend([("ht", ht_r, ht_t), ("dh0", h0r.grad, h0t.grad)])
+            for nm, ref_t, tst_t in checks:
+                assert_tensor_close(ref_t, tst_t, name=f"{tag}.{nm}", max_rel_l2=2.5e-2)
+
+        # 2. Long-context T=2048 differential ON vs OFF (BF16 and FP32 intermediates)
+        B2, T2, H2, K2 = 1, 2048, 8, 128
+        base2 = torch.randn((B2, 1, H2, K2), device=dev, dtype=torch.float32)
+        q2 = F.normalize(torch.randn((B2, T2, H2, K2), device=dev, dtype=torch.float32) + 0.8 * base2, dim=-1).to(dtype)
+        k2 = F.normalize(torch.randn((B2, T2, H2, K2), device=dev, dtype=torch.float32) + 0.8 * base2, dim=-1).to(dtype)
+        v2 = (torch.randn((B2, T2, H2, K2), device=dev, dtype=torch.float32) * 0.5).to(dtype)
+        g2 = (torch.randn((B2, T2, H2, K2), device=dev, dtype=torch.float32) * 0.5 - 3.5).to(dtype)
+        b2 = (0.5 + 0.4 * torch.sigmoid(torch.randn((B2, T2, H2, K2), device=dev, dtype=torch.float32))).to(dtype)
+        w2 = (0.5 + 0.4 * torch.sigmoid(torch.randn((B2, T2, H2, K2), device=dev, dtype=torch.float32))).to(dtype)
+        A2 = torch.randn((H2,), device=dev, dtype=torch.float32) * 0.25 - 0.5
+        dt2 = torch.randn((H2 * K2,), device=dev, dtype=torch.float32) * 0.1
+        do2 = (torch.randn((B2, T2, H2, K2), device=dev, dtype=torch.float32) * 0.5).to(dtype)
+
+        def _run_diff(factored_flag: str, inter_bf16: str):
+            os.environ["GDN2_BWD_FACTORED_WY"] = factored_flag
+            os.environ["GDN2_REQUIRE_BWD_FACTORED_WY"] = factored_flag
+            os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = inter_bf16
+            poison_cuda_allocator()
+            get_gdn2_bwd_stats(reset=True)
+            get_gdn2_intra_stats(reset=True)
+            ts = [t.detach().clone().requires_grad_(True) for t in (q2, k2, v2, g2, b2, w2, A2, dt2)]
+            o_, _ = chunk_gdn2(
+                q=ts[0], k=ts[1], v=ts[2], g=ts[3], b=ts[4], w=ts[5],
+                scale=K2 ** -0.5, chunk_size=64, safe_gate=True, lower_bound=-5.0,
+                use_gate_in_kernel=True, A_log=ts[6], dt_bias=ts[7],
+                disable_recompute=True,
+            )
+            o_.backward(do2)
+            return (o_.detach(), *[t.grad.detach() for t in ts]), get_gdn2_bwd_stats(), get_gdn2_intra_stats()
+
+        for inter_flag in ("0", "1"):
+            ref_d, stb_off, sti_off = _run_diff("0", inter_flag)
+            tst_d, stb_on, sti_on = _run_diff("1", inter_flag)
+            assert stb_off["wy_legacy_hits"] == 1 and stb_off["wy_factored_hits"] == 0, stb_off
+            assert stb_on["wy_factored_hits"] == 1 and stb_on["wy_legacy_hits"] == 0, stb_on
+            assert sti_off["bwd_intra_gate_dqkg_hits"] == 0 and sti_on["bwd_intra_gate_dqkg_hits"] == 1, (sti_off, sti_on)
+            for nm, a, b_ in zip(("o", "dq", "dk", "dv", "dg", "db", "dw", "dA", "dbias"), ref_d, tst_d):
+                assert_tensor_close(a, b_, name=f"w8_T2048_inter{inter_flag}.{nm}", max_rel_l2=1.5e-2)
+
+        # 3. Negative fail-closed checks under GDN2_REQUIRE_BWD_FACTORED_WY=1
+        os.environ["GDN2_REQUIRE_BWD_FACTORED_WY"] = "1"
+        os.environ["GDN2_BWD_FACTORED_WY"] = "0"
+        t_fc = [torch.randn((1, 64, 4, 128), device=dev, dtype=dtype, requires_grad=True) for _ in range(6)]
+        A_fc = torch.zeros((4,), device=dev, dtype=torch.float32, requires_grad=True)
+        o_fc, _ = chunk_gdn2(
+            q=t_fc[0], k=t_fc[1], v=t_fc[2], g=t_fc[3], b=t_fc[4], w=t_fc[5],
+            scale=128 ** -0.5, chunk_size=64, safe_gate=True, lower_bound=-5.0,
+            use_gate_in_kernel=True, A_log=A_fc,
+        )
+        caught_off = False
+        try:
+            o_fc.sum().backward()
+        except RuntimeError as exc:
+            assert "GDN2_REQUIRE_BWD_FACTORED_WY=1" in str(exc)
+            caught_off = True
+        assert caught_off, "GDN2_REQUIRE_BWD_FACTORED_WY=1 did not fail closed when GDN2_BWD_FACTORED_WY=0!"
+
+        os.environ["GDN2_BWD_FACTORED_WY"] = "1"
+        t_fc2 = [torch.randn((1, 64, 4, 128), device=dev, dtype=dtype, requires_grad=True) for _ in range(6)]
+        o_fc2, _ = chunk_gdn2(
+            q=t_fc2[0], k=t_fc2[1], v=t_fc2[2], g=-torch.abs(t_fc2[3]), b=t_fc2[4], w=t_fc2[5],
+            scale=128 ** -0.5, chunk_size=64, safe_gate=True, lower_bound=-5.0,
+            use_gate_in_kernel=False,
+        )
+        caught_nogate = False
+        try:
+            o_fc2.sum().backward()
+        except RuntimeError as exc:
+            assert "GDN2_REQUIRE_BWD_FACTORED_WY=1" in str(exc)
+            caught_nogate = True
+        assert caught_nogate, "GDN2_REQUIRE_BWD_FACTORED_WY=1 did not fail closed when use_gate_in_kernel=False!"
+
+        print("[Gate 1 Wave8] PASS: Plan B factored WY backward golden + T=2048 diff + fail-closed verified")
+    finally:
+        for k, v in prev_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
     test_gate0_muon_threshold_and_single_source_of_truth()
     test_gate0_triton_spill_free_config_contracts()
@@ -2305,5 +2520,6 @@ if __name__ == "__main__":
     test_gate1_gpu_wave5_gdn2_comprehensive_parity()
     test_gate1_gpu_wave4_mla_fused_pipeline_parity()
     test_gate1_gpu_wave7_p0_muon_clip_gdn2_parity()
+    test_gate1_gpu_wave8_gdn2_factored_wy_parity()
     test_gate3_gpu_kernel_ledger_and_zero_spills()
     print("ALL TESTS PASSED")

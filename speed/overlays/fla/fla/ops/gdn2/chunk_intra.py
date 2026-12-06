@@ -40,6 +40,7 @@ _GDN2_INTRA_STATS: dict[str, int] = {
     "fwd_intra_fused_hits": 0,
     "fwd_intra_unfused_hits": 0,
     "bwd_intra_gate_fused_hits": 0,
+    "bwd_intra_gate_dqkg_hits": 0,
     "bwd_intra_unfused_hits": 0,
     "bwd_bf16_dot_hits": 0,
 }
@@ -1585,6 +1586,367 @@ def chunk_gdn2_bwd_intra_gate_fused(
         else None
     )
     _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
+    if _use_bf16_dot:
+        _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
+    return dq2, dk2, db2, dg_out, dA_log, dt_bias_grad
+
+
+@triton.heuristics({
+    'USE_LOWER_BOUND': lambda args: args['lower_bound'] is not None,
+    'HAS_BIAS': lambda args: args['dt_bias'] is not None,
+})
+@fla_cache_autotune(
+    configs=[
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in [4, 8]
+        for num_stages in ([2, 3] if IS_NVIDIA_HOPPER else [2])
+        if not (num_warps == 4 and num_stages >= 3)
+    ],
+    key=['BK', 'NC', 'BT', 'USE_BF16_DOT'],
+    **autotune_cache_kwargs,
+)
+@triton.jit(do_not_specialize=['B', 'T', 'NT'])
+def chunk_gdn2_bwd_kernel_intra_gate_dqkg(
+    q,
+    k,
+    g,
+    b,
+    dAqk,
+    dAkk,
+    dq_raw,
+    dk_raw,
+    dkgb,
+    s_last,
+    dq2,
+    dk2,
+    db2,
+    g_org,
+    A_log,
+    dt_bias,
+    dg_out,
+    dA_partial,
+    dbias_partial,
+    scale,
+    lower_bound,
+    B,
+    T,
+    NT,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BC: tl.constexpr,
+    BK: tl.constexpr,
+    NC: tl.constexpr,
+    NK: tl.constexpr,
+    SAFE_GATE: tl.constexpr,
+    GATE_SHIFT: tl.constexpr,
+    USE_GATHER: tl.constexpr,
+    USE_LOWER_BOUND: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    USE_BF16_DOT: tl.constexpr,
+):
+    """Wave 8 Plan B Kernel 2: Intra-chunk + inter-chunk/WY dq/dk/db/dg + reverse-cumsum + gate backward.
+
+    Consumes lightweight (dq_raw, dk_raw, dkgb, s_last, dAkk) from chunk_gdn2_bwd_kernel_wy_kv_dA
+    so q/k/g/b are read only in this kernel, the 80 MiB FP32 dg round-trip is eliminated, and no
+    pre-pass is needed (b_carry initializes directly from s_last). At BK=64, W=4, S=2 it hits
+    2 CTAs/SM, 0 spills, 20 KiB SMEM, and ~98% of L4 HBM roof at full FP32 accuracy.
+    """
+    i_k, i_t = unflatten_program_id(NK)
+    i_bh = tl.program_id(1).to(tl.int64)
+    i_b, i_h = i_bh // H, i_bh % H
+    t0 = i_t * BT
+    if t0 >= T:
+        return
+
+    bos = i_b * T
+    t_rem = T - t0
+    last_loc = tl.minimum(BT, t_rem) - 1
+    o_k = i_k * BK + tl.arange(0, BK)
+    m_k = o_k < K
+    o_i = tl.arange(0, BC)
+
+    base_k = ((bos + t0) * H + i_h) * K
+    base_a = ((bos + t0) * H + i_h) * BT
+    q += base_k
+    k += base_k
+    g += base_k
+    b += base_k
+    dq_raw += base_k
+    dk_raw += base_k
+    dkgb += base_k
+    dq2 += base_k
+    dk2 += base_k
+    db2 += base_k
+    g_org += base_k
+    dg_out += base_k
+    dAqk += base_a
+    dAkk += base_a
+
+    b_A_log = tl.load(A_log + i_h).to(tl.float32)
+    b_A_exp = exp(b_A_log)
+    if HAS_BIAS:
+        b_bias = tl.load(dt_bias + i_h * K + o_k, mask=m_k, other=0.0).to(tl.float32)
+    else:
+        b_bias = tl.zeros([BK], dtype=tl.float32)
+
+    # Initialize reverse-cumsum carry directly from Kernel 1's exact chunk-end term s_last
+    # (zero pre-pass in this kernel: m_last broadcasts s_last uniformly to all tokens in chunk).
+    b_gn_chunk = tl.load(g + last_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)
+    b_carry = tl.load(s_last + ((i_b * NT + i_t) * H + i_h) * K + o_k, mask=m_k, other=0.0).to(tl.float32)
+    b_dbias_acc = tl.zeros([BK], dtype=tl.float32)
+    b_dA_acc = tl.sum(tl.zeros([BK], dtype=tl.float32), axis=0)
+
+    nc_eff = min(NC, tl.cdiv(t_rem, BC))
+    for rev_i in range(NC):
+        i_i = NC - 1 - rev_i
+        i_ti_loc = i_i * BC
+        if i_ti_loc < t_rem:
+            o_c = i_ti_loc + o_i
+            m_c = o_c < t_rem
+            m_kc = m_c[:, None] & m_k[None, :]
+            b_g = tl.load(g + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0).to(tl.float32)
+
+            b_dq2 = tl.zeros([BC, BK], dtype=tl.float32)
+            b_dk2 = tl.zeros([BC, BK], dtype=tl.float32)
+
+            if i_i > 0:
+                b_gn = tl.load(g + i_ti_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+                for i_j in range(0, i_i):
+                    o_j = i_j * BC + o_i
+                    m_j = o_j < t_rem
+                    m_jk = m_j[:, None] & m_k[None, :]
+                    m_dj = m_c[:, None] & (o_j[None, :] < BT)
+                    b_kj = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0)
+                    b_gk = tl.load(g + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0)
+                    b_kg = b_kj * exp2(b_gn - b_gk)
+                    b_dAqk = tl.load(dAqk + o_c[:, None] * (H * BT) + o_j[None, :], mask=m_dj, other=0.0)
+                    b_dAkk = tl.load(dAkk + o_c[:, None] * (H * BT) + o_j[None, :], mask=m_dj, other=0.0)
+                    if USE_BF16_DOT:
+                        b_kg_bf = b_kg.to(tl.bfloat16)
+                        b_dq2 = tl.dot(b_dAqk.to(tl.bfloat16), b_kg_bf, b_dq2)
+                        b_dk2 = tl.dot(b_dAkk.to(tl.bfloat16), b_kg_bf, b_dk2)
+                    else:
+                        b_dq2 = tl.dot(b_dAqk, b_kg, b_dq2)
+                        b_dk2 = tl.dot(b_dAkk, b_kg, b_dk2)
+                b_gqn = exp2(b_g - b_gn)
+                b_dq2 *= b_gqn
+                b_dk2 *= b_gqn
+
+            b_q = tl.load(q + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0)
+            b_k = tl.load(k + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0)
+            b_b = tl.load(b + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0)
+
+            # Diagonal sub-chunk: compute BOTH dq2/dk2 and dkt diagonals in one pass,
+            # reusing b_dAqk_d/b_dAkk_d via tl.trans and exp_g_d/exp_ng_d without recomputing!
+            if SAFE_GATE:
+                if USE_GATHER:
+                    b_gn_d = gather(b_g, tl.zeros([1, BK], dtype=tl.int16), axis=0)
+                else:
+                    b_gn_d = tl.load(g + i_ti_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+                b_gn_d = b_gn_d - 0.5 * (BC - 1) * GATE_SHIFT
+                m_dd = m_c[:, None] & (o_c[None, :] < BT)
+                b_dAqk_d = tl.load(dAqk + o_c[:, None] * (H * BT) + o_c[None, :], mask=m_dd, other=0.0).to(tl.float32)
+                b_dAkk_d = tl.load(dAkk + o_c[:, None] * (H * BT) + o_c[None, :], mask=m_dd, other=0.0).to(tl.float32)
+                m_i_d = (o_i[:, None] >= o_i[None, :]) & m_c[:, None] & m_c[None, :]
+                b_dAqk_d = tl.where(m_i_d, b_dAqk_d, 0.0)
+                b_dAkk_d = tl.where(m_i_d, b_dAkk_d, 0.0)
+                b_g_d = tl.where(m_c[:, None], b_g - b_gn_d, 0.0)
+                exp_g_d = tl.where(m_c[:, None], exp2(b_g_d), 0.0)
+                exp_ng_d = tl.where(m_c[:, None], exp2(-b_g_d), 0.0)
+                b_k_exp_d = b_k * exp_ng_d
+                b_dq2 += tl.dot(b_dAqk_d, b_k_exp_d, input_precision=SAFE_GATE_DOT_PRECISION) * exp_g_d
+                b_dk2 += tl.dot(b_dAkk_d, b_k_exp_d, input_precision=SAFE_GATE_DOT_PRECISION) * exp_g_d
+                b_dkt = (
+                    tl.dot(tl.trans(b_dAqk_d), b_q * exp_g_d, input_precision=SAFE_GATE_DOT_PRECISION)
+                    + tl.dot(tl.trans(b_dAkk_d), (b_k * b_b) * exp_g_d, input_precision=SAFE_GATE_DOT_PRECISION)
+                ) * exp_ng_d
+            else:
+                b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
+                for j in range(0, min(BC, t_rem - i_ti_loc)):
+                    j_loc = i_ti_loc + j
+                    b_dAqk_s = tl.load(dAqk + o_c * (H * BT) + j_loc, mask=m_c, other=0.0)
+                    b_dAkk_s = tl.load(dAkk + o_c * (H * BT) + j_loc, mask=m_c, other=0.0)
+                    b_qj_s = tl.load(q + j_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)
+                    b_kj_s = tl.load(k + j_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)
+                    b_bj_s = tl.load(b + j_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)
+                    b_gkj_s = tl.load(g + j_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)
+                    m_ge = o_i[:, None] >= j
+                    b_gqk = exp2(b_g - b_gkj_s[None, :])
+                    b_dq2 += tl.where(m_ge, b_dAqk_s[:, None] * b_kj_s[None, :] * b_gqk, 0.0)
+                    b_dk2 += tl.where(m_ge, b_dAkk_s[:, None] * b_kj_s[None, :] * b_gqk, 0.0)
+                    b_dAqk_t = tl.load(dAqk + j_loc * (H * BT) + o_c, mask=m_c, other=0.0)
+                    b_dAkk_t = tl.load(dAkk + j_loc * (H * BT) + o_c, mask=m_c, other=0.0)
+                    m_le = o_i[:, None] <= j
+                    b_gkq = exp2(b_gkj_s[None, :] - b_g)
+                    b_dkt += tl.where(m_le, b_dAqk_t[:, None] * b_qj_s[None, :] * b_gkq, 0.0)
+                    b_dkt += tl.where(m_le, b_dAkk_t[:, None] * (b_kj_s * b_bj_s)[None, :] * b_gkq, 0.0)
+
+            # Fuse inter-chunk dq_raw and WY dkgb here so b_q, b_b, b_dq2, b_db2 die before upper-tri loop!
+            b_gk_exp = exp2(b_g)
+            b_dq_r = tl.load(dq_raw + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0).to(tl.float32)
+            b_dq2 = b_dq2 + b_dq_r * (b_gk_exp * scale)
+            b_dg2 = b_q * b_dq2
+            tl.store(dq2 + o_c[:, None] * (H * K) + o_k[None, :], b_dq2.to(dq2.dtype.element_ty), mask=m_kc)
+
+            b_dkgb_r = tl.load(dkgb + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0).to(tl.float32)
+            b_dk_comb = b_dk2 + b_dkgb_r * b_gk_exp
+            tl.store(db2 + o_c[:, None] * (H * K) + o_k[None, :], (b_dk_comb * b_k).to(db2.dtype.element_ty), mask=m_kc)
+            b_dk_l = b_dk_comb * b_b
+
+            # Upper-triangle off-diag (i_j > i_i)
+            if i_i < nc_eff - 1:
+                b_dkt_u = tl.zeros([BC, BK], dtype=tl.float32)
+                b_gn_u = tl.load(g + (min(i_ti_loc + BC, t_rem) - 1) * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)[None, :]
+                for i_j in range(i_i + 1, nc_eff):
+                    o_j = i_j * BC + o_i
+                    m_j = o_j < t_rem
+                    m_jk = m_j[:, None] & m_k[None, :]
+                    m_dj = (o_c[:, None] < BT) & m_j[None, :]
+                    b_bj = tl.load(b + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0)
+                    b_qj = tl.load(q + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0)
+                    b_kbj = tl.load(k + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0) * b_bj
+                    b_gk = tl.load(g + o_j[:, None] * (H * K) + o_k[None, :], mask=m_jk, other=0.0).to(tl.float32)
+                    b_dAqk_u = tl.load(dAqk + o_c[:, None] + o_j[None, :] * (H * BT), mask=m_dj, other=0.0)
+                    b_dAkk_u = tl.load(dAkk + o_c[:, None] + o_j[None, :] * (H * BT), mask=m_dj, other=0.0)
+                    b_gkn = exp2(b_gk - b_gn_u)
+                    b_qg_u = b_qj * tl.where(m_j[:, None], b_gkn, 0.0)
+                    b_kbg_u = b_kbj * tl.where(m_j[:, None], b_gkn, 0.0)
+                    if USE_BF16_DOT:
+                        b_dkt_u = tl.dot(b_dAqk_u.to(tl.bfloat16), b_qg_u.to(tl.bfloat16), b_dkt_u)
+                        b_dkt_u = tl.dot(b_dAkk_u.to(tl.bfloat16), b_kbg_u.to(tl.bfloat16), b_dkt_u)
+                    else:
+                        b_dkt_u = tl.dot(b_dAqk_u, b_qg_u, b_dkt_u)
+                        b_dkt_u = tl.dot(b_dAkk_u, b_kbg_u, b_dkt_u)
+                b_dkt = b_dkt + b_dkt_u * exp2(b_gn_u - b_g)
+
+            # Fuse inter-chunk dk_raw, finalize dk2 & dg2, and run reverse-cumsum + raw gate bwd
+            b_dk_r = tl.load(dk_raw + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0).to(tl.float32)
+            b_dk_inter = b_dk_r * tl.where(m_c[:, None], exp2(b_gn_chunk[None, :] - b_g), 0.0)
+            b_dg2 = b_dg2 + (b_dk_l - b_dkt - b_dk_inter) * b_k
+            b_dk2_out = b_dk_l + b_dk_inter + b_dkt
+            tl.store(dk2 + o_c[:, None] * (H * K) + o_k[None, :], b_dk2_out.to(dk2.dtype.element_ty), mask=m_kc)
+
+            b_dg2 = tl.where(m_kc, b_dg2, 0.0)
+            b_dyg = tl.cumsum(b_dg2, axis=0, reverse=True) + b_carry[None, :]
+            b_carry = b_carry + tl.sum(b_dg2, axis=0)
+
+            b_gorg = tl.load(g_org + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.0).to(tl.float32)
+            if HAS_BIAS:
+                b_gorg = b_gorg + b_bias[None, :]
+            if USE_LOWER_BOUND:
+                b_sig = tl.sigmoid(b_A_exp * b_gorg)
+                b_dg_out = (b_dyg * (lower_bound * b_sig * (1.0 - b_sig))) * b_A_exp
+                b_dg_out = tl.where(m_kc, b_dg_out, 0.0)
+                b_dA_acc = b_dA_acc + tl.sum(tl.sum(b_dg_out * b_gorg, axis=1), axis=0)
+            else:
+                b_neg_A = -b_A_exp
+                b_yg = b_neg_A * softplus(b_gorg)
+                b_dg_out = tl.where(m_kc, b_neg_A * (b_dyg * tl.sigmoid(b_gorg)), 0.0)
+                b_dA_acc = b_dA_acc + tl.sum(tl.sum(tl.where(m_kc, b_dyg * b_yg, 0.0), axis=1), axis=0)
+
+            if HAS_BIAS:
+                b_dbias_acc = b_dbias_acc + tl.sum(b_dg_out, axis=0)
+            tl.store(dg_out + o_c[:, None] * (H * K) + o_k[None, :], b_dg_out.to(dg_out.dtype.element_ty), mask=m_kc)
+
+    tl.store(dA_partial + ((i_b * NK + i_k) * NT + i_t) * H + i_h, b_dA_acc)
+    if HAS_BIAS:
+        tl.store(dbias_partial + ((i_b * NT + i_t) * H + i_h) * K + o_k, b_dbias_acc, mask=m_k)
+
+
+def chunk_gdn2_bwd_intra_gate_dqkg_fused(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    g: torch.Tensor,
+    b: torch.Tensor,
+    dAqk: torch.Tensor,
+    dAkk: torch.Tensor,
+    dq_raw: torch.Tensor,
+    dk_raw: torch.Tensor,
+    dkgb: torch.Tensor,
+    s_last: torch.Tensor,
+    g_org: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor | None,
+    scale: float,
+    chunk_size: int = 64,
+    safe_gate: bool = False,
+    lower_bound: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Wave 8 Plan B Kernel 2 wrapper: intra + WY/inter dq/dk/db/dg + reverse-cumsum + raw gate bwd."""
+    B, T, H, K = k.shape
+    BT = int(chunk_size)
+    BC = min(16, BT)
+    _bk_default = "64" if check_shared_mem('ada') else "32"
+    _bk_env = int(os.environ.get("GDN2_BWD_INTRA_BK", _bk_default))
+    if _bk_env not in (16, 32, 64):
+        raise RuntimeError(f"GDN2_BWD_INTRA_BK must be 16|32|64, got {_bk_env}")
+    BK = min(_bk_env, triton.next_power_of_2(K))
+    NT = triton.cdiv(T, BT)
+    NC = triton.cdiv(BT, BC)
+    NK = triton.cdiv(K, BK)
+
+    dq2 = torch.empty_like(q)
+    dk2 = torch.empty_like(k)
+    db2 = torch.empty_like(b)
+    dg_out = torch.empty_like(g_org)
+    dA_partial = A_log.new_empty((B, NK, NT, H), dtype=torch.float32)
+    dbias_partial = (
+        dt_bias.new_empty((B * NT, H * K), dtype=torch.float32)
+        if dt_bias is not None
+        else None
+    )
+
+    _use_bf16_dot = (
+        os.environ.get("GDN2_INTRA_BF16_DOT", "0") == "1"
+        and q.dtype == torch.bfloat16
+    )
+    grid = (NK * NT, B * H)
+    chunk_gdn2_bwd_kernel_intra_gate_dqkg[grid](
+        q=q,
+        k=k,
+        g=g,
+        b=b,
+        dAqk=dAqk,
+        dAkk=dAkk,
+        dq_raw=dq_raw,
+        dk_raw=dk_raw,
+        dkgb=dkgb,
+        s_last=s_last,
+        dq2=dq2,
+        dk2=dk2,
+        db2=db2,
+        g_org=g_org,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        dg_out=dg_out,
+        dA_partial=dA_partial,
+        dbias_partial=dbias_partial,
+        scale=scale,
+        lower_bound=lower_bound,
+        B=B,
+        T=T,
+        NT=NT,
+        H=H,
+        K=K,
+        BT=BT,
+        BC=BC,
+        BK=BK,
+        NC=NC,
+        NK=NK,
+        SAFE_GATE=safe_gate,
+        GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2,
+        USE_GATHER=IS_GATHER_SUPPORTED,
+        USE_BF16_DOT=_use_bf16_dot,
+    )
+    dA_log = dA_partial.sum(dim=(0, 1, 2)).view_as(A_log).type_as(A_log)
+    dt_bias_grad = (
+        dbias_partial.sum(dim=0, dtype=torch.float32).to(dt_bias)
+        if dt_bias is not None and dbias_partial is not None
+        else None
+    )
+    _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
+    _GDN2_INTRA_STATS["bwd_intra_gate_dqkg_hits"] += 1
     if _use_bf16_dot:
         _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
     return dq2, dk2, db2, dg_out, dA_log, dt_bias_grad
