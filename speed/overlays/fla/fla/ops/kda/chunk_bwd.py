@@ -348,6 +348,7 @@ def chunk_kda_bwd_dAv(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    dA_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, HV, V = *k.shape, do.shape[2], do.shape[-1]
     BT = chunk_size
@@ -364,7 +365,7 @@ def chunk_kda_bwd_dAv(
     BV = min(max(triton.next_power_of_2(V), 16), CONST_TILING)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    dA = v.new_empty(B, T, HV, BT, dtype=torch.float)
+    dA = v.new_empty(B, T, HV, BT, dtype=(torch.float if dA_dtype is None else dA_dtype))
     dv = torch.empty_like(do)
     grid = (NT, B * HV)
     chunk_kda_bwd_kernel_dAv[grid](

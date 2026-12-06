@@ -67,6 +67,9 @@ _GDN2_BWD_STATS: dict[str, int] = {
     "wy_fp32_intermediate_hits": 0,
     "wy_factored_hits": 0,
     "wy_legacy_hits": 0,
+    "dA_bf16_hits": 0,
+    "dA_fp32_hits": 0,
+    "wy_bw_sigmoid_fused_hits": 0,
 }
 
 
@@ -461,10 +464,10 @@ def resolve_wy_kv_dA_tile(inter_dtype: torch.dtype, K: int, V: int, override: st
 })
 @fla_cache_autotune(
     configs=_wy_kv_dA_configs(),
-    key=['BT', 'K', 'V', 'BK', 'BV', 'STATE_V_FIRST'],
+    key=['BT', 'K', 'V', 'BK', 'BV', 'STATE_V_FIRST', 'FUSE_W_SIGMOID'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'sw_b', 'sw_t'])
 def chunk_gdn2_bwd_kernel_wy_kv_dA(
     v,
     v_new,
@@ -487,6 +490,8 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
     dA,
     cu_seqlens,
     chunk_indices,
+    sw_b,
+    sw_t,
     T,
     H: tl.constexpr,
     K: tl.constexpr,
@@ -496,15 +501,17 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
     BV: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    FUSE_W_SIGMOID: tl.constexpr,
 ):
-    """Wave 8 Plan B Kernel 1: Factored WY KV-state + exact dAkk + chunk-end carry s_last.
+    """Wave 8 Plan B Kernel 1 + Wave 9A/9B: Factored WY KV-state + exact dAkk + chunk-end carry s_last.
 
     Uses the exact lower-triangular WY identity:
         dAkk = -strict_tril(A^T @ dA_raw @ A^T)
              = -strict_tril((A^T @ dU) @ u_wy^T + (A^T @ dW) @ w_wy^T)
     and computes s_last = dgk * exp2(g_last) + sum_t(kg_t * dk_raw_t) directly while
-    dk_raw and dgk are live in registers, eliminating the 80 MiB FP32 dg round-trip,
-    the final A^T @ dA @ A^T matmul, and any pre-pass in Kernel 2.
+    dk_raw and dgk are live in registers. Wave 9A emits BF16 dAkk (20 MiB vs 40 MiB);
+    Wave 9B optionally fuses w = sigmoid(w_raw) + backward chain-rule directly on strided
+    monolithic in_proj views.
     """
     i_t = tl.program_id(0)
     i_bh = tl.program_id(1)
@@ -516,11 +523,13 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
         t0 = i_t_val * BT
+        base_w = (bos + t0.to(tl.int64)) * sw_t.to(tl.int64) + i_h.to(tl.int64) * V
     else:
         NT = tl.cdiv(T, BT)
         i_tg = i_b.to(tl.int64) * NT + i_t.to(tl.int64)
         bos = i_b.to(tl.int64) * T
         t0 = i_t * BT
+        base_w = i_b.to(tl.int64) * sw_b.to(tl.int64) + t0.to(tl.int64) * sw_t.to(tl.int64) + i_h.to(tl.int64) * V
 
     if t0 >= T:
         return
@@ -559,13 +568,19 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
             o_v = i_v * BV + tl.arange(0, BV)
             m_vv = m_t[:, None] & (o_v[None, :] < V)
             v_off = t_loc[:, None] * (H * V) + o_v[None, :]
+            w_off = t_loc[:, None] * sw_t + o_v[None, :]
 
             b_dv = tl.load(dv + base_v + v_off, mask=m_vv, other=0.0)
             b_dvb = tl.dot(b_A_p1, b_dv)
-            b_wg = tl.load(w_gate + base_v + v_off, mask=m_vv, other=0.0)
+            b_wg = tl.load(w_gate + base_w + w_off, mask=m_vv, other=0.0)
+            if FUSE_W_SIGMOID:
+                b_wg = tl.sigmoid(b_wg.to(tl.float32))
             tl.store(dv2 + base_v + v_off, (b_dvb * b_wg).to(dv2.dtype.element_ty), mask=m_vv)
             b_v = tl.load(v + base_v + v_off, mask=m_vv, other=0.0)
-            tl.store(dw + base_v + v_off, (b_dvb * b_v).to(dw.dtype.element_ty), mask=m_vv)
+            b_dw = b_dvb * b_v
+            if FUSE_W_SIGMOID:
+                b_dw = b_dw * b_wg * (1.0 - b_wg)
+            tl.store(dw + base_v + v_off, b_dw.to(dw.dtype.element_ty), mask=m_vv)
 
             b_u = tl.load(u_wy + base_v + v_off, mask=m_vv, other=0.0)
             dvb0, dvb1 = _split_rows_halves(b_dvb.to(b_u.dtype), BH, BV)
@@ -584,13 +599,19 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
             o_v = i_v * BV + tl.arange(0, BV)
             m_vv = m_t[:, None] & (o_v[None, :] < V)
             v_off = t_loc[:, None] * (H * V) + o_v[None, :]
+            w_off = t_loc[:, None] * sw_t + o_v[None, :]
 
             b_dv = tl.load(dv + base_v + v_off, mask=m_vv, other=0.0)
             b_dvb = tl.dot(b_A_p1, b_dv)
-            b_wg = tl.load(w_gate + base_v + v_off, mask=m_vv, other=0.0)
+            b_wg = tl.load(w_gate + base_w + w_off, mask=m_vv, other=0.0)
+            if FUSE_W_SIGMOID:
+                b_wg = tl.sigmoid(b_wg.to(tl.float32))
             tl.store(dv2 + base_v + v_off, (b_dvb * b_wg).to(dv2.dtype.element_ty), mask=m_vv)
             b_v = tl.load(v + base_v + v_off, mask=m_vv, other=0.0)
-            tl.store(dw + base_v + v_off, (b_dvb * b_v).to(dw.dtype.element_ty), mask=m_vv)
+            b_dw = b_dvb * b_v
+            if FUSE_W_SIGMOID:
+                b_dw = b_dw * b_wg * (1.0 - b_wg)
+            tl.store(dw + base_v + v_off, b_dw.to(dw.dtype.element_ty), mask=m_vv)
 
             b_u = tl.load(u_wy + base_v + v_off, mask=m_vv, other=0.0)
             b_dA = tl.dot(b_dvb.to(b_u.dtype), tl.trans(b_u), b_dA)
@@ -699,11 +720,17 @@ def chunk_gdn2_bwd_wy_kv_dA(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
     state_v_first: bool = False,
+    dA_dtype: torch.dtype | None = None,
+    use_bw_sigmoid_in_kernel: bool = False,
 ):
-    """Wave 8 Plan B Kernel 1 wrapper returning (dv2, dw, dq_raw, dk_raw, dkgb, s_last, dAkk)."""
+    """Wave 8 Plan B + Wave 9A/9B Kernel 1 wrapper returning (dv2, dw, dq_raw, dk_raw, dkgb, s_last, dAkk)."""
     B, T, H, K = w_wy.shape
     V = v.shape[-1]
     BT = chunk_size
+
+    if w_gate.stride(-1) != 1 or (H > 1 and w_gate.stride(2) != V):
+        w_gate = w_gate.contiguous()
+    sw_b, sw_t = int(w_gate.stride(0)), int(w_gate.stride(1))
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
@@ -719,15 +746,18 @@ def chunk_gdn2_bwd_wy_kv_dA(
     else:
         _GDN2_BWD_STATS["wy_fp32_intermediate_hits"] += 1
     _GDN2_BWD_STATS["wy_factored_hits"] += 1
+    if use_bw_sigmoid_in_kernel:
+        _GDN2_BWD_STATS["wy_bw_sigmoid_fused_hits"] += 1
 
     dv2 = torch.empty_like(v)
-    dw = torch.empty_like(w_gate)
+    dw = torch.empty((B, T, H, V), device=w_gate.device, dtype=w_gate.dtype)
     dq_raw = torch.empty_like(w_wy, dtype=inter_dtype)
     dk_raw = torch.empty_like(w_wy, dtype=inter_dtype)
     dkgb = torch.empty_like(w_wy, dtype=inter_dtype)
     s_last_shape = (NT, H, K) if cu_seqlens is not None else (B, NT, H, K)
     s_last = torch.empty(s_last_shape, device=w_wy.device, dtype=torch.float32)
-    dA = torch.empty_like(A, dtype=torch.float32)
+    resolved_dA_dtype = torch.float32 if dA_dtype is None else dA_dtype
+    dA = torch.empty_like(A, dtype=resolved_dA_dtype)
 
     BK, BV = resolve_wy_kv_dA_tile(inter_dtype, K, V)
 
@@ -754,6 +784,8 @@ def chunk_gdn2_bwd_wy_kv_dA(
         dA=dA,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        sw_b=sw_b,
+        sw_t=sw_t,
         T=T,
         H=H,
         K=K,
@@ -762,6 +794,7 @@ def chunk_gdn2_bwd_wy_kv_dA(
         BK=BK,
         BV=BV,
         STATE_V_FIRST=state_v_first,
+        FUSE_W_SIGMOID=bool(use_bw_sigmoid_in_kernel),
     )
     return dv2, dw, dq_raw, dk_raw, dkgb, s_last, dA
 
@@ -797,6 +830,8 @@ def chunk_gdn2_bwd(
     h: torch.Tensor | None = None,
     disable_recompute: bool = False,
     cp_context: FLACPContext | None = None,
+    use_bw_sigmoid_in_kernel: bool = False,
+    b_scale: float = 1.0,
 ):
     """End-to-end GDN-2 backward.
 
@@ -805,9 +840,6 @@ def chunk_gdn2_bwd(
     (channel-wise write gate).
     """
     if cp_context is not None:
-        # If CP was used, the initial_state is guaranteed to have been populated in the fwd
-        # Restore the full initial_state tensor from the compressed version.
-        # Only the first sequence's state is non-zero as it's the only one that could be cross-rank.
         initial_state = expand_h0(initial_state, context=cp_context)
 
     if not disable_recompute:
@@ -832,6 +864,8 @@ def chunk_gdn2_bwd(
             gk=g,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
+            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            b_scale=b_scale,
         )
         h, v_new, _ = chunk_gated_delta_rule_fwd_h(
             k=kg,
@@ -845,53 +879,6 @@ def chunk_gdn2_bwd(
             chunk_size=chunk_size,
             state_v_first=state_v_first,
         )
-
-    dAqk, dv = chunk_kda_bwd_dAv(
-        q=q,
-        k=k,
-        v=v_new,
-        do=do,
-        A=Aqk,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-    )
-
-    if cp_context is not None:
-        # initial_state is None in the CP mode
-        # We only need to compute dht of current rank and pass it to the backward kernel
-        dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
-            q=qg,
-            k=kg,
-            w=w_wy,
-            do=do,
-            dv=dv,
-            gk=g,
-            scale=scale,
-            cu_seqlens=cu_seqlens,
-            dht=dht,
-            initial_state=initial_state,
-            context=cp_context,
-            chunk_size=chunk_size,
-            state_v_first=state_v_first,
-        )
-
-    dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
-        q=qg,
-        k=kg,
-        w=w_wy,
-        gk=g,
-        h0=initial_state,
-        dht=dht,
-        do=do,
-        dv=dv,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        chunk_size=chunk_size,
-        state_v_first=state_v_first,
-    )
 
     _want_factored_wy = os.environ.get("GDN2_BWD_FACTORED_WY", "1") == "1"
     _req_factored_wy = os.environ.get("GDN2_REQUIRE_BWD_FACTORED_WY", "0") == "1"
@@ -926,6 +913,69 @@ def chunk_gdn2_bwd(
             f"kg={kg is not None}, g={g is not None}, "
             f"g_org={None if g_org is None else (tuple(g_org.shape), g_org.dtype, g_org.is_cuda)}"
         )
+    if use_bw_sigmoid_in_kernel and not _can_factored_wy:
+        raise RuntimeError(
+            "use_bw_sigmoid_in_kernel=True requires the factored WY + fused intra gate backward path "
+            f"(GDN2_BWD_FACTORED_WY=1, GDN2_FUSED_BWD_INTRA_GATE=1, use_gate_in_kernel=True, chunk_size=64, cu_seqlens=None); "
+            f"got factored={_can_factored_wy}, fused_intra_gate={_can_fused_bwd_intra_gate}."
+        )
+
+    _use_dA_bf16 = (
+        os.environ.get("GDN2_BWD_DA_BF16", "1") == "1"
+        and q.dtype == torch.bfloat16
+        and _can_factored_wy
+    )
+    dA_dtype = torch.bfloat16 if _use_dA_bf16 else torch.float32
+    if _use_dA_bf16:
+        _GDN2_BWD_STATS["dA_bf16_hits"] += 1
+    else:
+        _GDN2_BWD_STATS["dA_fp32_hits"] += 1
+
+    dAqk, dv = chunk_kda_bwd_dAv(
+        q=q,
+        k=k,
+        v=v_new,
+        do=do,
+        A=Aqk,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        chunk_indices=chunk_indices,
+        dA_dtype=dA_dtype,
+    )
+
+    if cp_context is not None:
+        dht, initial_state = chunk_gated_delta_rule_bwd_dhu_pre_process(
+            q=qg,
+            k=kg,
+            w=w_wy,
+            do=do,
+            dv=dv,
+            gk=g,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            dht=dht,
+            initial_state=initial_state,
+            context=cp_context,
+            chunk_size=chunk_size,
+            state_v_first=state_v_first,
+        )
+
+    dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
+        q=qg,
+        k=kg,
+        w=w_wy,
+        gk=g,
+        h0=initial_state,
+        dht=dht,
+        do=do,
+        dv=dv,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=chunk_size,
+        state_v_first=state_v_first,
+    )
 
     dA_log, dt_bias_grad = None, None
     if _can_factored_wy:
@@ -946,6 +996,8 @@ def chunk_gdn2_bwd(
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
             state_v_first=state_v_first,
+            dA_dtype=dA_dtype,
+            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
         )
         dq, dk, db, dg, dA_log, dt_bias_grad = chunk_gdn2_bwd_intra_gate_dqkg_fused(
             q=q,
@@ -965,6 +1017,8 @@ def chunk_gdn2_bwd(
             chunk_size=chunk_size,
             safe_gate=safe_gate,
             lower_bound=lower_bound,
+            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            b_scale=b_scale,
         )
         return dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad
 

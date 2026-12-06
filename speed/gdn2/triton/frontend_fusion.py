@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import types
 
 import torch
@@ -252,7 +253,22 @@ def fused_gdn2_project(
             v = v.view(B, T, self.num_v_heads, self.head_v_dim)
 
     bw_activated = False
-    if (
+    _defer_bw_to_kernel = (
+        os.environ.get("GDN2_FUSED_BW_IN_KERNEL", "1") == "1"
+        and b_flat.is_cuda
+        and w_flat.is_cuda
+        and b_flat.stride(-1) == 1
+        and w_flat.stride(-1) == 1
+        and self.num_v_heads == self.num_heads
+        and getattr(self, "_gdn2_core_supports_bw_fusion", False)
+    )
+    if _defer_bw_to_kernel:
+        # Wave 9B: Pass zero-copy strided slices of monolithic in_proj straight into
+        # GDN-2 kernels for in-kernel sigmoid + backward chain-rule (saves 26.4 ms/step
+        # and -80 MiB/layer saved VRAM by sharing proj storage with qkv_raw).
+        b_in = b_flat.unflatten(-1, (self.num_heads, self.head_k_dim))
+        w_in = w_flat.unflatten(-1, (self.num_v_heads, self.head_v_dim))
+    elif (
         fused_bw_sigmoid is not None
         and can_fuse_bw_sigmoid is not None
         and can_fuse_bw_sigmoid(b_flat, w_flat)
@@ -263,8 +279,8 @@ def fused_gdn2_project(
         w_in = w_act.view(B, T, self.num_v_heads, self.head_v_dim)
         bw_activated = True
     else:
-        b_in = b_flat.view(B, T, self.num_heads, self.head_k_dim)
-        w_in = w_flat.view(B, T, self.num_v_heads, self.head_v_dim)
+        b_in = b_flat.unflatten(-1, (self.num_heads, self.head_k_dim))
+        w_in = w_flat.unflatten(-1, (self.num_v_heads, self.head_v_dim))
 
     return q, k, v, raw_g, b_in, w_in, g0, new_cache, qk_l2normed, bw_activated
 

@@ -2160,6 +2160,11 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
+            from fla.ops.gla.chunk import get_gla_fwd_o_norm_stats
+            get_gla_fwd_o_norm_stats(reset=True)
+        except Exception:
+            pass
+        try:
             from speed.loss.linear_ce import get_cutce_stats
             get_cutce_stats(reset=True)
         except Exception:
@@ -2569,6 +2574,11 @@ def run_e2e_anatomy(
         try:
             from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats
             res["runtime_counters"]["gdn2_bwd"] = get_gdn2_bwd_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from fla.ops.gla.chunk import get_gla_fwd_o_norm_stats
+            res["runtime_counters"]["gla_fwd_o_norm"] = get_gla_fwd_o_norm_stats(reset=False)
         except Exception:
             pass
         try:

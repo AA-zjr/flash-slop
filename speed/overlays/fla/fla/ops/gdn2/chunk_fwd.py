@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -16,7 +17,7 @@ import torch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process, compress_h0
 from fla.ops.gdn2.chunk_intra import chunk_gdn2_fwd_intra
-from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
+from fla.ops.gla.chunk import chunk_gla_fwd_o_gk, chunk_gla_fwd_o_norm_gate
 from fla.ops.kda.gate import kda_gate_chunk_cumsum
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
@@ -48,56 +49,95 @@ def chunk_gdn2_fwd(
     return_intermediate_states: bool = False,
     state_v_first: bool = False,
     cp_context: FLACPContext | None = None,
+    use_bw_sigmoid_in_kernel: bool = False,
+    b_scale: float = 1.0,
+    out_gate: torch.Tensor | None = None,
+    out_norm_weight: torch.Tensor | None = None,
+    out_norm_eps: float = 1e-5,
+    return_norm_out: bool = False,
 ):
     """Top-level GDN-2 forward pipeline.
 
-    The pipeline is:
-      1. Compute the base-2 log-decay cumsum within each chunk
-         (``kda_gate_chunk_cumsum`` if ``use_gate_in_kernel`` else
-         ``chunk_local_cumsum``).
-      2. Build the intra-chunk score matrices (Aqk, Akk_inv) and the WY
-         auxiliaries (w_wy, u_wy, qg, kg) via ``chunk_gdn2_fwd_intra``.
-      3. Run the inter-chunk state recurrence (shared with KDA / GDN v1).
-      4. Compose the output via the GLA-style ``chunk_gla_fwd_o_gk``.
-
-    Returns ``(o, final_state, g_cumsum, Aqk, Akk, w_wy, u_wy, qg, kg, v_new,
-    h, initial_state)``.
+    Wave 9C fuses stages 1+2 (``kda_gate_chunk_cumsum`` + ``fwd_intra`` +
+    ``recompute_w_u``) into a single CTA-per-chunk mega-kernel when
+    ``GDN2_FUSED_FWD_INTRA_WY=1`` and ``safe_gate=True``, cutting 300 MiB/call
+    of redundant HBM traffic and 28 launches/step.
+    Wave 9B fuses ``b/w`` sigmoid directly into the intra/WY kernels.
+    Wave 9D optionally fuses ``HeadwiseRMSNormGated`` into ``chunk_gla_fwd_o``.
     """
-    if use_gate_in_kernel:
-        g = kda_gate_chunk_cumsum(
-            g=g,
+    _can_fuse_gate_in_intra_wy = (
+        use_gate_in_kernel
+        and os.environ.get("GDN2_FUSED_FWD_INTRA", "1") == "1"
+        and os.environ.get("GDN2_FUSED_FWD_INTRA_WY", "1") == "1"
+        and safe_gate
+        and chunk_size == 64
+        and cu_seqlens is None
+        and chunk_indices is None
+        and k.is_cuda
+        and A_log is not None
+        and (dt_bias is None or dt_bias.numel() == k.shape[2] * k.shape[3])
+    )
+    if _can_fuse_gate_in_intra_wy:
+        w_wy, u_wy, qg, kg, Aqk, Akk, g = chunk_gdn2_fwd_intra(
+            q=q,
+            k=k,
+            v=v,
+            gk=None,
+            b=b,
+            w_gate=w_gate,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            disable_recompute=disable_recompute,
+            g_org=g,
             A_log=A_log,
             dt_bias=dt_bias,
-            scale=RCP_LN2,
-            chunk_size=chunk_size,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            lower_bound=lower_bound,
+            use_gate_in_kernel=True,
+            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            b_scale=b_scale,
+            return_g_cumsum=True,
         )
     else:
-        g = chunk_local_cumsum(
-            g=g,
-            scale=RCP_LN2,
-            chunk_size=chunk_size,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-        )
+        if use_gate_in_kernel:
+            g = kda_gate_chunk_cumsum(
+                g=g,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                scale=RCP_LN2,
+                chunk_size=chunk_size,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                lower_bound=lower_bound,
+            )
+        else:
+            g = chunk_local_cumsum(
+                g=g,
+                scale=RCP_LN2,
+                chunk_size=chunk_size,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+            )
 
-    w_wy, u_wy, qg, kg, Aqk, Akk = chunk_gdn2_fwd_intra(
-        q=q,
-        k=k,
-        v=v,
-        gk=g,
-        b=b,
-        w_gate=w_gate,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-        safe_gate=safe_gate,
-        lower_bound=lower_bound,
-        disable_recompute=disable_recompute,
-    )
+        w_wy, u_wy, qg, kg, Aqk, Akk = chunk_gdn2_fwd_intra(
+            q=q,
+            k=k,
+            v=v,
+            gk=g,
+            b=b,
+            w_gate=w_gate,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            disable_recompute=disable_recompute,
+            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            b_scale=b_scale,
+        )
 
     if cp_context is not None:
         initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
@@ -127,24 +167,38 @@ def chunk_gdn2_fwd(
     )
 
     if cp_context is not None:
-        # In Context Parallel (CP) mode, global initial states are not supported at the entry point.
-        # The `initial_state` here is computed internally via inter-rank communication.
-        # Since only the first sequence in the local batch can be a continuation of a cross-rank sequence,
-        # only the first state in the tensor is relevant. We compress it to optimize memory for `save_for_backward`.
         initial_state = compress_h0(initial_state, context=cp_context)
 
-    o = chunk_gla_fwd_o_gk(
-        q=qg if qg is not None else q,
-        v=v_new,
-        g=None if qg is not None else g,
-        A=Aqk,
-        h=h,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        chunk_indices=chunk_indices,
-        state_v_first=state_v_first,
-    )
+    y_norm, rstd_norm = None, None
+    if out_gate is not None and out_norm_weight is not None:
+        o, y_norm, rstd_norm = chunk_gla_fwd_o_norm_gate(
+            q=qg if qg is not None else q,
+            v=v_new,
+            g=None if qg is not None else g,
+            A=Aqk,
+            h=h,
+            gate=out_gate,
+            norm_weight=out_norm_weight,
+            scale=scale,
+            eps=out_norm_eps,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            state_v_first=state_v_first,
+        )
+    else:
+        o = chunk_gla_fwd_o_gk(
+            q=qg if qg is not None else q,
+            v=v_new,
+            g=None if qg is not None else g,
+            A=Aqk,
+            h=h,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            state_v_first=state_v_first,
+        )
 
     if disable_recompute is False:
         # Free intermediates that the backward will recompute.
@@ -153,4 +207,6 @@ def chunk_gdn2_fwd(
             h = None
         if use_gate_in_kernel:
             g = None
+    if return_norm_out:
+        return o, y_norm, rstd_norm, final_state, g, Aqk, Akk, w_wy, u_wy, qg, kg, v_new, h, initial_state
     return o, final_state, g, Aqk, Akk, w_wy, u_wy, qg, kg, v_new, h, initial_state

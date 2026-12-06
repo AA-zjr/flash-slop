@@ -9,6 +9,7 @@ top of :class:`GDN2Attention`.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -298,6 +299,7 @@ class GDN2Attention(nn.Module):
         *,
         qk_l2normed=False,
         bw_activated=False,
+        out_gate=None,
     ):
         if bw_activated:
             g = gdn2_log_gate(raw_g, self.A_log, self.dt_bias, lower_bound=self.lower_bound)
@@ -307,7 +309,7 @@ class GDN2Attention(nn.Module):
         if self.num_v_heads > self.num_heads:
             groups = self.num_v_heads // self.num_heads
             q, k, g, b = (t.repeat_interleave(groups, dim=2) for t in (q, k, g, b))
-        return gdn2_recurrent_reference(
+        o, st = gdn2_recurrent_reference(
             q=q,
             k=k,
             v=v,
@@ -319,8 +321,11 @@ class GDN2Attention(nn.Module):
             scale=self.head_k_dim ** -0.5,
             qk_l2normed=qk_l2normed,
         )
+        if out_gate is not None:
+            o = self.o_norm(o, out_gate)
+        return o, st
 
-    def _finish_pre_o(self, o, gate, x_size):
+    def _eval_out_gate(self, gate, x_size):
         if self.fused and gate.ndim == 3:
             g_up = self.g_up
             if type(g_up) is nn.Linear and g_up.bias is not None:
@@ -330,19 +335,42 @@ class GDN2Attention(nn.Module):
 
                 _GDN2_FRONTEND_STATS["g_up_2d_addmm_hits"] += 1
                 gate_2d = gate.reshape(-1, gate.shape[-1])
-                gate = F.linear(gate_2d, g_up.weight, g_up.bias).view(
+                return F.linear(gate_2d, g_up.weight, g_up.bias).view(
                     x_size[0], x_size[1], self.num_v_heads, self.head_v_dim
                 )
-            else:
-                gate = g_up(gate).view(x_size[0], x_size[1], self.num_v_heads, self.head_v_dim)
-        o = self.o_norm(o, gate)
+            return g_up(gate).view(x_size[0], x_size[1], self.num_v_heads, self.head_v_dim)
+        return gate
+
+    def _can_fuse_o_norm_in_core(self, q) -> bool:
+        return (
+            os.environ.get("GDN2_FUSED_FWD_O_NORM", "1") == "1"
+            and bool(getattr(self, "_gdn2_core_supports_o_norm_fusion", False))
+            and not bool(getattr(self, "_force_eager_out_norm", False))
+            and bool(getattr(self.o_norm, "_gdn2_fused", False))
+            and torch.is_grad_enabled()
+            and q.is_cuda
+            and self.head_v_dim <= 256
+        )
+
+    def _finish_pre_o(self, o, gate, x_size, *, o_normed: bool = False):
+        if not o_normed:
+            gate = self._eval_out_gate(gate, x_size)
+            o = self.o_norm(o, gate)
         return o.reshape(x_size[0], x_size[1], self.value_dim)
 
-    def _finish(self, o, gate, x_size):
-        return self.o_proj(self._finish_pre_o(o, gate, x_size))
+    def _finish(self, o, gate, x_size, *, o_normed: bool = False):
+        return self.o_proj(self._finish_pre_o(o, gate, x_size, o_normed=o_normed))
 
     def forward(self, x):
         q, k, v, raw_g, b_in, w_in, gate, _, qk_normed, bw_act = self._project_qkv_gates(x)
+        if self._can_fuse_o_norm_in_core(q):
+            gate_4d = self._eval_out_gate(gate, x.shape)
+            o, _ = self._gdn2_core(
+                q, k, v, raw_g, b_in, w_in,
+                output_final_state=False, qk_l2normed=qk_normed, bw_activated=bw_act,
+                out_gate=gate_4d,
+            )
+            return self._finish(o, gate_4d, x.shape, o_normed=True)
         o, _ = self._gdn2_core(
             q, k, v, raw_g, b_in, w_in,
             output_final_state=False, qk_l2normed=qk_normed, bw_activated=bw_act,
@@ -358,6 +386,20 @@ class GDN2Attention(nn.Module):
         q, k, v, raw_g, b_in, w_in, gate, new_conv, qk_normed, bw_act = self._project_qkv_gates(
             x, conv_cache=conv_cache, output_final_state=True
         )
+        if self._can_fuse_o_norm_in_core(q):
+            gate_4d = self._eval_out_gate(gate, x.shape)
+            o, state = self._gdn2_core(
+                q, k, v, raw_g, b_in, w_in,
+                initial_state=state, output_final_state=True,
+                qk_l2normed=qk_normed, bw_activated=bw_act,
+                out_gate=gate_4d,
+            )
+            if state is None:
+                raise RuntimeError("logical GDN-2 path did not return a recurrent_state")
+            return self._finish_pre_o(o, gate_4d, x.shape, o_normed=True), {
+                "conv": detach_state_tree(new_conv),
+                "recurrent_state": state.detach(),
+            }
         o, state = self._gdn2_core(
             q, k, v, raw_g, b_in, w_in,
             initial_state=state, output_final_state=True,

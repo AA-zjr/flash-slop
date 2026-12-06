@@ -57,24 +57,28 @@ from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
             else [triton.Config({}, num_warps=num_warps, num_stages=1) for num_warps in [4, 8]]
         )
     ),
-    key=['H', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN'],
+    key=['H', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN', 'FUSE_BW_SIGMOID'],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=['T'])
+@triton.jit(do_not_specialize=['T', 'sb_b', 'sb_t', 'sw_b', 'sw_t'])
 def recompute_w_u_fwd_gdn2_kernel(
     q,
     k,
     qg,
     kg,
     v,
-    b,           # channel-wise erase gate, [B, T, H, K]
-    w_gate,      # channel-wise write gate, [B, T, H, V]
+    b,           # channel-wise erase gate (or raw logits if FUSE_BW_SIGMOID), [B, T, H, K]
+    w_gate,      # channel-wise write gate (or raw logits if FUSE_BW_SIGMOID), [B, T, H, V]
     w,           # output: A @ (b * exp(gk) * k), [B, T, H, K]
     u,           # output: A @ (w_gate * v), [B, T, H, V]
     A,
     gk,
     cu_seqlens,
     chunk_indices,
+    sb_b,
+    sb_t,
+    sw_b,
+    sw_t,
     T,
     H: tl.constexpr,
     K: tl.constexpr,
@@ -85,6 +89,8 @@ def recompute_w_u_fwd_gdn2_kernel(
     STORE_QG: tl.constexpr,
     STORE_KG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    FUSE_BW_SIGMOID: tl.constexpr,
+    B_SCALE: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -92,8 +98,12 @@ def recompute_w_u_fwd_gdn2_kernel(
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = eos - bos
+        base_b = bos * sb_t + i_h * K
+        base_w = bos * sw_t + i_h * V
     else:
         bos, eos = i_b * T, i_b * T + T
+        base_b = i_b * sb_b + i_h * K
+        base_w = i_b * sw_b + i_h * V
 
     o_t = i_t * BT + tl.arange(0, BT)
     o_A = tl.arange(0, BT)
@@ -107,10 +117,14 @@ def recompute_w_u_fwd_gdn2_kernel(
         m_v = m_t[:, None] & (o_v[None, :] < V)
         p_v = v + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
         p_u = u + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
-        p_wg = w_gate + (bos * H + i_h) * V + o_t[:, None] * (H * V) + o_v[None, :]
+        p_wg = w_gate + base_w + o_t[:, None] * sw_t + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_wg = tl.load(p_wg, mask=m_v, other=0.0)
-        b_vb = (b_v * b_wg).to(b_v.dtype)
+        if FUSE_BW_SIGMOID:
+            b_wg = tl.sigmoid(b_wg.to(tl.float32))
+            b_vb = (b_v.to(tl.float32) * b_wg).to(b_v.dtype)
+        else:
+            b_vb = (b_v * b_wg).to(b_v.dtype)
         b_u = tl.dot(b_A, b_vb)
         tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=m_v)
 
@@ -119,10 +133,14 @@ def recompute_w_u_fwd_gdn2_kernel(
         m_kk = m_t[:, None] & (o_k[None, :] < K)
         p_w = w + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
         p_k = k + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
-        p_b = b + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
+        p_b = b + base_b + o_t[:, None] * sb_t + o_k[None, :]
         b_k = tl.load(p_k, mask=m_kk, other=0.0)
         b_b = tl.load(p_b, mask=m_kk, other=0.0)
-        b_kb = b_k * b_b
+        if FUSE_BW_SIGMOID:
+            b_b = B_SCALE * tl.sigmoid(b_b.to(tl.float32))
+            b_kb = b_k.to(tl.float32) * b_b
+        else:
+            b_kb = b_k * b_b
 
         p_gk = gk + (bos * H + i_h) * K + o_t[:, None] * (H * K) + o_k[None, :]
         b_gk = tl.load(p_gk, mask=m_kk, other=0.0).to(tl.float32)
@@ -166,14 +184,25 @@ def recompute_w_u_fwd_gdn2(
     gk: torch.Tensor | None = None,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
+    use_bw_sigmoid_in_kernel: bool = False,
+    b_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Produce GDN-2 WY auxiliaries from the solved chunk inverse ``A``.
 
     Returns ``(w, u, qg, kg)`` with shapes matching the inputs. ``qg`` is
     produced only when ``q`` is provided; ``kg`` only when ``gk`` is provided.
+    Supports strided ``b`` / ``w_gate`` views (e.g. direct monolithic in_proj
+    slices) when ``stride(-1) == 1`` and ``stride(2) == head_dim``.
     """
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = A.shape[-1]
+    if b.stride(-1) != 1 or (H > 1 and b.stride(2) != K):
+        b = b.contiguous()
+    if w_gate.stride(-1) != 1 or (H > 1 and w_gate.stride(2) != V):
+        w_gate = w_gate.contiguous()
+    sb_b, sb_t = int(b.stride(0)), int(b.stride(1))
+    sw_b, sw_t = int(w_gate.stride(0)), int(w_gate.stride(1))
+
     BK = 64 if check_shared_mem('ada') else 32
     BV = 64 if check_shared_mem('ada') else 32
     # L4/Ada/SM120/Hopper single-pass tile specialization when K,V >= 128 (32 KiB SMEM, 216 regs, 0 spills)
@@ -203,6 +232,10 @@ def recompute_w_u_fwd_gdn2(
         gk=gk,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        sb_b=sb_b,
+        sb_t=sb_t,
+        sw_b=sw_b,
+        sw_t=sw_t,
         T=T,
         H=H,
         K=K,
@@ -210,5 +243,7 @@ def recompute_w_u_fwd_gdn2(
         BT=BT,
         BK=BK,
         BV=BV,
+        FUSE_BW_SIGMOID=bool(use_bw_sigmoid_in_kernel),
+        B_SCALE=float(b_scale),
     )
     return w, u, qg, kg

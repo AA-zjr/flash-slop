@@ -261,6 +261,106 @@ def _headwise_rmsnorm_gate_partial_weight_reduce_kernel(
     tl.atomic_add(grad_weight_ptr + cols, partial, mask=mask_c)
 
 
+def headwise_rmsnorm_gated_bwd_direct(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run the fused HeadwiseRMSNormGated backward directly from saved (x, gate, weight, rstd)."""
+    n_cols = int(x.size(-1))
+    block_size = _next_power_of_2(n_cols)
+    grad_out = grad_out.contiguous()
+    x = x.contiguous()
+    gate = gate.contiguous()
+    weight = weight.contiguous()
+    grad_x = torch.empty_like(x)
+    grad_gate = torch.empty_like(gate)
+    grad_weight = torch.zeros_like(weight, dtype=torch.float32)
+    n_rows = x.numel() // n_cols
+    if KDA_NORM_GATE_BWD_SPLIT_REDUCTION:
+        if KDA_NORM_GATE_BWD_HIERARCHICAL:
+            block_rows = 32
+            n_partials = triton.cdiv(n_rows, block_rows)
+            partial_weight = torch.empty(
+                (n_partials, n_cols),
+                device=x.device,
+                dtype=torch.float32,
+            )
+            _headwise_rmsnorm_gate_bwd_hierarchical_kernel[(n_partials,)](
+                grad_out,
+                x,
+                gate,
+                weight,
+                rstd,
+                grad_x,
+                grad_gate,
+                partial_weight,
+                n_rows,
+                n_cols,
+                BLOCK_ROWS=block_rows,
+                BLOCK_COLS=block_size,
+                num_warps=4,
+            )
+            reduce_rows = 256
+            reduce_cols = 32
+            reduce_grid = (
+                triton.cdiv(n_partials, reduce_rows),
+                triton.cdiv(n_cols, reduce_cols),
+            )
+            _headwise_rmsnorm_gate_partial_weight_reduce_kernel[reduce_grid](
+                partial_weight,
+                grad_weight,
+                n_partials,
+                n_cols,
+                BLOCK_ROWS=reduce_rows,
+                BLOCK_COLS=reduce_cols,
+                num_warps=8,
+            )
+        else:
+            _headwise_rmsnorm_gate_bwd_noweight_kernel[(n_rows,)](
+                grad_out,
+                x,
+                gate,
+                weight,
+                rstd,
+                grad_x,
+                grad_gate,
+                n_cols,
+                BLOCK_SIZE=block_size,
+            )
+            block_rows = 32
+            block_cols = 16
+            grid = (triton.cdiv(n_rows, block_rows), triton.cdiv(n_cols, block_cols))
+            _headwise_rmsnorm_gate_grad_weight_reduce_kernel[grid](
+                grad_out,
+                x,
+                gate,
+                rstd,
+                grad_weight,
+                n_rows,
+                n_cols,
+                BLOCK_ROWS=block_rows,
+                BLOCK_COLS=block_cols,
+                num_warps=4,
+            )
+    else:
+        _headwise_rmsnorm_gate_bwd_kernel[(n_rows,)](
+            grad_out,
+            x,
+            gate,
+            weight,
+            rstd,
+            grad_x,
+            grad_gate,
+            grad_weight,
+            n_cols,
+            BLOCK_SIZE=block_size,
+        )
+    return grad_x, grad_gate, grad_weight.to(dtype=weight.dtype)
+
+
 class FusedHeadwiseRMSNormGatedFunc(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, gate, weight, eps, block_size):
@@ -293,91 +393,10 @@ class FusedHeadwiseRMSNormGatedFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         x, gate, weight, rstd = ctx.saved_tensors
-        grad_out = grad_out.contiguous()
-        grad_x = torch.empty_like(x)
-        grad_gate = torch.empty_like(gate)
-        grad_weight = torch.zeros_like(weight, dtype=torch.float32)
-        n_rows = x.numel() // ctx.n_cols
-        if KDA_NORM_GATE_BWD_SPLIT_REDUCTION:
-            if KDA_NORM_GATE_BWD_HIERARCHICAL:
-                block_rows = 32
-                n_partials = triton.cdiv(n_rows, block_rows)
-                partial_weight = torch.empty(
-                    (n_partials, ctx.n_cols),
-                    device=x.device,
-                    dtype=torch.float32,
-                )
-                _headwise_rmsnorm_gate_bwd_hierarchical_kernel[(n_partials,)](
-                    grad_out,
-                    x,
-                    gate,
-                    weight,
-                    rstd,
-                    grad_x,
-                    grad_gate,
-                    partial_weight,
-                    n_rows,
-                    ctx.n_cols,
-                    BLOCK_ROWS=block_rows,
-                    BLOCK_COLS=ctx.block_size,
-                    num_warps=4,
-                )
-                reduce_rows = 256
-                reduce_cols = 32
-                reduce_grid = (
-                    triton.cdiv(n_partials, reduce_rows),
-                    triton.cdiv(ctx.n_cols, reduce_cols),
-                )
-                _headwise_rmsnorm_gate_partial_weight_reduce_kernel[reduce_grid](
-                    partial_weight,
-                    grad_weight,
-                    n_partials,
-                    ctx.n_cols,
-                    BLOCK_ROWS=reduce_rows,
-                    BLOCK_COLS=reduce_cols,
-                    num_warps=8,
-                )
-            else:
-                _headwise_rmsnorm_gate_bwd_noweight_kernel[(n_rows,)](
-                    grad_out,
-                    x,
-                    gate,
-                    weight,
-                    rstd,
-                    grad_x,
-                    grad_gate,
-                    ctx.n_cols,
-                    BLOCK_SIZE=ctx.block_size,
-                )
-                block_rows = 32
-                block_cols = 16
-                grid = (triton.cdiv(n_rows, block_rows), triton.cdiv(ctx.n_cols, block_cols))
-                _headwise_rmsnorm_gate_grad_weight_reduce_kernel[grid](
-                    grad_out,
-                    x,
-                    gate,
-                    rstd,
-                    grad_weight,
-                    n_rows,
-                    ctx.n_cols,
-                    BLOCK_ROWS=block_rows,
-                    BLOCK_COLS=block_cols,
-                    num_warps=4,
-                )
-        else:
-            _headwise_rmsnorm_gate_bwd_kernel[(n_rows,)](
-                grad_out,
-                x,
-                gate,
-                weight,
-                rstd,
-                grad_x,
-                grad_gate,
-                grad_weight,
-                ctx.n_cols,
-                BLOCK_SIZE=ctx.block_size,
-            )
-        return grad_x, grad_gate, grad_weight.to(dtype=weight.dtype), None, None
+        grad_x, grad_gate, grad_weight = headwise_rmsnorm_gated_bwd_direct(
+            grad_out, x, gate, weight, rstd
+        )
+        return grad_x, grad_gate, grad_weight, None, None
 
 
 @torch._dynamo.disable
