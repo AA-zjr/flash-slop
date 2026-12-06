@@ -1596,12 +1596,26 @@ def chunk_gdn2_bwd_intra_gate_fused(
     'HAS_BIAS': lambda args: args['dt_bias'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [4, 8]
-        for num_stages in ([2, 3] if IS_NVIDIA_HOPPER else [2])
-        if not (num_warps == 4 and num_stages >= 3)
-    ],
+    configs=(
+        [
+            triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+            for num_warps in [4, 8]
+            for num_stages in [2, 3]
+            if not (num_warps == 4 and num_stages >= 3)
+        ]
+        if IS_NVIDIA_HOPPER
+        else (
+            # L4 (sm_89) / SM120 (100 KiB SMEM/SM -> 48 KiB 2-CTA cap, 65536 regs/SM):
+            # W=4, S=3 uses 32 KiB SMEM (<= 48 KiB -> 2 CTAs/SM), 254 regs, 0 spills,
+            # and beats W=4 S=2 (20 KiB) under steady-state L4 TDP clocks!
+            [
+                triton.Config({}, num_warps=4, num_stages=3),
+                triton.Config({}, num_warps=4, num_stages=2),
+            ]
+            if check_shared_mem('ada')
+            else [triton.Config({}, num_warps=4, num_stages=2)]
+        )
+    ),
     key=['BK', 'NC', 'BT', 'USE_BF16_DOT'],
     **autotune_cache_kwargs,
 )

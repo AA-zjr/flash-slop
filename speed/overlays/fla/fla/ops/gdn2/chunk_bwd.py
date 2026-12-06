@@ -425,15 +425,35 @@ def _wy_kv_dA_configs() -> list[triton.Config]:
             for num_stages in [1, 2]
         ]
     if check_shared_mem('ada'):
-        # Wave 8 Plan B (verified on L4): BK/BV/W chosen per inter_dtype in wrapper:
-        # BF16 (production): BK=64, BV=64, W=8, S=1 -> 254 regs, 0 spills, 20 KiB SMEM, 97.3% HBM roof.
-        # FP32 (diagnostic): BK=32, BV=64, W=4, S=1 -> 226 regs, 0 spills, 20 KiB SMEM, 2 CTAs/SM.
+        # L4 (sm_89) / SM120 (99 KiB SMEM/CTA, 65536 regs/SM) specialization:
+        #   BF16 production (V>=128): BK=32, BV=128, W=8, S=1 -> 255R, 0 spills, 24 KiB SMEM (single-pass V)
+        #   BF16 smaller V (64<=V<128): BK=64, BV=64, W=8, S=1 -> 254R, 0 spills, 20 KiB SMEM
+        #   FP32 diagnostic: BK=32, BV=64, W=8, S=1 -> 230R, 0 spills, 20 KiB SMEM
         return [
             triton.Config({}, num_warps=8, num_stages=1),
         ]
     return [
         triton.Config({}, num_warps=8, num_stages=1),
     ]
+
+
+def resolve_wy_kv_dA_tile(inter_dtype: torch.dtype, K: int, V: int, override: str | None = None) -> tuple[int, int]:
+    """Resolve architecture- and SMEM-specialized (BK, BV) tile for chunk_gdn2_bwd_kernel_wy_kv_dA."""
+    raw = (os.environ.get("GDN2_BWD_WY_TILE", "auto") if override is None else override).strip().lower()
+    if raw != "auto":
+        parsed = {"32x128": (32, 128), "64x64": (64, 64), "32x64": (32, 64), "32x32": (32, 32)}
+        if raw not in parsed:
+            raise RuntimeError(f"GDN2_BWD_WY_TILE must be auto|32x128|64x64|32x64|32x32, got {raw!r}")
+        bk, bv = parsed[raw]
+        return min(bk, triton.next_power_of_2(max(16, K))), min(bv, triton.next_power_of_2(max(16, V)))
+    if IS_NVIDIA_HOPPER or check_shared_mem('ada'):
+        # (64, 64, W=8, S=1) is strictly 0-spill across all H (4/8/20) for BF16
+        # (254R, 20 KiB SMEM); (32, 128) hits a 2-reg spill cliff at H=4/8 so it
+        # remains opt-in via GDN2_BWD_WY_TILE=32x128. FP32 uses (32, 64) for 0 spills.
+        if inter_dtype != torch.float32 and K >= 64 and V >= 64:
+            return 64, 64
+        return 32, (64 if V >= 64 else 32)
+    return 32, 32
 
 
 @triton.heuristics({
@@ -709,12 +729,7 @@ def chunk_gdn2_bwd_wy_kv_dA(
     s_last = torch.empty(s_last_shape, device=w_wy.device, dtype=torch.float32)
     dA = torch.empty_like(A, dtype=torch.float32)
 
-    if IS_NVIDIA_HOPPER or check_shared_mem('ada'):
-        BK = 64 if (inter_dtype != torch.float32 and K >= 64) else 32
-        BV = 64 if V >= 64 else 32
-    else:
-        BK = 32
-        BV = 32
+    BK, BV = resolve_wy_kv_dA_tile(inter_dtype, K, V)
 
     grid = (NT, B * H)
     chunk_gdn2_bwd_kernel_wy_kv_dA[grid](

@@ -556,7 +556,7 @@ def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
         "GDN2_FUSED_FWD_INTRA", "GDN2_FUSED_BWD_INTRA_GATE", "GDN2_BWD_INTRA_BK",
         "GDN2_FUSED_CONV_BWD", "GDN2_CONV_BWD_WARPS",
         "GDN2_INTRA_BF16_DOT", "GDN2_BWD_INTERMEDIATE_BF16",
-        "GDN2_BWD_FACTORED_WY", "GDN2_REQUIRE_BWD_FACTORED_WY", "GDN2_REQUIRE_FUSED",
+        "GDN2_BWD_FACTORED_WY", "GDN2_REQUIRE_BWD_FACTORED_WY", "GDN2_BWD_WY_TILE", "GDN2_REQUIRE_FUSED",
         "GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE",
         "KDA_BLOCK_CHECKPOINT_STRIDE", "MTP_CHECKPOINT_BLOCK",
         "MUON_TRITON_FUSED", "MUON_REQUIRE_TRITON_FUSED",
@@ -2089,7 +2089,7 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
                 assert int(row.get("shared_bytes", 999999)) <= 32768, f"{sym} SMEM > 32 KiB: {row}"
             if sym in ("_mla_landmark_bshd_dq_kernel", "_mla_landmark_bshd_dkdv_kernel", "_dq_kernel", "_dkdv_kernel"):
                 assert int(row.get("shared_bytes", 999999)) <= 49152, f"{sym} SMEM > 48 KiB (SM120 2-CTA unsafe): {row}"
-            if sym in ("chunk_gdn2_bwd_kernel_wy_kv_dA", "chunk_gdn2_bwd_kernel_intra_gate_dqkg") and props.major == 8:
+            if sym in ("chunk_gdn2_bwd_kernel_wy_kv_dA", "chunk_gdn2_bwd_kernel_intra_gate_dqkg", "recompute_w_u_fwd_gdn2_kernel") and props.major == 8:
                 assert int(row.get("shared_bytes", 999999)) <= 49152, f"{sym} SMEM > 48 KiB (Ada/SM120 2-CTA unsafe): {row}"
             if sym == "_mla_landmark_bshd_dkdv_kernel":
                 assert int(row.get("n_regs", 999)) <= 240, f"{sym} regs regressed toward 255: {row}"
@@ -2312,9 +2312,20 @@ def test_gate1_gpu_wave8_gdn2_factored_wy_parity() -> None:
         return
 
     from fla.ops.gdn2 import chunk_gdn2
-    from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats
+    from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats, resolve_wy_kv_dA_tile
     from fla.ops.gdn2.chunk_intra import get_gdn2_intra_stats
+    from fla.utils import check_shared_mem
     from speed.gdn2.native import gdn2_log_gate, gdn2_recurrent_reference
+
+    if check_shared_mem("ada"):
+        assert resolve_wy_kv_dA_tile(torch.bfloat16, 128, 128, override="auto") == (64, 64)
+        assert resolve_wy_kv_dA_tile(torch.float32, 128, 128, override="auto") == (32, 64)
+        assert resolve_wy_kv_dA_tile(torch.bfloat16, 128, 128, override="32x128") == (32, 128)
+        try:
+            resolve_wy_kv_dA_tile(torch.bfloat16, 128, 128, override="bad_tile")
+            raise AssertionError("Invalid GDN2_BWD_WY_TILE must fail closed")
+        except RuntimeError:
+            pass
 
     dtype = torch.bfloat16
     dev = torch.device("cuda")

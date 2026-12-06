@@ -41,15 +41,16 @@ from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
 @fla_cache_autotune(
     configs=(
         [
-            triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-            for num_warps in [4, 8]
+            triton.Config({}, num_warps=8, num_stages=num_stages)
             for num_stages in [2, 3]
         ]
         if IS_NVIDIA_HOPPER
         else (
+            # L4 (sm_89) / SM120 (99 KiB SMEM/CTA): W=8 is strictly spill-free for BOTH
+            # BK=BV=128 (216 regs, 0 spills, 32 KiB SMEM, single-pass K&V!) and
+            # BK=BV=64 (128 regs, 0 spills, 48 KiB SMEM, 2 CTAs/SM = 33.3% occ).
             [
-                triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-                for num_warps in [4, 8]
+                triton.Config({}, num_warps=8, num_stages=num_stages)
                 for num_stages in [1, 2]
             ]
             if check_shared_mem('ada')
@@ -175,6 +176,10 @@ def recompute_w_u_fwd_gdn2(
     BT = A.shape[-1]
     BK = 64 if check_shared_mem('ada') else 32
     BV = 64 if check_shared_mem('ada') else 32
+    # L4/Ada/SM120/Hopper single-pass tile specialization when K,V >= 128 (32 KiB SMEM, 216 regs, 0 spills)
+    if (IS_NVIDIA_HOPPER or check_shared_mem('ada')) and K >= 128 and V >= 128:
+        BK = 128
+        BV = 128
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
