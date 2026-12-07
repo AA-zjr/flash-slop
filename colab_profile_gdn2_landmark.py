@@ -1683,6 +1683,9 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
                 continue
             name_attr = getattr(ev, "name", "<unknown>")
             name = str(name_attr() if callable(name_attr) else name_attr)
+            # Skip synthetic PyTorch CPU/multi-stream annotation ranges mis-tagged as CUDA
+            if name.startswith("Optimizer.step#"):
+                continue
             _record_kernel(name, s_us, s_us + dur_us)
         except Exception:
             continue
@@ -4631,6 +4634,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=1, help="Micro-batch size (default: 1)")
     p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-steps per optimizer step (default: 1)")
     p.add_argument("--muon-offload", type=str, default="auto", choices=["auto", "0", "1"], help="Offload Muon momentum buffers to pinned CPU RAM via R17 (auto=SM120 only, 1=force on)")
+    p.add_argument("--aggressive", action="store_true", default=False, help="Enable aggressive zero-spill throughput preset (131K eff batch, budget=0.88, Turbo-Muon AOL 3-step, ns_cost_desc offload on tight 32L, CUTCE_ZERO_SPILL=1)")
     p.add_argument("--seq-len", type=int, default=0, help="Physical chunk seq length (0 = auto by VRAM, max 16384)")
     p.add_argument("--prefix-len", type=int, default=0, help="Landmark remote prefix length NP (0 = auto by VRAM, max 49152)")
     p.add_argument("--d-model", type=int, default=1280, help="Model hidden dim (default: 1280)")
@@ -4715,6 +4719,26 @@ def main(argv: list[str] | None = None) -> int:
     e2e_layers = int(args.e2e_layers) if args.e2e_layers > 0 else int(preset["layers"])
     logical_chunks = int(args.logical_chunks) if args.logical_chunks > 0 else int(preset["logical_chunks"])
     ckpt_mode = preset["checkpoint_mode"] if args.checkpoint_mode == "auto" else args.checkpoint_mode
+    eff_batch_size = int(args.batch_size)
+    eff_grad_accum = int(args.grad_accum)
+    eff_muon_offload = str(args.muon_offload)
+    if args.aggressive:
+        os.environ.setdefault("MUON_NS_ALGO", "turbo_aol")
+        os.environ.setdefault("MUON_TURBO_STEPS", "3")
+        os.environ.setdefault("MUON_MATRIX_SCHEDULE", "ns_cost_desc")
+        os.environ.setdefault("CUTCE_ZERO_SPILL", "1")
+        os.environ.setdefault("CUTCE_FUSE_MAIN_MTP", "1")
+        os.environ.setdefault("RECOMPUTE_VRAM_BUDGET_FRAC", "0.88")
+        if e2e_layers >= 24 and gpu.vram_gib <= 26.0:
+            if eff_grad_accum == 1:
+                eff_grad_accum = 8
+            if eff_muon_offload == "auto":
+                eff_muon_offload = "1"
+        else:
+            if eff_batch_size == 1 and gpu.vram_gib >= 28.0:
+                eff_batch_size = 2
+            if eff_grad_accum == 1:
+                eff_grad_accum = 4 if eff_batch_size >= 2 else 8
 
     selected_suites = {s.strip().lower() for s in args.suite.split(",") if s.strip()}
     run_all = "all" in selected_suites
@@ -4734,6 +4758,12 @@ def main(argv: list[str] | None = None) -> int:
             "prefix_len": prefix_len,
             "e2e_layers": e2e_layers,
             "logical_chunks": logical_chunks,
+            "aggressive": bool(args.aggressive),
+            "batch_size": eff_batch_size,
+            "grad_accum": eff_grad_accum,
+            "muon_offload": eff_muon_offload,
+            "cutce_zero_spill": os.environ.get("CUTCE_ZERO_SPILL", "1"),
+            "muon_matrix_schedule": os.environ.get("MUON_MATRIX_SCHEDULE", "ns_cost_desc"),
         },
         "env": env_diag,
     }
@@ -4758,9 +4788,9 @@ def main(argv: list[str] | None = None) -> int:
             e2e_layers=e2e_layers,
             n_embd=args.d_model,
             n_head=args.heads,
-            batch_size=args.batch_size,
-            grad_accum=args.grad_accum,
-            muon_offload=args.muon_offload,
+            batch_size=eff_batch_size,
+            grad_accum=eff_grad_accum,
+            muon_offload=eff_muon_offload,
             seq_len=seq_len,
             logical_chunks=logical_chunks,
             loop_steps=args.loop_steps,

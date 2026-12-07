@@ -434,9 +434,9 @@ def _heuristics_from_config(config: Config) -> Callable[..., autotuner.Heuristic
 
 
 def _cce_forward_best_config() -> Config:
-    # Exact production-shape autotune winner on RTX 5090 / sm_120:
-    # B=16384, V=128256, D=1280, BF16 embeddings/weights.
-    default = Config(dict(BLOCK_B=128, BLOCK_V=128, BLOCK_D=32), num_warps=4, num_stages=4)
+    # Verified 0-spill config preserving BLOCK_B=128, BLOCK_V=128 for BlockMax prefilter
+    # (REG=173, STACK=0, SMEM=32 KiB <= 48 KiB 2-CTA safe on Ada SM89 & Blackwell SM120).
+    default = Config(dict(BLOCK_B=128, BLOCK_V=128, BLOCK_D=32), num_warps=8, num_stages=3)
     return _sm120_config_from_env("CUTCE_SM120_FORWARD_CONFIG", default)
 
 
@@ -465,12 +465,12 @@ def _bw_total_store_fn(B, V, D, dtsize, num_cta_b, num_cta_v):
 
 
 def _cce_backward_best_config() -> Config:
-    # Exact production-shape autotune winner on RTX 5090 / sm_120.
+    # Verified 0-spill config preserving BLOCK_B=128, BLOCK_V=64 for BlockMax prefilter
+    # (REG=240, STACK=0 on Triton 3.9; no forced maxnreg spill cap).
     default = Config(
         dict(BLOCK_B=128, BLOCK_V=64, BLOCK_D=32),
-        num_warps=4,
-        num_stages=3,
-        maxnreg=152,
+        num_warps=8,
+        num_stages=2,
     )
     return _sm120_config_from_env("CUTCE_SM120_BACKWARD_CONFIG", default)
 

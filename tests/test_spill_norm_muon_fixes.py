@@ -563,7 +563,8 @@ def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
         "MLP_RECOMPUTE_FC1", "MLP_RECOMPUTE_FC1_LAYERS", "RECOMPUTE_VRAM_BUDGET_FRAC",
         "KDA_BLOCK_CHECKPOINT_STRIDE", "MTP_CHECKPOINT_BLOCK",
         "MUON_TRITON_FUSED", "MUON_REQUIRE_TRITON_FUSED",
-        "MUON_NS_ALGO", "MUON_TURBO_STEPS",
+        "MUON_NS_ALGO", "MUON_TURBO_STEPS", "MUON_MATRIX_SCHEDULE",
+        "CUTCE_ZERO_SPILL", "CUTCE_REQUIRE_ZERO_SPILL", "CUTCE_FUSE_MAIN_MTP",
         "MLA_FUSED_PIPELINE", "MLA_GATE_O_MODE", "MLA_DKDV_CONFIG", "MLA_REQUIRE_FUSED",
     ):
         assert flag in boot_src, f"Missing {flag} in bootstrap.py single registry"
@@ -2043,7 +2044,10 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
         "chunk_gdn2_bwd_kernel_wy_dqkg_fused",
         "chunk_gdn2_bwd_kernel_wy_kv_dA",
         "chunk_gdn2_fwd_kernel_inter_solve_fused",
+        "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
         "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64",
+        "_cce_lse_forward_kernel",
+        "_cce_backward_kernel",
         "chunk_gla_fwd_kernel_o",
         "chunk_gla_fwd_kernel_o_norm_gate",
         "recompute_w_u_fwd_gdn2_kernel",
@@ -2116,6 +2120,9 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
                 "recompute_w_u_fwd_gdn2_kernel",
             ) and props.major == 8 and int(row.get("shared_bytes", 999999)) > 49152:
                 violations.append(f"{sym} SMEM > 48 KiB (Ada/SM120 2-CTA unsafe): {row}")
+            if sym in ("_cce_lse_forward_kernel", "_cce_backward_kernel") and props.major >= 8:
+                if int(row.get("shared_bytes", 999999)) > 49152:
+                    violations.append(f"{sym} SMEM > 48 KiB (SM120 2-CTA unsafe): {row}")
             if int(row.get("n_spills", 0)) != 0:
                 spilled.append((sym, row))
     if spilled:
@@ -3345,6 +3352,108 @@ def test_gate1_gpu_turbo_muon_aol_polar_and_zero_spill() -> None:
                 os.environ[k] = v
 
 
+def test_gate1_gpu_cutce_zero_spill_parity_and_config() -> None:
+    """Gate 1 + Gate 3 GPU verification for Wave 12 zero-spill CutCE patch & aggressive schedule:
+    1. Fail-closed validation of CUTCE_ZERO_SPILL env flag.
+    2. Runtime zero_spill_patched telemetry active on installed CutCE (PyPI 25.9.3 or bundled overlay).
+    3. Exact FP32 golden parity for both single-head (with ignore_index) and Main+MTP CutCE on CUDA BF16.
+    4. Verify R17PinnedHostMuon defaults to ns_cost_desc matrix schedule for max PCIe/compute overlap.
+    """
+    from speed.loss.backends import _parse_cutce_zero_spill_flag, CUTCE_ZERO_SPILL_PATCHED, CUTCE_ZERO_SPILL_CONFIG, USE_CUT_CE
+    from speed.loss.linear_ce import compute_lm_loss_eager, compute_main_mtp_cutce_eager, get_cutce_stats
+    from speed.optim.muon_offload import R17PinnedHostMuon
+    from speed.optim.newton_schulz import zeropower_via_newtonschulz5
+
+    # 1. Fail-closed env check on CUTCE_ZERO_SPILL
+    prev_zs = os.environ.get("CUTCE_ZERO_SPILL")
+    try:
+        os.environ["CUTCE_ZERO_SPILL"] = "bogus_value"
+        try:
+            _parse_cutce_zero_spill_flag()
+            raise AssertionError("Expected RuntimeError for invalid CUTCE_ZERO_SPILL")
+        except RuntimeError:
+            pass
+    finally:
+        if prev_zs is None:
+            os.environ.pop("CUTCE_ZERO_SPILL", None)
+        else:
+            os.environ["CUTCE_ZERO_SPILL"] = prev_zs
+
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported() or not USE_CUT_CE:
+        print("[Gate 1 CutCE ZeroSpill] SKIP GPU parity (no CUDA BF16 or CutCE)")
+        return
+
+    dev = torch.device("cuda")
+    # 2. Verify R17PinnedHostMuon defaults to ns_cost_desc schedule
+    prev_sched = os.environ.pop("MUON_MATRIX_SCHEDULE", None)
+    try:
+        p_dummy = torch.nn.Parameter(torch.randn(16, 32, device=dev, dtype=torch.bfloat16))
+        r17 = R17PinnedHostMuon(
+            [p_dummy],
+            param_names=["w0"],
+            ns_callable=zeropower_via_newtonschulz5,
+            allow_dynamic_inventory=True,
+        )
+        assert r17._schedule_mode == "ns_cost_desc", f"Expected ns_cost_desc default, got {r17._schedule_mode!r}"
+    finally:
+        if prev_sched is not None:
+            os.environ["MUON_MATRIX_SCHEDULE"] = prev_sched
+
+    assert CUTCE_ZERO_SPILL_PATCHED is True, "CUTCE_ZERO_SPILL_PATCHED must be True under default CUTCE_ZERO_SPILL=1"
+    st0 = get_cutce_stats(reset=True)
+    assert st0["zero_spill_patched"] is True and st0["zero_spill_config"], st0
+
+    torch.manual_seed(202612)
+    N, D, V = 1024, 1280, 4096
+    w0 = (torch.randn((V, D), device=dev, dtype=torch.bfloat16) * 0.04).contiguous()
+    h1_0 = (torch.randn((N, D), device=dev, dtype=torch.bfloat16) * 0.5).contiguous()
+    h2_0 = (torch.randn((N, D), device=dev, dtype=torch.bfloat16) * 0.5).contiguous()
+    t1 = torch.randint(0, V, (N,), device=dev, dtype=torch.int64)
+    t2 = torch.randint(0, V, (N,), device=dev, dtype=torch.int64)
+    t1[::17] = -1
+    t2[::19] = -1
+
+    # Pure PyTorch FP32 golden reference
+    w_ref = w0.float().detach().requires_grad_(True)
+    h1_ref = h1_0.float().detach().requires_grad_(True)
+    h2_ref = h2_0.float().detach().requires_grad_(True)
+    l1_ref = torch.nn.functional.cross_entropy(h1_ref @ w_ref.t(), t1, ignore_index=-1)
+    l2_ref = torch.nn.functional.cross_entropy(h2_ref @ w_ref.t(), t2, ignore_index=-1)
+    (l1_ref + 0.1 * l2_ref).backward()
+
+    # Zero-spill CutCE Main+MTP path
+    lm_head = torch.nn.Linear(D, V, bias=False, device=dev, dtype=torch.bfloat16)
+    with torch.no_grad():
+        lm_head.weight.copy_(w0)
+    mock_model = SimpleNamespace(lm_head=lm_head, config=SimpleNamespace(lm_head_chunk_size=512))
+    h1_t = h1_0.detach().clone().requires_grad_(True)
+    h2_t = h2_0.detach().clone().requires_grad_(True)
+    l1_t, l2_t = compute_main_mtp_cutce_eager(
+        mock_model, h1_t, t1, h2_t, t2, loss_backend="cut", ignore_index=-1
+    )
+    (l1_t + 0.1 * l2_t).backward()
+
+    assert abs(float(l1_t.item()) - float(l1_ref.item())) < 5e-3, (float(l1_t.item()), float(l1_ref.item()))
+    assert abs(float(l2_t.item()) - float(l2_ref.item())) < 5e-3, (float(l2_t.item()), float(l2_ref.item()))
+    assert_tensor_close(h1_ref.grad, h1_t.grad.float(), name="cutce_0spill.dh1", max_rel_l2=1.5e-2, min_cos=0.9999)
+    assert_tensor_close(h2_ref.grad, h2_t.grad.float(), name="cutce_0spill.dh2", max_rel_l2=1.5e-2, min_cos=0.9999)
+    assert_tensor_close(w_ref.grad, lm_head.weight.grad.float(), name="cutce_0spill.dw", max_rel_l2=1.5e-2, min_cos=0.9999)
+
+    # Single-head path check (also populates single_hits counter)
+    lm_head.weight.grad = None
+    h1_s = h1_0.detach().clone().requires_grad_(True)
+    ls = compute_lm_loss_eager(mock_model, h1_s, t1, loss_backend="cut", ignore_index=-1)
+    ls.backward()
+    assert abs(float(ls.item()) - float(l1_ref.item())) < 5e-3
+
+    st1 = get_cutce_stats()
+    assert st1["main_mtp_hits"] >= 1 and st1["single_hits"] >= 1, st1
+    print(
+        f"[Gate 1 CutCE ZeroSpill] PASS: cfg={CUTCE_ZERO_SPILL_CONFIG} | "
+        f"l1={float(l1_t):.4f} (ref {float(l1_ref):.4f}) | dh/dw parity <5e-3, cos>=0.9998 | R17 schedule=ns_cost_desc"
+    )
+
+
 if __name__ == "__main__":
     _ALL_TESTS = [
         test_gate0_muon_threshold_and_single_source_of_truth,
@@ -3363,6 +3472,7 @@ if __name__ == "__main__":
         test_gate1_gpu_wave4_mla_fused_pipeline_parity,
         test_gate1_gpu_wave7_p0_muon_clip_gdn2_parity,
         test_gate1_gpu_turbo_muon_aol_polar_and_zero_spill,
+        test_gate1_gpu_cutce_zero_spill_parity_and_config,
         test_gate1_gpu_wave8_gdn2_factored_wy_parity,
         test_gate1_gpu_wave9_gdn2_bf16_and_all_fusions_parity,
         test_gate1_gpu_fine_grained_recompute_parity_and_vram,

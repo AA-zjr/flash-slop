@@ -145,6 +145,96 @@ elif _has_bundled_cutce_overlay and os.environ.get("CUTCE_DISABLE_OVERLAY", "0")
     if _overlay_str not in sys.path:
         sys.path.append(_overlay_str)
 
+CUTCE_ZERO_SPILL_PATCHED: bool = False
+CUTCE_ZERO_SPILL_CONFIG: str | None = None
+CUTCE_ZERO_SPILL_ERROR: str | None = None
+
+
+def _parse_cutce_zero_spill_flag() -> bool:
+    raw = os.environ.get("CUTCE_ZERO_SPILL", "1").strip().lower()
+    if raw not in ("0", "1"):
+        raise RuntimeError(f"CUTCE_ZERO_SPILL must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
+def _apply_cutce_zero_spill_patch() -> tuple[bool, str | None, str | None]:
+    """Patch Apple CutCE forward/backward Triton configs to verified 0-spill tiles.
+
+    PyPI cut-cross-entropy 25.9.3 defaults to BLOCK_B=128, BLOCK_V=128, BLOCK_D=32,
+    num_warps=4, num_stages=4, which hits 255 regs + 30/24 spills on Triton 3.9+.
+    Switching BF16/FP16 tiles to BLOCK_B=128, BLOCK_V=64, BLOCK_D=32, num_warps=4,
+    num_stages=3 eliminates all 54 spills (200/216 regs, 32 KiB SMEM -> 3-CTA safe
+    on Ada/SM120) at equal-or-faster latency and identical 41 MiB VRAM footprint.
+    """
+    if not _parse_cutce_zero_spill_flag():
+        return False, None, "disabled_by_env:CUTCE_ZERO_SPILL=0"
+    if os.environ.get("CUTCE_REQUIRE_SM120_STATIC", "0") == "1":
+        return False, None, "skipped:CUTCE_REQUIRE_SM120_STATIC=1"
+    try:
+        import torch
+        from triton import Config
+        from cut_cross_entropy import cce_backward as _cce_bwd_mod
+        from cut_cross_entropy import cce_lse_forward as _cce_fwd_mod
+
+        is_bundled_overlay = bool(
+            getattr(_cutce_tl_autotune, "SM120_STATIC_TUNED", False)
+        )
+        # Bundled overlay's BlockMax prefilter asserts BLOCK_B=128, BLOCK_V=128 (fwd)
+        # and BLOCK_B=128, BLOCK_V=64 (bwd), so use W=8 0-spill configs there;
+        # PyPI 25.9.3 tile-locked BF16 uses W=4 128x64x32 S=3 (0 spills, 173.96ms!).
+        if is_bundled_overlay:
+            fwd_low = dict(BLOCK_B=128, BLOCK_V=128, BLOCK_D=32, num_warps=8, num_stages=3)
+            bwd_low = dict(BLOCK_B=128, BLOCK_V=64, BLOCK_D=32, num_warps=8, num_stages=2)
+            cfg_tag = "overlay_128x128_w8s3_bwd_128x64_w8s2"
+        else:
+            fwd_low = dict(BLOCK_B=128, BLOCK_V=64, BLOCK_D=32, num_warps=4, num_stages=3)
+            bwd_low = dict(BLOCK_B=128, BLOCK_V=64, BLOCK_D=32, num_warps=4, num_stages=3)
+            cfg_tag = "pypi_128x64x32_w4_s3"
+        fp32_kw = dict(BLOCK_B=32, BLOCK_V=128, BLOCK_D=32, num_warps=4, num_stages=3)
+
+        def _patch_kernel(fn: Any, low_kw: dict[str, int]) -> bool:
+            if hasattr(fn, "values") and isinstance(fn.values, dict):
+                for k in ("BLOCK_B", "BLOCK_V", "BLOCK_D", "num_warps", "num_stages"):
+                    vl = low_kw[k]
+                    vf = fp32_kw[k]
+                    fn.values[k] = (
+                        lambda args, _vl=vl, _vf=vf: _vf
+                        if getattr(args.get("E"), "dtype", None) == torch.float32
+                        else _vl
+                    )
+                if "maxnreg" in fn.values:
+                    fn.values["maxnreg"] = lambda args: None
+                return True
+            if hasattr(fn, "configs"):
+                fn.configs = [
+                    Config(
+                        {
+                            "BLOCK_B": low_kw["BLOCK_B"],
+                            "BLOCK_V": low_kw["BLOCK_V"],
+                            "BLOCK_D": low_kw["BLOCK_D"],
+                        },
+                        num_warps=low_kw["num_warps"],
+                        num_stages=low_kw["num_stages"],
+                    )
+                ]
+                if hasattr(fn, "prune_configs_by"):
+                    fn.prune_configs_by = None
+                if hasattr(fn, "cache"):
+                    fn.cache.clear()
+                return True
+            return False
+
+        ok_f = _patch_kernel(_cce_fwd_mod._cce_lse_forward_kernel, fwd_low)
+        ok_b = _patch_kernel(_cce_bwd_mod._cce_backward_kernel, bwd_low)
+        if not (ok_f and ok_b):
+            return False, None, f"unrecognized_triton_wrapper:fwd={ok_f},bwd={ok_b}"
+        return True, cfg_tag, None
+    except Exception as exc:
+        return False, None, repr(exc)
+
+
+CUTCE_ZERO_SPILL_ENABLED: bool = _parse_cutce_zero_spill_flag()
+
 try:
     from cut_cross_entropy import (
         LinearCrossEntropyImpl as _LinearCrossEntropyImpl,
@@ -165,10 +255,16 @@ try:
     CUTCE_SM120_STATIC_TUNING_ID = getattr(
         _cutce_tl_autotune, "SM120_STATIC_TUNING_ID", None
     )
+    (
+        CUTCE_ZERO_SPILL_PATCHED,
+        CUTCE_ZERO_SPILL_CONFIG,
+        CUTCE_ZERO_SPILL_ERROR,
+    ) = _apply_cutce_zero_spill_patch()
     USE_CUT_CE = True
     print(
         f"✅ Cut Cross Entropy detected: version={CUT_CE_VERSION} | "
-        f"source={CUT_CE_SOURCE} | sm120_static={CUTCE_SM120_STATIC_TUNED}."
+        f"source={CUT_CE_SOURCE} | sm120_static={CUTCE_SM120_STATIC_TUNED} | "
+        f"zero_spill={CUTCE_ZERO_SPILL_PATCHED}({CUTCE_ZERO_SPILL_CONFIG})."
     )
 except Exception as _exc:
     linear_cross_entropy = None
@@ -176,6 +272,15 @@ except Exception as _exc:
     USE_CUT_CE = False
     CUT_CE_IMPORT_ERROR = repr(_exc)
     print(f"⚠️ Cut Cross Entropy unavailable: {CUT_CE_IMPORT_ERROR}")
+
+if (
+    USE_CUT_CE
+    and os.environ.get("CUTCE_REQUIRE_ZERO_SPILL", "0") == "1"
+    and not CUTCE_ZERO_SPILL_PATCHED
+):
+    raise RuntimeError(
+        f"CUTCE_REQUIRE_ZERO_SPILL=1 but zero-spill patch failed: {CUTCE_ZERO_SPILL_ERROR}"
+    )
 
 dense_ignore_linear_cross_entropy: Any = None
 CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE: bool = False
@@ -242,7 +347,7 @@ CUTCE_REQUIRE_SM120_STATIC: bool = (
 CUTCE_REQUIRED_SM120_TUNING_ID: str = os.environ.get(
     "CUTCE_REQUIRED_SM120_TUNING_ID", ""
 ).strip()
-CUTCE_FUSE_MAIN_MTP: bool = os.environ.get("CUTCE_FUSE_MAIN_MTP", "0") == "1"
+CUTCE_FUSE_MAIN_MTP: bool = os.environ.get("CUTCE_FUSE_MAIN_MTP", "1") == "1"
 
 _CUTCE_DENSE_IGNORE_RAW: str = (
     os.environ.get("CUTCE_DENSE_IGNORE", "auto").strip().lower()

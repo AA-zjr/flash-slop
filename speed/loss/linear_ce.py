@@ -12,6 +12,9 @@ from .backends import (
     CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE,
     CUTCE_DENSE_IGNORE_GRAPH_ERROR,
     CUTCE_FILTER_EPS,
+    CUTCE_ZERO_SPILL_CONFIG,
+    CUTCE_ZERO_SPILL_ERROR,
+    CUTCE_ZERO_SPILL_PATCHED,
     FUSED_CHUNKED_CE_CHUNK_SIZE,
     FUSED_CHUNKED_CE_REQUIRE_TRITON,
     LOSS_REQUIRE_BACKEND,
@@ -101,6 +104,9 @@ _CUTCE_STATS: dict[str, Any] = {
 
 def get_cutce_stats(reset: bool = False) -> dict[str, Any]:
     stats = dict(_CUTCE_STATS)
+    stats["zero_spill_patched"] = CUTCE_ZERO_SPILL_PATCHED
+    stats["zero_spill_config"] = CUTCE_ZERO_SPILL_CONFIG
+    stats["zero_spill_error"] = CUTCE_ZERO_SPILL_ERROR
     if reset:
         for k in list(_CUTCE_STATS):
             _CUTCE_STATS[k] = None if k == "last_fallback_reason" else 0

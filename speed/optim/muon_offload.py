@@ -163,7 +163,7 @@ class R17PinnedHostMuon(Optimizer):
             self._expected_tensor_count = EXPECTED_TENSOR_COUNT
             self._expected_parameter_numel = EXPECTED_PARAMETER_NUMEL
             self._inventory_sha256 = EXPECTED_INVENTORY_SHA256
-        self._schedule_mode = os.environ.get("MUON_MATRIX_SCHEDULE", "production").strip().lower()
+        self._schedule_mode = os.environ.get("MUON_MATRIX_SCHEDULE", "ns_cost_desc").strip().lower()
         if self._schedule_mode == "production":
             self._schedule = tuple(range(len(self._specs)))
         elif self._schedule_mode == "ns_cost_desc":

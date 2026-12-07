@@ -84,6 +84,10 @@ def _delta_h_configs(
                     # (including Blackwell fwd_h) and require >=4 warps for BV>=32.
                     if bv >= 32 and nw < 4:
                         continue
+                    # On non-Blackwell GPUs (Ada/Hopper/Ampere), nw=2 fwd_h spills STACK:8
+                    # on Triton 3.9 while nw=4 achieves 95-168 regs with 0 spills.
+                    if not is_bwd and nw == 2 and not IS_NVIDIA_BLACKWELL:
+                        continue
                     if is_bwd and st > 1 and not IS_NVIDIA_HOPPER:
                         continue
                 cfgs.append(triton.Config({'BV': bv}, num_warps=nw, num_stages=st))
