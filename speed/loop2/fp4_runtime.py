@@ -189,16 +189,19 @@ def _loop_install_runtime(model: Any) -> int:
     after = {id(p): p.numel() for p in model.parameters()}
     if before != after:
         raise RuntimeError("Loop2 installation changed unique model Parameters")
+    n_stored = len(model.transformer.h)
+    n_linear = sum(1 for blk in model.transformer.h if getattr(blk, "is_kda_layer", False))
+    n_mla = n_stored - n_linear
     expected_banks = (
         0
         if not use_sm120_fp4
-        else (32 + (24 if qkv_fp4_enabled else 0) + (24 if o_fp4_enabled else 0))
+        else (n_stored + (n_linear if qkv_fp4_enabled else 0) + (n_linear if o_fp4_enabled else 0))
     )
     if len(owner_pairs) != expected_banks:
         bank_desc = (
             "0 FP4"
             if not use_sm120_fp4
-            else f"32 MLP + {24 if qkv_fp4_enabled else 0} QKV + {24 if o_fp4_enabled else 0} O"
+            else f"{n_stored} MLP + {n_linear if qkv_fp4_enabled else 0} QKV + {n_linear if o_fp4_enabled else 0} O"
         )
         raise RuntimeError(
             f"Loop2 expects {bank_desc} banks ({expected_banks}), got {len(owner_pairs)}"
@@ -206,7 +209,8 @@ def _loop_install_runtime(model: Any) -> int:
     _loop_audit_runtime(model, check_buffers=False)
     linear_tag = "GDN2" if use_gdn2 else "KDA"
     print(
-        f"Loop2 runtime installed | stored=32 effective=64 | {linear_tag}=48 MLA=16 | "
+        f"Loop2 runtime installed | stored={n_stored} effective={n_stored * loops} | "
+        f"{linear_tag}={n_linear * loops} MLA={n_mla * loops} | "
         f"weight_banks={expected_banks} execution_owners={expected_banks * 2} | "
         "unique_parameters_unchanged=True | "
         f"shared_weight_cache={use_sm120_fp4} shared_grad_accumulator={use_sm120_fp4}"
@@ -218,13 +222,17 @@ install_loop_runtime = _loop_install_runtime
 
 
 def _loop_audit_runtime(model: Any, *, check_buffers: bool) -> None:
-    if int(getattr(model.config, "loop_steps", 1)) == 1:
+    loops = int(getattr(model.config, "loop_steps", 1))
+    if loops == 1:
         return
     if not getattr(model, "_loop_runtime_installed", False):
         raise RuntimeError("Loop2 was configured but its runtime was not installed")
+    n_stored = len(model.transformer.h)
     plan = model._loop_execution_plan
-    if plan != _loop_slot_plan(32, 2):
-        raise RuntimeError("Loop2 effective-depth schedule drifted")
+    if plan != _loop_slot_plan(n_stored, loops):
+        raise RuntimeError(
+            f"Loop2 effective-depth schedule drifted (stored={n_stored}, loops={loops})"
+        )
 
     expected_slots_fn = None
     release_o_cls = None
@@ -308,8 +316,9 @@ def _loop_audit_optimizer_boundary(model: Any, microbatches: int) -> None:
         return
     count = int(microbatches)
     if model._loop_forward_chunks - model._loop_audited_forward_chunks != count:
+        eff_depth = len(model.transformer.h) * int(getattr(model.config, "loop_steps", 1))
         raise RuntimeError(
-            "Loop2 did not execute exactly one 64-depth trunk per microbatch"
+            f"Loop2 did not execute exactly one {eff_depth}-depth trunk per microbatch"
         )
     for bank, replica in model._loop_fp4_owner_pairs:
         for owner in (bank, replica):

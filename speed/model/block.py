@@ -86,7 +86,7 @@ class Block(nn.Module):
             return False
         if not self._kda_block_checkpoint:
             return False
-        if self._gdn2_outer_ckpt_ordinals is not None:
+        if self._gdn2_outer_ckpt_ordinals is not None and self._kda_block_checkpoint_stride <= 1:
             return self._kda_ordinal in self._gdn2_outer_ckpt_ordinals
         if self._kda_block_checkpoint_stride > 1 and self._kda_ordinal >= 0:
             return (self._kda_ordinal % self._kda_block_checkpoint_stride) == self._kda_block_checkpoint_offset

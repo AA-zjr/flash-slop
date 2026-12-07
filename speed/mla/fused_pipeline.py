@@ -1233,6 +1233,7 @@ def can_use_fused_mla_pipeline(
     x: torch.Tensor,
     *,
     memory: dict[str, Any] | None = None,
+    max_history_tokens: int = 0,
 ) -> tuple[bool, str | None]:
     if os.environ.get("MLA_FUSED_PIPELINE", "1") != "1":
         return False, "env_disabled:MLA_FUSED_PIPELINE=0"
@@ -1272,9 +1273,9 @@ def can_use_fused_mla_pipeline(
         return False, "mismatched_norm_eps"
     if qn.weight.dtype != torch.bfloat16 or kvn.weight.dtype != torch.bfloat16:
         return False, "non_bf16_norm_weight"
+    if attn.remote_top_m <= 0 and (memory is not None or int(max_history_tokens) > 0):
+        return False, "exact_remote_mode"
     if memory is not None:
-        if attn.remote_top_m <= 0:
-            return False, "exact_remote_mode"
         if attn.remote_route_tile != 64:
             return False, f"remote_route_tile_not_64:{attn.remote_route_tile}"
         if _hisa_token_prune_active(
@@ -1311,7 +1312,9 @@ def run_fused_mla_logical_chunk(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     from .optimize import resolve_mla_recompute_prefix
 
-    ok, reason = can_use_fused_mla_pipeline(attn, x, memory=memory)
+    ok, reason = can_use_fused_mla_pipeline(
+        attn, x, memory=memory, max_history_tokens=max_history_tokens
+    )
     if not ok:
         _record_fallback(reason or "unknown")
         return NativeMLASelfAttention.forward_logical_chunk(

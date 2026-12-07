@@ -302,6 +302,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "BLOCK_SIZE": "16384",
         "LOGICAL_CONTEXT_SIZE": "65536",
         "N_LAYER": "32",
+        "LOOP_STEPS": "2",
         "N_EMBD": "1280",
         "N_HEAD": "20",
         "KDA_HEAD_DIM": "128",
@@ -561,7 +562,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
     caller_overrides = {
         "CODE_DATA_PATH", "WEB_DATA_PATH", "MATH_DATA_PATH", "STRUCTURED_DATA_PATH", "TOKENIZER",
         "RAW_DATA_SOURCES", "DATALOADER_NUM_WORKERS", "DATALOADER_PREFETCH_FACTOR",
-        "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY",
+        "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY", "LOOP_STEPS",
         "NSYS_CAPTURE", "NSYS_NVTX", "TORCH_PROFILE",
         "LANDMARK_BWD_IMPL", "LANDMARK_REMOTE_ROUTE_TILE", "CUTCE_DENSE_IGNORE", "LOGICAL_CONTEXT_SIZE",
         "LOSS_BACKEND", "FUSED_CHUNKED_CE_CHUNK_SIZE", "FUSED_CHUNKED_CE_REQUIRE_TRITON", "CUTCE_FUSE_MAIN_MTP",

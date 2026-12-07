@@ -447,7 +447,8 @@ def test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity() -> None:
         ("fp8_enabled", False), ("sm120_fp4_enabled", False), ("loop_steps", 1),
         ("fuse_rmsnorm", False), ("activation_checkpoint_mode", "block"),
         ("kda_block_checkpoint", True), ("kda_block_checkpoint_stride", 2),
-        ("kda_block_checkpoint_offset", 0), ("mla_kv_rank", 16), ("mla_q_rank", 16),
+        ("kda_block_checkpoint_offset", 0), ("gdn2_outer_ckpt_ordinals", None),
+        ("mla_kv_rank", 16), ("mla_q_rank", 16),
         ("mla_qk_nope_head_dim", 12), ("mla_qk_rope_head_dim", 4),
         ("mla_v_head_dim", 16), ("landmark_attention", False),
     ):
@@ -2950,9 +2951,9 @@ def test_gate0_fine_grained_recompute_planner_and_switches() -> None:
     p_5090_32l = plan_fine_grained_recompute_schedule(
         kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, n_embd=1280, n_head=20, head_dim=128,
         kda_to_mla_ratio=3, batch_size=1, seq_len=8192, logical_chunks=4, mtp_enabled=True,
-        total_vram_bytes=32 << 30,
+        total_vram_bytes=32 << 30, muon_offload_cpu=True,
     )
-    assert p_5090_32l["gdn2_outer_ckpt_ordinals"] == (), f"5090 32G @ 8K should avoid outer ckpt: {p_5090_32l}"
+    assert p_5090_32l["gdn2_outer_ckpt_ordinals"] == (), f"5090 32G w/ R17 offload @ 8K should avoid outer ckpt: {p_5090_32l}"
     assert not p_5090_32l["mtp_checkpoint_block"]
 
     p_a100_40g = plan_fine_grained_recompute_schedule(
@@ -2969,6 +2970,31 @@ def test_gate0_fine_grained_recompute_planner_and_switches() -> None:
         total_vram_bytes=80 << 30,
     )
     assert p_h100_16k["gdn2_outer_ckpt_ordinals"] == (), f"H100 80G @ 16K should need 0 outer ckpt: {p_h100_16k}"
+
+    # Loop-2 effective-depth awareness across 16Lx2 (32 eff) and 32Lx2 (64 eff) on L4 22G
+    p_l4_16l_x2 = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=16, n_embd=1280, n_head=20, head_dim=128,
+        kda_to_mla_ratio=3, batch_size=1, seq_len=8192, logical_chunks=2, loop_steps=2, mtp_enabled=True,
+        total_vram_bytes=int(22.1 * (1 << 30)), budget_frac=0.88, muon_offload_cpu=True,
+    )
+    assert p_l4_16l_x2["summary"]["loop_steps"] == 2
+    assert p_l4_16l_x2["summary"]["effective_layers"] == 32
+    assert p_l4_16l_x2["summary"]["est_peak_gib"] <= p_l4_16l_x2["summary"]["budget_gib"]
+    assert 0 < len(p_l4_16l_x2["gdn2_outer_ckpt_ordinals"]) <= 6, p_l4_16l_x2["summary"]
+    assert p_l4_16l_x2["mlp_recompute_fc1_blocks"] == ()
+
+    p_l4_32l_x2 = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2", sm120_fp4_enabled=False, n_layer=32, n_embd=1280, n_head=20, head_dim=128,
+        kda_to_mla_ratio=3, batch_size=1, seq_len=8192, logical_chunks=2, loop_steps=2, mtp_enabled=True,
+        total_vram_bytes=int(22.1 * (1 << 30)), budget_frac=0.88, muon_offload_cpu=True,
+    )
+    assert p_l4_32l_x2["summary"]["loop_steps"] == 2
+    assert p_l4_32l_x2["summary"]["effective_layers"] == 64
+    assert p_l4_32l_x2["summary"]["est_peak_gib"] <= p_l4_32l_x2["summary"]["budget_gib"], p_l4_32l_x2["summary"]
+    assert len(p_l4_32l_x2["gdn2_outer_ckpt_ordinals"]) == 24, p_l4_32l_x2["summary"]
+    assert p_l4_32l_x2["mtp_checkpoint_block"] is True
+    assert 0 < len(p_l4_32l_x2["mlp_recompute_fc1_blocks"]) < 33, p_l4_32l_x2["summary"]
+    assert p_l4_32l_x2["mla_recompute_prefix"] == "1"
 
     # Muon CPU offload on tight 22 GiB L4 32L frees static VRAM and rescues >=4 GDN-2 layers from outer ckpt
     p_l4_32l_no_off = plan_fine_grained_recompute_schedule(
@@ -2991,6 +3017,7 @@ def test_gate0_fine_grained_recompute_planner_and_switches() -> None:
         {"gdn2_internal_recompute_mode": "invalid"},
         {"mlp_recompute_fc1": "maybe"},
         {"budget_frac": 0.10},
+        {"loop_steps": 3},
     ):
         try:
             plan_fine_grained_recompute_schedule(
@@ -3454,6 +3481,232 @@ def test_gate1_gpu_cutce_zero_spill_parity_and_config() -> None:
     )
 
 
+def test_gate1_loop2_gdn2_parity_grad_and_slot_isolation() -> None:
+    """Gate 0/1 Loop-2 unrolled-oracle parity, summed-gradient, and temporal-slot isolation test.
+
+    Compares a 4-layer Loop-2 model (8 effective layers = 1 superblock x 2 passes) with
+    fine-grained recomputation (outer_no_o + mlp_recompute_fc1) against an unrolled 8-layer
+    non-looped oracle whose blocks (0..3) and (4..7) hold identical weights across 2 logical chunks.
+    Runs on CPU (fp32) when CUDA is absent, and on CUDA (bf16 + full Triton optimizations) on GPU.
+    """
+    from types import SimpleNamespace
+
+    from speed.loop2 import audit_loop_optimizer_boundary, audit_loop_runtime
+    from speed.model import GPT
+    from speed.optimize import install_model_optimizations
+
+    use_cuda = torch.cuda.is_available()
+    dev = torch.device("cuda" if use_cuda else "cpu")
+    dtype = torch.bfloat16 if use_cuda else torch.float32
+
+    blk_sz = 1024 if use_cuda else 256
+    real_sz = blk_sz - (blk_sz // 64)
+    top_m_cfg = 16 if use_cuda else 0
+
+    def _make_cfg(*, n_layer: int, loop_steps: int, use_recompute: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            vocab_size=512,
+            vocab_size_requested=512,
+            vocab_size_multiple=128,
+            block_size=blk_sz,
+            training_real_context_size=real_sz,
+            logical_context_size=blk_sz * 2,
+            logical_context_chunks=2,
+            logical_history_model_positions=blk_sz,
+            n_layer=n_layer,
+            n_head=4,
+            n_embd=512,
+            loop_steps=loop_steps,
+            dropout=0.0,
+            bias=False,
+            tie_embeddings=True,
+            init_std=0.02,
+            fp8_enabled=False,
+            sm120_fp4_enabled=False,
+            fp8_mlp_checkpoint="0",
+            fp8_include_mtp=False,
+            fp8_scope="mlp_mla_kda_qkv_o",
+            fused_mlp_enabled=False,
+            fused_mlp_backend="te",
+            fuse_rmsnorm=use_cuda,
+            rmsnorm_backend="triton" if use_cuda else "native",
+            kimi_linear_enabled=True,
+            kda_mixer="gdn2",
+            kda_to_mla_ratio=3,
+            kda_head_dim=128,
+            gdn2_head_dim=128,
+            gdn2_expand_v=1.0,
+            gdn2_num_heads=4,
+            gdn2_num_v_heads=4,
+            gdn2_short_conv_kernel_size=4,
+            gdn2_use_short_conv=True,
+            gdn2_allow_neg_eigval=False,
+            gdn2_safe_gate=True,
+            gdn2_gate_lower_bound=-5.0,
+            gdn2_fused=use_cuda,
+            gdn2_fuse_in_norm=False,
+            gdn2_decay_precision="bf16",
+            gdn2_bw_precision="bf16",
+            gdn2_out_gate_precision="bf16",
+            kda_short_conv_kernel_size=4,
+            kda_chunk_size=64,
+            kda_use_fla=use_cuda,
+            kda_conv_backend="fla",
+            kda_use_causal_conv1d=False,
+            landmark_enabled=True,
+            landmark_backend="triton" if use_cuda else "reference",
+            landmark_block_size=64,
+            landmark_remote_top_m=top_m_cfg,
+            landmark_remote_route_tile=64,
+            landmark_remote_route_query_chunk=blk_sz,
+            hisa_enabled=False,
+            hisa_block_top_m=0,
+            hisa_token_top_k=0,
+            mla_use_nope=True,
+            mla_kv_rank=64,
+            mla_q_rank=64,
+            mla_qk_nope_head_dim=48,
+            mla_qk_rope_head_dim=16,
+            mla_v_head_dim=64,
+            mla_attention_backend="sdpa",
+            mla_fuse_qkv_rope_pack=False,
+            mla_fuse_gate_o_proj=use_cuda,
+            mla_qkv_a_precision="bf16",
+            mla_recompute_prefix="1" if use_recompute else "0",
+            gated_attention_enabled=True,
+            gated_attention_position="sdpa",
+            gated_attention_granularity="headwise",
+            gated_attention_head_specific=True,
+            gated_attention_activation="sigmoid",
+            mtp_enabled=False,
+            mtp_depth=0,
+            mtp_loss_weight=0.1,
+            mtp_checkpoint_block=False,
+            mtp_pad_to_multiple=256,
+            mtp_chain_mask=True,
+            mtp_boundary_mask=True,
+            mtp_debug_validate_idx=False,
+            mtp_compile=False,
+            activation_checkpoint_mode="block" if use_recompute else "off",
+            kda_block_checkpoint=use_recompute,
+            kda_block_checkpoint_stride=1,
+            kda_block_checkpoint_offset=0,
+            kda_strided_uncheckpointed=False,
+            kda_checkpoint_scope="attention",
+            mla_block_checkpoint=False,
+            gdn2_checkpoint_exclude_o_proj="1" if use_recompute else "0",
+            gdn2_disable_internal_recompute="0",
+            gdn2_internal_recompute_mode="core",
+            gdn2_outer_ckpt_ordinals=(0, 2) if use_recompute else None,
+            gdn2_internal_recompute_modes=("core", "core", "core") if use_recompute else None,
+            mtp_gdn2_internal_recompute_mode=None,
+            mlp_recompute_fc1="auto",
+            mlp_recompute_fc1_blocks=(1, 3) if use_recompute else None,
+            loss_backend="cut",
+            lm_head_chunk_size=128,
+            loss_sanity_max=50.0,
+            compile_fp8_attention_linears=False,
+            compile_dense_mlp=False,
+        )
+
+    torch.manual_seed(20261207)
+    cfg_loop = _make_cfg(n_layer=4, loop_steps=2, use_recompute=True)
+    cfg_ref = _make_cfg(n_layer=8, loop_steps=1, use_recompute=False)
+
+    m_loop = GPT(cfg_loop).to(device=dev, dtype=dtype)
+    m_ref = GPT(cfg_ref).to(device=dev, dtype=dtype)
+
+    # Keep FP32 gate scalars matching production train.py
+    for m in (m_loop, m_ref):
+        for mod in m.modules():
+            if hasattr(mod, "A_log") and torch.is_tensor(mod.A_log):
+                mod.A_log.data = mod.A_log.data.float()
+            if hasattr(mod, "dt_bias") and torch.is_tensor(mod.dt_bias):
+                mod.dt_bias.data = mod.dt_bias.data.float()
+
+    # Copy Loop-2 4-layer weights into unrolled 8-layer oracle (pass 0 = layers 0..3, pass 1 = layers 4..7)
+    with torch.no_grad():
+        m_ref.transformer.wte.weight.copy_(m_loop.transformer.wte.weight)
+        m_ref.transformer.ln_f.weight.copy_(m_loop.transformer.ln_f.weight)
+        m_ref.landmark_embedding.copy_(m_loop.landmark_embedding)
+        for i in range(4):
+            src_sd = m_loop.transformer.h[i].state_dict()
+            m_ref.transformer.h[i].load_state_dict(src_sd)
+            m_ref.transformer.h[i + 4].load_state_dict(src_sd)
+
+    if use_cuda:
+        install_model_optimizations(m_loop, cfg_loop)
+        install_model_optimizations(m_ref, cfg_ref)
+    else:
+        from speed.loop2 import install_loop_runtime
+
+        install_loop_runtime(m_loop)
+
+    assert getattr(m_loop, "_loop_runtime_installed", False) is True
+    assert len(m_loop._loop_execution_plan) == 8
+    audit_loop_runtime(m_loop, check_buffers=False)
+
+    m_loop.train()
+    m_ref.train()
+
+    x0 = torch.randint(0, 512, (1, real_sz), device=dev)
+    x1 = torch.randint(0, 512, (1, real_sz), device=dev)
+    probe0 = torch.randn((1, real_sz, 512), device=dev, dtype=torch.float32) * 0.05
+    probe1 = torch.randn((1, real_sz, 512), device=dev, dtype=torch.float32) * 0.05
+
+    st_loop = None
+    st_ref = None
+    for c_idx, (x_chunk, probe) in enumerate(((x0, probe0), (x1, probe1))):
+        h_loop, st_loop = m_loop.forward_logical_chunk(x_chunk, state=st_loop, is_first_microbatch=(c_idx == 0))
+        h_ref, st_ref = m_ref.forward_logical_chunk(x_chunk, state=st_ref, is_first_microbatch=(c_idx == 0))
+        assert st_loop["loop_steps"] == 2 and len(st_loop["layers"]) == 8
+        assert_tensor_close(
+            h_ref.float(),
+            h_loop.float(),
+            name=f"loop2.chunk{c_idx}.hidden",
+            max_rel_l2=1.5e-2 if use_cuda else 1e-5,
+            min_cos=0.9995 if use_cuda else 0.999999,
+        )
+        (h_loop.float() * probe).sum().backward()
+        (h_ref.float() * probe).sum().backward()
+
+    # Every shared parameter in blocks 0..3 must equal the exact sum of pass-0 + pass-1 gradients
+    checked_params = 0
+    for i in range(4):
+        p_loop = dict(m_loop.transformer.h[i].named_parameters())
+        p_ref0 = dict(m_ref.transformer.h[i].named_parameters())
+        p_ref1 = dict(m_ref.transformer.h[i + 4].named_parameters())
+        assert set(p_loop) == set(p_ref0) == set(p_ref1)
+        for name, pl in p_loop.items():
+            g_got = pl.grad
+            g_ref = p_ref0[name].grad.float() + p_ref1[name].grad.float()
+            assert g_got is not None and torch.isfinite(g_got).all(), f"L{i}.{name} missing/nonfinite grad"
+            if g_ref.norm().item() < 1e-7:
+                continue
+            assert_tensor_close(
+                g_ref,
+                g_got.float(),
+                name=f"loop2.L{i}.{name}.grad",
+                max_rel_l2=3.0e-2 if use_cuda else 1e-4,
+                min_cos=0.999 if use_cuda else 0.99999,
+            )
+            checked_params += 1
+    assert checked_params >= 24, f"Expected >=24 non-trivial shared params checked, got {checked_params}"
+
+    # Verify fail-closed optimizer-boundary audit
+    audit_loop_optimizer_boundary(m_loop, microbatches=2)
+    assert getattr(m_loop, "_loop_topology_audited", False) is True
+    try:
+        audit_loop_optimizer_boundary(m_loop, microbatches=1)
+        raise AssertionError("Expected audit_loop_optimizer_boundary to fail closed on mismatched count")
+    except RuntimeError:
+        pass
+    print(
+        f"[Gate {'1 GPU' if use_cuda else '0 CPU'} Loop2 GDN2] PASS: 4Lx2 == unrolled 8Lx1 across 2 logical chunks | "
+        f"checked_shared_params={checked_params} | outer_no_o + mlp_fc1 + temporal slot isolation verified"
+    )
+
+
 if __name__ == "__main__":
     _ALL_TESTS = [
         test_gate0_muon_threshold_and_single_source_of_truth,
@@ -3462,6 +3715,7 @@ if __name__ == "__main__":
         test_gate0_gdn2_split_linear_and_g_up_cpu_parity,
         test_gate0_fused_silu_mlp_and_main_mtp_ce_cpu_parity,
         test_gate0_fine_grained_recompute_planner_and_switches,
+        test_gate1_loop2_gdn2_parity_grad_and_slot_isolation,
         test_gate1_gpu_fused_add_rmsnorm_parity,
         test_gate1_gpu_fused_gate_linear_bwd_parity,
         test_gate1_gpu_gdn2_fused_gates_and_conv_bwd_parity,

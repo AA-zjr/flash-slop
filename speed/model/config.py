@@ -204,6 +204,7 @@ def plan_fine_grained_recompute_schedule(
     batch_size: int,
     seq_len: int,
     logical_chunks: int = 1,
+    loop_steps: int = 1,
     mtp_enabled: bool = True,
     total_vram_bytes: int | None = None,
     budget_frac: float = 0.78,
@@ -221,16 +222,19 @@ def plan_fine_grained_recompute_schedule(
     Empirical L4 BF16 Pareto ladder (measured end-to-end across 8L and 32L 1.07B):
       1. MLA prefix recompute (@ >=16K prefix):      6.4 ms/GiB
       2. GDN-2 h+v_new only (h_only):                7.3 ms/GiB (-120 MiB/L @ 8K, +0.73 ms)
-      3. GDN-2 full core internal (core):            5.3-11 ms/GiB (-360 MiB/L total @ 8K)
+      3. GDN-2 full core internal (core):            5.3-11 ms/GiB (-285 MiB/L total @ 8K)
       4. MLA prefix recompute (@ <16K prefix):      13.1 ms/GiB
       5. GDN-2 outer ckpt excl. o_proj (outer_no_o):23.5 ms/GiB (-400 MiB/L more)
       6. MTP outer block ckpt:                      25.3 ms/GiB
-      7. MLP fc1-only recompute (drop h_pre):       29.4 ms/GiB (-80 MiB/L @ 8K, +2.30 ms)
+      7. MLP fc1-only recompute (drop h_pre):       29.4 ms/GiB (-80 MiB/eff_L @ 8K, +2.30 ms)
       8. GDN-2 outer_full (include o_proj):         25-30 ms/GiB fallback
     """
     bf = float(budget_frac)
     if not (0.40 <= bf <= 0.95):
         raise RuntimeError(f"RECOMPUTE_VRAM_BUDGET_FRAC must be in [0.40, 0.95], got {budget_frac!r}")
+    loops = int(loop_steps)
+    if loops not in (1, 2):
+        raise RuntimeError(f"loop_steps must be 1 or 2, got {loop_steps!r}")
 
     int_mode_req = str(gdn2_internal_recompute_mode or "auto").strip().lower()
     if int_mode_req not in ("auto", "none", "h_only", "core"):
@@ -280,20 +284,30 @@ def plan_fine_grained_recompute_schedule(
     scale = (b * s_len) / 8192.0
     nt = max(1, (s_len + 63) // 64)
 
-    # Calibrated to empirical L4 measurements across 8L (10.63 GiB) and 32L 1.07B (13.76 / 17.39 GiB).
-    # Offloading Muon momentum buffers to pinned CPU RAM (R17) saves ~0.062 GiB/layer (~1.98 GiB on 32L).
+    # Calibrated to empirical L4 measurements across 8L (10.63 / 18.62 GiB) and 32L 1.07B (20.28 GiB).
+    # Weights/grads/optimizer states scale with physical n_layer (Loop-2 shares all parameters),
+    # while trunk activations scale with effective depth (n_layer * loops; MTP always runs once).
+    # Offloading Muon momentum buffers to pinned CPU RAM (R17) saves ~0.060 GiB/layer (~1.92 GiB on 32L).
+    eff_mlp = int(n_layer) * loops + n_mtp
+    eff_mla = n_mla * loops
     static_per_layer_gib = 0.115 if bool(muon_offload_cpu) else 0.175
     static_b = int((static_per_layer_gib * int(n_layer) + 0.50) * (1 << 30))
-    non_gdn2_b = int((n_mlp * 130 + n_mla * 160 + 300) * scale * (1 << 20))
-    ws_b = int(1.45 * scale * (1 << 30))
+    non_gdn2_b = int((eff_mlp * 140 + eff_mla * 215 + 160) * scale * (1 << 20))
+    extra_loop_mem_b = (
+        (loops - 1) * n_lin * (4 * b * int(n_head) * int(head_dim) * int(head_dim))
+        if (loops > 1 and int(logical_chunks) > 1)
+        else 0
+    )
+    ws_b = int(1.65 * scale * (1 << 30))
     prefix_len = max(0, (max(1, int(logical_chunks)) - 1) * s_len)
-    mla_prefix_b = n_mla * (2 * b * int(n_head) * prefix_len * 64 * 2)
+    mla_prefix_b = eff_mla * (2 * b * int(n_head) * prefix_len * 64 * 2)
 
     h_only_save_b = 2 * b * s_len * int(n_head) * int(head_dim) + 2 * b * nt * int(n_head) * int(head_dim) * int(head_dim)
-    core_save_b = 14 * b * s_len * int(n_head) * int(head_dim) + 2 * b * nt * int(n_head) * int(head_dim) * int(head_dim)
-    t0_b = int(41.25 * bthd)
+    # Post-Wave-9 fused o_norm + in-kernel bw_sigmoid reduced GDN-2 `none` to ~37.5*bthd (~750 MiB @ 8K)
+    # while `core` retains ~23.25*bthd (~465 MiB @ 8K), matching empirical 8L/32L L4 saved_tensors to ~1%.
+    t0_b = int(37.5 * bthd)
     t1a_b = max(0, t0_b - h_only_save_b)
-    t1b_b = max(0, t0_b - core_save_b)
+    t1b_b = int(23.25 * bthd)
     t2_b = int(3.25 * bthd)
     t3_b = int(1.25 * bthd)
     mlp_fc1_save_b = 4 * b * s_len * int(n_embd) * 2
@@ -341,14 +355,16 @@ def plan_fine_grained_recompute_schedule(
                 mtp_outer_ckpt = True
 
         def _est_bytes() -> int:
-            tot = static_b + non_gdn2_b + ws_b
+            tot = static_b + non_gdn2_b + extra_loop_mem_b + ws_b
             if not mla_recomp:
                 tot += mla_prefix_b
             for t in trunk_tiers:
-                tot += g_map[t]
+                tot += loops * g_map[t]
             if n_mtp:
                 tot += t3_b if mtp_outer_ckpt else g_map[mtp_tier]
-            tot -= sum(mlp_fc1_save_b for fl in mlp_flags if fl)
+            for idx, fl in enumerate(mlp_flags):
+                if fl:
+                    tot -= (loops if idx < int(n_layer) else 1) * mlp_fc1_save_b
             return tot
 
         # Step 1: large MLA prefix (>=16K) first (6.4 ms/GiB)
@@ -382,7 +398,7 @@ def plan_fine_grained_recompute_schedule(
         if explicit_outer is None and _est_bytes() > budget and n_lin > 0:
             need_outer = 0
             cur_est = _est_bytes()
-            save_per_outer = max(1, t1b_b - g_map[outer_tier_label])
+            save_per_outer = max(1, loops * (t1b_b - g_map[outer_tier_label]))
             for _ in range(n_lin):
                 if cur_est <= budget:
                     break
@@ -396,19 +412,24 @@ def plan_fine_grained_recompute_schedule(
             mtp_outer_ckpt = True
 
         # Step 7: MLP fc1_only (~29.4 ms/GiB measured on L4 32L — cheaper than full MLP block ckpt ~40 ms/GiB)
-        if explicit_mlp is None and mlp_req == "auto":
-            for i in range(n_mlp):
-                if _est_bytes() <= budget:
+        if explicit_mlp is None and mlp_req == "auto" and _est_bytes() > budget:
+            need_trunk_mlp = 0
+            cur_est = _est_bytes()
+            save_per_trunk_mlp = max(1, loops * mlp_fc1_save_b)
+            for _ in range(int(n_layer)):
+                if cur_est <= budget:
                     break
-                mlp_flags[i] = True
+                need_trunk_mlp += 1
+                cur_est -= save_per_trunk_mlp
+            for blk_i in _evenly_spaced_indices(need_trunk_mlp, int(n_layer)):
+                mlp_flags[blk_i] = True
+            if _est_bytes() > budget and n_mtp:
+                mlp_flags[int(n_layer)] = True
 
-        # Step 8: outer_no_o -> outer_full if still over budget
+        # Step 8: outer_no_o -> outer_full if still over budget (global exclude_o_proj toggle)
         if explicit_outer is None and str(gdn2_exclude_o_proj or "auto").strip().lower() == "auto":
-            for i in range(n_lin):
-                if _est_bytes() <= budget:
-                    break
-                if trunk_tiers[i] == "outer_no_o":
-                    trunk_tiers[i] = "outer_full"
+            if _est_bytes() > budget and any(t == "outer_no_o" for t in trunk_tiers):
+                trunk_tiers = ["outer_full" if t == "outer_no_o" else t for t in trunk_tiers]
 
         est_peak_gib = round(_est_bytes() / (1 << 30), 2)
         budget_gib = round(budget / (1 << 30), 2)
@@ -444,6 +465,8 @@ def plan_fine_grained_recompute_schedule(
             "budget_frac": bf,
             "budget_gib": budget_gib,
             "est_peak_gib": est_peak_gib,
+            "loop_steps": loops,
+            "effective_layers": int(n_layer) * loops,
             "trunk_gdn2_tiers": tier_counts,
             "outer_ckpt_count": len(outer_ordinals),
             "mtp_tier": ("outer_ckpt" if mtp_outer_ckpt else mtp_tier) if n_mtp else "disabled",
@@ -744,6 +767,7 @@ class GPTConfig:
             batch_size=int(os.environ.get("MICRO_BATCH_SIZE", "1")),
             seq_len=block_size,
             logical_chunks=logical_context_chunks,
+            loop_steps=loop_steps,
             mtp_enabled=(os.environ.get("MTP_ENABLED", "0") == "1"),
             budget_frac=recompute_vram_budget_frac,
             gdn2_outer_ckpt_layers=gdn2_outer_ckpt_layers,

@@ -335,6 +335,8 @@ def estimate_model_flops_per_step(
     checkpoint_linear_attn_offset: int = 0,
     checkpoint_linear_attn_count: int | None = None,
     checkpoint_mla_mlp: bool = False,
+    mlp_fc1_recompute_trunk_count: int = 0,
+    mlp_fc1_recompute_mtp: bool = False,
     grad_accum: int = 1,
 ) -> dict[str, Any]:
     """Analytical FLOPs model per optimizer step (separating useful 3x from recompute +1x)."""
@@ -416,6 +418,10 @@ def estimate_model_flops_per_step(
             total_recompute_fwd += eff_passes * _n_lin_ckpt * one_lin_fwd
         if checkpoint_mla_mlp:
             total_recompute_fwd += eff_passes * n_mla * one_mlp_fwd
+        if mlp_fc1_recompute_trunk_count > 0:
+            total_recompute_fwd += eff_passes * min(n_layer, int(mlp_fc1_recompute_trunk_count)) * 0.5 * one_mlp_fwd
+        if mtp_enabled and mlp_fc1_recompute_mtp:
+            total_recompute_fwd += 0.5 * one_mlp_fwd
 
     ga = max(1, int(grad_accum))
     total_useful_fwd *= ga
@@ -1545,6 +1551,7 @@ def _build_e2e_config(
             batch_size=batch_size,
             seq_len=seq_len,
             logical_chunks=cfg.logical_context_chunks,
+            loop_steps=cfg.loop_steps,
             mtp_enabled=bool(mtp_enabled),
             total_vram_bytes=int(gpu.vram_gib * (1 << 30)),
             budget_frac=_budget_frac,
@@ -1899,6 +1906,7 @@ def run_e2e_anatomy(
             "real_seq_len": cfg.training_real_context_size,
             "logical_chunks": cfg.logical_context_chunks,
             "loop_steps": cfg.loop_steps,
+            "effective_layers": int(cfg.n_layer) * max(1, int(cfg.loop_steps)),
             "mtp_enabled": cfg.mtp_enabled,
             "hisa_top_k": cfg.hisa_token_top_k,
             "block_top_m": cfg.landmark_remote_top_m,
@@ -2093,6 +2101,12 @@ def run_e2e_anatomy(
                 else None
             ),
             checkpoint_mla_mlp=(cfg.fp8_enabled and cfg.activation_checkpoint_mode != "off"),
+            mlp_fc1_recompute_trunk_count=sum(
+                1 for idx in (getattr(cfg, "mlp_recompute_fc1_blocks", None) or ()) if int(idx) < int(cfg.n_layer)
+            ),
+            mlp_fc1_recompute_mtp=any(
+                int(idx) >= int(cfg.n_layer) for idx in (getattr(cfg, "mlp_recompute_fc1_blocks", None) or ())
+            ),
             grad_accum=grad_accum,
         )
         res["flops_model"] = flops_info
@@ -2235,6 +2249,10 @@ def run_e2e_anatomy(
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             _end(t_opt)
+            if int(cfg.loop_steps) > 1:
+                from speed.loop2 import audit_loop_optimizer_boundary
+
+                audit_loop_optimizer_boundary(model, microbatches=grad_accum * cfg.logical_context_chunks)
             return chunk_events
 
         # --- Phase A: Warmup ---
@@ -2303,6 +2321,8 @@ def run_e2e_anatomy(
         grad_bytes = sum(p.grad.numel() * p.grad.element_size() for p in model.parameters() if p.grad is not None)
         optimizer.zero_grad(set_to_none=True)
         del x0, y0, h0, l0
+        if int(cfg.loop_steps) > 1:
+            model._loop_audited_forward_chunks = int(getattr(model, "_loop_forward_chunks", 0))
         torch_mod.cuda.synchronize()
 
         total_saved_bytes = sum(r[1] for r in saved_records)
@@ -2659,6 +2679,15 @@ def run_e2e_anatomy(
             res["runtime_counters"]["fused_mlp"] = get_fused_mlp_stats(reset=False)
         except Exception:
             pass
+        res["runtime_counters"]["loop2"] = {
+            "installed": bool(getattr(model, "_loop_runtime_installed", False)),
+            "loop_steps": int(cfg.loop_steps),
+            "stored_layers": int(cfg.n_layer),
+            "effective_layers": int(cfg.n_layer) * max(1, int(cfg.loop_steps)),
+            "forward_chunks": int(getattr(model, "_loop_forward_chunks", 0)),
+            "audited_forward_chunks": int(getattr(model, "_loop_audited_forward_chunks", 0)),
+            "topology_audited": bool(getattr(model, "_loop_topology_audited", False)),
+        }
         try:
             from fla.ops.kda.gate import get_kda_gate_bwd_stats
             res["runtime_counters"]["kda_gate_bwd"] = get_kda_gate_bwd_stats(reset=False)
@@ -4722,6 +4751,7 @@ def main(argv: list[str] | None = None) -> int:
     eff_batch_size = int(args.batch_size)
     eff_grad_accum = int(args.grad_accum)
     eff_muon_offload = str(args.muon_offload)
+    eff_layers = e2e_layers * max(1, int(args.loop_steps))
     if args.aggressive:
         os.environ.setdefault("MUON_NS_ALGO", "turbo_aol")
         os.environ.setdefault("MUON_TURBO_STEPS", "3")
@@ -4729,7 +4759,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.setdefault("CUTCE_ZERO_SPILL", "1")
         os.environ.setdefault("CUTCE_FUSE_MAIN_MTP", "1")
         os.environ.setdefault("RECOMPUTE_VRAM_BUDGET_FRAC", "0.88")
-        if e2e_layers >= 24 and gpu.vram_gib <= 26.0:
+        if eff_layers >= 24 and gpu.vram_gib <= 26.0:
             if eff_grad_accum == 1:
                 eff_grad_accum = 8
             if eff_muon_offload == "auto":
@@ -4757,6 +4787,8 @@ def main(argv: list[str] | None = None) -> int:
             "seq_len": seq_len,
             "prefix_len": prefix_len,
             "e2e_layers": e2e_layers,
+            "loop_steps": int(args.loop_steps),
+            "effective_layers": eff_layers,
             "logical_chunks": logical_chunks,
             "aggressive": bool(args.aggressive),
             "batch_size": eff_batch_size,
@@ -4781,7 +4813,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # [2] Full End-to-End Training Step Anatomy
     if want("e2e"):
-        print(f"[profiler] [2/9] Running E2E training step anatomy ({args.mixer}, {e2e_layers}L, T={seq_len}x{logical_chunks}, ckpt={ckpt_mode})...")
+        print(f"[profiler] [2/9] Running E2E training step anatomy ({args.mixer}, {e2e_layers}L x loop={args.loop_steps} = {eff_layers}L eff, T={seq_len}x{logical_chunks}, ckpt={ckpt_mode})...")
         report["e2e"] = run_e2e_anatomy(
             torch, gpu, calib, env_diag,
             mixer=args.mixer,
