@@ -171,11 +171,15 @@ def fused_gdn2_project(
     x: torch.Tensor,
     conv_cache=None,
     output_final_state: bool = False,
+    *,
+    return_lowrank_gates: bool = False,
 ):
     """Optimized fused GDN-2 frontend bound onto a native GDN2Attention instance."""
     B, T, _ = x.shape
     kd, vd, hv = self.key_dim, self.value_dim, self.head_v_dim
     br = int(getattr(self, "bw_rank", 0) or 0)
+    if return_lowrank_gates and br <= 0:
+        raise RuntimeError("return_lowrank_gates=True requires bw_rank > 0")
     split_decay = bool(getattr(self, "_split_decay_from_in_proj", False))
     split_bw = bool(getattr(self, "_split_bw_from_in_proj", False))
     split_te_outputs = bool(getattr(self, "_split_te_outputs", False))
@@ -270,8 +274,9 @@ def fused_gdn2_project(
                     w0 = w0.contiguous()
                 if not g0.is_contiguous():
                     g0 = g0.contiguous()
-            b_flat = self.b_up(b0)
-            w_flat = self.w_up(w0)
+            if not return_lowrank_gates:
+                b_flat = self.b_up(b0)
+                w_flat = self.w_up(w0)
         else:
             if use_fused_te:
                 _GDN2_FRONTEND_STATS["te_fused_frontend_hits"] += 1
@@ -352,8 +357,9 @@ def fused_gdn2_project(
             g0 = parts[cursor]
             if torch.is_grad_enabled() and not _in_checkpoint_replay_scope():
                 f0, b0, w0, g0 = f0.contiguous(), b0.contiguous(), w0.contiguous(), g0.contiguous()
-            b_flat = self.b_up(b0)
-            w_flat = self.w_up(w0)
+            if not return_lowrank_gates:
+                b_flat = self.b_up(b0)
+                w_flat = self.w_up(w0)
         else:
             if split_bw:
                 assert self.bw_proj is not None
@@ -366,7 +372,7 @@ def fused_gdn2_project(
             if torch.is_grad_enabled() and not _in_checkpoint_replay_scope():
                 f0, g0 = f0.contiguous(), g0.contiguous()
 
-    raw_g = self.f_up(f0).view(B, T, self.num_heads, self.head_k_dim)
+    raw_g = None if return_lowrank_gates else self.f_up(f0).view(B, T, self.num_heads, self.head_k_dim)
 
     new_cache = None
     qk_l2normed = False
@@ -408,6 +414,9 @@ def fused_gdn2_project(
             q = q.view(B, T, self.num_heads, self.head_k_dim)
             k = k.view(B, T, self.num_heads, self.head_k_dim)
             v = v.view(B, T, self.num_v_heads, self.head_v_dim)
+
+    if return_lowrank_gates:
+        return q, k, v, f0, b0, w0, g0, new_cache, qk_l2normed, False
 
     bw_activated = False
     _defer_bw_to_kernel = (

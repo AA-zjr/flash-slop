@@ -446,14 +446,35 @@ def chunk_gla_fwd_kernel_o(
 
 _GLA_FWD_O_NORM_STATS: dict[str, int] = {
     "fwd_o_norm_fused_hits": 0,
+    "orig_fwd_skip_o_rstd_hits": 0,
+    "replay_skip_y_hits": 0,
 }
 
 
 def get_gla_fwd_o_norm_stats(reset: bool = False) -> dict[str, int]:
     stats = dict(_GLA_FWD_O_NORM_STATS)
     if reset:
-        _GLA_FWD_O_NORM_STATS["fwd_o_norm_fused_hits"] = 0
+        for k in _GLA_FWD_O_NORM_STATS:
+            _GLA_FWD_O_NORM_STATS[k] = 0
     return stats
+
+
+def _prune_o_norm_gate_configs(configs, nargs, **kwargs):
+    args = {**(nargs or {}), **kwargs}
+    k_dim = int(args.get("K", 128))
+    if check_shared_mem('ada') and not check_shared_mem('hopper') and k_dim <= 64:
+        store_o = bool(args.get("STORE_O_RSTD", True))
+        store_y = bool(args.get("STORE_Y", True))
+        want_s = 3 if (store_o and store_y) else (1 if (store_y and not store_o) else 2)
+        filtered = [
+            c for c in configs
+            if int(c.kwargs.get("BK", 32)) == 64
+            and int(getattr(c, "num_warps", 4)) == 8
+            and int(getattr(c, "num_stages", 2)) == want_s
+        ]
+        if filtered:
+            return filtered
+    return configs
 
 
 @triton.heuristics({
@@ -465,9 +486,10 @@ def get_gla_fwd_o_norm_stats(reset: bool = False) -> dict[str, int]:
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
         for BK in [32, 64]
         for num_warps in [4, 8]
-        for num_stages in ([2, 3, 4] if check_shared_mem('hopper') else [2, 3])
+        for num_stages in ([2, 3, 4] if check_shared_mem('hopper') else [1, 2, 3])
     ],
-    key=['BT', 'HV', 'V', 'STATE_V_FIRST', 'HAS_G'],
+    key=['BT', 'HV', 'K', 'V', 'STATE_V_FIRST', 'HAS_G', 'STORE_O_RSTD', 'STORE_Y'],
+    prune_configs_by={'early_config_prune': _prune_o_norm_gate_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -497,6 +519,8 @@ def chunk_gla_fwd_kernel_o_norm_gate(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     HAS_G: tl.constexpr,
+    STORE_O_RSTD: tl.constexpr = True,
+    STORE_Y: tl.constexpr = True,
 ):
     """Wave 9D: Fused chunk_gla_fwd_o + HeadwiseRMSNormGated forward epilogue.
 
@@ -572,17 +596,21 @@ def chunk_gla_fwd_kernel_o_norm_gate(
     b_o += tl.dot(b_A, b_v)
 
     b_o_cast = b_o.to(p_o.dtype.element_ty)
-    tl.store(p_o, b_o_cast, mask=m_tv)
+    if STORE_O_RSTD:
+        tl.store(p_o, b_o_cast, mask=m_tv)
 
     # Fused HeadwiseRMSNormGated epilogue on exact rounded o_pre (matches bwd rstd bit-for-bit)
-    b_xf = tl.where(m_tv, b_o_cast.to(tl.float32), 0.0)
-    b_var = tl.sum(b_xf * b_xf, axis=1) / V
-    b_rstd = tl.rsqrt(b_var + eps)
-    b_gate = tl.load(gate + o_t[:, None] * (HV * V) + o_v[None, :], mask=m_tv, other=0.0).to(tl.float32)
-    b_nw = tl.load(norm_w + o_v, mask=m_v, other=0.0).to(tl.float32)[None, :]
-    b_y = b_xf * b_rstd[:, None] * b_nw * tl.sigmoid(b_gate)
-    tl.store(y + o_t[:, None] * (HV * V) + o_v[None, :], b_y.to(y.dtype.element_ty), mask=m_tv)
-    tl.store(rstd + (bos + o_t) * HV + i_hv, b_rstd, mask=m_t)
+    if STORE_O_RSTD or STORE_Y:
+        b_xf = tl.where(m_tv, b_o_cast.to(tl.float32), 0.0)
+        b_var = tl.sum(b_xf * b_xf, axis=1) / V
+        b_rstd = tl.rsqrt(b_var + eps)
+        if STORE_O_RSTD:
+            tl.store(rstd + (bos + o_t) * HV + i_hv, b_rstd, mask=m_t)
+        if STORE_Y:
+            b_gate = tl.load(gate + o_t[:, None] * (HV * V) + o_v[None, :], mask=m_tv, other=0.0).to(tl.float32)
+            b_nw = tl.load(norm_w + o_v, mask=m_v, other=0.0).to(tl.float32)[None, :]
+            b_y = b_xf * b_rstd[:, None] * b_nw * tl.sigmoid(b_gate)
+            tl.store(y + o_t[:, None] * (HV * V) + o_v[None, :], b_y.to(y.dtype.element_ty), mask=m_tv)
 
 
 @triton.heuristics({
@@ -1190,14 +1218,19 @@ def chunk_gla_fwd_o_norm_gate(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    store_o_rstd: bool = True,
+    store_y: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Wave 9D fused chunk_gla_fwd_o + HeadwiseRMSNormGated forward.
 
     Returns ``(o_pre, y, rstd)`` where ``o_pre`` matches ``chunk_gla_fwd_o_gk``,
     ``y`` matches ``HeadwiseRMSNormGated(o_pre, gate)``, and ``rstd`` has shape
     ``[B * T * HV]`` (float32) directly consumable by the hierarchical norm-gate
-    backward kernel.
+    backward kernel. Setting ``store_o_rstd=False`` or ``store_y=False`` eliminates
+    dead HBM stores and dead output allocations in checkpointed original/replay passes.
     """
+    if not store_o_rstd and not store_y:
+        raise ValueError("chunk_gla_fwd_o_norm_gate requires store_o_rstd or store_y")
     B, T, H, K, HV, V = *q.shape, v.shape[2], v.shape[-1]
     BT = chunk_size
     BV = triton.next_power_of_2(V)
@@ -1207,11 +1240,12 @@ def chunk_gla_fwd_o_norm_gate(
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    gate = gate.contiguous()
-    norm_weight = norm_weight.contiguous()
-    o_pre = torch.empty_like(v) if cu_seqlens is None else torch.zeros_like(v)
-    y = torch.empty_like(v) if cu_seqlens is None else torch.zeros_like(v)
-    rstd = torch.empty(B * T * HV, device=v.device, dtype=torch.float32)
+    if store_y:
+        gate = gate.contiguous()
+        norm_weight = norm_weight.contiguous()
+    o_pre = (torch.empty_like(v) if cu_seqlens is None else torch.zeros_like(v)) if store_o_rstd else None
+    y = (torch.empty_like(v) if cu_seqlens is None else torch.zeros_like(v)) if store_y else None
+    rstd = torch.empty(B * T * HV, device=v.device, dtype=torch.float32) if store_o_rstd else None
 
     grid = (NT, B * HV)
     chunk_gla_fwd_kernel_o_norm_gate[grid](
@@ -1219,12 +1253,12 @@ def chunk_gla_fwd_o_norm_gate(
         v=v,
         g=g,
         h=h,
-        o=o_pre,
+        o=(o_pre if o_pre is not None else y),
         A=A,
         gate=gate,
         norm_w=norm_weight,
-        y=y,
-        rstd=rstd,
+        y=(y if y is not None else o_pre),
+        rstd=(rstd if rstd is not None else norm_weight),
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         scale=scale,
@@ -1237,8 +1271,14 @@ def chunk_gla_fwd_o_norm_gate(
         BT=BT,
         BV=BV,
         STATE_V_FIRST=state_v_first,
+        STORE_O_RSTD=bool(store_o_rstd),
+        STORE_Y=bool(store_y),
     )
     _GLA_FWD_O_NORM_STATS["fwd_o_norm_fused_hits"] += 1
+    if not store_o_rstd:
+        _GLA_FWD_O_NORM_STATS["orig_fwd_skip_o_rstd_hits"] += 1
+    if not store_y:
+        _GLA_FWD_O_NORM_STATS["replay_skip_y_hits"] += 1
     return o_pre, y, rstd
 
 

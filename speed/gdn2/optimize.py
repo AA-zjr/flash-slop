@@ -160,6 +160,7 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
     ckpt_layers = 0
     unckpt_layers = 0
     direct_retain_layers = 0
+    lowrank_gate_recompute_layers = 0
     unckpt_trunk_rank = 0
     trunk_ordinal = 0
     tier_counts: dict[str, int] = {"none": 0, "h_only": 0, "core": 0, "outer_ckpt": 0}
@@ -168,6 +169,12 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
     if per_layer_modes is not None and len(per_layer_modes) != total_trunk_gdn2:
         per_layer_modes = None
     mtp_mode_cfg = getattr(config, "mtp_gdn2_internal_recompute_mode", None)
+    lr_policy = str(getattr(config, "gdn2_recompute_lowrank_gates", "auto") or "auto").strip().lower()
+    if lr_policy not in ("auto", "0", "1", "false", "true", "no", "yes"):
+        raise RuntimeError(
+            f"GDN2_RECOMPUTE_LOWRANK_GATES must be auto|0|1, got {lr_policy!r}"
+        )
+    plan_lr = bool(getattr(config, "gdn2_recompute_lowrank_gates_active", False))
     global_int_mode = str(getattr(config, "gdn2_internal_recompute_mode", "auto") or "auto").strip().lower()
     if global_int_mode not in ("auto", "none", "h_only", "core"):
         raise RuntimeError(
@@ -235,6 +242,15 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
 
         attn.internal_recompute_mode = resolved_mode
         attn.disable_internal_recompute = (resolved_mode == "none")
+        lr_eligible = (not outer_ckpt) and int(getattr(attn, "bw_rank", 0) or 0) > 0
+        if lr_policy in ("1", "true", "yes"):
+            attn.recompute_lowrank_gates = bool(lr_eligible)
+        elif lr_policy in ("0", "false", "no"):
+            attn.recompute_lowrank_gates = False
+        else:
+            attn.recompute_lowrank_gates = bool(lr_eligible and plan_lr and not is_mtp)
+        if attn.recompute_lowrank_gates:
+            lowrank_gate_recompute_layers += 1
         if not is_mtp:
             trunk_ordinal += 1
             if outer_ckpt:
@@ -268,5 +284,6 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
         "ckpt_trunk_layers": ckpt_layers,
         "unckpt_trunk_layers": unckpt_layers,
         "direct_retain_layers": direct_retain_layers,
+        "lowrank_gate_recompute_layers": lowrank_gate_recompute_layers,
         "internal_recompute_tiers": tier_counts,
     }

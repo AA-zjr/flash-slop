@@ -192,6 +192,39 @@ def parse_recompute_layer_selection(
     return tuple(sorted(out))
 
 
+def resolve_recompute_vram_budget_frac(
+    raw: str | float | None,
+    total_vram_bytes: int | None = None,
+) -> float:
+    """Resolve ``RECOMPUTE_VRAM_BUDGET_FRAC`` (`auto` or numeric `[0.40, 0.95]`).
+
+    In `auto` mode, keeps `0.78` when VRAM cannot be detected, and otherwise
+    reserves a fixed ~3.45 GiB safety margin (driver context ~1.09 GiB +
+    allocator fragmentation ~0.60 GiB + ~1.8–2.0 GiB target headroom) clamped
+    to `[0.78, 0.94]`.
+    """
+    if raw is None:
+        s = "auto"
+    else:
+        s = str(raw).strip().lower()
+    if s in ("", "auto"):
+        if total_vram_bytes is None or int(total_vram_bytes) <= 0:
+            return 0.78
+        vram_gib = float(int(total_vram_bytes)) / float(1 << 30)
+        reserve_gib = 3.45
+        frac = (vram_gib - reserve_gib) / max(1e-6, vram_gib)
+        return round(max(0.78, min(0.94, frac)), 4)
+    try:
+        bf = float(s)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"RECOMPUTE_VRAM_BUDGET_FRAC must be 'auto' or in [0.40, 0.95], got {raw!r}"
+        ) from exc
+    if not (0.40 <= bf <= 0.95):
+        raise RuntimeError(f"RECOMPUTE_VRAM_BUDGET_FRAC must be in [0.40, 0.95], got {raw!r}")
+    return bf
+
+
 def plan_fine_grained_recompute_schedule(
     *,
     kda_mixer: str,
@@ -207,14 +240,17 @@ def plan_fine_grained_recompute_schedule(
     loop_steps: int = 1,
     mtp_enabled: bool = True,
     total_vram_bytes: int | None = None,
-    budget_frac: float = 0.78,
+    budget_frac: float | str = 0.78,
     gdn2_outer_ckpt_layers: str = "auto",
     gdn2_internal_recompute_mode: str = "auto",
     mlp_recompute_fc1: str = "auto",
     mlp_recompute_fc1_layers: str = "auto",
+    mlp_fc1_supported: bool = True,
     mla_recompute_prefix: str = "auto",
     mtp_checkpoint_block: str = "auto",
     gdn2_exclude_o_proj: str = "auto",
+    gdn2_recompute_lowrank_gates: str = "auto",
+    gdn2_outer_save_o: str = "auto",
     muon_offload_cpu: bool = False,
     expand_v: float = 1.0,
     gdn2_bw_rank: int = 0,
@@ -231,9 +267,7 @@ def plan_fine_grained_recompute_schedule(
       7. MLP fc1-only recompute (drop h_pre):       29.4 ms/GiB (-80 MiB/eff_L @ 8K, +2.30 ms)
       8. GDN-2 outer_full (include o_proj):         25-30 ms/GiB fallback
     """
-    bf = float(budget_frac)
-    if not (0.40 <= bf <= 0.95):
-        raise RuntimeError(f"RECOMPUTE_VRAM_BUDGET_FRAC must be in [0.40, 0.95], got {budget_frac!r}")
+    bf = resolve_recompute_vram_budget_frac(budget_frac, total_vram_bytes)
     loops = int(loop_steps)
     if loops not in (1, 2):
         raise RuntimeError(f"loop_steps must be 1 or 2, got {loop_steps!r}")
@@ -252,6 +286,16 @@ def plan_fine_grained_recompute_schedule(
     mtp_req = str(mtp_checkpoint_block or "auto").strip().lower()
     if mtp_req not in ("auto", "0", "1", "false", "true"):
         raise RuntimeError(f"MTP_CHECKPOINT_BLOCK must be auto|0|1, got {mtp_checkpoint_block!r}")
+    lr_req = str(gdn2_recompute_lowrank_gates or "auto").strip().lower()
+    if lr_req not in ("auto", "0", "1", "false", "true", "no", "yes"):
+        raise RuntimeError(
+            f"GDN2_RECOMPUTE_LOWRANK_GATES must be auto|0|1, got {gdn2_recompute_lowrank_gates!r}"
+        )
+    save_o_req = str(gdn2_outer_save_o or "auto").strip().lower()
+    if save_o_req not in ("auto", "0", "1", "false", "true", "no", "yes"):
+        raise RuntimeError(
+            f"GDN2_OUTER_SAVE_O_FOR_REPLAY must be auto|0|1, got {gdn2_outer_save_o!r}"
+        )
 
     interval = max(1, int(kda_to_mla_ratio) + 1)
     n_mla = sum(1 for i in range(int(n_layer)) if ((i + 1) % interval) == 0)
@@ -308,13 +352,30 @@ def plan_fine_grained_recompute_schedule(
 
     h_b = 2 * b * nt * max(1, int(n_head)) * max(1, int(head_dim)) * head_v_dim
     h_only_save_b = 2 * bthv + h_b
-    # Scaled by (bthk, bthv) so expand_v=1.0 reproduces exact Wave-9 numbers (37.5 / 23.25 / 3.25 / 1.25 * bthd).
-    t0_b = int(19.5 * bthk + 14.0 * bthv + h_b)
-    t1a_b = max(0, t0_b - h_only_save_b)
-    t1b_b = int(12.25 * bthk + 11.0 * bthv)
-    t2_b = int(1.25 * bthk + 2.0 * bthv)
-    t3_b = int(0.625 * bthk + 0.625 * bthv)
+    is_calibrated_gdn2 = (
+        int(head_dim) != 128 or abs(float(expand_v) - 1.0) > 1e-6 or int(gdn2_bw_rank) > 0
+    )
+    if is_calibrated_gdn2:
+        # Calibrated to L40S TE FP8 Option C (K=64, V=128, bw_rank=128) single-layer & 32L Loop-2 E2E:
+        # outer_no_o -> core: +1,594.6 MiB/phys (+797.3 MiB/eff_L)
+        # core -> h_only:     +560.0 MiB/phys (+280.0 MiB/eff_L)
+        # h_only -> none:     +320.0 MiB/phys (+160.0 MiB/eff_L)
+        t3_b = int(0.625 * bthk + 0.625 * bthv)
+        t2_b = int(1.25 * bthk + 2.0 * bthv)
+        t1b_b = t2_b + int(16.0 * bthk + 10.0 * bthv) + 4 * b * s_len * int(n_embd)
+        t1a_b = t1b_b + int(10.0 * bthk + 2.0 * bthv)
+        t0_b = t1a_b + 2 * bthv + h_b
+    else:
+        # Scaled by (bthk, bthv) so expand_v=1.0 reproduces exact Wave-9 numbers (37.5 / 23.25 / 3.25 / 1.25 * bthd).
+        t0_b = int(19.5 * bthk + 14.0 * bthv + h_b)
+        t1a_b = max(0, t0_b - h_only_save_b)
+        t1b_b = int(12.25 * bthk + 11.0 * bthv)
+        t2_b = int(1.25 * bthk + 2.0 * bthv)
+        t3_b = int(0.625 * bthk + 0.625 * bthv)
     mlp_fc1_save_b = 4 * b * s_len * int(n_embd) * 2
+    lr_gate_save_b = (4 * bthk + 4 * bthv) if int(gdn2_bw_rank) > 0 else 0
+    save_o_extra_b = 2 * bthv + 4 * b * s_len * max(1, int(n_head))
+    lr_gates_active = False
 
     # Initialize per-layer states with explicit overrides applied first
     trunk_tiers: list[str] = [
@@ -348,7 +409,27 @@ def plan_fine_grained_recompute_schedule(
         and int(vram) > 0
     ):
         budget = int(bf * int(vram))
-        g_map = {"none": t0_b, "h_only": t1a_b, "core": t1b_b, "outer_no_o": t2_b, "outer_full": t3_b}
+        g_map: dict[str, int] = {}
+
+        def _refresh_g_map() -> None:
+            g_map.update(
+                {
+                    "none": t0_b,
+                    "h_only": t1a_b,
+                    "core": t1b_b,
+                    "outer_no_o": t2_b,
+                    "outer_no_o_save_o": t2_b + save_o_extra_b,
+                    "outer_full": t3_b,
+                }
+            )
+
+        _refresh_g_map()
+        if lr_req in ("1", "true", "yes") and lr_gate_save_b > 0:
+            lr_gates_active = True
+            t1b_b = max(t2_b, t1b_b - lr_gate_save_b)
+            t1a_b = max(t2_b, t1a_b - lr_gate_save_b)
+            t0_b = max(t2_b, t0_b - lr_gate_save_b)
+            _refresh_g_map()
 
         if int(vram) < (20 << 30):
             # Conservative safety floor on <20 GiB GPUs (e.g. T4 15-16 GiB): preserve
@@ -365,7 +446,12 @@ def plan_fine_grained_recompute_schedule(
             for t in trunk_tiers:
                 tot += loops * g_map[t]
             if n_mtp:
-                tot += t3_b if mtp_outer_ckpt else g_map[mtp_tier]
+                # In Loop-2 calibrated runs, MTP backward completes & frees before trunk backward peaks
+                # (measured P2 == P4 = 41,249.2 MiB on L40S), so relaxing MTP adds +0.0 MiB to step peak.
+                if is_calibrated_gdn2 and loops > 1:
+                    tot += t3_b
+                else:
+                    tot += t3_b if mtp_outer_ckpt else g_map[mtp_tier]
             for idx, fl in enumerate(mlp_flags):
                 if fl:
                     tot -= (loops if idx < int(n_layer) else 1) * mlp_fc1_save_b
@@ -398,6 +484,14 @@ def plan_fine_grained_recompute_schedule(
         if _est_bytes() > budget and mla_pref_req == "auto" and mla_prefix_b > 0:
             mla_recomp = True
 
+        # Step 4b: GDN-2 low-rank gate/bw activation recompute (~1.4 ms/GiB, -480 MiB/phys on Option C)
+        if lr_req == "auto" and not lr_gates_active and lr_gate_save_b > 0 and _est_bytes() > budget:
+            lr_gates_active = True
+            t1b_b = max(t2_b, t1b_b - lr_gate_save_b)
+            t1a_b = max(t2_b, t1a_b - lr_gate_save_b)
+            t0_b = max(t2_b, t0_b - lr_gate_save_b)
+            _refresh_g_map()
+
         # Step 5: GDN-2 trunk core -> outer_no_o (~23.5 ms/GiB measured on L4 8L/32L), spread evenly!
         if explicit_outer is None and _est_bytes() > budget and n_lin > 0:
             need_outer = 0
@@ -415,8 +509,53 @@ def plan_fine_grained_recompute_schedule(
         if _est_bytes() > budget and n_mtp and mtp_req == "auto":
             mtp_outer_ckpt = True
 
-        # Step 7: MLP fc1_only (~29.4 ms/GiB measured on L4 32L — cheaper than full MLP block ckpt ~40 ms/GiB)
-        if explicit_mlp is None and mlp_req == "auto" and _est_bytes() > budget:
+        # Step 6b: When layer-quantized outer checkpointing left < 1 layer of residual headroom under budget,
+        # promote high-ROI tiers (MTP core->h_only->none, then uncheckpointed trunk core->h_only->none).
+        if (
+            int_mode_req == "auto"
+            and any(t in ("outer_no_o", "outer_full") for t in trunk_tiers)
+            and _est_bytes() < budget
+        ):
+            if n_mtp and mtp_req == "auto" and not mtp_outer_ckpt:
+                for nxt_m in ("h_only", "none"):
+                    if (mtp_tier == "core" and nxt_m == "h_only") or (
+                        mtp_tier == "h_only" and nxt_m == "none"
+                    ):
+                        prev_m = mtp_tier
+                        mtp_tier = nxt_m
+                        if _est_bytes() > budget:
+                            mtp_tier = prev_m
+                            break
+            for i in range(n_lin):
+                if trunk_tiers[i] == "core":
+                    trunk_tiers[i] = "h_only"
+                    if _est_bytes() > budget:
+                        trunk_tiers[i] = "core"
+                        break
+            for i in range(n_lin):
+                if trunk_tiers[i] == "h_only":
+                    trunk_tiers[i] = "none"
+                    if _est_bytes() > budget:
+                        trunk_tiers[i] = "h_only"
+                        break
+            if (
+                outer_tier_label == "outer_no_o"
+                and save_o_req not in ("0", "false", "no")
+                and save_o_extra_b > 0
+            ):
+                outer_no_o_idxs = [i for i, t in enumerate(trunk_tiers) if t == "outer_no_o"]
+                if outer_no_o_idxs:
+                    if save_o_req in ("1", "true", "yes"):
+                        for idx_so in outer_no_o_idxs:
+                            trunk_tiers[idx_so] = "outer_no_o_save_o"
+                    else:
+                        slack_b = max(0, budget - _est_bytes())
+                        k_save_o = min(len(outer_no_o_idxs), slack_b // max(1, loops * save_o_extra_b))
+                        for pick_j in _evenly_spaced_indices(k_save_o, len(outer_no_o_idxs)):
+                            trunk_tiers[outer_no_o_idxs[pick_j]] = "outer_no_o_save_o"
+
+        # Step 7: MLP fc1_only (~29.4 ms/GiB measured on L4 BF16 — bypassed when TE LayerNormMLP fuses norm+MLP)
+        if explicit_mlp is None and mlp_req == "auto" and bool(mlp_fc1_supported) and _est_bytes() > budget:
             need_trunk_mlp = 0
             cur_est = _est_bytes()
             save_per_trunk_mlp = max(1, loops * mlp_fc1_save_b)
@@ -432,8 +571,11 @@ def plan_fine_grained_recompute_schedule(
 
         # Step 8: outer_no_o -> outer_full if still over budget (global exclude_o_proj toggle)
         if explicit_outer is None and str(gdn2_exclude_o_proj or "auto").strip().lower() == "auto":
-            if _est_bytes() > budget and any(t == "outer_no_o" for t in trunk_tiers):
-                trunk_tiers = ["outer_full" if t == "outer_no_o" else t for t in trunk_tiers]
+            if _est_bytes() > budget and any(t in ("outer_no_o", "outer_no_o_save_o") for t in trunk_tiers):
+                trunk_tiers = [
+                    "outer_full" if t in ("outer_no_o", "outer_no_o_save_o") else t
+                    for t in trunk_tiers
+                ]
 
         est_peak_gib = round(_est_bytes() / (1 << 30), 2)
         budget_gib = round(budget / (1 << 30), 2)
@@ -441,9 +583,14 @@ def plan_fine_grained_recompute_schedule(
         est_peak_gib = None
         budget_gib = None
 
-    outer_ordinals = tuple(i for i, t in enumerate(trunk_tiers) if t in ("outer_no_o", "outer_full"))
+    outer_ordinals = tuple(
+        i for i, t in enumerate(trunk_tiers) if t in ("outer_no_o", "outer_no_o_save_o", "outer_full")
+    )
+    outer_save_o_ordinals = tuple(
+        i for i, t in enumerate(trunk_tiers) if t == "outer_no_o_save_o"
+    )
     internal_modes = tuple(
-        ("core" if t in ("outer_no_o", "outer_full") else t) for t in trunk_tiers
+        ("core" if t in ("outer_no_o", "outer_no_o_save_o", "outer_full") else t) for t in trunk_tiers
     )
     mlp_fc1_blocks = tuple(i for i, fl in enumerate(mlp_flags) if fl)
     any_outer_full = any(t == "outer_full" for t in trunk_tiers)
@@ -459,6 +606,8 @@ def plan_fine_grained_recompute_schedule(
 
     return {
         "gdn2_outer_ckpt_ordinals": outer_ordinals,
+        "gdn2_outer_save_o_ordinals": outer_save_o_ordinals,
+        "gdn2_recompute_lowrank_gates_active": bool(lr_gates_active),
         "gdn2_internal_recompute_modes": internal_modes,
         "mtp_gdn2_internal_recompute_mode": mtp_tier,
         "mtp_checkpoint_block": bool(mtp_outer_ckpt),
@@ -473,8 +622,11 @@ def plan_fine_grained_recompute_schedule(
             "effective_layers": int(n_layer) * loops,
             "trunk_gdn2_tiers": tier_counts,
             "outer_ckpt_count": len(outer_ordinals),
+            "outer_save_o_count": len(outer_save_o_ordinals),
+            "gdn2_recompute_lowrank_gates": bool(lr_gates_active),
             "mtp_tier": ("outer_ckpt" if mtp_outer_ckpt else mtp_tier) if n_mtp else "disabled",
             "mlp_fc1_recompute_count": len(mlp_fc1_blocks),
+            "mlp_fc1_supported": bool(mlp_fc1_supported),
             "mla_recompute_prefix": bool(mla_recomp),
             "exclude_o_proj": bool(exclude_o_resolved),
             "gdn2_head_dim": int(head_dim),
@@ -572,13 +724,28 @@ class GPTConfig:
     mla_qkv_a_precision = os.environ.get("MLA_QKV_A_PRECISION", "bf16").strip().lower()
     mla_recompute_prefix = os.environ.get("MLA_RECOMPUTE_PREFIX", "auto").strip().lower()
     gdn2_checkpoint_exclude_o_proj = os.environ.get("GDN2_CHECKPOINT_EXCLUDE_O_PROJ", "auto").strip().lower()
+    gdn2_recompute_lowrank_gates = os.environ.get("GDN2_RECOMPUTE_LOWRANK_GATES", "auto").strip().lower()
+    gdn2_outer_save_o_for_replay = os.environ.get("GDN2_OUTER_SAVE_O_FOR_REPLAY", "auto").strip().lower()
     gdn2_disable_internal_recompute = os.environ.get("GDN2_DISABLE_INTERNAL_RECOMPUTE", "auto").strip().lower()
     gdn2_internal_recompute_mode = os.environ.get("GDN2_INTERNAL_RECOMPUTE_MODE", "auto").strip().lower()
     gdn2_outer_ckpt_layers = os.environ.get("GDN2_OUTER_CKPT_LAYERS", "auto").strip().lower()
     mlp_recompute_fc1 = os.environ.get("MLP_RECOMPUTE_FC1", "auto").strip().lower()
     mlp_recompute_fc1_layers = os.environ.get("MLP_RECOMPUTE_FC1_LAYERS", "auto").strip().lower()
-    recompute_vram_budget_frac = float(os.environ.get("RECOMPUTE_VRAM_BUDGET_FRAC", "0.78"))
+    _recompute_vram_bytes: int | None = None
+    try:
+        import torch as _torch_cfg_probe
+
+        if _torch_cfg_probe.cuda.is_available():
+            _recompute_vram_bytes = int(_torch_cfg_probe.cuda.get_device_properties(0).total_memory)
+    except Exception:
+        _recompute_vram_bytes = None
+    recompute_vram_budget_frac = resolve_recompute_vram_budget_frac(
+        os.environ.get("RECOMPUTE_VRAM_BUDGET_FRAC", "auto"),
+        _recompute_vram_bytes,
+    )
     gdn2_outer_ckpt_ordinals: tuple[int, ...] | None = None
+    gdn2_outer_save_o_ordinals: tuple[int, ...] | None = None
+    gdn2_recompute_lowrank_gates_active: bool = False
     gdn2_internal_recompute_modes: tuple[str, ...] | None = None
     mtp_gdn2_internal_recompute_mode: str | None = None
     mlp_recompute_fc1_blocks: tuple[int, ...] | None = None
@@ -788,14 +955,20 @@ class GPTConfig:
             gdn2_internal_recompute_mode=gdn2_internal_recompute_mode,
             mlp_recompute_fc1=mlp_recompute_fc1,
             mlp_recompute_fc1_layers=mlp_recompute_fc1_layers,
+            mlp_fc1_supported=not (bool(fused_mlp_enabled) and str(fused_mlp_backend).lower() == "te"),
             mla_recompute_prefix=mla_recompute_prefix,
             mtp_checkpoint_block=_mtp_ckpt_raw if _mtp_ckpt_raw else "auto",
             gdn2_exclude_o_proj=gdn2_checkpoint_exclude_o_proj,
+            gdn2_recompute_lowrank_gates=gdn2_recompute_lowrank_gates,
+            gdn2_outer_save_o=gdn2_outer_save_o_for_replay,
             expand_v=gdn2_expand_v,
             gdn2_bw_rank=gdn2_bw_rank,
         )
         _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
         gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None
+        _save_o_ords = _fg_plan["gdn2_outer_save_o_ordinals"]
+        gdn2_outer_save_o_ordinals = _save_o_ords if _save_o_ords else None
+        gdn2_recompute_lowrank_gates_active = bool(_fg_plan["gdn2_recompute_lowrank_gates_active"])
         gdn2_internal_recompute_modes = (
             _fg_plan["gdn2_internal_recompute_modes"]
             if _fg_plan["summary"]["budget_gib"] is not None

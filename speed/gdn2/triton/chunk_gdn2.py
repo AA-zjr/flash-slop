@@ -24,6 +24,7 @@ fla_chunk_gdn2_bwd = None
 fla_l2norm_fwd = None
 fla_l2norm_bwd = None
 checkpoint_replay_entry = None
+checkpoint_replay_is_original = None
 
 
 def _dist_version(name: str) -> str | None:
@@ -81,7 +82,10 @@ try:
     try:
         from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd as fla_chunk_gdn2_bwd
         from fla.ops.gdn2.chunk_fwd import chunk_gdn2_fwd as fla_chunk_gdn2_fwd
-        from fla.ops.kda.replay_cache import checkpoint_replay_entry
+        from fla.ops.kda.replay_cache import (
+            checkpoint_replay_entry,
+            checkpoint_replay_is_original,
+        )
         try:
             from fla.modules.l2norm import l2norm_bwd as fla_l2norm_bwd
             from fla.modules.l2norm import l2norm_fwd as fla_l2norm_fwd

@@ -55,6 +55,9 @@ def chunk_gdn2_fwd(
     out_norm_weight: torch.Tensor | None = None,
     out_norm_eps: float = 1e-5,
     return_norm_out: bool = False,
+    skip_o: bool = False,
+    store_o_rstd: bool = True,
+    store_y: bool = True,
 ):
     """Top-level GDN-2 forward pipeline.
 
@@ -169,36 +172,39 @@ def chunk_gdn2_fwd(
     if cp_context is not None:
         initial_state = compress_h0(initial_state, context=cp_context)
 
-    y_norm, rstd_norm = None, None
-    if out_gate is not None and out_norm_weight is not None:
-        o, y_norm, rstd_norm = chunk_gla_fwd_o_norm_gate(
-            q=qg if qg is not None else q,
-            v=v_new,
-            g=None if qg is not None else g,
-            A=Aqk,
-            h=h,
-            gate=out_gate,
-            norm_weight=out_norm_weight,
-            scale=scale,
-            eps=out_norm_eps,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
-            state_v_first=state_v_first,
-        )
-    else:
-        o = chunk_gla_fwd_o_gk(
-            q=qg if qg is not None else q,
-            v=v_new,
-            g=None if qg is not None else g,
-            A=Aqk,
-            h=h,
-            scale=scale,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-            chunk_indices=chunk_indices,
-            state_v_first=state_v_first,
-        )
+    o, y_norm, rstd_norm = None, None, None
+    if not skip_o:
+        if out_gate is not None and out_norm_weight is not None:
+            o, y_norm, rstd_norm = chunk_gla_fwd_o_norm_gate(
+                q=qg if qg is not None else q,
+                v=v_new,
+                g=None if qg is not None else g,
+                A=Aqk,
+                h=h,
+                gate=out_gate,
+                norm_weight=out_norm_weight,
+                scale=scale,
+                eps=out_norm_eps,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                chunk_indices=chunk_indices,
+                state_v_first=state_v_first,
+                store_o_rstd=store_o_rstd,
+                store_y=store_y,
+            )
+        else:
+            o = chunk_gla_fwd_o_gk(
+                q=qg if qg is not None else q,
+                v=v_new,
+                g=None if qg is not None else g,
+                A=Aqk,
+                h=h,
+                scale=scale,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                chunk_indices=chunk_indices,
+                state_v_first=state_v_first,
+            )
 
     if disable_recompute is False:
         # Free intermediates that the backward will recompute.

@@ -49,6 +49,13 @@ class Block(nn.Module):
         self._gdn2_outer_ckpt_ordinals = (
             frozenset(int(i) for i in _outer_ords) if _outer_ords is not None else None
         )
+        self._gdn2_outer_save_o_policy = str(
+            getattr(config, "gdn2_outer_save_o_for_replay", "auto") or "auto"
+        ).strip().lower()
+        _save_o_ords = getattr(config, "gdn2_outer_save_o_ordinals", None)
+        self._gdn2_outer_save_o_ordinals = (
+            frozenset(int(i) for i in _save_o_ords) if _save_o_ords is not None else None
+        )
         _mlp_fc1_blocks = getattr(config, "mlp_recompute_fc1_blocks", None)
         if _mlp_fc1_blocks is not None:
             self._mlp_recompute_fc1 = self.layer_idx in set(int(i) for i in _mlp_fc1_blocks)
@@ -108,6 +115,22 @@ class Block(nn.Module):
             if total_mem >= (20 << 30) and self._loop_steps <= 1:
                 return True
         return bool(self._fp8_enabled and self._loop_steps <= 1)
+
+    def _should_save_o_for_gdn2_replay(self, x: torch.Tensor) -> bool:
+        p = self._gdn2_outer_save_o_policy
+        if p in ("0", "false", "no"):
+            return False
+        if p in ("1", "true", "yes"):
+            return bool(x.is_cuda)
+        if p != "auto":
+            raise RuntimeError(
+                f"GDN2_OUTER_SAVE_O_FOR_REPLAY must be auto|0|1, got {p!r}"
+            )
+        return bool(
+            x.is_cuda
+            and self._gdn2_outer_save_o_ordinals is not None
+            and self._kda_ordinal in self._gdn2_outer_save_o_ordinals
+        )
 
     def _profile_prefix(self):
         kind = self.mixer_kind
@@ -217,11 +240,15 @@ class Block(nn.Module):
             elif self.mixer_kind == "GDN2" and ckpt_linear:
                 use_conv = bool(getattr(self.attn, "use_short_conv", True))
                 exclude_o = self._should_exclude_gdn2_o_proj_from_ckpt(x)
+                save_o = exclude_o and self._should_save_o_for_gdn2_replay(x)
 
                 def _logical_gdn2_checkpoint(inp):
                     if exclude_o:
                         out_t, checkpoint_memory = self.attn.forward_pre_o_logical_chunk(
-                            self.ln_1(inp), memory=memory
+                            self.ln_1(inp),
+                            memory=memory,
+                            outer_ckpt_exclude_o=True,
+                            save_o_for_replay=save_o,
                         )
                     else:
                         out_t, checkpoint_memory = self.attn.forward_logical_chunk(

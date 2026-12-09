@@ -94,9 +94,42 @@ def _delta_h_configs(
                     if is_bwd and st > 1 and not IS_NVIDIA_HOPPER:
                         continue
                 cfgs.append(triton.Config({'BV': bv}, num_warps=nw, num_stages=st))
+    if not is_bwd and check_shared_mem('ada') and not IS_NVIDIA_HOPPER and not IS_NVIDIA_BLACKWELL and not forced:
+        cfgs.append(triton.Config({'BV': 32}, num_warps=8, num_stages=3))
     return cfgs or [
         triton.Config({'BV': bv_list[0]}, num_warps=warps[0], num_stages=stages[0])
     ]
+
+
+def _prune_fwd_delta_h_configs(configs, nargs, **kwargs):
+    args = {**(nargs or {}), **kwargs}
+    k_dim = int(args.get("K", 128))
+    v_dim = int(args.get("V", 128))
+    if (
+        check_shared_mem('ada')
+        and not IS_NVIDIA_HOPPER
+        and not IS_NVIDIA_BLACKWELL
+        and not KDA_RTX5090_STATIC
+        and not KDA_DELTA_FORCE_BV
+        and not KDA_DELTA_FWD_D128_WARPS
+    ):
+        if k_dim <= 64 and v_dim >= 64:
+            fast = [
+                c for c in configs
+                if int(c.kwargs.get('BV', 0)) == 32
+                and int(getattr(c, 'num_warps', 4)) == 8
+                and int(getattr(c, 'num_stages', 2)) == 3
+            ]
+            if fast:
+                return fast
+        else:
+            filtered = [
+                c for c in configs
+                if not (int(getattr(c, 'num_warps', 4)) == 8 and int(getattr(c, 'num_stages', 2)) >= 3)
+            ]
+            if filtered:
+                return filtered
+    return configs
 RTX5090_STATIC_TUNING_ID = "rtx5090-kda-b1-t16384-h20-d128-c64-v1"
 
 
@@ -113,6 +146,7 @@ RTX5090_STATIC_TUNING_ID = "rtx5090-kda-b1-t16384-h20-d128-c64-v1"
         KDA_DELTA_BV_LIST, KDA_DELTA_FWD_WARPS, KDA_DELTA_FWD_STAGES, is_bwd=False
     ),
     key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_fwd_delta_h_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])

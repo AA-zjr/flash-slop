@@ -1536,14 +1536,23 @@ def _build_e2e_config(
     _mlp_fc1_layers_env = (os.environ.get("MLP_RECOMPUTE_FC1_LAYERS") or "auto").strip().lower()
     _mla_pref_env = (os.environ.get("MLA_RECOMPUTE_PREFIX") or "auto").strip().lower()
     _excl_o_env = (os.environ.get("GDN2_CHECKPOINT_EXCLUDE_O_PROJ") or "auto").strip().lower()
-    _budget_frac = float(os.environ.get("RECOMPUTE_VRAM_BUDGET_FRAC", "0.78"))
+    _lr_gates_env = (os.environ.get("GDN2_RECOMPUTE_LOWRANK_GATES") or "auto").strip().lower()
+    _save_o_env = (os.environ.get("GDN2_OUTER_SAVE_O_FOR_REPLAY") or "auto").strip().lower()
+    from speed.model.config import resolve_recompute_vram_budget_frac
+
+    _budget_raw = os.environ.get("RECOMPUTE_VRAM_BUDGET_FRAC", "auto")
+    _budget_frac = resolve_recompute_vram_budget_frac(_budget_raw, int(gpu.vram_gib * (1 << 30)))
 
     cfg.gdn2_internal_recompute_mode = _gdn2_int_mode_env
     cfg.gdn2_outer_ckpt_layers = _gdn2_outer_env
+    cfg.gdn2_recompute_lowrank_gates = _lr_gates_env
+    cfg.gdn2_outer_save_o_for_replay = _save_o_env
     cfg.mlp_recompute_fc1 = _mlp_fc1_env
     cfg.mlp_recompute_fc1_layers = _mlp_fc1_layers_env
     cfg.recompute_vram_budget_frac = _budget_frac
     cfg.gdn2_outer_ckpt_ordinals = None
+    cfg.gdn2_outer_save_o_ordinals = None
+    cfg.gdn2_recompute_lowrank_gates_active = False
     cfg.gdn2_internal_recompute_modes = None
     cfg.mtp_gdn2_internal_recompute_mode = None
     cfg.mlp_recompute_fc1_blocks = None
@@ -1584,15 +1593,21 @@ def _build_e2e_config(
             gdn2_internal_recompute_mode=_gdn2_int_mode_env,
             mlp_recompute_fc1=_mlp_fc1_env,
             mlp_recompute_fc1_layers=_mlp_fc1_layers_env,
+            mlp_fc1_supported=not (bool(cfg.fused_mlp_enabled) and str(cfg.fused_mlp_backend).lower() == "te"),
             mla_recompute_prefix=_mla_pref_env,
             mtp_checkpoint_block=_mtp_ckpt_env if _mtp_ckpt_env else "auto",
             gdn2_exclude_o_proj=_excl_o_env,
+            gdn2_recompute_lowrank_gates=_lr_gates_env,
+            gdn2_outer_save_o=_save_o_env,
             muon_offload_cpu=bool(muon_offload_cpu),
             expand_v=cfg.gdn2_expand_v,
             gdn2_bw_rank=cfg.gdn2_bw_rank,
         )
         outer_ords = plan["gdn2_outer_ckpt_ordinals"]
         cfg.gdn2_outer_ckpt_ordinals = outer_ords if outer_ords else None
+        save_o_ords = plan["gdn2_outer_save_o_ordinals"]
+        cfg.gdn2_outer_save_o_ordinals = save_o_ords if save_o_ords else None
+        cfg.gdn2_recompute_lowrank_gates_active = bool(plan["gdn2_recompute_lowrank_gates_active"])
         cfg.gdn2_internal_recompute_modes = plan["gdn2_internal_recompute_modes"]
         cfg.mtp_gdn2_internal_recompute_mode = plan["mtp_gdn2_internal_recompute_mode"]
         mlp_blks = plan["mlp_recompute_fc1_blocks"]
@@ -4826,6 +4841,7 @@ def main(argv: list[str] | None = None) -> int:
     if prefix_len % args.block_size != 0:
         prefix_len = max(args.block_size, (prefix_len // args.block_size) * args.block_size)
     e2e_layers = int(args.e2e_layers) if args.e2e_layers > 0 else int(preset["layers"])
+    os.environ.setdefault("N_LAYER", str(e2e_layers))
     logical_chunks = int(args.logical_chunks) if args.logical_chunks > 0 else int(preset["logical_chunks"])
     ckpt_mode = preset["checkpoint_mode"] if args.checkpoint_mode == "auto" else args.checkpoint_mode
     eff_batch_size = int(args.batch_size)

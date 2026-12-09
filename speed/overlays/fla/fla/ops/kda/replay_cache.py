@@ -20,12 +20,17 @@ _ACTIVE_REPLAY = ContextVar('kda_native_replay_slot', default=None)
 class _ReplayEntry:
     def __init__(self):
         self.payload = None
+        self.saved_o = None
         self.generation = None
 
     def take(self):
         payload, self.payload = self.payload, None
         self.generation = None
         return payload
+
+    def take_saved_o(self):
+        saved_o, self.saved_o = self.saved_o, None
+        return saved_o
 
 
 def _release_generation(entries, generation):
@@ -35,6 +40,7 @@ def _release_generation(entries, generation):
         entry = ref()
         if entry is not None and entry.generation is generation:
             entry.take()
+            entry.take_saved_o()
 
 
 class _ReplaySlot:
@@ -46,6 +52,13 @@ class _ReplaySlot:
             entry = ref()
             if entry is not None:
                 entry.take()
+
+    def clear_all(self):
+        for ref in self.entries:
+            entry = ref()
+            if entry is not None:
+                entry.take()
+                entry.take_saved_o()
 
     @contextmanager
     def phase(self, replay):
@@ -73,7 +86,7 @@ class _ReplaySlot:
             # Keep the payload until the original KDA node begins backward.
             raise
         except BaseException:
-            self.clear()
+            self.clear_all()
             raise
         finally:
             _ACTIVE_REPLAY.reset(token)
@@ -118,3 +131,9 @@ def checkpoint_replay_entry(eligible):
     if scope.replay and entry is not None:
         entry.generation = scope.generation
     return entry, scope.replay and entry is not None
+
+
+def checkpoint_replay_is_original(eligible):
+    """Return True only when inside a non-replay checkpoint forward scope."""
+    scope = _ACTIVE_REPLAY.get()
+    return bool(eligible and scope is not None and not scope.replay)

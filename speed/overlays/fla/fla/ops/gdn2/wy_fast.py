@@ -46,12 +46,11 @@ from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
         ]
         if IS_NVIDIA_HOPPER
         else (
-            # L4 (sm_89) / SM120 (99 KiB SMEM/CTA): W=8 is strictly spill-free for BOTH
-            # BK=BV=128 (216 regs, 0 spills, 32 KiB SMEM, single-pass K&V!) and
-            # BK=BV=64 (128 regs, 0 spills, 48 KiB SMEM, 2 CTAs/SM = 33.3% occ).
+            # L4/Ada (sm_89) / SM120: W=8, num_stages=1 is strictly spill-free across BOTH
+            # BK=BV=128 (216 regs, 0 spills, 32 KiB SMEM) and BK=BV=64 (128 regs, 0 spills, 16 KiB SMEM),
+            # whereas num_stages=2 spills 2 registers on Triton 3.5.1 at K=64,V=128 (BK=BV=64).
             [
-                triton.Config({}, num_warps=8, num_stages=num_stages)
-                for num_stages in [1, 2]
+                triton.Config({}, num_warps=8, num_stages=1)
             ]
             if check_shared_mem('ada')
             else [triton.Config({}, num_warps=num_warps, num_stages=1) for num_warps in [4, 8]]
