@@ -56,7 +56,7 @@ from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2
-from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
+from fla.utils import IS_NVIDIA_HOPPER, TRITON_ABOVE_3_6_0, autotune_cache_kwargs, check_shared_mem
 
 if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
@@ -97,7 +97,7 @@ def _wy_dqkg_configs() -> list[triton.Config]:
     # 24 KiB SMEM (<= 48 KiB SM120 limit) and beat the spilled baseline.
     if check_shared_mem('ada'):
         return [
-            triton.Config({'BK': 32, 'BV': 64}, num_warps=8, num_stages=1),
+            triton.Config({'BK': 32, 'BV': 64 if TRITON_ABOVE_3_6_0 else 32}, num_warps=8, num_stages=1),
         ]
     return [
         triton.Config({'BK': BK, 'BV': BV}, num_warps=8, num_stages=1)

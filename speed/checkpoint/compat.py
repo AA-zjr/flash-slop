@@ -121,7 +121,7 @@ def build_checkpoint_config(
         "fp8_margin": int(getattr(config, "fp8_margin", 0)),
         "fp8_amax_history_len": int(getattr(config, "fp8_amax_history_len", 16)),
         "fp8_amax_compute_algo": str(getattr(config, "fp8_amax_compute_algo", "max")),
-        "fp8_scope": str(getattr(config, "fp8_scope", "mlp_mla_kda_qkv_o")),
+        "fp8_scope": str(getattr(config, "fp8_scope", "mlp_kda_qkv_o")),
         "fp8_cache_weights": bool(getattr(config, "fp8_cache_weights", True)),
         "fp8_include_mtp": bool(getattr(config, "fp8_include_mtp", False)),
         "rmsnorm_backend": str(rmsnorm_backend),
@@ -172,6 +172,8 @@ def build_checkpoint_config(
         cfg["gdn2_head_dim"] = int(getattr(config, "gdn2_head_dim", 128))
         cfg["gdn2_expand_v"] = float(getattr(config, "gdn2_expand_v", 1.0))
         cfg["gdn2_num_v_heads"] = int(getattr(config, "gdn2_num_v_heads", 0))
+        if int(getattr(config, "gdn2_bw_rank", 0)) > 0:
+            cfg["gdn2_bw_rank"] = int(getattr(config, "gdn2_bw_rank", 0))
         cfg["gdn2_short_conv_kernel_size"] = int(
             getattr(config, "gdn2_short_conv_kernel_size", 4)
         )
@@ -184,7 +186,7 @@ def build_checkpoint_config(
         if bool(getattr(config, "fp8_enabled", False)):
             cfg["gdn2_decay_precision"] = str(getattr(config, "gdn2_decay_precision", "bf16"))
             cfg["gdn2_bw_precision"] = str(getattr(config, "gdn2_bw_precision", "fp8"))
-            cfg["gdn2_out_gate_precision"] = str(getattr(config, "gdn2_out_gate_precision", "fp8"))
+            cfg["gdn2_out_gate_precision"] = str(getattr(config, "gdn2_out_gate_precision", "bf16"))
     if bool(getattr(config, "fp8_enabled", False)):
         cfg["mla_qkv_a_precision"] = str(getattr(config, "mla_qkv_a_precision", "bf16"))
     return cfg

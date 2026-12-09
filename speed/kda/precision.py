@@ -189,7 +189,7 @@ class KDAPrecisionConfig:
                 base_o = "nvfp4" if environ.get("SM120_FP4_KDA_O", "1") == "1" else "bf16"
             elif fp8_enabled:
                 scope = str(
-                    getattr(config, "fp8_scope", environ.get("FP8_SCOPE", "mlp_mla_kda_qkv_o"))
+                    getattr(config, "fp8_scope", environ.get("FP8_SCOPE", "mlp_kda_qkv_o"))
                 ).strip().lower()
                 base_qkv = "fp8" if scope in _FP8_KDA_SCOPES else "bf16"
                 base_o = "fp8" if scope in _FP8_KDA_SCOPES else "bf16"

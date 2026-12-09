@@ -15,17 +15,24 @@ Follow these mandatory procedures whenever using `colab_cli` or `modal` for GPU 
 
 ## 1. Full Local Pre-Flight Before Starting Any Remote GPU Run
 
-Complete **all** of these checks locally before launching Colab or Modal — every missed check costs a 2-6 minute remote round-trip:
+Run the unified 1-command pre-flight script locally before launching Colab or Modal — every missed local check costs a 2-6 minute remote GPU round-trip:
 
-- **Syntax, diff, mirror & registry**:
-  ```bash
-  python3 -m py_compile <modified_files>
-  git diff --check
-  cmp -s speed/overlays/fla/fla/ops/gdn2/chunk_intra.py fla/fla/ops/gdn2/chunk_intra.py
-  ```
-  Verify every new env var is registered in **both** `fixed` and `caller_overrides` in `speed/runtime/bootstrap.py`.
-- **CLI flag validation on remote driver scripts**: Before launching any remote driver that invokes `colab_profile_gdn2_landmark.py` or `train.py`, verify every flag name against the actual `argparse` definition (e.g., `--suite e2e --json-out`, NOT `--mode e2e --out`). Run `python3 -c` or inspect `add_argument(...)` lines directly — takes 1 second and prevents an entire wasted container run.
-- **Constructor & runtime-contract audit**: Before wiring any existing optimizer/wrapper into a benchmark or training path (e.g., `R17PinnedHostMuon`), read both `__init__` and `step()` / `_ensure_storage()` completely to check flat-vs-dict `params`, required `param_groups[0]` metadata (`role`, `base_lr`), and device-capability guards (`SM80+` vs `SM120`).
+```bash
+python3 .agents/skills/colab-gpu-ops/scripts/local_preflight.py \
+    --drivers /path/to/remote_driver.py
+```
+
+`local_preflight.py` enforces **all** of the following in ~5 seconds with zero GPU cost:
+- **`git diff --check`** and **`py_compile`** across modified tracked `.py` files plus all `--drivers` scripts.
+- **AST syntax + scope-aware undefined-name lint** on both `--drivers` files and embedded Python worker string constants (`WORKER_SCRIPT`, `DIAG_WORKER`, `REMOTE_SCRIPT`, etc.) so missing imports (`NameError: name 'Path' is not defined`) or typos never fail after minutes of remote GPU work.
+- **Overlay ↔ bundled `fla/` mirror check (`cmp -s`)** whenever files under `speed/overlays/fla/fla/...` (or matching overlaid files in `fla/fla/...`) are edited.
+- **`colab_profile_gdn2_landmark.py --dry-run-check`** (verifies pure-Python profiler imports, overlay precedence, and diagnosis rules).
+- **Local CPU `Gate 0` tests (`tests/test_spill_norm_muon_fixes.py --only gate0_`)** using an auto-discovered local PyTorch Python binary (e.g., `/usr/local/bin/python3`), immediately catching static Triton config regexes, `state_dict` drift, and CPU parity regressions before upload.
+
+In addition, before starting a remote run:
+- **Env registry**: Verify every new env var is registered in **both** `fixed` and `caller_overrides` in `speed/runtime/bootstrap.py`.
+- **CLI flag validation on remote driver scripts**: Verify every CLI flag name against the actual `argparse` definition (`--suite e2e --json-out`, NOT `--mode e2e --out`).
+- **Constructor & runtime-contract audit**: Read `__init__` and `step()` / `_ensure_storage()` completely on any modified wrapper/optimizer to confirm param-group keys (`role`, `base_lr`) and capability guards.
 - Never keep a Colab GPU session sitting idle while designing or editing code for >3 minutes; prepare the full batch of candidate scripts or edits first, then burst-run on GPU.
 
 ## 2. One-Shot Complete Initial Upload (Include Untracked `fla/fla`)
@@ -54,22 +61,27 @@ Complete **all** of these checks locally before launching Colab or Modal — eve
   - Tee output to `/content/<run>.log` so logs survive any client disconnect.
   - Always launch target scripts in a **fresh `subprocess.Popen([sys.executable, "-u", ...])`** so stale modules cached in the persistent Jupyter kernel are never executed after re-uploads.
 
-## 4. Fast Targeted Iteration First (20-30s/Round); Collect-All Audits; Full Suite ONCE
+## 4. Fast Targeted Iteration First (20-60s/Round); Print-Before-Assert; Full Suite ONCE
 
 Running the full 21-test suite (`tests/test_spill_norm_muon_fixes.py`) takes **5-6.5 minutes** (including ~60s of `torch.compile` recompilation), and wiping `~/.triton/cache` adds another **3.5-4.0 minutes**.
 
 - **During debugging / iteration (MANDATORY)**:
-  - **Never** re-run the entire 21-test file just to check 1-2 changed functions or a kernel spill fix.
+  - **Strict gate isolation**: When fixing 1 failing gate (e.g., Check B `Gate 2`, 1 kernel spill, or 1 unit test), run **only** that 20-60s target (e.g., `--only turbo_muon` or `skip_0a=True` when repo code is unchanged). **Never** bundle already-passed `Check 0` / `Check A` (~4 min) or the full 21-test suite ahead of an unverified test edit.
   - Filter directly with `--only`:
     ```bash
     python3 -u tests/test_spill_norm_muon_fixes.py --only turbo_muon
     python3 -u tests/test_spill_norm_muon_fixes.py --only mla_fused,kernel_ledger
     ```
     (Or load a single function via `importlib.util.spec_from_file_location` on `/content/train/tests/test_spill_norm_muon_fixes.py` to avoid `/content/train/fla/tests` shadowing `/content/train/tests`.)
+  - **Print & save metrics BEFORE `assert`**: Inside every remote diagnostic or verification script, print the summary JSON line and write output artifacts **before** executing `assert` statements so a single assertion failure never forces an extra GPU run just to inspect the measured values.
+  - **Production-faithful FP8/BF16 parity harnesses**:
+    - Replicate `train.py` scaling: `loss = F.cross_entropy(..., reduction="sum")`, divide every `p.grad` by total valid tokens before `clip_grad_norm_`, and wrap forward in `torch.amp.autocast("cuda", dtype=torch.bfloat16)` + `te_fp8_autocast_context()` — unscaled `mean / grad_accum` losses underflow Step-0 `DelayedScaling` E5M2 gradients (`~4.9e-6 < 2^-16`).
+    - Compute parameter/gradient vector cosines in **`float64`** (`torch.dot(a.double(), b.double()) / (a.double().norm() * b.double().norm())`), avoiding PyTorch CPU `float32 F.cosine_similarity` accumulation drift (`> 1.0`).
+    - Ensure optimization ON-vs-OFF controls only toggle flags added by the current wave (and run legacy controls in an isolated `TRITON_CACHE_DIR=/tmp/...` so legacy cubins never pollute `/root/.triton/cache`).
   - **Prune only modified kernels** from the Triton cache (delete only cache subdirs whose `.json` matches the modified kernel symbol) so unchanged cubins stay warm while modified kernels recompile cleanly for spill audits.
   - **Collect-all diagnostics**: Always print **all** failing/spilled kernels or sweep configs in a single pass before raising. Never fix 3 spilled kernels across 3 serial 6-minute runs when 1 pass lists all 3.
-- **Final delivery run (ONCE, only after targeted probes are 100% green)**:
-  - Prune modified-kernel cubins (or clear cache once on version change), then run the **complete** Gate 0/1/3 suite + dual mutation self-checks + `--real-data` `colab_profile_gdn2_landmark.py` E2E capture in **one container run** (~15-18 min total).
+- **Final delivery run (ONCE, only after all targeted gates are 100% green)**:
+  - Prune modified-kernel cubins (or clear cache once on version change), then run the **complete** Gate 0/1/2/3 suite + dual mutation self-checks + `--real-data` `colab_profile_gdn2_landmark.py` E2E capture cleanly to completion.
 
 ## 5. Eliminating Thermal / Power-Cap Noise in Micro-Benchmarks & E2E
 

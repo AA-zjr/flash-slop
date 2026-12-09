@@ -175,7 +175,18 @@ class GDN2Attention(nn.Module):
         self.disable_internal_recompute = False
         self._split_decay_from_in_proj = False
         self._split_bw_from_in_proj = False
+        self._split_te_outputs = False
+        self.bw_rank = int(getattr(config, "gdn2_bw_rank", 0) or 0)
+        if self.bw_rank < 0:
+            raise RuntimeError(f"GDN2_BW_RANK must be >= 0, got {self.bw_rank}")
         self.f_down = None
+        self.g_down = None
+        self.fg_down = None
+        self.fgbw_down = None
+        self.b_down = None
+        self.w_down = None
+        self.b_up = None
+        self.w_up = None
         self.bw_proj = None
 
         if self.head_k_dim <= 0:
@@ -222,8 +233,18 @@ class GDN2Attention(nn.Module):
             nn.Linear(self.hidden_size, hv, bias=False),
             nn.Linear(hv, kd, bias=False),
         )
-        self.b_proj = nn.Linear(self.hidden_size, kd, bias=False)
-        self.w_proj = nn.Linear(self.hidden_size, vd, bias=False)
+        if self.bw_rank > 0:
+            self.b_proj = nn.Sequential(
+                nn.Linear(self.hidden_size, self.bw_rank, bias=False),
+                nn.Linear(self.bw_rank, kd, bias=False),
+            )
+            self.w_proj = nn.Sequential(
+                nn.Linear(self.hidden_size, self.bw_rank, bias=False),
+                nn.Linear(self.bw_rank, vd, bias=False),
+            )
+        else:
+            self.b_proj = nn.Linear(self.hidden_size, kd, bias=False)
+            self.w_proj = nn.Linear(self.hidden_size, vd, bias=False)
         self.g_proj = nn.Sequential(
             nn.Linear(self.hidden_size, hv, bias=False),
             nn.Linear(hv, vd, bias=True),

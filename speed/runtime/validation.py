@@ -922,7 +922,8 @@ def verify_model_layout_and_contract(model: Any, config: Any, opts: TrainOptions
         print(
             "🔬 Kimi Linear shape contract: "
             f"GDN2 q/k=[B,T,{config.n_head},{config.gdn2_head_dim}], v=[B,T,{gdn2_v_heads},{gdn2_v_dim}], "
-            f"state=[B,{gdn2_v_heads},{config.gdn2_head_dim},{gdn2_v_dim}], fused={config.gdn2_fused}, "
+            f"state=[B,{gdn2_v_heads},{config.gdn2_head_dim},{gdn2_v_dim}], "
+            f"bw_rank={int(getattr(config, 'gdn2_bw_rank', 0))}, fused={config.gdn2_fused}, "
             f"fuse_in_norm={config.gdn2_fuse_in_norm} | "
             f"MLA q=[B,T,{config.n_head},{config.mla_qk_nope_head_dim + config.mla_qk_rope_head_dim}], "
             f"compressed_kv=[B,T,{config.mla_kv_rank}], "

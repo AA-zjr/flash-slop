@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import types
 from typing import Any, Callable
 
 # ===========================================================================
@@ -17,6 +18,7 @@ TEFormat: Any = None
 TEDelayedScaling: Any = None
 TEFloat8CurrentScaling: Any = None
 TEMXFP8BlockScaling: Any = None
+_TEMMParams: Any = None
 _te_in_fp8_activation_recompute_phase: Callable[[], bool] | None = None
 TE_RMSNORM_BACKEND: str = os.environ.get("RMSNORM_BACKEND", "auto").lower()
 
@@ -44,6 +46,12 @@ try:
         TEMXFP8BlockScaling = _TEMXFP8BlockScaling
     except Exception:
         TEMXFP8BlockScaling = None
+    try:
+        from transformer_engine.common.recipe import MMParams as _TEMMParamsCls
+
+        _TEMMParams = _TEMMParamsCls
+    except Exception:
+        _TEMMParams = None
     try:
         from transformer_engine.pytorch.distributed import (
             in_fp8_activation_recompute_phase as _te_in_fp8_recompute_fn,
@@ -181,6 +189,33 @@ def in_te_fp8_recompute_phase() -> bool:
     return bool(_te_in_fp8_activation_recompute_phase())
 
 
+def get_fp8_gemm_accum_config() -> dict[str, bool]:
+    """Return active Wave 14 FP8 fast-accum overrides (default: DGRAD=1, WGRAD=0)."""
+    return {
+        "dgrad_fast_accum": os.environ.get("TE_FP8_DGRAD_FAST_ACCUM", "1") == "1",
+        "wgrad_fast_accum": os.environ.get("TE_FP8_WGRAD_FAST_ACCUM", "0") == "1",
+    }
+
+
+def _apply_gemm_accum_overrides(recipe: Any) -> Any:
+    """Apply Wave 14 FP8 GEMM accumulator overrides (default DGRAD=1, WGRAD=0 opt-in)."""
+    cfg = get_fp8_gemm_accum_config()
+    dgrad_fast = cfg["dgrad_fast_accum"]
+    wgrad_fast = cfg["wgrad_fast_accum"]
+    if not (dgrad_fast or wgrad_fast):
+        return recipe
+    mm_params = (
+        _TEMMParams(use_split_accumulator=False)
+        if _TEMMParams is not None
+        else types.SimpleNamespace(use_split_accumulator=False)
+    )
+    if dgrad_fast:
+        object.__setattr__(recipe, "fp8_gemm_dgrad", mm_params)
+    if wgrad_fast:
+        object.__setattr__(recipe, "fp8_gemm_wgrad", mm_params)
+    return recipe
+
+
 def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
     """Construct and normalize a Transformer Engine FP8 scaling recipe."""
     if not USE_TE or TEFormat is None or TEDelayedScaling is None:
@@ -199,11 +234,13 @@ def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
         raise RuntimeError("TE_FP8_FORMAT must be one of: hybrid, e4m3")
 
     if recipe_name in ("delayed", "delayed_scaling", "hybrid", "tensorwise"):
-        return TEDelayedScaling(
-            margin=int(getattr(config, "fp8_margin", 0)),
-            fp8_format=fp8_format,
-            amax_history_len=max(1, int(getattr(config, "fp8_amax_history_len", 16))),
-            amax_compute_algo=str(getattr(config, "fp8_amax_compute_algo", "max")),
+        return _apply_gemm_accum_overrides(
+            TEDelayedScaling(
+                margin=int(getattr(config, "fp8_margin", 0)),
+                fp8_format=fp8_format,
+                amax_history_len=max(1, int(getattr(config, "fp8_amax_history_len", 16))),
+                amax_compute_algo=str(getattr(config, "fp8_amax_compute_algo", "max")),
+            )
         ), "delayed"
     if recipe_name in ("current", "current_scaling", "rowwise", "rowwise_with_gw_hp"):
         if TEFloat8CurrentScaling is None:
@@ -215,17 +252,19 @@ def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
                 "⚠️ TE Float8CurrentScaling unavailable in this TE build; "
                 "falling back to TEDelayedScaling (set TE_REQUIRE_CURRENT_SCALING=1 to fail closed)."
             )
-            return TEDelayedScaling(
-                margin=int(getattr(config, "fp8_margin", 0)),
-                fp8_format=fp8_format,
-                amax_history_len=max(1, int(getattr(config, "fp8_amax_history_len", 16))),
-                amax_compute_algo=str(getattr(config, "fp8_amax_compute_algo", "max")),
+            return _apply_gemm_accum_overrides(
+                TEDelayedScaling(
+                    margin=int(getattr(config, "fp8_margin", 0)),
+                    fp8_format=fp8_format,
+                    amax_history_len=max(1, int(getattr(config, "fp8_amax_history_len", 16))),
+                    amax_compute_algo=str(getattr(config, "fp8_amax_compute_algo", "max")),
+                )
             ), "delayed"
-        return TEFloat8CurrentScaling(fp8_format=fp8_format), "current"
+        return _apply_gemm_accum_overrides(TEFloat8CurrentScaling(fp8_format=fp8_format)), "current"
     if recipe_name in ("mxfp8", "mx", "block32"):
         if TEMXFP8BlockScaling is None:
             raise RuntimeError(
                 "This Transformer Engine build does not provide MXFP8BlockScaling"
             )
-        return TEMXFP8BlockScaling(fp8_format=TEFormat.E4M3), "mxfp8"
+        return _apply_gemm_accum_overrides(TEMXFP8BlockScaling(fp8_format=TEFormat.E4M3)), "mxfp8"
     raise RuntimeError("TE_FP8_RECIPE must be one of: delayed, current, mxfp8")

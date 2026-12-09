@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import types
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -36,18 +38,28 @@ _UNFUSED_SUBMODULES = (
 )
 
 
-_GDN2_FRONTEND_STATS: dict[str, int] = {
+_GDN2_FRONTEND_STATS: dict[str, Any] = {
     "split_linear_hits": 0,
     "split_linear_fallback_hits": 0,
+    "te_split_in_proj_hits": 0,
+    "te_fused_frontend_hits": 0,
+    "te_fused_frontend_bwd_hits": 0,
+    "te_fused_frontend_fallback_hits": 0,
+    "fg_down_split_hits": 0,
     "g_up_2d_addmm_hits": 0,
+    "last_fallback_reason": None,
 }
 
 
-def get_gdn2_frontend_stats(reset: bool = False) -> dict[str, int]:
+def _inc_te_fused_frontend_bwd() -> None:
+    _GDN2_FRONTEND_STATS["te_fused_frontend_bwd_hits"] += 1
+
+
+def get_gdn2_frontend_stats(reset: bool = False) -> dict[str, Any]:
     stats = dict(_GDN2_FRONTEND_STATS)
     if reset:
-        for k in _GDN2_FRONTEND_STATS:
-            _GDN2_FRONTEND_STATS[k] = 0
+        for k, v in _GDN2_FRONTEND_STATS.items():
+            _GDN2_FRONTEND_STATS[k] = None if (k == "last_fallback_reason" or v is None or isinstance(v, str)) else 0
     return stats
 
 
@@ -163,51 +175,196 @@ def fused_gdn2_project(
     """Optimized fused GDN-2 frontend bound onto a native GDN2Attention instance."""
     B, T, _ = x.shape
     kd, vd, hv = self.key_dim, self.value_dim, self.head_v_dim
+    br = int(getattr(self, "bw_rank", 0) or 0)
     split_decay = bool(getattr(self, "_split_decay_from_in_proj", False))
     split_bw = bool(getattr(self, "_split_bw_from_in_proj", False))
-    needs_norm_out = split_decay or split_bw
+    split_te_outputs = bool(getattr(self, "_split_te_outputs", False))
+    needs_norm_out = split_decay or split_bw or split_te_outputs
 
-    split_sizes = [2 * kd + vd]
-    if not split_decay:
-        split_sizes.append(hv)
-    if not split_bw:
-        split_sizes.extend([kd, vd])
-    split_sizes.append(hv)
+    if split_te_outputs:
+        _GDN2_FRONTEND_STATS["te_split_in_proj_hits"] += 1
+        fgbw_down_mod = getattr(self, "fgbw_down", None)
+        fg_down_mod = getattr(self, "fg_down", None)
+        f_down_mod = getattr(self, "f_down", None)
+        b_down_mod = getattr(self, "b_down", None)
+        w_down_mod = getattr(self, "w_down", None)
+        g_down_mod = getattr(self, "g_down", None)
+        fuses_in_norm = bool(getattr(self, "fuses_in_norm", False))
+        use_fused_te = False
+        if os.environ.get("GDN2_FP8_FUSED_SPLIT_FRONTEND", "1") == "1" and x.is_cuda:
+            from speed.fp8.modules import (
+                can_use_fused_gdn2_te_frontend,
+                te_fused_gdn2_frontend_apply,
+            )
+            from speed.fp8.runtime import is_fp8_runtime_enabled
 
-    if (
-        not getattr(self, "fuses_in_norm", False)
-        and type(self.in_proj) is nn.Linear
-        and self.in_proj.bias is None
-    ):
-        x_norm = x
-        parts = list(_FusedSplitLinearFunc.apply(x, self.in_proj.weight, tuple(split_sizes)))
-    else:
-        _GDN2_FRONTEND_STATS["split_linear_fallback_hits"] += 1
-        if getattr(self, "fuses_in_norm", False) and needs_norm_out:
-            proj, x_norm = self.in_proj(x)
+            if br > 0:
+                eligible, reason = can_use_fused_gdn2_te_frontend(
+                    self.in_proj,
+                    None,
+                    None,
+                    fgbw_down=fgbw_down_mod,
+                    bw_rank=br,
+                )
+            else:
+                eligible, reason = can_use_fused_gdn2_te_frontend(
+                    self.in_proj,
+                    self.b_proj,
+                    self.w_proj,
+                    fg_down=fg_down_mod,
+                    f_down=f_down_mod,
+                    g_down=g_down_mod,
+                )
+            if eligible:
+                use_fused_te = True
+            else:
+                _GDN2_FRONTEND_STATS["te_fused_frontend_fallback_hits"] += 1
+                _GDN2_FRONTEND_STATS["last_fallback_reason"] = reason
+                if (
+                    os.environ.get("GDN2_REQUIRE_FP8_FUSED_FRONTEND", "0") == "1"
+                    and is_fp8_runtime_enabled()
+                ):
+                    raise RuntimeError(
+                        f"GDN2_REQUIRE_FP8_FUSED_FRONTEND=1 failed: {reason}"
+                    )
+
+        if br > 0:
+            if use_fused_te:
+                assert fgbw_down_mod is not None
+                _GDN2_FRONTEND_STATS["te_fused_frontend_hits"] += 1
+                _GDN2_FRONTEND_STATS["fg_down_split_hits"] += 1
+                _GDN2_FRONTEND_STATS["split_linear_hits"] += 1
+                qkv_raw, b0, w0, f0, g0 = te_fused_gdn2_frontend_apply(
+                    x,
+                    self.in_proj,
+                    None,
+                    None,
+                    fgbw_down_weight=fgbw_down_mod.weight,
+                    hv=hv,
+                    bw_rank=br,
+                    fuses_in_norm=fuses_in_norm,
+                    on_bwd_cb=_inc_te_fused_frontend_bwd,
+                )
+            else:
+                if fuses_in_norm:
+                    qkv_raw, x_norm = self.in_proj(x)
+                else:
+                    qkv_raw = self.in_proj(x)
+                    x_norm = x
+                if fgbw_down_mod is not None:
+                    _GDN2_FRONTEND_STATS["fg_down_split_hits"] += 1
+                    f0, b0, w0, g0 = _FusedSplitLinearFunc.apply(
+                        x_norm, fgbw_down_mod.weight, (hv, br, br, hv)
+                    )
+                else:
+                    f0 = f_down_mod(x_norm)
+                    b0 = b_down_mod(x_norm)
+                    w0 = w_down_mod(x_norm)
+                    g0 = g_down_mod(x_norm)
+            if torch.is_grad_enabled() and not _in_checkpoint_replay_scope():
+                if not f0.is_contiguous():
+                    f0 = f0.contiguous()
+                if not b0.is_contiguous():
+                    b0 = b0.contiguous()
+                if not w0.is_contiguous():
+                    w0 = w0.contiguous()
+                if not g0.is_contiguous():
+                    g0 = g0.contiguous()
+            b_flat = self.b_up(b0)
+            w_flat = self.w_up(w0)
         else:
-            proj = self.in_proj(x)
+            if use_fused_te:
+                _GDN2_FRONTEND_STATS["te_fused_frontend_hits"] += 1
+                if fg_down_mod is not None:
+                    _GDN2_FRONTEND_STATS["fg_down_split_hits"] += 1
+                    _GDN2_FRONTEND_STATS["split_linear_hits"] += 1
+                qkv_raw, b_flat, w_flat, f0, g0 = te_fused_gdn2_frontend_apply(
+                    x,
+                    self.in_proj,
+                    self.b_proj,
+                    self.w_proj,
+                    fg_down_weight=fg_down_mod.weight if fg_down_mod is not None else None,
+                    f_down_weight=f_down_mod.weight if f_down_mod is not None else None,
+                    g_down_weight=g_down_mod.weight if g_down_mod is not None else None,
+                    hv=hv,
+                    fuses_in_norm=fuses_in_norm,
+                    on_bwd_cb=_inc_te_fused_frontend_bwd,
+                )
+            else:
+                if fuses_in_norm:
+                    qkv_raw, x_norm = self.in_proj(x)
+                else:
+                    qkv_raw = self.in_proj(x)
+                    x_norm = x
+                b_flat = self.b_proj(x_norm)
+                w_flat = self.w_proj(x_norm)
+                if fg_down_mod is not None:
+                    _GDN2_FRONTEND_STATS["fg_down_split_hits"] += 1
+                    f0, g0 = _FusedSplitLinearFunc.apply(x_norm, fg_down_mod.weight, (hv, hv))
+                else:
+                    f0 = self.f_down(x_norm)
+                    g0 = self.g_down(x_norm)
+            if torch.is_grad_enabled() and not _in_checkpoint_replay_scope():
+                if not f0.is_contiguous():
+                    f0 = f0.contiguous()
+                if not g0.is_contiguous():
+                    g0 = g0.contiguous()
+    else:
+        split_sizes = [2 * kd + vd]
+        if not split_decay:
+            split_sizes.append(hv)
+        if not split_bw:
+            split_sizes.extend([br, br] if br > 0 else [kd, vd])
+        split_sizes.append(hv)
+
+        if (
+            not getattr(self, "fuses_in_norm", False)
+            and type(self.in_proj) is nn.Linear
+            and self.in_proj.bias is None
+        ):
             x_norm = x
-        parts = list(proj.split(split_sizes, dim=-1))
-    cursor = 0
-    qkv_raw = parts[cursor]
-    cursor += 1
-    if split_decay:
-        assert self.f_down is not None
-        f0 = self.f_down(x_norm)
-    else:
-        f0 = parts[cursor]
+            parts = list(_FusedSplitLinearFunc.apply(x, self.in_proj.weight, tuple(split_sizes)))
+        else:
+            _GDN2_FRONTEND_STATS["split_linear_fallback_hits"] += 1
+            if getattr(self, "fuses_in_norm", False) and needs_norm_out:
+                proj, x_norm = self.in_proj(x)
+            else:
+                proj = self.in_proj(x)
+                x_norm = x
+            parts = list(proj.split(split_sizes, dim=-1))
+        cursor = 0
+        qkv_raw = parts[cursor]
         cursor += 1
-    if split_bw:
-        assert self.bw_proj is not None
-        b_flat, w_flat = self.bw_proj(x_norm).split([kd, vd], dim=-1)
-    else:
-        b_flat = parts[cursor]
-        w_flat = parts[cursor + 1]
-        cursor += 2
-    g0 = parts[cursor]
-    if torch.is_grad_enabled() and not _in_checkpoint_replay_scope():
-        f0, g0 = f0.contiguous(), g0.contiguous()
+        if split_decay:
+            assert self.f_down is not None
+            f0 = self.f_down(x_norm)
+        else:
+            f0 = parts[cursor]
+            cursor += 1
+        if br > 0:
+            if split_bw:
+                assert self.bw_proj is not None
+                b0, w0 = self.bw_proj(x_norm).split([br, br], dim=-1)
+            else:
+                b0 = parts[cursor]
+                w0 = parts[cursor + 1]
+                cursor += 2
+            g0 = parts[cursor]
+            if torch.is_grad_enabled() and not _in_checkpoint_replay_scope():
+                f0, b0, w0, g0 = f0.contiguous(), b0.contiguous(), w0.contiguous(), g0.contiguous()
+            b_flat = self.b_up(b0)
+            w_flat = self.w_up(w0)
+        else:
+            if split_bw:
+                assert self.bw_proj is not None
+                b_flat, w_flat = self.bw_proj(x_norm).split([kd, vd], dim=-1)
+            else:
+                b_flat = parts[cursor]
+                w_flat = parts[cursor + 1]
+                cursor += 2
+            g0 = parts[cursor]
+            if torch.is_grad_enabled() and not _in_checkpoint_replay_scope():
+                f0, g0 = f0.contiguous(), g0.contiguous()
 
     raw_g = self.f_up(f0).view(B, T, self.num_heads, self.head_k_dim)
 
@@ -290,6 +447,7 @@ def fuse_gdn2_frontend(
     *,
     split_decay: bool = False,
     split_bw: bool = False,
+    split_te_outputs: bool = False,
     fuse_in_norm: bool = False,
     in_norm: nn.Module | None = None,
 ) -> GDN2Attention:
@@ -297,18 +455,23 @@ def fuse_gdn2_frontend(
         raise RuntimeError("GDN-2 frontend is already fused")
 
     kd, vd, hv = attn.key_dim, attn.value_dim, attn.head_v_dim
+    br = int(getattr(attn, "bw_rank", 0) or 0)
     ref = attn.q_proj.weight
     factory = {"device": ref.device, "dtype": ref.dtype}
 
     in_sources: list[nn.Module] = [attn.q_proj, attn.k_proj, attn.v_proj]
-    if not split_decay:
-        in_sources.append(attn.f_proj[0])
-    if not split_bw:
-        in_sources.extend([attn.b_proj, attn.w_proj])
-    in_sources.append(attn.g_proj[0])
+    if not split_te_outputs:
+        if not split_decay:
+            in_sources.append(attn.f_proj[0])
+        if not split_bw:
+            if br > 0:
+                in_sources.extend([attn.b_proj[0], attn.w_proj[0]])
+            else:
+                in_sources.extend([attn.b_proj, attn.w_proj])
+        in_sources.append(attn.g_proj[0])
 
     in_out = sum(int(m.weight.shape[0]) for m in in_sources)
-    needs_norm_out = bool(split_decay or split_bw)
+    needs_norm_out = bool(split_decay or split_bw or split_te_outputs)
 
     fused_norm_linear = None
     if fuse_in_norm:
@@ -343,22 +506,126 @@ def fuse_gdn2_frontend(
     in_proj.train(attn.q_proj.training)
 
     f_down = None
-    if split_decay:
-        f_down = nn.Linear(attn.hidden_size, hv, bias=False, **factory)
-        with torch.no_grad():
-            f_down.weight.copy_(attn.f_proj[0].weight)
-        f_down.weight.requires_grad_(attn.f_proj[0].weight.requires_grad)
-        f_down.train(attn.f_proj[0].training)
-
+    g_down = None
+    fg_down = None
+    fgbw_down = None
+    b_down = None
+    w_down = None
+    b_up = None
+    w_up = None
     bw_proj = None
-    if split_bw:
-        bw_proj = nn.Linear(attn.hidden_size, kd + vd, bias=False, **factory)
+    b_proj_mod = None
+    w_proj_mod = None
+    if br > 0:
+        b0_src, b1_src = attn.b_proj[0], attn.b_proj[1]
+        w0_src, w1_src = attn.w_proj[0], attn.w_proj[1]
+        b_up = nn.Linear(br, kd, bias=False, **factory)
+        w_up = nn.Linear(br, vd, bias=False, **factory)
         with torch.no_grad():
-            bw_proj.weight.copy_(torch.cat([attn.b_proj.weight, attn.w_proj.weight], dim=0))
-        bw_proj.weight.requires_grad_(
-            attn.b_proj.weight.requires_grad or attn.w_proj.weight.requires_grad
-        )
-        bw_proj.train(attn.b_proj.training)
+            b_up.weight.copy_(b1_src.weight)
+            w_up.weight.copy_(w1_src.weight)
+        b_up.weight.requires_grad_(b1_src.weight.requires_grad)
+        w_up.weight.requires_grad_(w1_src.weight.requires_grad)
+        b_up.train(b1_src.training)
+        w_up.train(w1_src.training)
+
+        if split_te_outputs:
+            if split_decay and os.environ.get("GDN2_FP8_FUSE_FG_DOWN", "1") == "1":
+                fgbw_down = nn.Linear(attn.hidden_size, 2 * hv + 2 * br, bias=False, **factory)
+                with torch.no_grad():
+                    fgbw_down.weight.copy_(
+                        torch.cat(
+                            [attn.f_proj[0].weight, b0_src.weight, w0_src.weight, attn.g_proj[0].weight],
+                            dim=0,
+                        )
+                    )
+                fgbw_down.weight.requires_grad_(
+                    attn.f_proj[0].weight.requires_grad
+                    or b0_src.weight.requires_grad
+                    or w0_src.weight.requires_grad
+                    or attn.g_proj[0].weight.requires_grad
+                )
+                fgbw_down.train(attn.f_proj[0].training)
+            else:
+                f_down = nn.Linear(attn.hidden_size, hv, bias=False, **factory)
+                b_down = nn.Linear(attn.hidden_size, br, bias=False, **factory)
+                w_down = nn.Linear(attn.hidden_size, br, bias=False, **factory)
+                g_down = nn.Linear(attn.hidden_size, hv, bias=False, **factory)
+                with torch.no_grad():
+                    f_down.weight.copy_(attn.f_proj[0].weight)
+                    b_down.weight.copy_(b0_src.weight)
+                    w_down.weight.copy_(w0_src.weight)
+                    g_down.weight.copy_(attn.g_proj[0].weight)
+                f_down.weight.requires_grad_(attn.f_proj[0].weight.requires_grad)
+                b_down.weight.requires_grad_(b0_src.weight.requires_grad)
+                w_down.weight.requires_grad_(w0_src.weight.requires_grad)
+                g_down.weight.requires_grad_(attn.g_proj[0].weight.requires_grad)
+                f_down.train(attn.f_proj[0].training)
+                b_down.train(b0_src.training)
+                w_down.train(w0_src.training)
+                g_down.train(attn.g_proj[0].training)
+        else:
+            if split_decay:
+                f_down = nn.Linear(attn.hidden_size, hv, bias=False, **factory)
+                with torch.no_grad():
+                    f_down.weight.copy_(attn.f_proj[0].weight)
+                f_down.weight.requires_grad_(attn.f_proj[0].weight.requires_grad)
+                f_down.train(attn.f_proj[0].training)
+
+            if split_bw:
+                bw_proj = nn.Linear(attn.hidden_size, 2 * br, bias=False, **factory)
+                with torch.no_grad():
+                    bw_proj.weight.copy_(torch.cat([b0_src.weight, w0_src.weight], dim=0))
+                bw_proj.weight.requires_grad_(
+                    b0_src.weight.requires_grad or w0_src.weight.requires_grad
+                )
+                bw_proj.train(b0_src.training)
+    elif split_te_outputs:
+        b_proj_mod = nn.Linear(attn.hidden_size, kd, bias=False, **factory)
+        w_proj_mod = nn.Linear(attn.hidden_size, vd, bias=False, **factory)
+        with torch.no_grad():
+            b_proj_mod.weight.copy_(attn.b_proj.weight)
+            w_proj_mod.weight.copy_(attn.w_proj.weight)
+        b_proj_mod.weight.requires_grad_(attn.b_proj.weight.requires_grad)
+        w_proj_mod.weight.requires_grad_(attn.w_proj.weight.requires_grad)
+        b_proj_mod.train(attn.b_proj.training)
+        w_proj_mod.train(attn.w_proj.training)
+        if split_decay and os.environ.get("GDN2_FP8_FUSE_FG_DOWN", "1") == "1":
+            fg_down = nn.Linear(attn.hidden_size, 2 * hv, bias=False, **factory)
+            with torch.no_grad():
+                fg_down.weight.copy_(
+                    torch.cat([attn.f_proj[0].weight, attn.g_proj[0].weight], dim=0)
+                )
+            fg_down.weight.requires_grad_(
+                attn.f_proj[0].weight.requires_grad or attn.g_proj[0].weight.requires_grad
+            )
+            fg_down.train(attn.f_proj[0].training)
+        else:
+            f_down = nn.Linear(attn.hidden_size, hv, bias=False, **factory)
+            g_down = nn.Linear(attn.hidden_size, hv, bias=False, **factory)
+            with torch.no_grad():
+                f_down.weight.copy_(attn.f_proj[0].weight)
+                g_down.weight.copy_(attn.g_proj[0].weight)
+            f_down.weight.requires_grad_(attn.f_proj[0].weight.requires_grad)
+            g_down.weight.requires_grad_(attn.g_proj[0].weight.requires_grad)
+            f_down.train(attn.f_proj[0].training)
+            g_down.train(attn.g_proj[0].training)
+    else:
+        if split_decay:
+            f_down = nn.Linear(attn.hidden_size, hv, bias=False, **factory)
+            with torch.no_grad():
+                f_down.weight.copy_(attn.f_proj[0].weight)
+            f_down.weight.requires_grad_(attn.f_proj[0].weight.requires_grad)
+            f_down.train(attn.f_proj[0].training)
+
+        if split_bw:
+            bw_proj = nn.Linear(attn.hidden_size, kd + vd, bias=False, **factory)
+            with torch.no_grad():
+                bw_proj.weight.copy_(torch.cat([attn.b_proj.weight, attn.w_proj.weight], dim=0))
+            bw_proj.weight.requires_grad_(
+                attn.b_proj.weight.requires_grad or attn.w_proj.weight.requires_grad
+            )
+            bw_proj.train(attn.b_proj.training)
 
     f_up = nn.Linear(hv, kd, bias=False, **factory)
     g_up = nn.Linear(hv, vd, bias=True, **factory)
@@ -390,13 +657,24 @@ def fuse_gdn2_frontend(
 
     attn.in_proj = in_proj
     attn.f_down = f_down
+    attn.g_down = g_down
+    attn.fg_down = fg_down
+    attn.fgbw_down = fgbw_down
+    attn.b_down = b_down
+    attn.w_down = w_down
+    attn.b_up = b_up
+    attn.w_up = w_up
     attn.bw_proj = bw_proj
+    if split_te_outputs:
+        attn.b_proj = b_proj_mod
+        attn.w_proj = w_proj_mod
     attn.f_up = f_up
     attn.g_up = g_up
     if qkv_conv1d is not None:
         attn.qkv_conv1d = qkv_conv1d
     attn._split_decay_from_in_proj = bool(split_decay)
     attn._split_bw_from_in_proj = bool(split_bw)
+    attn._split_te_outputs = bool(split_te_outputs)
     attn.fused = True
     attn._project_qkv_gates = types.MethodType(fused_gdn2_project, attn)
     return attn
@@ -420,45 +698,72 @@ def export_unfused_frontend(attn: GDN2Attention, prefix: str = "") -> dict:
     if getattr(attn, "fuses_in_norm", False):
         raise RuntimeError("Cannot export unfused frontend when fuses_in_norm=True (would drop layer_norm_weight)")
     kd, vd, hv = attn.key_dim, attn.value_dim, attn.head_v_dim
+    br = int(getattr(attn, "bw_rank", 0) or 0)
     split_decay = bool(getattr(attn, "_split_decay_from_in_proj", False))
     split_bw = bool(getattr(attn, "_split_bw_from_in_proj", False))
 
-    split_sizes = [kd, kd, vd]
-    if not split_decay:
+    if getattr(attn, "_split_te_outputs", False):
+        q, k, v = torch.split(attn.in_proj.weight.detach(), [kd, kd, vd], dim=0)
+        if br > 0:
+            if getattr(attn, "fgbw_down", None) is not None:
+                f0, b, wp, g0 = torch.split(attn.fgbw_down.weight.detach(), [hv, br, br, hv], dim=0)
+            else:
+                f0 = attn.f_down.weight.detach()
+                b = attn.b_down.weight.detach()
+                wp = attn.w_down.weight.detach()
+                g0 = attn.g_down.weight.detach()
+        else:
+            b = attn.b_proj.weight.detach()
+            wp = attn.w_proj.weight.detach()
+            if getattr(attn, "fg_down", None) is not None:
+                f0, g0 = torch.split(attn.fg_down.weight.detach(), [hv, hv], dim=0)
+            else:
+                f0 = attn.f_down.weight.detach()
+                g0 = attn.g_down.weight.detach()
+    else:
+        split_sizes = [kd, kd, vd]
+        if not split_decay:
+            split_sizes.append(hv)
+        if not split_bw:
+            split_sizes.extend([br, br] if br > 0 else [kd, vd])
         split_sizes.append(hv)
-    if not split_bw:
-        split_sizes.extend([kd, vd])
-    split_sizes.append(hv)
 
-    parts = list(torch.split(attn.in_proj.weight.detach(), split_sizes, dim=0))
-    q, k, v = parts[0], parts[1], parts[2]
-    cursor = 3
-    if split_decay:
-        assert attn.f_down is not None
-        f0 = attn.f_down.weight.detach()
-    else:
-        f0 = parts[cursor]
-        cursor += 1
-    if split_bw:
-        assert attn.bw_proj is not None
-        b, wp = torch.split(attn.bw_proj.weight.detach(), [kd, vd], dim=0)
-    else:
-        b, wp = parts[cursor], parts[cursor + 1]
-        cursor += 2
-    g0 = parts[cursor]
+        parts = list(torch.split(attn.in_proj.weight.detach(), split_sizes, dim=0))
+        q, k, v = parts[0], parts[1], parts[2]
+        cursor = 3
+        if split_decay:
+            assert attn.f_down is not None
+            f0 = attn.f_down.weight.detach()
+        else:
+            f0 = parts[cursor]
+            cursor += 1
+        if split_bw:
+            assert attn.bw_proj is not None
+            b, wp = torch.split(attn.bw_proj.weight.detach(), [br, br] if br > 0 else [kd, vd], dim=0)
+        else:
+            b, wp = parts[cursor], parts[cursor + 1]
+            cursor += 2
+        g0 = parts[cursor]
 
     out = {
         f"{prefix}q_proj.weight": q.clone(),
         f"{prefix}k_proj.weight": k.clone(),
         f"{prefix}v_proj.weight": v.clone(),
         f"{prefix}f_proj.0.weight": f0.clone(),
-        f"{prefix}b_proj.weight": b.clone(),
-        f"{prefix}w_proj.weight": wp.clone(),
         f"{prefix}g_proj.0.weight": g0.clone(),
         f"{prefix}f_proj.1.weight": attn.f_up.weight.detach().clone(),
         f"{prefix}g_proj.1.weight": attn.g_up.weight.detach().clone(),
         f"{prefix}g_proj.1.bias": attn.g_up.bias.detach().clone(),
     }
+    if br > 0:
+        assert attn.b_up is not None and attn.w_up is not None
+        out[f"{prefix}b_proj.0.weight"] = b.clone()
+        out[f"{prefix}b_proj.1.weight"] = attn.b_up.weight.detach().clone()
+        out[f"{prefix}w_proj.0.weight"] = wp.clone()
+        out[f"{prefix}w_proj.1.weight"] = attn.w_up.weight.detach().clone()
+    else:
+        out[f"{prefix}b_proj.weight"] = b.clone()
+        out[f"{prefix}w_proj.weight"] = wp.clone()
     if attn.use_short_conv:
         cw = attn.qkv_conv1d.conv.weight.detach()
         cb = attn.qkv_conv1d.conv.bias.detach()

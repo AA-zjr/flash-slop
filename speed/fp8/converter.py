@@ -98,7 +98,7 @@ def _read_precision_policies(config: Any) -> dict[str, str]:
     policies = {
         "gdn2_decay": str(getattr(config, "gdn2_decay_precision", "bf16")).lower(),
         "gdn2_bw": str(getattr(config, "gdn2_bw_precision", "fp8")).lower(),
-        "gdn2_out_gate": str(getattr(config, "gdn2_out_gate_precision", "fp8")).lower(),
+        "gdn2_out_gate": str(getattr(config, "gdn2_out_gate_precision", "bf16")).lower(),
         "mla_qkv_a": str(getattr(config, "mla_qkv_a_precision", "bf16")).lower(),
     }
     for key, val in policies.items():
@@ -246,7 +246,7 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
                 f"Transformer Engine MXFP8 is unavailable on this GPU/runtime: {mx_reason}"
             )
 
-    scope = str(getattr(config, "fp8_scope", "mlp_mla_kda_qkv_o")).lower()
+    scope = str(getattr(config, "fp8_scope", "mlp_kda_qkv_o")).lower()
     if scope not in VALID_FP8_SCOPES:
         raise RuntimeError(
             f"FP8_SCOPE must be one of {sorted(VALID_FP8_SCOPES)}, got {scope!r}"
@@ -297,11 +297,27 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
             if rel in {"in_proj", "q_proj", "k_proj", "v_proj", "o_proj"}:
                 return True
             if rel in {"b_proj", "w_proj", "bw_proj"}:
+                if int(getattr(attn_mod, "bw_rank", 0) or 0) > 0:
+                    return False
                 return policies["gdn2_bw"] == "fp8"
             if rel in {"g_up", "g_proj.0", "g_proj.1"}:
                 return policies["gdn2_out_gate"] == "fp8"
             if rel in {"f_down", "f_up", "f_proj.0", "f_proj.1"}:
                 return policies["gdn2_decay"] == "fp8"
+            if rel in {
+                "g_down",
+                "fg_down",
+                "fgbw_down",
+                "b_down",
+                "w_down",
+                "b_up",
+                "w_up",
+                "b_proj.0",
+                "b_proj.1",
+                "w_proj.0",
+                "w_proj.1",
+            }:
+                return False
             return False
         return False
 
@@ -487,7 +503,7 @@ def verify_fp8_precision_contract(model: nn.Module, config: Any) -> dict[str, An
     if not bool(getattr(config, "fp8_enabled", False)):
         return coverage
 
-    scope = str(getattr(config, "fp8_scope", "mlp_mla_kda_qkv_o")).lower()
+    scope = str(getattr(config, "fp8_scope", "mlp_kda_qkv_o")).lower()
     include_mtp = bool(getattr(config, "fp8_include_mtp", False))
     mla_fuse_gate_o = bool(getattr(config, "mla_fuse_gate_o_proj", True))
     policies = _read_precision_policies(config)
@@ -527,12 +543,40 @@ def verify_fp8_precision_contract(model: nn.Module, config: Any) -> dict[str, An
                     policies["gdn2_decay"] == "fp8",
                     "gdn2.decay",
                 )
-                _expect(
-                    f"{fqn}.bw_proj",
-                    getattr(mod, "bw_proj", None),
-                    policies["gdn2_bw"] == "fp8",
-                    "gdn2.bw",
-                )
+                bw_rank = int(getattr(mod, "bw_rank", 0) or 0)
+                if bw_rank > 0:
+                    _expect(f"{fqn}.fgbw_down", getattr(mod, "fgbw_down", None), False, "gdn2.fgbw_down")
+                    _expect(f"{fqn}.b_down", getattr(mod, "b_down", None), False, "gdn2.b_down")
+                    _expect(f"{fqn}.w_down", getattr(mod, "w_down", None), False, "gdn2.w_down")
+                    _expect(f"{fqn}.g_down", getattr(mod, "g_down", None), False, "gdn2.g_down")
+                    _expect(f"{fqn}.bw_proj", getattr(mod, "bw_proj", None), False, "gdn2.bw_down")
+                    _expect(f"{fqn}.b_up", getattr(mod, "b_up", None), False, "gdn2.b_up")
+                    _expect(f"{fqn}.w_up", getattr(mod, "w_up", None), False, "gdn2.w_up")
+                elif getattr(mod, "_split_te_outputs", False):
+                    fg_down_mod = getattr(mod, "fg_down", None)
+                    if fg_down_mod is not None:
+                        _expect(f"{fqn}.fg_down", fg_down_mod, False, "gdn2.fg_down")
+                    else:
+                        _expect(f"{fqn}.g_down", getattr(mod, "g_down", None), False, "gdn2.g_down")
+                    _expect(
+                        f"{fqn}.b_proj",
+                        getattr(mod, "b_proj", None),
+                        policies["gdn2_bw"] == "fp8",
+                        "gdn2.bw",
+                    )
+                    _expect(
+                        f"{fqn}.w_proj",
+                        getattr(mod, "w_proj", None),
+                        policies["gdn2_bw"] == "fp8",
+                        "gdn2.bw",
+                    )
+                else:
+                    _expect(
+                        f"{fqn}.bw_proj",
+                        getattr(mod, "bw_proj", None),
+                        policies["gdn2_bw"] == "fp8",
+                        "gdn2.bw",
+                    )
                 _expect(
                     f"{fqn}.g_up",
                     getattr(mod, "g_up", None),
@@ -542,13 +586,19 @@ def verify_fp8_precision_contract(model: nn.Module, config: Any) -> dict[str, An
             else:
                 for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
                     _expect(f"{fqn}.{name}", getattr(mod, name, None), True, f"gdn2.{name}")
+                bw_rank = int(getattr(mod, "bw_rank", 0) or 0)
                 for name in ("b_proj", "w_proj"):
-                    _expect(
-                        f"{fqn}.{name}",
-                        getattr(mod, name, None),
-                        policies["gdn2_bw"] == "fp8",
-                        "gdn2.bw",
-                    )
+                    sub_mod = getattr(mod, name, None)
+                    if bw_rank > 0 and isinstance(sub_mod, nn.Sequential):
+                        for idx, sub in enumerate(sub_mod):
+                            _expect(f"{fqn}.{name}.{idx}", sub, False, "gdn2.bw_lowrank")
+                    else:
+                        _expect(
+                            f"{fqn}.{name}",
+                            sub_mod,
+                            policies["gdn2_bw"] == "fp8",
+                            "gdn2.bw",
+                        )
                 f_proj = getattr(mod, "f_proj", None)
                 if f_proj is not None:
                     for idx, sub in enumerate(f_proj):

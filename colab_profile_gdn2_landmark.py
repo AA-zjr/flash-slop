@@ -322,6 +322,8 @@ def estimate_model_flops_per_step(
     mixer: str,
     kda_to_mla_ratio: int = 3,
     linear_head_dim: int = 128,
+    linear_expand_v: float = 1.0,
+    gdn2_bw_rank: int = 0,
     mla_kv_rank: int = 256,
     mla_q_rank: int = 256,
     mla_nope_dim: int = 48,
@@ -350,21 +352,31 @@ def estimate_model_flops_per_step(
     D = n_embd
     H = n_head
     Dk = linear_head_dim
-    V_lin = linear_head_dim
+    V_lin = max(1, int(round(linear_head_dim * float(linear_expand_v)))) if mixer.lower() == "gdn2" else linear_head_dim
     kd = H * Dk
     vd = H * V_lin
 
     # Forward FLOPs per chunk (1 pass)
     # 1) Linear attention layer (GDN-2 or KDA)
     if mixer.lower() == "gdn2":
-        # in_proj: D -> 3*kd + 2*vd + 2*V_lin; f_up: V_lin->kd; g_up: V_lin->vd; o_proj: vd->D
-        lin_proj_params = D * (3 * kd + 2 * vd + 2 * V_lin) + V_lin * (kd + vd) + vd * D
+        bw_r = max(0, int(gdn2_bw_rank))
+        if bw_r > 0:
+            # in_proj (Q,K,V): 2*kd+vd; f_down/g_down: 2*V_lin; b_down/w_down: 2*bw_r; ups; o_proj
+            lin_proj_params = (
+                D * (2 * kd + vd + 2 * V_lin + 2 * bw_r)
+                + V_lin * (kd + vd)
+                + bw_r * (kd + vd)
+                + vd * D
+            )
+        else:
+            # in_proj: D -> 3*kd + 2*vd + 2*V_lin; f_up: V_lin->kd; g_up: V_lin->vd; o_proj: vd->D
+            lin_proj_params = D * (3 * kd + 2 * vd + 2 * V_lin) + V_lin * (kd + vd) + vd * D
     else:
         # KDA: q,k,v (3*kd), f_a/f_b, beta, g_a/g_b, o_proj
         lin_proj_params = D * (3 * kd + 2 * V_lin + H) + V_lin * (kd + vd) + vd * D
     lin_proj_fwd = 2.0 * n_tok_chunk * lin_proj_params
-    # Chunk recurrence core (BT=64): intra-chunk QK/KV + inter-chunk state matmuls ~ 8 * B * T * H * Dk^2
-    lin_core_fwd = 8.0 * n_tok_chunk * H * Dk * Dk
+    # Chunk recurrence core (BT=64): intra-chunk QK/KV + inter-chunk state matmuls ~ 4*B*T*H*Dk*(Dk + V_lin)
+    lin_core_fwd = 4.0 * n_tok_chunk * H * Dk * (Dk + V_lin)
     one_lin_fwd = lin_proj_fwd + lin_core_fwd
 
     # 2) MLA layer
@@ -1430,9 +1442,10 @@ def _build_e2e_config(
     cfg.kimi_linear_enabled = True
     cfg.kda_to_mla_ratio = 3
     cfg.kda_mixer = mixer.lower()
-    cfg.gdn2_head_dim = 128
-    cfg.gdn2_expand_v = 1.0
-    cfg.gdn2_num_v_heads = int(n_head)
+    cfg.gdn2_head_dim = int(os.environ.get("GDN2_HEAD_DIM", "64"))
+    cfg.gdn2_expand_v = float(os.environ.get("GDN2_EXPAND_V", "2.0"))
+    cfg.gdn2_num_v_heads = int(os.environ.get("GDN2_NUM_V_HEADS", "0") or n_head)
+    cfg.gdn2_bw_rank = int(os.environ.get("GDN2_BW_RANK", "128"))
     cfg.gdn2_short_conv_kernel_size = 4
     cfg.gdn2_use_short_conv = True
     cfg.gdn2_allow_neg_eigval = False
@@ -1442,7 +1455,10 @@ def _build_e2e_config(
     cfg.gdn2_fuse_in_norm = bool(gdn2_fuse_in_norm and use_te)
     cfg.gdn2_decay_precision = "bf16"
     cfg.gdn2_bw_precision = "fp8" if eff_prec == "fp8" else "bf16"
-    cfg.gdn2_out_gate_precision = "fp8" if eff_prec == "fp8" else "bf16"
+    _out_gate_env = (os.environ.get("GDN2_OUT_GATE_PRECISION") or "").strip().lower()
+    cfg.gdn2_out_gate_precision = (
+        (_out_gate_env if _out_gate_env else "bf16") if eff_prec == "fp8" else "bf16"
+    )
     cfg.kda_head_dim = 128
     cfg.kda_use_fla = True
     cfg.kda_require_fla = False
@@ -1482,15 +1498,24 @@ def _build_e2e_config(
     cfg.mla_qk_rope_head_dim = 16
     cfg.mla_v_head_dim = 64
     cfg.mla_fuse_qkv_rope_pack = True
-    cfg.mla_fuse_gate_o_proj = (eff_prec != "fp8")
     cfg.mla_recompute_prefix = "auto"
 
     # Precision & fusion flags (mutually exclusive & Colab-safe)
     cfg.fp8_enabled = (eff_prec == "fp8")
     cfg.sm120_fp4_enabled = (eff_prec == "nvfp4")
-    cfg.fp8_recipe = "current" if cc >= (8, 9) else "delayed"
+    _fp8_recipe_env = (os.environ.get("TE_FP8_RECIPE") or "").strip().lower()
+    cfg.fp8_recipe = _fp8_recipe_env if _fp8_recipe_env else "delayed"
     cfg.fp8_format = "hybrid"
-    cfg.fp8_scope = "mlp_mla_kda_qkv_o"
+    _fp8_scope_env = (os.environ.get("FP8_SCOPE") or "").strip().lower()
+    cfg.fp8_scope = _fp8_scope_env if _fp8_scope_env else "mlp_kda_qkv_o"
+    _mla_in_fp8 = (eff_prec == "fp8") and (
+        cfg.fp8_scope in ("mla_proj", "mlp_mla", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear")
+    )
+    _mla_gate_env = (os.environ.get("MLA_FUSE_GATE_O_PROJ") or "").strip().lower()
+    cfg.mla_fuse_gate_o_proj = (
+        (_mla_gate_env in ("1", "true", "yes")) if _mla_gate_env else (not _mla_in_fp8)
+    )
+    cfg.fp8_include_mtp = (eff_prec == "fp8")
     cfg.fp8_cache_weights = True
     cfg.fp8_require_full_coverage = False
     cfg.fused_mlp_enabled = bool(use_te)
@@ -1563,6 +1588,8 @@ def _build_e2e_config(
             mtp_checkpoint_block=_mtp_ckpt_env if _mtp_ckpt_env else "auto",
             gdn2_exclude_o_proj=_excl_o_env,
             muon_offload_cpu=bool(muon_offload_cpu),
+            expand_v=cfg.gdn2_expand_v,
+            gdn2_bw_rank=cfg.gdn2_bw_rank,
         )
         outer_ords = plan["gdn2_outer_ckpt_ordinals"]
         cfg.gdn2_outer_ckpt_ordinals = outer_ords if outer_ords else None
@@ -1603,13 +1630,21 @@ def _build_e2e_config(
         cfg.gdn2_checkpoint_exclude_o_proj = _excl_o_env if _excl_o_env else "auto"
     cfg.kda_block_checkpoint_offset = int(os.environ.get("KDA_BLOCK_CHECKPOINT_OFFSET", "0")) % cfg.kda_block_checkpoint_stride
     cfg.mla_block_checkpoint = bool(cfg.activation_checkpoint_mode != "off")
-    cfg.fp8_mlp_checkpoint = "auto" if cfg.activation_checkpoint_mode != "off" else "0"
+    cfg.fp8_mlp_checkpoint = os.environ.get(
+        "FP8_MLP_CHECKPOINT",
+        "auto" if cfg.activation_checkpoint_mode != "off" else "0",
+    ).strip().lower()
 
     # MTP & Loss
     cfg.mtp_enabled = bool(mtp_enabled)
     cfg.mtp_depth = 1
     cfg.mtp_loss_weight = 0.1
     cfg.mtp_compile = False
+    _mtp_pad_default = 16 if (cfg.fp8_enabled and cfg.fp8_include_mtp) else 1
+    _mtp_pad = max(1, int(os.environ.get("MTP_PAD_TO_MULTIPLE", str(_mtp_pad_default))))
+    if cfg.fp8_enabled and cfg.fp8_include_mtp and (_mtp_pad % 16 != 0):
+        _mtp_pad = ((_mtp_pad + 15) // 16) * 16
+    cfg.mtp_pad_to_multiple = _mtp_pad
     req_loss = os.environ.get("LOSS_BACKEND", "cut").strip().lower()
     if req_loss == "cut" and not use_cutce:
         req_loss = "fused_chunked"
@@ -1623,6 +1658,9 @@ def _build_e2e_config(
         "loss_backend": cfg.loss_backend,
         "fused_mlp_enabled": cfg.fused_mlp_enabled,
         "gdn2_fuse_in_norm": cfg.gdn2_fuse_in_norm,
+        "gdn2_head_dim": cfg.gdn2_head_dim,
+        "gdn2_expand_v": cfg.gdn2_expand_v,
+        "gdn2_bw_rank": cfg.gdn2_bw_rank,
         "training_real_context_size": cfg.training_real_context_size,
         "logical_context_size": cfg.logical_context_size,
         "logical_context_chunks": cfg.logical_context_chunks,
@@ -1967,7 +2005,7 @@ def run_e2e_anatomy(
                 optimizer = CompositeOptimizer([("muon", r17), ("aux_lion8bit", aux_opt)])
                 opt_pinned_host_bytes = sum(p.numel() * p.element_size() for p in muon_params)
             except Exception as exc:
-                if muon_offload_mode == "1":
+                if muon_offload == "1":
                     raise RuntimeError(f"--muon-offload 1 requested but R17PinnedHostMuon failed: {exc!r}") from exc
                 res["errors"].append(f"r17_muon_fallback: {exc!r}")
                 optimizer = _SimpleGPUMuonAdamW(torch_mod, muon_params, aux_params, group_size=4)
@@ -2057,7 +2095,7 @@ def run_e2e_anatomy(
         if cfg.fp8_enabled:
             try:
                 from speed.fp8 import te_fp8_autocast_context
-                fp8_ctx_factory = lambda: te_fp8_autocast_context(enabled=True)
+                fp8_ctx_factory = te_fp8_autocast_context
             except Exception:
                 fp8_ctx_factory = contextlib.nullcontext
 
@@ -2084,6 +2122,8 @@ def run_e2e_anatomy(
             mixer=cfg.kda_mixer,
             kda_to_mla_ratio=cfg.kda_to_mla_ratio,
             linear_head_dim=cfg.gdn2_head_dim if cfg.kda_mixer == "gdn2" else cfg.kda_head_dim,
+            linear_expand_v=cfg.gdn2_expand_v if cfg.kda_mixer == "gdn2" else 1.0,
+            gdn2_bw_rank=cfg.gdn2_bw_rank if cfg.kda_mixer == "gdn2" else 0,
             mla_kv_rank=cfg.mla_kv_rank,
             mla_q_rank=cfg.mla_q_rank,
             mla_nope_dim=cfg.mla_qk_nope_head_dim,
@@ -2100,7 +2140,13 @@ def run_e2e_anatomy(
                 if getattr(cfg, "gdn2_outer_ckpt_ordinals", None) is not None
                 else None
             ),
-            checkpoint_mla_mlp=(cfg.fp8_enabled and cfg.activation_checkpoint_mode != "off"),
+            checkpoint_mla_mlp=bool(
+                cfg.fp8_enabled
+                and (
+                    cfg.fp8_mlp_checkpoint == "1"
+                    or (cfg.fp8_mlp_checkpoint == "auto" and gpu.vram_gib < 40.0)
+                )
+            ),
             mlp_fc1_recompute_trunk_count=sum(
                 1 for idx in (getattr(cfg, "mlp_recompute_fc1_blocks", None) or ()) if int(idx) < int(cfg.n_layer)
             ),
@@ -2292,10 +2338,22 @@ def run_e2e_anatomy(
 
         def _pack_hook(t):
             if isinstance(t, torch_mod.Tensor) and t.is_cuda:
-                ptr = t.untyped_storage().data_ptr()
-                if ptr not in seen_ptrs:
-                    seen_ptrs.add(ptr)
-                    saved_records.append((ptr, t.numel() * t.element_size(), tuple(t.shape), str(t.dtype).replace("torch.", "")))
+                try:
+                    raw = getattr(t, "_data", None)
+                    stor_t = raw if isinstance(raw, torch_mod.Tensor) else t
+                    ptr = stor_t.untyped_storage().data_ptr()
+                    if ptr not in seen_ptrs:
+                        seen_ptrs.add(ptr)
+                        dt_label = (
+                            f"{type(t).__name__}({str(stor_t.dtype).replace('torch.', '')})"
+                            if raw is not None
+                            else str(t.dtype).replace("torch.", "")
+                        )
+                        saved_records.append(
+                            (ptr, stor_t.numel() * stor_t.element_size(), tuple(t.shape), dt_label)
+                        )
+                except Exception:
+                    pass
             return t
 
         torch_mod.cuda.reset_peak_memory_stats()
@@ -2665,6 +2723,11 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
+            from speed.fp8 import get_fp8_gemm_accum_config
+            res["runtime_counters"]["fp8_gemm_accum"] = get_fp8_gemm_accum_config()
+        except Exception:
+            pass
+        try:
             from speed.mla.rope import get_rope_stats
             res["runtime_counters"]["rope"] = get_rope_stats(reset=False)
         except Exception:
@@ -3024,10 +3087,22 @@ def run_gdn2_suite(
 
         def _pack_hook(t):
             if isinstance(t, torch_mod.Tensor) and t.is_cuda:
-                ptr = t.untyped_storage().data_ptr()
-                if ptr not in seen_ptrs:
-                    seen_ptrs.add(ptr)
-                    saved_records.append((ptr, t.numel() * t.element_size(), tuple(t.shape), str(t.dtype).replace("torch.", "")))
+                try:
+                    raw = getattr(t, "_data", None)
+                    stor_t = raw if isinstance(raw, torch_mod.Tensor) else t
+                    ptr = stor_t.untyped_storage().data_ptr()
+                    if ptr not in seen_ptrs:
+                        seen_ptrs.add(ptr)
+                        dt_label = (
+                            f"{type(t).__name__}({str(stor_t.dtype).replace('torch.', '')})"
+                            if raw is not None
+                            else str(t.dtype).replace("torch.", "")
+                        )
+                        saved_records.append(
+                            (ptr, stor_t.numel() * stor_t.element_size(), tuple(t.shape), dt_label)
+                        )
+                except Exception:
+                    pass
             return t
 
         attn.zero_grad(set_to_none=True)
@@ -3973,6 +4048,11 @@ def run_te_fp8_suite(
 
     M = B * T
 
+    def _fp8_autocast():
+        if hasattr(te, "autocast"):
+            return te.autocast(enabled=True, recipe=fp8_recipe)
+        return te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe)
+
     # (1) te.LayerNormLinear GDN2 1280 -> 13056
     try:
         out_gdn2 = 13056
@@ -3987,7 +4067,7 @@ def run_te_fp8_suite(
 
         y_ref = mod(x)
         y_ref = y_ref[0] if isinstance(y_ref, (tuple, list)) else y_ref
-        with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe):
+        with _fp8_autocast():
             y0 = mod(x, is_first_microbatch=True)
             y0 = y0[0] if isinstance(y0, (tuple, list)) else y0
             results["parity"].append(check_parity(torch_mod, y_ref, y0, label="te.LayerNormLinear.1280x13056.fp8_vs_bf16", max_rel_l2=0.06, min_cos=0.995))
@@ -4000,7 +4080,7 @@ def run_te_fp8_suite(
             (y[0] if isinstance(y, (tuple, list)) else y).backward(dy)
 
         def _fp8_fb():
-            with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe):
+            with _fp8_autocast():
                 y = mod(x, is_first_microbatch=False)
                 y = y[0] if isinstance(y, (tuple, list)) else y
             y.backward(dy)
@@ -4028,7 +4108,7 @@ def run_te_fp8_suite(
 
         y_ref = mlp(x)
         y_ref = y_ref[0] if isinstance(y_ref, (tuple, list)) else y_ref
-        with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe):
+        with _fp8_autocast():
             y0 = mlp(x, is_first_microbatch=True)
             y0 = y0[0] if isinstance(y0, (tuple, list)) else y0
             results["parity"].append(check_parity(torch_mod, y_ref, y0, label="te.LayerNormMLP.1280x5120x1280.fp8_vs_bf16", max_rel_l2=0.08, min_cos=0.99))
@@ -4041,7 +4121,7 @@ def run_te_fp8_suite(
             (y[0] if isinstance(y, (tuple, list)) else y).backward(dy)
 
         def _fp8_mlp_fb():
-            with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe):
+            with _fp8_autocast():
                 y = mlp(x, is_first_microbatch=False)
                 y = y[0] if isinstance(y, (tuple, list)) else y
             y.backward(dy)
@@ -4073,7 +4153,7 @@ def run_te_fp8_suite(
             bf16_lin.zero_grad(set_to_none=True)
             te_lin.zero_grad(set_to_none=True)
 
-        with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe):
+        with _fp8_autocast():
             y0 = te_lin(x, is_first_microbatch=True)[:, :logical_out]
             results["parity"].append(check_parity(torch_mod, bf16_lin(x), y0, label="te.PaddedLinear.548to560.fp8_vs_bf16", max_rel_l2=0.06, min_cos=0.995))
             y0.backward(dy)
@@ -4081,7 +4161,7 @@ def run_te_fp8_suite(
         del y0
 
         def _fp8_lin_fb():
-            with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe):
+            with _fp8_autocast():
                 y = te_lin(x, is_first_microbatch=False)[:, :logical_out]
             y.backward(dy)
 

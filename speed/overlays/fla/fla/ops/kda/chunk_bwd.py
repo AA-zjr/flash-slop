@@ -61,15 +61,21 @@ def _wy_dqkg_configs() -> list[triton.Config]:
     ]
 
 
+def _dav_configs() -> list[triton.Config]:
+    warps = [4, 8] if (check_shared_mem('ada') and not IS_NVIDIA_HOPPER) else NUM_WARPS
+    stages = [2, 3] if check_shared_mem('ada') else [2, 3, 4]
+    return [
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in warps
+        for num_stages in stages
+    ]
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
-    configs=[
-        triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in NUM_WARPS
-        for num_stages in [2, 3, 4]
-    ],
+    configs=_dav_configs(),
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV'],
     **autotune_cache_kwargs,
 )

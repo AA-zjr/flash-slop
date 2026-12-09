@@ -216,6 +216,8 @@ def plan_fine_grained_recompute_schedule(
     mtp_checkpoint_block: str = "auto",
     gdn2_exclude_o_proj: str = "auto",
     muon_offload_cpu: bool = False,
+    expand_v: float = 1.0,
+    gdn2_bw_rank: int = 0,
 ) -> dict[str, object]:
     """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
 
@@ -280,7 +282,9 @@ def plan_fine_grained_recompute_schedule(
 
     b = max(1, int(batch_size))
     s_len = max(1, int(seq_len))
-    bthd = b * s_len * max(1, int(n_head)) * max(1, int(head_dim))
+    head_v_dim = max(1, int(round(int(head_dim) * float(expand_v))))
+    bthk = b * s_len * max(1, int(n_head)) * max(1, int(head_dim))
+    bthv = b * s_len * max(1, int(n_head)) * head_v_dim
     scale = (b * s_len) / 8192.0
     nt = max(1, (s_len + 63) // 64)
 
@@ -294,7 +298,7 @@ def plan_fine_grained_recompute_schedule(
     static_b = int((static_per_layer_gib * int(n_layer) + 0.50) * (1 << 30))
     non_gdn2_b = int((eff_mlp * 140 + eff_mla * 215 + 160) * scale * (1 << 20))
     extra_loop_mem_b = (
-        (loops - 1) * n_lin * (4 * b * int(n_head) * int(head_dim) * int(head_dim))
+        (loops - 1) * n_lin * (4 * b * int(n_head) * int(head_dim) * head_v_dim)
         if (loops > 1 and int(logical_chunks) > 1)
         else 0
     )
@@ -302,14 +306,14 @@ def plan_fine_grained_recompute_schedule(
     prefix_len = max(0, (max(1, int(logical_chunks)) - 1) * s_len)
     mla_prefix_b = eff_mla * (2 * b * int(n_head) * prefix_len * 64 * 2)
 
-    h_only_save_b = 2 * b * s_len * int(n_head) * int(head_dim) + 2 * b * nt * int(n_head) * int(head_dim) * int(head_dim)
-    # Post-Wave-9 fused o_norm + in-kernel bw_sigmoid reduced GDN-2 `none` to ~37.5*bthd (~750 MiB @ 8K)
-    # while `core` retains ~23.25*bthd (~465 MiB @ 8K), matching empirical 8L/32L L4 saved_tensors to ~1%.
-    t0_b = int(37.5 * bthd)
+    h_b = 2 * b * nt * max(1, int(n_head)) * max(1, int(head_dim)) * head_v_dim
+    h_only_save_b = 2 * bthv + h_b
+    # Scaled by (bthk, bthv) so expand_v=1.0 reproduces exact Wave-9 numbers (37.5 / 23.25 / 3.25 / 1.25 * bthd).
+    t0_b = int(19.5 * bthk + 14.0 * bthv + h_b)
     t1a_b = max(0, t0_b - h_only_save_b)
-    t1b_b = int(23.25 * bthd)
-    t2_b = int(3.25 * bthd)
-    t3_b = int(1.25 * bthd)
+    t1b_b = int(12.25 * bthk + 11.0 * bthv)
+    t2_b = int(1.25 * bthk + 2.0 * bthv)
+    t3_b = int(0.625 * bthk + 0.625 * bthv)
     mlp_fc1_save_b = 4 * b * s_len * int(n_embd) * 2
 
     # Initialize per-layer states with explicit overrides applied first
@@ -473,6 +477,9 @@ def plan_fine_grained_recompute_schedule(
             "mlp_fc1_recompute_count": len(mlp_fc1_blocks),
             "mla_recompute_prefix": bool(mla_recomp),
             "exclude_o_proj": bool(exclude_o_resolved),
+            "gdn2_head_dim": int(head_dim),
+            "gdn2_head_v_dim": int(head_v_dim),
+            "gdn2_bw_rank": int(gdn2_bw_rank),
         },
     }
 
@@ -550,14 +557,15 @@ class GPTConfig:
         raise RuntimeError(
             f"FP8_MLP_CHECKPOINT must be one of '0', '1', 'auto'; got {fp8_mlp_checkpoint!r}"
         )
-    fp8_recipe = os.environ.get("TE_FP8_RECIPE", os.environ.get("FP8_RECIPE", "current")).lower()
+    fp8_recipe = os.environ.get("TE_FP8_RECIPE", os.environ.get("FP8_RECIPE", "delayed")).lower()
     fp8_format = os.environ.get("TE_FP8_FORMAT", "hybrid").lower()
     fp8_margin = int(os.environ.get("TE_FP8_MARGIN", "0"))
     fp8_amax_history_len = int(os.environ.get("TE_FP8_AMAX_HISTORY_LEN", "16"))
     fp8_amax_compute_algo = os.environ.get("TE_FP8_AMAX_COMPUTE_ALGO", "max").lower()
-    # By default convert the large MLP and attention projection GEMMs, but keep
-    # gate/beta auxiliaries, embeddings, and the tied LM head in BF16.
-    fp8_scope = os.environ.get("FP8_SCOPE", "mlp_mla_kda_qkv_o").lower()
+    # By default convert large MLP, GDN-2/KDA QKV+O+BW, and MTP projections, while
+    # keeping MLA (2% params; keeps fused MLA pipeline active), GDN-2 gates, embeddings,
+    # and the tied LM head in BF16.
+    fp8_scope = os.environ.get("FP8_SCOPE", "mlp_kda_qkv_o").lower()
     fp8_include_mtp = os.environ.get("FP8_INCLUDE_MTP", "1" if fp8_enabled else "0") == "1"
     fp8_cache_weights = os.environ.get("TE_FP8_CACHE_WEIGHTS", "1") == "1"
     fp8_require_full_coverage = os.environ.get("FP8_REQUIRE_FULL_COVERAGE", "0") == "1"
@@ -600,8 +608,11 @@ class GPTConfig:
     fused_mlp_enabled = os.environ.get("FUSED_MLP", "1") == "1"
     fused_mlp_backend = os.environ.get("FUSED_MLP_BACKEND", "te").lower()
     mla_fuse_qkv_rope_pack = os.environ.get("MLA_FUSE_QKV_ROPE_PACK", "1") == "1"
+    _mla_in_fp8 = fp8_enabled and fp8_scope in (
+        "mla_proj", "mlp_mla", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear"
+    )
     mla_fuse_gate_o_proj = os.environ.get(
-        "MLA_FUSE_GATE_O_PROJ", "0" if fp8_enabled else "1"
+        "MLA_FUSE_GATE_O_PROJ", "0" if _mla_in_fp8 else "1"
     ) == "1"
 
     # Fixed curriculum recipe.
@@ -667,9 +678,12 @@ class GPTConfig:
     kda_mixer = os.environ.get("KDA_MIXER", "gdn2").strip().lower()
     if kda_mixer not in ("kda", "gdn2"):
         raise RuntimeError(f"KDA_MIXER must be one of: kda, gdn2; got {kda_mixer!r}")
-    gdn2_head_dim = int(os.environ.get("GDN2_HEAD_DIM", "128"))
-    gdn2_expand_v = float(os.environ.get("GDN2_EXPAND_V", "1.0"))
+    gdn2_head_dim = int(os.environ.get("GDN2_HEAD_DIM", "64"))
+    gdn2_expand_v = float(os.environ.get("GDN2_EXPAND_V", "2.0"))
     gdn2_num_v_heads = int(os.environ.get("GDN2_NUM_V_HEADS", "0"))
+    gdn2_bw_rank = int(os.environ.get("GDN2_BW_RANK", "128"))
+    if gdn2_bw_rank < 0:
+        raise RuntimeError(f"GDN2_BW_RANK must be >= 0, got {gdn2_bw_rank}")
     gdn2_short_conv_kernel_size = int(os.environ.get("GDN2_SHORT_CONV_KERNEL", "4"))
     gdn2_use_short_conv = os.environ.get("GDN2_USE_SHORT_CONV", "1") == "1"
     gdn2_allow_neg_eigval = os.environ.get("GDN2_ALLOW_NEG_EIGVAL", "0") == "1"
@@ -679,7 +693,7 @@ class GPTConfig:
     gdn2_fuse_in_norm = os.environ.get("GDN2_FUSE_IN_NORM", "1") == "1"
     gdn2_decay_precision = os.environ.get("GDN2_DECAY_PRECISION", "bf16").strip().lower()
     gdn2_bw_precision = os.environ.get("GDN2_BW_PRECISION", "fp8").strip().lower()
-    gdn2_out_gate_precision = os.environ.get("GDN2_OUT_GATE_PRECISION", "fp8").strip().lower()
+    gdn2_out_gate_precision = os.environ.get("GDN2_OUT_GATE_PRECISION", "bf16").strip().lower()
     kda_fuse_norm_gate = os.environ.get("KDA_FUSE_NORM_GATE", "1") == "1"
     kda_require_fla = os.environ.get("KDA_REQUIRE_FLA", "0") == "1"
     kda_require_gate_beta_fusion = os.environ.get("KDA_REQUIRE_GATE_BETA_FUSION", "0") == "1"
@@ -777,6 +791,8 @@ class GPTConfig:
             mla_recompute_prefix=mla_recompute_prefix,
             mtp_checkpoint_block=_mtp_ckpt_raw if _mtp_ckpt_raw else "auto",
             gdn2_exclude_o_proj=gdn2_checkpoint_exclude_o_proj,
+            expand_v=gdn2_expand_v,
+            gdn2_bw_rank=gdn2_bw_rank,
         )
         _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
         gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None

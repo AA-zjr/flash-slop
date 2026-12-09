@@ -90,7 +90,7 @@ def _validate_gdn2_precision_policies(config: Any) -> tuple[bool, str, str, str]
     fp8_enabled = bool(getattr(config, "fp8_enabled", False))
     decay = str(getattr(config, "gdn2_decay_precision", "bf16")).lower()
     bw = str(getattr(config, "gdn2_bw_precision", "fp8")).lower()
-    out_gate = str(getattr(config, "gdn2_out_gate_precision", "fp8")).lower()
+    out_gate = str(getattr(config, "gdn2_out_gate_precision", "bf16")).lower()
     if decay not in ("bf16", "fp8"):
         raise RuntimeError(f"GDN2_DECAY_PRECISION must be bf16|fp8, got {decay!r}")
     if bw not in ("bf16", "fp8"):
@@ -184,12 +184,18 @@ def install_gdn2_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
         if want_fused and not attn.fused:
             split_decay = bool(fp8_enabled and decay_prec == "bf16")
             split_bw = bool(fp8_enabled and bw_prec == "bf16")
+            split_te_outputs = bool(
+                fp8_enabled and os.environ.get("GDN2_FP8_SPLIT_IN_PROJ", "1") == "1"
+            )
+            if split_te_outputs and int(getattr(attn, "bw_rank", 0) or 0) > 0:
+                split_bw = False
             in_norm = getattr(block, "ln_1", None) if block is not None else None
             do_fuse_in_norm = bool(want_fuse_in_norm and not is_mtp and in_norm is not None)
             fuse_gdn2_frontend(
                 attn,
                 split_decay=split_decay,
                 split_bw=split_bw,
+                split_te_outputs=split_te_outputs,
                 fuse_in_norm=do_fuse_in_norm,
                 in_norm=in_norm,
             )

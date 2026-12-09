@@ -21,6 +21,7 @@ from fla.ops.utils.op import exp2
 from fla.utils import (
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
+    TRITON_ABOVE_3_6_0,
     autotune_cache_kwargs,
     check_shared_mem,
 )
@@ -55,7 +56,9 @@ KDA_DELTA_FWD_WARPS = (
     else ([2] if KDA_RTX5090_STATIC else GATED_DELTA_RULE_FWD_H_NUM_WARPS)
 )
 KDA_DELTA_FWD_STAGES = [2] if KDA_RTX5090_STATIC else (
-    [2, 3] if IS_NVIDIA_HOPPER else ([1, 2] if check_shared_mem('ada') else [1])
+    [2, 3] if IS_NVIDIA_HOPPER else (
+        ([2] if not TRITON_ABOVE_3_6_0 else [1, 2]) if check_shared_mem('ada') else [1]
+    )
 )
 KDA_DELTA_BWD_WARPS = [4] if KDA_RTX5090_STATIC else [2, 4]
 KDA_DELTA_BWD_D128_STAGES = int(os.environ.get("KDA_DELTA_BWD_D128_STAGES", "0"))
