@@ -37,6 +37,7 @@ def _headwise_rmsnorm_gate_fwd_tiled_kernel(
     eps: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
+    STORE_RSTD: tl.constexpr = True,
 ):
     pid = tl.program_id(0).to(tl.int64)
     rows = pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(tl.int64)
@@ -55,8 +56,47 @@ def _headwise_rmsnorm_gate_fwd_tiled_kernel(
     gate_sigmoid = 1.0 / (1.0 + tl.exp(-gate))
     out = x * rstd[:, None] * weight * gate_sigmoid
 
-    tl.store(out_ptr + offsets, out, mask=mask)
-    tl.store(rstd_ptr + rows, rstd, mask=mask_r)
+    tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
+    if STORE_RSTD:
+        tl.store(rstd_ptr + rows, rstd, mask=mask_r)
+
+
+def headwise_rmsnorm_gated_fwd_direct(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-5,
+    *,
+    store_rstd: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run the fused HeadwiseRMSNormGated forward directly with optional rstd skip."""
+    x = x.contiguous()
+    gate = gate.contiguous()
+    weight = weight.contiguous()
+    out = torch.empty_like(x)
+    n_cols = int(x.size(-1))
+    n_rows = x.numel() // n_cols
+    block_size = _next_power_of_2(n_cols)
+    rstd = torch.empty(n_rows, device=x.device, dtype=torch.float32) if store_rstd else None
+    if store_rstd:
+        block_rows, num_warps = (16 if n_rows >= 16 else 1), 4
+    else:
+        block_rows, num_warps = (32 if n_rows >= 32 else (16 if n_rows >= 16 else 1)), 8
+    _headwise_rmsnorm_gate_fwd_tiled_kernel[(triton.cdiv(n_rows, block_rows),)](
+        x,
+        gate,
+        weight,
+        out,
+        out if rstd is None else rstd,
+        n_rows,
+        n_cols,
+        float(eps),
+        BLOCK_ROWS=block_rows,
+        BLOCK_COLS=block_size,
+        STORE_RSTD=bool(store_rstd),
+        num_warps=num_warps,
+    )
+    return out, rstd
 
 
 @triton.jit

@@ -177,6 +177,9 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
         retain_h_only = (mode_norm == "h_only") and entry is None and needs_grad
         need_fwd_intermediates = bool(retain or retain_direct or retain_h_only)
         ctx.gdn2_replay_entry = None if retain else entry
+        is_orig_ckpt = (entry is not None) and (not retain)
+        is_replay_ckpt = bool(retain)
+        store_akk_fwd = not is_orig_ckpt
 
         if lr_gate_recompute:
             run_dtype = q.dtype
@@ -215,8 +218,6 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             _GDN2_CORE_STATS["lowrank_gate_recompute_hits"] += 1
             ret_out = y_norm
         elif fuse_o_norm:
-            is_orig_ckpt = (entry is not None) and (not retain)
-            is_replay_ckpt = bool(retain)
             save_o_active = (
                 False
                 if save_o_env == "0"
@@ -239,6 +240,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                     skip_o=False,
                     store_o_rstd=orig_store_o_rstd,
                     store_y=True,
+                    store_akk=store_akk_fwd,
                 )
                 ret_out = y_norm
                 if save_o_active:
@@ -268,8 +270,8 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                     )
                     _GDN2_CORE_STATS["replay_skip_o_hits"] += 1
                     ret_out = v.new_empty((1,), dtype=q.dtype).expand(v.shape)
-                    entry.payload = (g_cumsum, w_wy, u_wy, qg, kg, v_new, h, None, None)
-                    w_wy = u_wy = qg = kg = v_new = h = None
+                    entry.payload = (g_cumsum, Akk, w_wy, u_wy, qg, kg, v_new, h, None, None)
+                    Akk = w_wy = u_wy = qg = kg = v_new = h = None
                     if use_gate:
                         g_cumsum = None
                     o_pre = None
@@ -297,8 +299,8 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                         ret_out = v.new_empty((1,), dtype=q.dtype).expand(v.shape)
                     else:
                         ret_out = y_norm
-                    entry.payload = (g_cumsum, w_wy, u_wy, qg, kg, v_new, h, o_pre, rstd_norm)
-                    w_wy = u_wy = qg = kg = v_new = h = None
+                    entry.payload = (g_cumsum, Akk, w_wy, u_wy, qg, kg, v_new, h, o_pre, rstd_norm)
+                    Akk = w_wy = u_wy = qg = kg = v_new = h = None
                     if use_gate:
                         g_cumsum = None
                     o_pre = None
@@ -318,8 +320,8 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                         return_norm_out=True,
                     )
                     ret_out = y_norm
-                    entry.payload = (g_cumsum, w_wy, u_wy, qg, kg, v_new, h, None, None)
-                    w_wy = u_wy = qg = kg = v_new = h = None
+                    entry.payload = (g_cumsum, Akk, w_wy, u_wy, qg, kg, v_new, h, None, None)
+                    Akk = w_wy = u_wy = qg = kg = v_new = h = None
                     if use_gate:
                         g_cumsum = None
             else:
@@ -346,16 +348,20 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 disable_recompute=need_fwd_intermediates,
                 use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
                 b_scale=float(b_scale),
+                store_akk=store_akk_fwd,
             )
             rstd_norm = None
             ret_out = o_pre
             o_pre = None
 
         if retain and not fuse_o_norm:
-            entry.payload = (g_cumsum, w_wy, u_wy, qg, kg, v_new, h, None, None)
-            w_wy = u_wy = qg = kg = v_new = h = None
+            entry.payload = (g_cumsum, Akk, w_wy, u_wy, qg, kg, v_new, h, None, None)
+            Akk = w_wy = u_wy = qg = kg = v_new = h = None
             if use_gate:
                 g_cumsum = None
+        elif is_orig_ckpt:
+            # Match replay _CheckpointFrame slot counts even on non-Wave17 paths (e.g. K=128).
+            Akk = None
         elif retain_h_only:
             # Fine-grained Tier 1a: keep (g_cumsum, w_wy, u_wy, qg, kg), drop only (h, v_new)
             # (-120 MiB/layer @ 8K, recomputes only chunk_gated_delta_rule_fwd_h ~1.16 ms).
@@ -407,7 +413,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
         reuse = payload is not None
         if reuse:
             _GDN2_CORE_STATS["replay_hits"] += 1
-            g_cumsum, w_wy, u_wy, qg, kg, v_new, h, o_pre_p, rstd_p = payload
+            g_cumsum, Akk, w_wy, u_wy, qg, kg, v_new, h, o_pre_p, rstd_p = payload
             if saved_o is not None:
                 o_pre, rstd_norm = saved_o
             elif o_pre_p is not None:

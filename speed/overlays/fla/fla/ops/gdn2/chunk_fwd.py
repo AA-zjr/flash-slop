@@ -13,8 +13,13 @@ import os
 from typing import TYPE_CHECKING
 
 import torch
+import triton
 
-from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+from fla.ops.common.chunk_delta_h import (
+    _DELTA_H_WAVE17_STATS,
+    chunk_gated_delta_rule_fwd_h,
+    chunk_gated_delta_rule_fwd_h_o_pre_norm,
+)
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process, compress_h0
 from fla.ops.gdn2.chunk_intra import chunk_gdn2_fwd_intra
 from fla.ops.gla.chunk import chunk_gla_fwd_o_gk, chunk_gla_fwd_o_norm_gate
@@ -58,6 +63,7 @@ def chunk_gdn2_fwd(
     skip_o: bool = False,
     store_o_rstd: bool = True,
     store_y: bool = True,
+    store_akk: bool = True,
 ):
     """Top-level GDN-2 forward pipeline.
 
@@ -80,6 +86,37 @@ def chunk_gdn2_fwd(
         and A_log is not None
         and (dt_bias is None or dt_bias.numel() == k.shape[2] * k.shape[3])
     )
+    _use_pers_g = (
+        os.environ.get("GDN2_FWD_INTRA_PERSISTENT_G", "1") == "1"
+        and _can_fuse_gate_in_intra_wy
+        and cp_context is None
+        and k.shape[-1] <= 64
+        and v.shape[-1] <= 256
+        and k.dtype == torch.bfloat16
+        and (
+            (not torch.is_grad_enabled())
+            or (
+                os.environ.get("GDN2_BWD_FACTORED_WY", "1") == "1"
+                and os.environ.get("GDN2_FUSED_BWD_INTRA_GATE", "1") == "1"
+                and os.environ.get("GDN2_BWD_INTRA_PERSISTENT_G", "1") == "1"
+            )
+        )
+    )
+    if (
+        os.environ.get("GDN2_REQUIRE_WAVE17_FUSIONS", "0") == "1"
+        and k.shape[-1] <= 64
+        and use_gate_in_kernel
+        and safe_gate
+        and chunk_size == 64
+        and not _use_pers_g
+    ):
+        raise RuntimeError(
+            "GDN2_REQUIRE_WAVE17_FUSIONS=1 but fwd persistent-g cannot activate: "
+            f"wy_fused={_can_fuse_gate_in_intra_wy}, cp={cp_context is not None}, "
+            f"K={k.shape[-1]}, V={v.shape[-1]}, dtype={k.dtype}"
+        )
+
+    g_is_last_only = False
     if _can_fuse_gate_in_intra_wy:
         w_wy, u_wy, qg, kg, Aqk, Akk, g = chunk_gdn2_fwd_intra(
             q=q,
@@ -102,7 +139,11 @@ def chunk_gdn2_fwd(
             use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
             b_scale=b_scale,
             return_g_cumsum=True,
+            store_akk=store_akk,
+            return_g_last_only=_use_pers_g,
         )
+        NT_seq = triton.cdiv(q.shape[1], chunk_size)
+        g_is_last_only = bool(_use_pers_g and g is not None and g.ndim == 4 and g.shape[1] == NT_seq and NT_seq < q.shape[1])
     else:
         if use_gate_in_kernel:
             g = kda_gate_chunk_cumsum(
@@ -155,56 +196,114 @@ def chunk_gdn2_fwd(
             state_v_first=state_v_first,
         )
 
-    h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
-        k=kg,
-        w=w_wy,
-        u=u_wy,
-        gk=g,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        cu_seqlens=cu_seqlens,
-        cu_seqlens_cpu=cu_seqlens_cpu,
-        chunk_indices=chunk_indices,
-        chunk_size=chunk_size,
-        state_v_first=state_v_first,
+    _want_fuse_h_o_pre = os.environ.get("GDN2_FWD_FUSE_H_O_PRE", "1") == "1"
+    _can_fuse_h_o_pre = (
+        _want_fuse_h_o_pre
+        and (not skip_o)
+        and out_gate is not None
+        and out_norm_weight is not None
+        and qg is not None
+        and q.shape[-1] <= 64
+        and v.shape[-1] <= 256
+        and cu_seqlens is None
+        and chunk_indices is None
+        and (not state_v_first)
+        and chunk_size == 64
+        and q.is_cuda
     )
-
-    if cp_context is not None:
-        initial_state = compress_h0(initial_state, context=cp_context)
+    if (
+        os.environ.get("GDN2_REQUIRE_WAVE17_FUSIONS", "0") == "1"
+        and (not skip_o)
+        and out_gate is not None
+        and out_norm_weight is not None
+        and q.shape[-1] <= 64
+        and not _can_fuse_h_o_pre
+    ):
+        raise RuntimeError(
+            "GDN2_REQUIRE_WAVE17_FUSIONS=1 but fwd_h_o_pre preconditions are not met: "
+            f"want={_want_fuse_h_o_pre}, qg={qg is not None}, K={q.shape[-1]}, V={v.shape[-1]}, "
+            f"varlen={cu_seqlens is not None}, state_v_first={state_v_first}, chunk_size={chunk_size}"
+        )
 
     o, y_norm, rstd_norm = None, None, None
-    if not skip_o:
-        if out_gate is not None and out_norm_weight is not None:
-            o, y_norm, rstd_norm = chunk_gla_fwd_o_norm_gate(
-                q=qg if qg is not None else q,
-                v=v_new,
-                g=None if qg is not None else g,
-                A=Aqk,
-                h=h,
-                gate=out_gate,
-                norm_weight=out_norm_weight,
-                scale=scale,
-                eps=out_norm_eps,
-                cu_seqlens=cu_seqlens,
-                chunk_size=chunk_size,
-                chunk_indices=chunk_indices,
-                state_v_first=state_v_first,
-                store_o_rstd=store_o_rstd,
-                store_y=store_y,
-            )
-        else:
-            o = chunk_gla_fwd_o_gk(
-                q=qg if qg is not None else q,
-                v=v_new,
-                g=None if qg is not None else g,
-                A=Aqk,
-                h=h,
-                scale=scale,
-                cu_seqlens=cu_seqlens,
-                chunk_size=chunk_size,
-                chunk_indices=chunk_indices,
-                state_v_first=state_v_first,
-            )
+    if _can_fuse_h_o_pre:
+        need_save_h = bool(disable_recompute or return_intermediate_states)
+        need_save_v_new = bool(disable_recompute)
+        h, v_new, final_state, o, y_norm, rstd_norm = chunk_gated_delta_rule_fwd_h_o_pre_norm(
+            q=qg,
+            k=kg,
+            w=w_wy,
+            u=u_wy,
+            gk=g,
+            A=Aqk,
+            out_gate=out_gate,
+            out_norm_weight=out_norm_weight,
+            out_norm_eps=out_norm_eps,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            chunk_size=chunk_size,
+            save_h=need_save_h,
+            save_new_value=need_save_v_new,
+            store_o_rstd=store_o_rstd,
+            store_y=store_y,
+            gk_is_last_only=g_is_last_only,
+        )
+        if cp_context is not None:
+            initial_state = compress_h0(initial_state, context=cp_context)
+    else:
+        if _want_fuse_h_o_pre and (not skip_o) and out_gate is not None and q.shape[-1] <= 64:
+            _DELTA_H_WAVE17_STATS["fwd_h_o_pre_fallbacks"] += 1
+        h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+            k=kg,
+            w=w_wy,
+            u=u_wy,
+            gk=g,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            state_v_first=state_v_first,
+            gk_is_last_only=g_is_last_only,
+        )
+
+        if cp_context is not None:
+            initial_state = compress_h0(initial_state, context=cp_context)
+
+        if not skip_o:
+            if out_gate is not None and out_norm_weight is not None:
+                o, y_norm, rstd_norm = chunk_gla_fwd_o_norm_gate(
+                    q=qg if qg is not None else q,
+                    v=v_new,
+                    g=None if qg is not None else g,
+                    A=Aqk,
+                    h=h,
+                    gate=out_gate,
+                    norm_weight=out_norm_weight,
+                    scale=scale,
+                    eps=out_norm_eps,
+                    cu_seqlens=cu_seqlens,
+                    chunk_size=chunk_size,
+                    chunk_indices=chunk_indices,
+                    state_v_first=state_v_first,
+                    store_o_rstd=store_o_rstd,
+                    store_y=store_y,
+                )
+            else:
+                o = chunk_gla_fwd_o_gk(
+                    q=qg if qg is not None else q,
+                    v=v_new,
+                    g=None if qg is not None else g,
+                    A=Aqk,
+                    h=h,
+                    scale=scale,
+                    cu_seqlens=cu_seqlens,
+                    chunk_size=chunk_size,
+                    chunk_indices=chunk_indices,
+                    state_v_first=state_v_first,
+                )
 
     if disable_recompute is False:
         # Free intermediates that the backward will recompute.

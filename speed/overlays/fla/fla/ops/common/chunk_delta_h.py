@@ -26,6 +26,26 @@ from fla.utils import (
     check_shared_mem,
 )
 
+_DELTA_H_WAVE17_STATS: dict[str, int] = {
+    "fwd_h_o_pre_orig_hits": 0,
+    "fwd_h_o_pre_replay_skip_y_hits": 0,
+    "fwd_h_o_pre_direct_hits": 0,
+    "fwd_h_o_pre_fallbacks": 0,
+    "fwd_h_gk_last_only_hits": 0,
+    "bwd_dhu_fused_dv_hits": 0,
+    "bwd_dhu_fused_dv_fallbacks": 0,
+    "bwd_dhu_gk_last_only_hits": 0,
+}
+
+
+def get_delta_h_wave17_stats(reset: bool = False) -> dict[str, int]:
+    stats = dict(_DELTA_H_WAVE17_STATS)
+    if reset:
+        for k in _DELTA_H_WAVE17_STATS:
+            _DELTA_H_WAVE17_STATS[k] = 0
+    return stats
+
+
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8, 16]
 
 # TODO: Triton mainline fixes a Blackwell tl.dot recurrence race.
@@ -145,7 +165,7 @@ RTX5090_STATIC_TUNING_ID = "rtx5090-kda-b1-t16384-h20-d128-c64-v1"
     configs=_delta_h_configs(
         KDA_DELTA_BV_LIST, KDA_DELTA_FWD_WARPS, KDA_DELTA_FWD_STAGES, is_bwd=False
     ),
-    key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'STATE_V_FIRST', 'GK_IS_LAST_ONLY'],
     prune_configs_by={'early_config_prune': _prune_fwd_delta_h_configs},
     **autotune_cache_kwargs,
 )
@@ -176,6 +196,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     SAVE_NEW_VALUE: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    GK_IS_LAST_ONLY: tl.constexpr = False,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // HV, i_nh % HV
@@ -334,7 +355,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_v = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
             tl.store(p_v, b_v.to(p_v.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
 
-        last_idx = min((i_t + 1) * BT, T) - 1
+        last_idx = tl.minimum((i_t + 1) * BT, T) - 1
         if USE_G:
             b_g_last = tl.load(g + (bos * HV + last_idx * HV + i_h).to(tl.int64)).to(tl.float32)
             p_g = g + (bos * HV + i_h).to(tl.int64) + o_t * HV
@@ -351,28 +372,32 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         if USE_GK:
             o_k1 = tl.arange(0, 64)
-            b_gk_last1 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
+            if GK_IS_LAST_ONLY:
+                gk_base = ((boh + i_t_int64) * HV + i_h) * K
+            else:
+                gk_base = ((bos + last_idx).to(tl.int64) * HV + i_h) * K
+            b_gk_last1 = tl.load(gk + gk_base + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
             if STATE_V_FIRST:
                 b_h1 *= exp2(b_gk_last1)[None, :]
             else:
                 b_h1 *= exp2(b_gk_last1)[:, None]
             if K > 64:
                 o_k2 = 64 + o_k1
-                b_gk_last2 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k2, mask=(o_k2 < K), other=0.).to(tl.float32)
+                b_gk_last2 = tl.load(gk + gk_base + o_k2, mask=(o_k2 < K), other=0.).to(tl.float32)
                 if STATE_V_FIRST:
                     b_h2 *= exp2(b_gk_last2)[None, :]
                 else:
                     b_h2 *= exp2(b_gk_last2)[:, None]
             if K > 128:
                 o_k3 = 128 + o_k1
-                b_gk_last3 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k3, mask=(o_k3 < K), other=0.).to(tl.float32)
+                b_gk_last3 = tl.load(gk + gk_base + o_k3, mask=(o_k3 < K), other=0.).to(tl.float32)
                 if STATE_V_FIRST:
                     b_h3 *= exp2(b_gk_last3)[None, :]
                 else:
                     b_h3 *= exp2(b_gk_last3)[:, None]
             if K > 192:
                 o_k4 = 192 + o_k1
-                b_gk_last4 = tl.load(gk + (bos + last_idx) * HV*K + i_h * K + o_k4, mask=(o_k4 < K), other=0.).to(tl.float32)
+                b_gk_last4 = tl.load(gk + gk_base + o_k4, mask=(o_k4 < K), other=0.).to(tl.float32)
                 if STATE_V_FIRST:
                     b_h4 *= exp2(b_gk_last4)[None, :]
                 else:
@@ -452,7 +477,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     configs=_delta_h_configs(
         KDA_DELTA_BV_LIST, KDA_DELTA_BWD_WARPS, KDA_DELTA_BWD_STAGES, is_bwd=True
     ),
-    key=['H', 'HV', 'K', 'V', 'BT', 'BV', 'USE_G', 'STATE_V_FIRST'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'BV', 'USE_G', 'STATE_V_FIRST', 'GK_IS_LAST_ONLY'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -484,6 +509,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     USE_FINAL_STATE_GRADIENT: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    GK_IS_LAST_ONLY: tl.constexpr = False,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // HV, i_nh % HV
@@ -523,7 +549,10 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     dv2 += (bos * HV + i_h).to(tl.int64) * V
     dh += (boh * HV + i_h).to(tl.int64) * K*V
     if USE_GK:
-        gk += (bos * HV + i_h).to(tl.int64) * K
+        if GK_IS_LAST_ONLY:
+            gk += (boh * HV + i_h).to(tl.int64) * K
+        else:
+            gk += (bos * HV + i_h).to(tl.int64) * K
 
     if USE_INITIAL_STATE:
         dh0 += i_nh * K*V
@@ -609,7 +638,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 m_dh4 = m_k4[:, None] & m_v[None, :]
             tl.store(p_dh4, b_dh4.to(p_dh4.dtype.element_ty), mask=m_dh4)
 
-        last_idx = min((i_t + 1) * BT, T) - 1
+        last_idx = tl.minimum((i_t + 1) * BT, T) - 1
         if USE_G:
             bg_last = tl.load(g + (bos + last_idx) * HV + i_h).to(tl.float32)
             p_g = g + bos * HV + i_h + o_t * HV
@@ -627,7 +656,8 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         b_k = tl.load(p_k, mask=m_t[:, None] & m_k1[None, :], other=0.0)
         if USE_GK:
             o_k1 = tl.arange(0, 64)
-            b_gk_last1 = tl.load(gk + last_idx * HV*K + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
+            gk_row = i_t_int64 if GK_IS_LAST_ONLY else last_idx.to(tl.int64)
+            b_gk_last1 = tl.load(gk + gk_row * (HV * K) + o_k1, mask=(o_k1 < K), other=0.).to(tl.float32)
         if STATE_V_FIRST:
             b_dv = tl.dot(b_k, tl.trans(b_dh1).to(b_k.dtype))
         else:
@@ -637,7 +667,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             p_k = k + o_t[:, None] * (H*K) + o_k2[None, :]
             b_k = tl.load(p_k, mask=m_t[:, None] & m_k2[None, :], other=0.0)
             if USE_GK:
-                b_gk_last2 = tl.load(gk + last_idx * HV*K + o_k2, mask=(o_k2 < K), other=0.).to(tl.float32)
+                b_gk_last2 = tl.load(gk + gk_row * (HV * K) + o_k2, mask=(o_k2 < K), other=0.).to(tl.float32)
             if STATE_V_FIRST:
                 b_dv += tl.dot(b_k, tl.trans(b_dh2).to(b_k.dtype))
             else:
@@ -647,7 +677,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             p_k = k + o_t[:, None] * (H*K) + o_k3[None, :]
             b_k = tl.load(p_k, mask=m_t[:, None] & m_k3[None, :], other=0.0)
             if USE_GK:
-                b_gk_last3 = tl.load(gk + last_idx * HV*K + o_k3, mask=(o_k3 < K), other=0.).to(tl.float32)
+                b_gk_last3 = tl.load(gk + gk_row * (HV * K) + o_k3, mask=(o_k3 < K), other=0.).to(tl.float32)
             if STATE_V_FIRST:
                 b_dv += tl.dot(b_k, tl.trans(b_dh3).to(b_k.dtype))
             else:
@@ -657,7 +687,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             p_k = k + o_t[:, None] * (H*K) + o_k4[None, :]
             b_k = tl.load(p_k, mask=m_t[:, None] & m_k4[None, :], other=0.0)
             if USE_GK:
-                b_gk_last4 = tl.load(gk + last_idx * HV*K + o_k4, mask=(o_k4 < K), other=0.).to(tl.float32)
+                b_gk_last4 = tl.load(gk + gk_row * (HV * K) + o_k4, mask=(o_k4 < K), other=0.).to(tl.float32)
             if STATE_V_FIRST:
                 b_dv += tl.dot(b_k, tl.trans(b_dh4).to(b_k.dtype))
             else:
@@ -771,6 +801,296 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
             tl.store(p_dh3, b_dh4.to(p_dh3.dtype.element_ty), mask=m_dh3)
 
 
+@triton.jit(do_not_specialize=['T', 'NT_PARAM'])
+def chunk_gated_delta_rule_fwd_kernel_h_o_pre_blockdim64(
+    q,
+    k,
+    v,
+    w,
+    v_new,
+    gk_last,
+    h,
+    h0,
+    ht,
+    A,
+    o_pre,
+    o_sq_partial,
+    scale,
+    T,
+    NT_PARAM,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+    NV: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    STORE_FINAL_STATE: tl.constexpr,
+    SAVE_H: tl.constexpr,
+    SAVE_NEW_VALUE: tl.constexpr,
+    FUSE_O_PRE: tl.constexpr,
+    STORE_O_SQ_PARTIAL: tl.constexpr,
+    GK_IS_LAST_ONLY: tl.constexpr,
+):
+    """Wave 17 Axis 2: Fused chunk_fwd_h + o_pre (+ optional o_sq_partial for replay_skip_y) at K<=64."""
+    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_n, i_h = i_nh // HV, i_nh % HV
+    bos = i_n * T
+    NT = NT_PARAM
+    boh = i_n * NT
+
+    b_h1 = tl.zeros([64, BV], dtype=tl.float32)
+
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_v = o_v < V
+    o_k1 = tl.arange(0, 64)
+    m_k1 = o_k1 < K
+    o_i = tl.arange(0, BT)
+    m_s = o_i[:, None] >= o_i[None, :]
+
+    if USE_INITIAL_STATE:
+        h0 += i_nh * (K * V)
+        p_h0 = h0 + o_k1[:, None] * V + o_v[None, :]
+        b_h1 += tl.load(p_h0, mask=m_k1[:, None] & m_v[None, :], other=0.0).to(tl.float32)
+
+    if FUSE_O_PRE:
+        q += (bos * H + i_h // (HV // H)).to(tl.int64) * K
+        A += (bos * HV + i_h).to(tl.int64) * BT
+        o_pre += (bos * HV + i_h).to(tl.int64) * V
+    if STORE_O_SQ_PARTIAL:
+        o_sq_partial += (bos * HV + i_h).to(tl.int64) * NV + i_v
+    k += (bos * H + i_h // (HV // H)).to(tl.int64) * K
+    v += (bos * HV + i_h).to(tl.int64) * V
+    w += (bos * HV + i_h).to(tl.int64) * K
+    if SAVE_NEW_VALUE:
+        v_new += (bos * HV + i_h).to(tl.int64) * V
+    if SAVE_H:
+        h += (boh * HV + i_h).to(tl.int64) * (K * V)
+    if STORE_FINAL_STATE:
+        ht += i_nh * (K * V)
+    if GK_IS_LAST_ONLY:
+        gk_last += (boh * HV + i_h).to(tl.int64) * K
+    else:
+        gk_last += (bos * HV + i_h).to(tl.int64) * K
+
+    for i_t in range(NT):
+        i_t_int64 = i_t.to(tl.int64)
+        o_t = i_t * BT + o_i
+        m_t = o_t < T
+
+        if SAVE_H:
+            p_h1 = h + i_t_int64 * (HV * K * V) + o_k1[:, None] * V + o_v[None, :]
+            tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
+
+        p_w = w + o_t[:, None] * (HV * K) + o_k1[None, :]
+        b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
+        b_h1_bf = b_h1.to(b_w.dtype)
+        b_v_sub = tl.dot(b_w, b_h1_bf)
+        p_v = v + o_t[:, None] * (HV * V) + o_v[None, :]
+        b_v_fp = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v_sub
+        b_v_bf = b_v_fp.to(k.dtype.element_ty)
+
+        if SAVE_NEW_VALUE:
+            p_vn = v_new + o_t[:, None] * (HV * V) + o_v[None, :]
+            tl.store(p_vn, b_v_bf, mask=m_t[:, None] & m_v[None, :])
+
+        if FUSE_O_PRE:
+            p_q = q + o_t[:, None] * (H * K) + o_k1[None, :]
+            b_q = tl.load(p_q, mask=m_t[:, None] & m_k1[None, :], other=0.0)
+            b_o = tl.dot(b_q, b_h1_bf) * scale
+            p_A = A + o_t[:, None] * (HV * BT) + o_i[None, :]
+            b_A = tl.load(p_A, mask=m_t[:, None] & (o_i[None, :] < BT), other=0.0)
+            b_A = tl.where(m_s, b_A, 0.0).to(b_v_bf.dtype)
+            b_o += tl.dot(b_A, b_v_bf)
+            b_o_cast = b_o.to(o_pre.dtype.element_ty)
+            p_o = o_pre + o_t[:, None] * (HV * V) + o_v[None, :]
+            tl.store(p_o, b_o_cast, mask=m_t[:, None] & m_v[None, :])
+            if STORE_O_SQ_PARTIAL:
+                b_o_f = tl.where(m_t[:, None] & m_v[None, :], b_o_cast.to(tl.float32), 0.0)
+                b_sq = tl.sum(b_o_f * b_o_f, axis=1)
+                tl.store(o_sq_partial + o_t.to(tl.int64) * (HV * NV), b_sq, mask=m_t)
+
+        last_idx = tl.minimum((i_t + 1) * BT, T) - 1
+        if GK_IS_LAST_ONLY:
+            b_gk_last1 = tl.load(gk_last + i_t_int64 * (HV * K) + o_k1, mask=m_k1, other=0.0).to(tl.float32)
+        else:
+            b_gk_last1 = tl.load(gk_last + last_idx.to(tl.int64) * (HV * K) + o_k1, mask=m_k1, other=0.0).to(tl.float32)
+        b_h1 *= exp2(b_gk_last1)[:, None]
+
+        p_k = k + o_k1[:, None] + o_t[None, :] * (H * K)
+        b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_h1 += tl.dot(b_k, b_v_bf)
+
+    if STORE_FINAL_STATE:
+        p_ht = ht + o_k1[:, None] * V + o_v[None, :]
+        tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
+
+
+@triton.jit
+def chunk_gdn2_fwd_kernel_rmsnorm_gate_tiled(
+    x_ptr,
+    gate_ptr,
+    weight_ptr,
+    out_ptr,
+    rstd_ptr,
+    n_rows,
+    n_cols: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+    STORE_RSTD: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(tl.int64)
+    cols = tl.arange(0, BLOCK_COLS).to(tl.int64)
+    mask_r = rows < n_rows
+    mask_c = cols < n_cols
+    mask = mask_r[:, None] & mask_c[None, :]
+    offsets = rows[:, None] * n_cols + cols[None, :]
+
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(gate_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + cols, mask=mask_c, other=0.0).to(tl.float32)[None, :]
+
+    variance = tl.sum(x * x, axis=1) / n_cols
+    rstd = tl.rsqrt(variance + eps)
+    gate_sigmoid = 1.0 / (1.0 + tl.exp(-gate))
+    out = x * rstd[:, None] * weight * gate_sigmoid
+
+    tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
+    if STORE_RSTD:
+        tl.store(rstd_ptr + rows, rstd, mask=mask_r)
+
+
+@triton.jit
+def chunk_gdn2_fwd_kernel_o_sq_to_rstd(
+    sq_ptr,
+    rstd_ptr,
+    n_rows,
+    eps: tl.constexpr,
+    V_CONST: tl.constexpr,
+    NV: tl.constexpr,
+    NV_PAD: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(tl.int64)
+    cols = tl.arange(0, NV_PAD).to(tl.int64)
+    mask_r = rows < n_rows
+    mask = mask_r[:, None] & (cols[None, :] < NV)
+    vals = tl.load(sq_ptr + rows[:, None] * NV + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(vals, axis=1) / V_CONST
+    rstd = tl.rsqrt(var + eps)
+    tl.store(rstd_ptr + rows, rstd, mask=mask_r)
+
+
+@triton.jit(do_not_specialize=['T', 'NT_PARAM'])
+def chunk_gated_delta_rule_bwd_kernel_dhu_fused_dv_blockdim64(
+    q,
+    k,
+    w,
+    gk_last,
+    A,
+    dh0,
+    dht,
+    do,
+    dh,
+    dv2,
+    scale,
+    T,
+    NT_PARAM,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    USE_FINAL_STATE_GRADIENT: tl.constexpr,
+    GK_IS_LAST_ONLY: tl.constexpr,
+):
+    """Wave 17 Axis 1: bwd_dhu with fused dv_init = Aqk^T @ do at K<=64 (deletes chunk_kda_bwd_dAv)."""
+    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_n, i_h = i_nh // HV, i_nh % HV
+    bos = i_n * T
+    NT = NT_PARAM
+    boh = i_n * NT
+
+    b_dh1 = tl.zeros([64, BV], dtype=tl.float32)
+
+    q += (bos * H + i_h // (HV // H)).to(tl.int64) * K
+    k += (bos * H + i_h // (HV // H)).to(tl.int64) * K
+    w += (bos * HV + i_h).to(tl.int64) * K
+    do += (bos * HV + i_h).to(tl.int64) * V
+    dv2 += (bos * HV + i_h).to(tl.int64) * V
+    dh += (boh * HV + i_h).to(tl.int64) * (K * V)
+    A += (bos * HV + i_h).to(tl.int64) * BT
+    if GK_IS_LAST_ONLY:
+        gk_last += (boh * HV + i_h).to(tl.int64) * K
+    else:
+        gk_last += (bos * HV + i_h).to(tl.int64) * K
+
+    if USE_INITIAL_STATE:
+        dh0 += i_nh * (K * V)
+    if USE_FINAL_STATE_GRADIENT:
+        dht += i_nh * (K * V)
+
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_v = o_v < V
+    o_k1 = tl.arange(0, 64)
+    m_k1 = o_k1 < K
+    o_A = tl.arange(0, BT)
+
+    if USE_FINAL_STATE_GRADIENT:
+        p_dht1 = dht + o_k1[:, None] * V + o_v[None, :]
+        m_dht1 = m_k1[:, None] & m_v[None, :]
+        b_dh1 += tl.load(p_dht1, mask=m_dht1, other=0.0)
+
+    for i_t in range(NT - 1, -1, -1):
+        i_t_int64 = i_t.to(tl.int64)
+        o_t = i_t * BT + tl.arange(0, BT)
+        m_t = o_t < T
+
+        p_dh1 = dh + i_t_int64 * (HV * K * V) + o_k1[:, None] * V + o_v[None, :]
+        tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
+
+        last_idx = tl.minimum((i_t + 1) * BT, T) - 1
+        p_dv2 = dv2 + o_t[:, None] * (HV * V) + o_v[None, :]
+        p_do = do + o_t[:, None] * (HV * V) + o_v[None, :]
+        b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0)
+
+        p_k = k + o_t[:, None] * (H * K) + o_k1[None, :]
+        b_k = tl.load(p_k, mask=m_t[:, None] & m_k1[None, :], other=0.0)
+        if GK_IS_LAST_ONLY:
+            b_gk_last1 = tl.load(gk_last + i_t_int64 * (HV * K) + o_k1, mask=m_k1, other=0.0).to(tl.float32)
+        else:
+            b_gk_last1 = tl.load(gk_last + last_idx.to(tl.int64) * (HV * K) + o_k1, mask=m_k1, other=0.0).to(tl.float32)
+
+        b_dv = tl.dot(b_k, b_dh1.to(b_k.dtype))
+
+        # Fused dv_init = Aqk^T @ do (eliminates reading & writing dv_init HBM buffer)
+        p_A = A + o_A[:, None] + o_t[None, :] * (HV * BT)
+        m_AT = (o_A[:, None] < BT) & m_t[None, :]
+        b_A = tl.load(p_A, mask=m_AT, other=0.0)
+        m_A = (o_t[:, None] <= o_t[None, :]) & (m_t[:, None] & m_t[None, :])
+        b_A = tl.where(m_A, b_A, 0.0).to(b_do.dtype)
+        b_dv += tl.dot(b_A, b_do)
+
+        tl.store(p_dv2, b_dv.to(p_dv2.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
+
+        p_w = w + o_k1[:, None] + o_t[None, :] * (HV * K)
+        p_q = q + o_k1[:, None] + o_t[None, :] * (H * K)
+        b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_dh1 *= exp2(b_gk_last1[:, None])
+        b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+
+    if USE_INITIAL_STATE:
+        p_dh0 = dh0 + o_k1[:, None] * V + o_v[None, :]
+        tl.store(p_dh0, b_dh1.to(p_dh0.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
+
+
 @dispatch('common')
 def chunk_gated_delta_rule_fwd_h(
     k: torch.Tensor,
@@ -788,6 +1108,7 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
+    gk_is_last_only: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     if use_graph:
         raise RuntimeError(
@@ -814,6 +1135,19 @@ def chunk_gated_delta_rule_fwd_h(
         if chunk_offsets is None:
             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
     assert K <= 256, "current kernel does not support head dimension larger than 256."
+
+    if gk_is_last_only is None:
+        gk_last_only = bool(
+            gk is not None and cu_seqlens is None and gk.ndim == 4 and gk.shape[1] == NT and NT < T
+        )
+    else:
+        gk_last_only = bool(gk_is_last_only)
+        if gk_last_only and (cu_seqlens is not None or gk is None or gk.ndim != 4 or gk.shape[1] != NT):
+            raise RuntimeError(
+                f"gk_is_last_only=True requires non-varlen gk of shape (B, NT={NT}, HV, K), got {None if gk is None else tuple(gk.shape)}"
+            )
+    if gk_last_only:
+        _DELTA_H_WAVE17_STATS["fwd_h_gk_last_only_hits"] += 1
 
     if state_v_first:
         h = k.new_empty(B, NT, HV, V, K)
@@ -843,8 +1177,163 @@ def chunk_gated_delta_rule_fwd_h(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        GK_IS_LAST_ONLY=gk_last_only,
     )
     return h, v_new, final_state
+
+
+def chunk_gated_delta_rule_fwd_h_o_pre_norm(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    w: torch.Tensor,
+    u: torch.Tensor,
+    gk: torch.Tensor,
+    A: torch.Tensor,
+    out_gate: torch.Tensor,
+    out_norm_weight: torch.Tensor,
+    out_norm_eps: float = 1e-5,
+    scale: float = 1.0,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    chunk_size: int = 64,
+    save_h: bool = True,
+    save_new_value: bool = True,
+    store_o_rstd: bool = True,
+    store_y: bool = True,
+    gk_is_last_only: bool | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Wave 17 Axis 2: Fused chunk_fwd_h + o_pre + optional tiled RMSNormGate or partial-sq rstd."""
+    B, T, H, K, V, HV = *k.shape, u.shape[-1], u.shape[2]
+    BT = chunk_size
+    if K > 64:
+        raise RuntimeError(f"chunk_gated_delta_rule_fwd_h_o_pre_norm requires K<=64, got K={K}")
+    NT = triton.cdiv(T, BT)
+    if gk_is_last_only is None:
+        gk_last_only = bool(gk is not None and gk.ndim == 4 and gk.shape[1] == NT and NT < T)
+    else:
+        gk_last_only = bool(gk_is_last_only)
+        if gk_last_only and (gk is None or gk.ndim != 4 or gk.shape[1] != NT):
+            raise RuntimeError(f"Invalid gk_last shape for NT={NT}: {None if gk is None else tuple(gk.shape)}")
+    if gk_last_only:
+        _DELTA_H_WAVE17_STATS["fwd_h_gk_last_only_hits"] += 1
+
+    want_partial_rstd = bool((not store_y) and store_o_rstd)
+    # Use BV=16, W=4, S=2 when saving h/v_new or partial sq (45 KiB SMEM, 2 CTAs/SM, 0 spills);
+    # use BV=32, W=4, S=3 on orig_fwd (!save_h and !want_partial_rstd: 86 KiB SMEM, 0 spills, ~506 us).
+    if save_h or save_new_value or want_partial_rstd:
+        BV = min(16, triton.next_power_of_2(max(16, V)))
+        num_warps, num_stages = 4, 2
+    else:
+        BV = min(32, triton.next_power_of_2(max(16, V)))
+        num_warps, num_stages = 4, 3
+    NV = triton.cdiv(V, BV)
+
+    h = k.new_empty(B, NT, HV, K, V) if save_h else None
+    v_new = torch.empty_like(u) if save_new_value else None
+    final_state = k.new_zeros(B, HV, K, V, dtype=torch.float32) if output_final_state else None
+    o_pre = k.new_empty(B, T, HV, V)
+    o_sq_partial = torch.empty((B, T, HV, NV), device=k.device, dtype=torch.float32) if want_partial_rstd else None
+
+    dummy_h = o_pre if h is None else h
+    dummy_vn = o_pre if v_new is None else v_new
+    dummy_ht = o_pre if final_state is None else final_state
+    dummy_h0 = o_pre if initial_state is None else initial_state
+    dummy_sq = gk if o_sq_partial is None else o_sq_partial
+
+    grid = (NV, B * HV)
+    chunk_gated_delta_rule_fwd_kernel_h_o_pre_blockdim64[grid](
+        q=q,
+        k=k,
+        v=u,
+        w=w,
+        v_new=dummy_vn,
+        gk_last=gk,
+        h=dummy_h,
+        h0=dummy_h0,
+        ht=dummy_ht,
+        A=A,
+        o_pre=o_pre,
+        o_sq_partial=dummy_sq,
+        scale=scale,
+        T=T,
+        NT_PARAM=NT,
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        BT=BT,
+        BV=BV,
+        NV=NV,
+        USE_INITIAL_STATE=(initial_state is not None),
+        STORE_FINAL_STATE=output_final_state,
+        SAVE_H=save_h,
+        SAVE_NEW_VALUE=save_new_value,
+        FUSE_O_PRE=True,
+        STORE_O_SQ_PARTIAL=want_partial_rstd,
+        GK_IS_LAST_ONLY=gk_last_only,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+
+    y_norm = None
+    rstd = None
+    n_rows = B * T * HV
+    if store_y:
+        out_gate_c = out_gate if out_gate.is_contiguous() else out_gate.contiguous()
+        out_norm_w_c = out_norm_weight if out_norm_weight.is_contiguous() else out_norm_weight.contiguous()
+        y_norm = torch.empty_like(o_pre)
+        block_cols = triton.next_power_of_2(V)
+        if store_o_rstd:
+            rstd = torch.empty(n_rows, device=o_pre.device, dtype=torch.float32)
+            block_rows, norm_warps = (16 if n_rows >= 16 else 1), 4
+            dummy_rstd = rstd
+        else:
+            block_rows, norm_warps = (32 if n_rows >= 32 else (16 if n_rows >= 16 else 1)), 8
+            dummy_rstd = o_pre
+        chunk_gdn2_fwd_kernel_rmsnorm_gate_tiled[(triton.cdiv(n_rows, block_rows),)](
+            x_ptr=o_pre,
+            gate_ptr=out_gate_c,
+            weight_ptr=out_norm_w_c,
+            out_ptr=y_norm,
+            rstd_ptr=dummy_rstd,
+            n_rows=n_rows,
+            n_cols=V,
+            eps=float(out_norm_eps),
+            BLOCK_ROWS=block_rows,
+            BLOCK_COLS=block_cols,
+            STORE_RSTD=store_o_rstd,
+            num_warps=norm_warps,
+        )
+    elif store_o_rstd:
+        rstd = torch.empty(n_rows, device=o_pre.device, dtype=torch.float32)
+        block_rows = 128
+        chunk_gdn2_fwd_kernel_o_sq_to_rstd[(triton.cdiv(n_rows, block_rows),)](
+            sq_ptr=o_sq_partial,
+            rstd_ptr=rstd,
+            n_rows=n_rows,
+            eps=float(out_norm_eps),
+            V_CONST=V,
+            NV=NV,
+            NV_PAD=triton.next_power_of_2(NV),
+            BLOCK_ROWS=block_rows,
+            num_warps=4,
+        )
+        o_sq_partial = None
+
+    if not store_o_rstd:
+        # Match chunk_gla_fwd_o_norm_gate contract: do not retain o_pre when rstd is not saved
+        # so _CheckpointFrame non-None slot counts remain identical between orig_fwd and replay.
+        o_pre = None
+        rstd = None
+
+    if (not save_h) and (not save_new_value) and store_y and (not store_o_rstd):
+        _DELTA_H_WAVE17_STATS["fwd_h_o_pre_orig_hits"] += 1
+    elif save_h and store_o_rstd and (not store_y):
+        _DELTA_H_WAVE17_STATS["fwd_h_o_pre_replay_skip_y_hits"] += 1
+    else:
+        _DELTA_H_WAVE17_STATS["fwd_h_o_pre_direct_hits"] += 1
+
+    return h, v_new, final_state, o_pre, y_norm, rstd
 
 
 @dispatch('common')
@@ -853,7 +1342,7 @@ def chunk_gated_delta_rule_bwd_dhu(
     k: torch.Tensor,
     w: torch.Tensor,
     do: torch.Tensor,
-    dv: torch.Tensor,
+    dv: torch.Tensor | None,
     g: torch.Tensor | None = None,
     gk: torch.Tensor | None = None,
     h0: torch.Tensor | None = None,
@@ -865,7 +1354,9 @@ def chunk_gated_delta_rule_bwd_dhu(
     chunk_indices: torch.LongTensor | None = None,
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    A: torch.Tensor | None = None,
+    gk_is_last_only: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     if use_graph:
         raise RuntimeError(
             "speed/overlays/fla chunk_gated_delta_rule_bwd_dhu does not implement use_graph=True masking."
@@ -900,11 +1391,68 @@ def chunk_gated_delta_rule_bwd_dhu(
         if chunk_offsets is None:
             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
 
+    if gk_is_last_only is None:
+        gk_last_only = bool(
+            gk is not None and cu_seqlens is None and gk.ndim == 4 and gk.shape[1] == NT and NT < T
+        )
+    else:
+        gk_last_only = bool(gk_is_last_only)
+        if gk_last_only and (cu_seqlens is not None or gk is None or gk.ndim != 4 or gk.shape[1] != NT):
+            raise RuntimeError(
+                f"gk_is_last_only=True requires non-varlen gk of shape (B, NT={NT}, HV, K), got {None if gk is None else tuple(gk.shape)}"
+            )
+    if gk_last_only:
+        _DELTA_H_WAVE17_STATS["bwd_dhu_gk_last_only_hits"] += 1
+
     if state_v_first:
         dh = q.new_empty(B, NT, HV, V, K)
     else:
         dh = q.new_empty(B, NT, HV, K, V)
     dh0 = torch.empty_like(h0, dtype=torch.float32) if h0 is not None else None
+
+    if dv is None and A is not None:
+        if K > 64 or cu_seqlens is not None or state_v_first or g is not None or gk is None:
+            raise RuntimeError(
+                "Fused bwd_dhu + dv_init requires K<=64, non-varlen, state_v_first=False, g=None, gk!=None; "
+                f"got K={K}, cu_seqlens={cu_seqlens is not None}, state_v_first={state_v_first}, "
+                f"g={g is not None}, gk={gk is not None}"
+            )
+        dv2 = torch.empty_like(do)
+        BV = min(16, triton.next_power_of_2(max(16, V)))
+        dummy_dh0 = do if dh0 is None else dh0
+        dummy_dht = do if dht is None else dht
+        grid = (triton.cdiv(V, BV), N * HV)
+        chunk_gated_delta_rule_bwd_kernel_dhu_fused_dv_blockdim64[grid](
+            q=q,
+            k=k,
+            w=w,
+            gk_last=gk,
+            A=A,
+            dh0=dummy_dh0,
+            dht=dummy_dht,
+            do=do,
+            dh=dh,
+            dv2=dv2,
+            scale=scale,
+            T=T,
+            NT_PARAM=NT,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=BV,
+            USE_INITIAL_STATE=(h0 is not None),
+            USE_FINAL_STATE_GRADIENT=(dht is not None),
+            GK_IS_LAST_ONLY=gk_last_only,
+            num_warps=4,
+            num_stages=2,
+        )
+        _DELTA_H_WAVE17_STATS["bwd_dhu_fused_dv_hits"] += 1
+        return dh, dh0, dv2
+
+    if dv is None:
+        raise ValueError("chunk_gated_delta_rule_bwd_dhu requires either dv or A")
     dv2 = torch.empty_like(dv)
 
     def grid(meta): return (triton.cdiv(V, meta['BV']), N*HV)
@@ -930,5 +1478,6 @@ def chunk_gated_delta_rule_bwd_dhu(
         V=V,
         BT=BT,
         STATE_V_FIRST=state_v_first,
+        GK_IS_LAST_ONLY=gk_last_only,
     )
     return dh, dh0, dv2

@@ -2328,6 +2328,21 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
+            from fla.ops.common.chunk_delta_h import get_delta_h_wave17_stats
+            get_delta_h_wave17_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from fla.ops.gdn2.chunk_intra import get_gdn2_intra_stats
+            get_gdn2_intra_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats
+            get_gdn2_bwd_stats(reset=True)
+        except Exception:
+            pass
+        try:
             from fla.ops.gla.chunk import get_gla_fwd_o_norm_stats
             get_gla_fwd_o_norm_stats(reset=True)
         except Exception:
@@ -2779,6 +2794,11 @@ def run_e2e_anatomy(
         try:
             from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats
             res["runtime_counters"]["gdn2_bwd"] = get_gdn2_bwd_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from fla.ops.common.chunk_delta_h import get_delta_h_wave17_stats
+            res["runtime_counters"]["gdn2_delta_h"] = get_delta_h_wave17_stats(reset=False)
         except Exception:
             pass
         try:

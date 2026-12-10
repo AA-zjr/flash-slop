@@ -72,6 +72,10 @@ _GDN2_BWD_STATS: dict[str, int] = {
     "wy_bw_sigmoid_fused_hits": 0,
     "partial_h_only_recompute_hits": 0,
     "full_core_recompute_hits": 0,
+    "bwd_fuse_dav_hits": 0,
+    "bwd_fuse_dav_fallbacks": 0,
+    "bwd_g_last_only_hits": 0,
+    "bwd_g_last_materialized_fallbacks": 0,
 }
 
 
@@ -466,7 +470,7 @@ def resolve_wy_kv_dA_tile(inter_dtype: torch.dtype, K: int, V: int, override: st
 })
 @fla_cache_autotune(
     configs=_wy_kv_dA_configs(),
-    key=['BT', 'K', 'V', 'BK', 'BV', 'STATE_V_FIRST', 'FUSE_W_SIGMOID'],
+    key=['BT', 'K', 'V', 'BK', 'BV', 'STATE_V_FIRST', 'FUSE_W_SIGMOID', 'GK_IS_LAST_ONLY', 'FUSE_DAQK'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T', 'sw_b', 'sw_t'])
@@ -490,8 +494,10 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
     dkgb,
     s_last,
     dA,
+    dAqk,
     cu_seqlens,
     chunk_indices,
+    scale,
     sw_b,
     sw_t,
     T,
@@ -504,6 +510,8 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     FUSE_W_SIGMOID: tl.constexpr,
+    GK_IS_LAST_ONLY: tl.constexpr = False,
+    FUSE_DAQK: tl.constexpr = False,
 ):
     """Wave 8 Plan B Kernel 1 + Wave 9A/9B: Factored WY KV-state + exact dAkk + chunk-end carry s_last.
 
@@ -658,7 +666,10 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
         tl.store(dk_raw + base_k + k_off, b_dk.to(dk_raw.dtype.element_ty), mask=m_kk)
         # Keep b_kg in native BF16 (auto-promoted in FMA with FP32 b_dk) to save 8 regs/thread!
         b_kg = tl.load(kg + base_k + k_off, mask=m_kk, other=0.0)
-        b_gn = tl.load(g + base_k + last_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)
+        if GK_IS_LAST_ONLY:
+            b_gn = tl.load(g + base_s + o_k, mask=m_k, other=0.0).to(tl.float32)
+        else:
+            b_gn = tl.load(g + base_k + last_loc * (H * K) + o_k, mask=m_k, other=0.0).to(tl.float32)
         b_s_last = b_dgk * exp2(b_gn) + tl.sum(b_kg * b_dk, axis=0)
         tl.store(s_last + base_s + o_k, b_s_last, mask=m_k)
 
@@ -704,6 +715,32 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
                 b_dA_k = tl.where(m_A, -b_dA_k, 0.0)
             tl.store(dA + base_a + a_off, b_dA_k.to(dA.dtype.element_ty), mask=m_dA)
 
+    if FUSE_DAQK:
+        # Phase 3 (Wave 17 Axis 1): sequential L1/L2-hot dAqk = tril(do @ v_new^T * scale)
+        # so zero Phase-2 accumulators compete for registers (254R, 0 spills!).
+        if USE_TRI_SPLIT:
+            b_dAqk00 = tl.zeros([BH, BH], dtype=tl.float32)
+            b_dAqk10 = tl.zeros([BH, BH], dtype=tl.float32)
+            b_dAqk11 = tl.zeros([BH, BH], dtype=tl.float32)
+            for i_v in range(tl.cdiv(V, BV)):
+                o_v = i_v * BV + tl.arange(0, BV)
+                m_vv = m_t[:, None] & (o_v[None, :] < V)
+                v_off = t_loc[:, None] * (H * V) + o_v[None, :]
+                b_do = tl.load(do + base_v + v_off, mask=m_vv, other=0.0)
+                b_vn = tl.load(v_new + base_v + v_off, mask=m_vv, other=0.0)
+                do0, do1 = _split_rows_halves(b_do, BH, BV)
+                vn0, vn1 = _split_rows_halves(b_vn, BH, BV)
+                b_dAqk00 = tl.dot(do0, tl.trans(vn0), b_dAqk00)
+                b_dAqk10 = tl.dot(do1, tl.trans(vn0), b_dAqk10)
+                b_dAqk11 = tl.dot(do1, tl.trans(vn1), b_dAqk11)
+            m_dq00 = (o_h0[:, None] >= o_h0[None, :]) & m_t0[:, None] & m_t0[None, :]
+            m_dq10 = m_t1[:, None] & m_t0[None, :]
+            m_dq11 = (o_h1[:, None] >= o_h1[None, :]) & m_t1[:, None] & m_t1[None, :]
+            tl.store(dAqk + base_a + (o_h0[:, None] * (H * BT) + o_h0[None, :]), tl.where(m_dq00, b_dAqk00 * scale, 0.0).to(dAqk.dtype.element_ty), mask=m_t0[:, None] & (o_h0[None, :] < BT))
+            tl.store(dAqk + base_a + (o_h0[:, None] * (H * BT) + o_h1[None, :]), tl.zeros([BH, BH], dtype=dAqk.dtype.element_ty), mask=m_t0[:, None] & (o_h1[None, :] < BT))
+            tl.store(dAqk + base_a + (o_h1[:, None] * (H * BT) + o_h0[None, :]), tl.where(m_dq10, b_dAqk10 * scale, 0.0).to(dAqk.dtype.element_ty), mask=m_t1[:, None] & (o_h0[None, :] < BT))
+            tl.store(dAqk + base_a + (o_h1[:, None] * (H * BT) + o_h1[None, :]), tl.where(m_dq11, b_dAqk11 * scale, 0.0).to(dAqk.dtype.element_ty), mask=m_t1[:, None] & (o_h1[None, :] < BT))
+
 
 def chunk_gdn2_bwd_wy_kv_dA(
     v: torch.Tensor,
@@ -724,8 +761,11 @@ def chunk_gdn2_bwd_wy_kv_dA(
     state_v_first: bool = False,
     dA_dtype: torch.dtype | None = None,
     use_bw_sigmoid_in_kernel: bool = False,
+    fuse_dAqk: bool = False,
+    scale: float = 1.0,
+    g_is_last_only: bool | None = None,
 ):
-    """Wave 8 Plan B + Wave 9A/9B Kernel 1 wrapper returning (dv2, dw, dq_raw, dk_raw, dkgb, s_last, dAkk)."""
+    """Wave 8 Plan B + Wave 9A/9B + Wave 17 Kernel 1 wrapper returning (..., dAkk[, dAqk])."""
     B, T, H, K = w_wy.shape
     V = v.shape[-1]
     BT = chunk_size
@@ -737,6 +777,12 @@ def chunk_gdn2_bwd_wy_kv_dA(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    if g_is_last_only is None:
+        gk_last_only = bool(cu_seqlens is None and g.ndim == 4 and g.shape[1] == NT and NT < T)
+    else:
+        gk_last_only = bool(g_is_last_only)
+    if fuse_dAqk and (cu_seqlens is not None or BT < 32 or (BT % 2) != 0):
+        raise RuntimeError(f"fuse_dAqk=True requires non-varlen even BT>=32, got cu_seqlens={cu_seqlens is not None}, BT={BT}")
 
     use_bf16_inter = (
         os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "1") == "1"
@@ -760,6 +806,7 @@ def chunk_gdn2_bwd_wy_kv_dA(
     s_last = torch.empty(s_last_shape, device=w_wy.device, dtype=torch.float32)
     resolved_dA_dtype = torch.float32 if dA_dtype is None else dA_dtype
     dA = torch.empty_like(A, dtype=resolved_dA_dtype)
+    dAqk = torch.empty((B, T, H, BT), device=v.device, dtype=resolved_dA_dtype) if fuse_dAqk else None
 
     BK, BV = resolve_wy_kv_dA_tile(inter_dtype, K, V)
 
@@ -784,8 +831,10 @@ def chunk_gdn2_bwd_wy_kv_dA(
         dkgb=dkgb,
         s_last=s_last,
         dA=dA,
+        dAqk=(dA if dAqk is None else dAqk),
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        scale=scale,
         sw_b=sw_b,
         sw_t=sw_t,
         T=T,
@@ -797,7 +846,11 @@ def chunk_gdn2_bwd_wy_kv_dA(
         BV=BV,
         STATE_V_FIRST=state_v_first,
         FUSE_W_SIGMOID=bool(use_bw_sigmoid_in_kernel),
+        GK_IS_LAST_ONLY=gk_last_only,
+        FUSE_DAQK=bool(fuse_dAqk),
     )
+    if fuse_dAqk:
+        return dv2, dw, dq_raw, dk_raw, dkgb, s_last, dA, dAqk
     return dv2, dw, dq_raw, dk_raw, dkgb, s_last, dA
 
 
@@ -844,11 +897,21 @@ def chunk_gdn2_bwd(
     if cp_context is not None:
         initial_state = expand_h0(initial_state, context=cp_context)
 
+    T_seq = q.shape[1]
+    NT_seq = triton.cdiv(T_seq, chunk_size)
+    g_is_last_only = bool(
+        g is not None and cu_seqlens is None and g.ndim == 4 and g.shape[1] == NT_seq and NT_seq < T_seq
+    )
+
     if not disable_recompute:
         need_g = (g is None) and bool(use_gate_in_kernel)
         need_wu = (w_wy is None) or (u_wy is None) or (qg is None) or (kg is None)
         need_h = (h is None) or (v_new is None)
-        if need_g:
+        if need_g or (need_wu and g_is_last_only):
+            if g_is_last_only and need_wu:
+                _GDN2_BWD_STATS["bwd_g_last_materialized_fallbacks"] += 1
+                if os.environ.get("GDN2_REQUIRE_WAVE17_FUSIONS", "0") == "1" and q.shape[-1] <= 64:
+                    raise RuntimeError("GDN2_REQUIRE_WAVE17_FUSIONS=1 forbids materializing full g in backward")
             g = kda_gate_chunk_cumsum(
                 g=g_org,
                 A_log=A_log,
@@ -859,6 +922,7 @@ def chunk_gdn2_bwd(
                 chunk_indices=chunk_indices,
                 lower_bound=lower_bound,
             )
+            g_is_last_only = False
         if need_wu:
             w_wy, u_wy, qg, kg = recompute_w_u_fwd_gdn2(
                 k=k,
@@ -885,6 +949,7 @@ def chunk_gdn2_bwd(
                 chunk_indices=chunk_indices,
                 chunk_size=chunk_size,
                 state_v_first=state_v_first,
+                gk_is_last_only=g_is_last_only,
             )
         if need_h and not need_wu and not need_g:
             _GDN2_BWD_STATS["partial_h_only_recompute_hits"] += 1
@@ -909,6 +974,7 @@ def chunk_gdn2_bwd(
     _can_factored_wy = (
         _want_factored_wy
         and _can_fused_bwd_intra_gate
+        and Akk is not None
         and u_wy is not None
         and w_wy is not None
         and kg is not None
@@ -931,6 +997,34 @@ def chunk_gdn2_bwd(
             f"got factored={_can_factored_wy}, fused_intra_gate={_can_fused_bwd_intra_gate}."
         )
 
+    _can_bwd_pers_g = (
+        os.environ.get("GDN2_BWD_INTRA_PERSISTENT_G", "1") == "1"
+        and _can_factored_wy
+        and safe_gate
+        and q.shape[-1] <= 64
+        and q.dtype == torch.bfloat16
+    )
+    if g_is_last_only and not _can_bwd_pers_g:
+        _GDN2_BWD_STATS["bwd_g_last_materialized_fallbacks"] += 1
+        if os.environ.get("GDN2_REQUIRE_WAVE17_FUSIONS", "0") == "1" and q.shape[-1] <= 64:
+            raise RuntimeError(
+                "GDN2_REQUIRE_WAVE17_FUSIONS=1 but bwd persistent-g cannot consume g_last: "
+                f"factored_wy={_can_factored_wy}, safe_gate={safe_gate}, K={q.shape[-1]}, dtype={q.dtype}"
+            )
+        g = kda_gate_chunk_cumsum(
+            g=g_org,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=RCP_LN2,
+            chunk_size=chunk_size,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            lower_bound=lower_bound,
+        )
+        g_is_last_only = False
+    elif g_is_last_only:
+        _GDN2_BWD_STATS["bwd_g_last_only_hits"] += 1
+
     _use_dA_bf16 = (
         os.environ.get("GDN2_BWD_DA_BF16", "1") == "1"
         and q.dtype == torch.bfloat16
@@ -941,6 +1035,98 @@ def chunk_gdn2_bwd(
         _GDN2_BWD_STATS["dA_bf16_hits"] += 1
     else:
         _GDN2_BWD_STATS["dA_fp32_hits"] += 1
+
+    _want_fuse_dav = os.environ.get("GDN2_BWD_FUSE_DAV", "1") == "1"
+    _req_fuse_dav = (
+        os.environ.get("GDN2_REQUIRE_BWD_FUSE_DAV", "0") == "1"
+        or os.environ.get("GDN2_REQUIRE_WAVE17_FUSIONS", "0") == "1"
+    )
+    _can_fuse_dav = (
+        _want_fuse_dav
+        and _can_factored_wy
+        and q.shape[-1] <= 64
+        and cp_context is None
+        and cu_seqlens is None
+        and chunk_indices is None
+        and (not state_v_first)
+        and chunk_size == 64
+    )
+    if _req_fuse_dav and q.shape[-1] <= 64 and not _can_fuse_dav:
+        raise RuntimeError(
+            "GDN2_REQUIRE_BWD_FUSE_DAV=1 but Wave 17 fused dAv backward preconditions are not met: "
+            f"want={_want_fuse_dav}, factored={_can_factored_wy}, K={q.shape[-1]}, "
+            f"cp={cp_context is not None}, varlen={cu_seqlens is not None}, state_v_first={state_v_first}, chunk={chunk_size}"
+        )
+
+    if _can_fuse_dav:
+        # Wave 17 Axis 1: Delete chunk_kda_bwd_dAv by folding dv_init = Aqk^T @ do into bwd_dhu
+        # and Phase-3 sequential dAqk = tril(do @ v_new^T * scale) into wy_kv_dA.
+        dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
+            q=qg,
+            k=kg,
+            w=w_wy,
+            gk=g,
+            h0=initial_state,
+            dht=dht,
+            do=do,
+            dv=None,
+            A=Aqk,
+            scale=scale,
+            cu_seqlens=None,
+            chunk_indices=None,
+            chunk_size=chunk_size,
+            state_v_first=False,
+            gk_is_last_only=g_is_last_only,
+        )
+        dv, dw, dq_raw, dk_raw, dkgb, s_last, dAkk, dAqk = chunk_gdn2_bwd_wy_kv_dA(
+            v=v,
+            v_new=v_new,
+            w_gate=w_gate,
+            u_wy=u_wy,
+            w_wy=w_wy,
+            kg=kg,
+            g=g,
+            A=Akk,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+            state_v_first=state_v_first,
+            dA_dtype=dA_dtype,
+            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            fuse_dAqk=True,
+            scale=scale,
+            g_is_last_only=g_is_last_only,
+        )
+        _GDN2_BWD_STATS["bwd_fuse_dav_hits"] += 1
+        dq, dk, db, dg, dA_log, dt_bias_grad = chunk_gdn2_bwd_intra_gate_dqkg_fused(
+            q=q,
+            k=k,
+            g=(None if g_is_last_only else g),
+            b=b,
+            dAqk=dAqk,
+            dAkk=dAkk,
+            dq_raw=dq_raw,
+            dk_raw=dk_raw,
+            dkgb=dkgb,
+            s_last=s_last,
+            g_org=g_org,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            b_scale=b_scale,
+        )
+        return dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad
+
+    if _want_fuse_dav and q.shape[-1] <= 64:
+        _GDN2_BWD_STATS["bwd_fuse_dav_fallbacks"] += 1
 
     dAqk, dv = chunk_kda_bwd_dAv(
         q=q,
@@ -986,6 +1172,7 @@ def chunk_gdn2_bwd(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
         state_v_first=state_v_first,
+        gk_is_last_only=g_is_last_only,
     )
 
     dA_log, dt_bias_grad = None, None
@@ -1009,11 +1196,12 @@ def chunk_gdn2_bwd(
             state_v_first=state_v_first,
             dA_dtype=dA_dtype,
             use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            g_is_last_only=g_is_last_only,
         )
         dq, dk, db, dg, dA_log, dt_bias_grad = chunk_gdn2_bwd_intra_gate_dqkg_fused(
             q=q,
             k=k,
-            g=g,
+            g=(None if g_is_last_only else g),
             b=b,
             dAqk=dAqk,
             dAkk=dAkk,
