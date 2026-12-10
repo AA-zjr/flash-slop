@@ -195,29 +195,47 @@ def test_gate0_static_contract_and_fail_closed() -> None:
     # Single-registry check across bootstrap.py and config.py
     boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text()
     cfg_src = (REPO_ROOT / "speed" / "model" / "config.py").read_text()
-    assert '"LOSS_BACKEND": "cut"' in boot_src
+    assert '"LOSS_BACKEND": "fused_chunked" if fp8_default_on else "cut"' in boot_src
     assert '"CUTCE_DENSE_IGNORE": "auto"' in boot_src
     assert '"CUTCE_FILTER_EPS": "auto"' in boot_src
     assert '"FUSED_CHUNKED_CE_CHUNK_SIZE": "auto"' in boot_src
     assert '"FUSED_CHUNKED_CE_REQUIRE_TRITON": "1"' in boot_src
-    assert '"LOSS_BACKEND"' in boot_src.split("caller_overrides = {")[1]
-    assert 'os.environ.get("LOSS_BACKEND", "cut")' in cfg_src
+    assert '"FUSED_CHUNKED_CE_FP8": "auto"' in boot_src
+    assert '"FUSED_CHUNKED_CE_REQUIRE_FP8": "0"' in boot_src
+    overrides_src = boot_src.split("caller_overrides = {")[1]
+    for ov in ("LOSS_BACKEND", "FUSED_CHUNKED_CE_FP8", "FUSED_CHUNKED_CE_REQUIRE_FP8"):
+        assert f'"{ov}"' in overrides_src, f"Missing {ov} in caller_overrides"
+    assert '"LOSS_BACKEND", "fused_chunked" if fp8_enabled else "cut"' in cfg_src
     if (REPO_ROOT / "speed" / "overlays" / "cutce" / "cut_cross_entropy" / "__init__.py").is_file():
         if TRITON_AVAILABLE:
             assert USE_CUT_CE is True, "Bundled Apple CutCE overlay failed to load"
             assert CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE is True, "Bundled dense_ignore adapter missing"
 
-    # Adaptive chunk_size resolver matrix across real GPU VRAM envelopes
+    # Adaptive chunk_size resolver matrix across real GPU VRAM envelopes (BF16 & FP8)
     _GiB = 1 << 30
     assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=65536, total_vram_bytes=16 * _GiB) == 1024
     assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=65536, total_vram_bytes=22 * _GiB) == 4096
     assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=65536, total_vram_bytes=32 * _GiB) == 4096
     assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=65536, total_vram_bytes=80 * _GiB) == 4096
     assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=131072, total_vram_bytes=80 * _GiB) == 2048
+    assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=65536, total_vram_bytes=44 * _GiB, fp8_mode="hybrid") == 2048
+    assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=65536, total_vram_bytes=44 * _GiB, fp8_mode="full") == 2048
+    assert resolve_default_fused_chunked_ce_chunk_size("auto", vocab_size=131072, total_vram_bytes=44 * _GiB, fp8_mode="hybrid") == 1024
     assert resolve_default_fused_chunked_ce_chunk_size("2048", vocab_size=65536, total_vram_bytes=16 * _GiB) == 2048
     try:
         resolve_default_fused_chunked_ce_chunk_size("0")
         raise AssertionError("chunk_size=0 should have raised")
+    except RuntimeError:
+        pass
+    from speed.loss.fused_chunked_ce import resolve_fp8_ce_mode
+
+    assert resolve_fp8_ce_mode("auto", fp8_runtime_active=False) == "0"
+    assert resolve_fp8_ce_mode("auto", fp8_runtime_active=True) == "hybrid"
+    assert resolve_fp8_ce_mode("full", fp8_runtime_active=False) == "full"
+    assert resolve_fp8_ce_mode("0", fp8_runtime_active=True) == "0"
+    try:
+        resolve_fp8_ce_mode("invalid_mode")
+        raise AssertionError("resolve_fp8_ce_mode accepted invalid mode")
     except RuntimeError:
         pass
 
@@ -238,6 +256,13 @@ def test_gate0_static_contract_and_fail_closed() -> None:
         raise AssertionError("require_triton=True did not fail closed on CPU")
     except RuntimeError as exc:
         assert "FUSED_CHUNKED_CE_REQUIRE_TRITON=1" in str(exc)
+    try:
+        fused_chunked_linear_cross_entropy(
+            h, w, t, chunk_size=16, require_triton=False, fp8_mode="hybrid", require_fp8=True
+        )
+        raise AssertionError("require_fp8=True did not fail closed on CPU")
+    except RuntimeError as exc:
+        assert "FUSED_CHUNKED_CE_REQUIRE_FP8=1" in str(exc)
     print("[PASS] test_gate0_static_contract_and_fail_closed")
 
 
@@ -581,10 +606,142 @@ def test_gate1_and_gate3_cuda_apple_cutce() -> None:
     )
 
 
+def test_gate1_gpu_fp8_chunked_ce_parity_and_zero_spill() -> None:
+    from speed.fp8.runtime import USE_TE
+    from speed.loss.fused_chunked_ce import _TE_FP8_CE_ERROR, _TE_FP8_CE_OK
+
+    if not torch.cuda.is_available() or not TRITON_AVAILABLE or not USE_TE:
+        print("[SKIP] CUDA + Triton + TE required for test_gate1_gpu_fp8_chunked_ce_parity_and_zero_spill")
+        return
+    assert _TE_FP8_CE_OK, f"TE is installed but FP8 CE helpers failed to import: {_TE_FP8_CE_ERROR}"
+    if torch.cuda.get_device_capability(0) < (8, 9):
+        print("[SKIP] SM8.9+ required for FP8 fused_chunked_ce")
+        return
+
+    import colab_profile_gdn2_landmark as prof_mod
+
+    dev = "cuda"
+    D, V = 256, 2048
+    N1, N2 = 1041, 1039  # Non-16-aligned token counts covering padded tail chunks (e.g. MTP N2=16127)
+    torch.manual_seed(2026)
+
+    for tag, w_std in (("normal", 0.05), ("spiky", 0.45)):
+        h1 = (torch.randn(N1, D, device=dev) * 0.6).to(torch.bfloat16)
+        h2 = (torch.randn(N2, D, device=dev) * 0.6).to(torch.bfloat16)
+        w = (torch.randn(V, D, device=dev) * w_std).to(torch.bfloat16)
+        y1 = torch.randint(0, V, (N1,), device=dev)
+        y2 = torch.randint(0, V, (N2,), device=dev)
+        y1[:79] = -1
+        y2[-97:] = -1
+        h1[:79] = float("nan")
+        h2[-97:] = float("nan")
+
+        hm_r = torch.where((y1 != -1).unsqueeze(-1), h1.detach().float(), 0.0).detach().requires_grad_(True)
+        ht_r = torch.where((y2 != -1).unsqueeze(-1), h2.detach().float(), 0.0).detach().requires_grad_(True)
+        w_r = w.detach().float().requires_grad_(True)
+        l1_r = F.cross_entropy(F.linear(hm_r, w_r), y1, ignore_index=-1)
+        l2_r = F.cross_entropy(F.linear(ht_r, w_r), y2, ignore_index=-1)
+        ((l1_r + 0.1 * l2_r) * 16.0).backward()
+
+        for fp8_m in ("hybrid", "full"):
+            poison_cuda_allocator()
+            get_fused_chunked_ce_stats(reset=True)
+            h1_t = h1.detach().requires_grad_(True)
+            h2_t = h2.detach().requires_grad_(True)
+            w_t = w.detach().requires_grad_(True)
+            comb, l1_d, l2_d = fused_chunked_main_mtp_combined_linear_cross_entropy(
+                h1_t,
+                y1,
+                h2_t,
+                y2,
+                w_t,
+                mtp_loss_weight=0.1,
+                ignore_index=-1,
+                chunk_size=512,
+                require_triton=True,
+                fp8_mode=fp8_m,
+                require_fp8=True,
+            )
+            (comb * 16.0).backward()
+            st = get_fused_chunked_ce_stats()
+            exp_key = "fp8_hybrid_hits" if fp8_m == "hybrid" else "fp8_full_hits"
+            assert st[exp_key] == 1 and st["fp8_fallback_hits"] == 0, f"{tag}/{fp8_m} bad stats: {st}"
+            assert_all_finite(
+                {"comb": comb, "l1": l1_d, "l2": l2_d, "dh1": h1_t.grad, "dh2": h2_t.grad, "dw": w_t.grad}.items()
+            )
+
+            if fp8_m == "hybrid":
+                assert abs(float(l1_d.item() - l1_r.item())) < 2e-3, f"hybrid l1 drift: {l1_d.item()} vs {l1_r.item()}"
+                assert abs(float(l2_d.item() - l2_r.item())) < 2e-3, f"hybrid l2 drift: {l2_d.item()} vs {l2_r.item()}"
+                max_rel, min_cos = 4.5e-2, 0.9985
+            else:
+                assert abs(float(l1_d.item() - l1_r.item())) < 5e-2, f"full l1 drift: {l1_d.item()} vs {l1_r.item()}"
+                assert abs(float(l2_d.item() - l2_r.item())) < 5e-2, f"full l2 drift: {l2_d.item()} vs {l2_r.item()}"
+                max_rel, min_cos = 7.5e-2, 0.996
+            assert_fwd_bwd_parity(
+                {"dh1": h1_t.grad, "dh2": h2_t.grad, "dw": w_t.grad},
+                {"dh1": hm_r.grad, "dh2": ht_r.grad, "dw": w_r.grad},
+                max_rel_l2=max_rel,
+                min_cosine=min_cos,
+            )
+
+    # Edge case: all-ignored MTP head + single-head hybrid FP8 CE
+    y2_all_ign = torch.full((64,), -1, device=dev, dtype=torch.long)
+    h2_ign = torch.full((64, D), float("nan"), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    h1_s = torch.randn(128, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    y1_s = torch.randint(0, V, (128,), device=dev)
+    w_s = (torch.randn(V, D, device=dev) * 0.05).to(torch.bfloat16).requires_grad_(True)
+    comb_ign, l1_ign, l2_ign = fused_chunked_main_mtp_combined_linear_cross_entropy(
+        h1_s, y1_s, h2_ign, y2_all_ign, w_s, mtp_loss_weight=0.1, ignore_index=-1, chunk_size=64, fp8_mode="hybrid", require_fp8=True
+    )
+    comb_ign.backward()
+    assert float(l2_ign.item()) == 0.0 and torch.isfinite(comb_ign) and torch.isfinite(h2_ign.grad).all()
+    assert h2_ign.grad.abs().max().item() == 0.0
+
+    # Fail-closed require_fp8=True when V is not 16-aligned
+    raised_unaligned = False
+    try:
+        fused_chunked_linear_cross_entropy(
+            torch.randn(32, 64, device=dev, dtype=torch.bfloat16, requires_grad=True),
+            torch.randn(311, 64, device=dev, dtype=torch.bfloat16, requires_grad=True),
+            torch.randint(0, 311, (32,), device=dev),
+            chunk_size=16,
+            fp8_mode="hybrid",
+            require_fp8=True,
+        )
+    except RuntimeError as exc:
+        assert "FUSED_CHUNKED_CE_REQUIRE_FP8=1" in str(exc)
+        raised_unaligned = True
+    assert raised_unaligned, "Expected fail-closed error for unaligned V=311 with require_fp8=True"
+
+    # Zero-spill Triton kernel audit
+    props = torch.cuda.get_device_properties(0)
+    gpu_spec = prof_mod._lookup_gpu_spec(
+        props.name, props.major, props.minor, props.multi_processor_count, props.total_memory / (1024 ** 3)
+    )
+    rows = prof_mod.inspect_triton_kernels(gpu_spec)
+    req_syms = {
+        "_fused_ce_lse_loss_kernel",
+        "_fused_ce_dlogits_e5m2_col_kernel",
+        "_fused_ce_mask_quant_e4m3_kernel",
+    }
+    found = {}
+    for row in rows:
+        sym = row.get("symbol", "")
+        if sym in req_syms:
+            spills = int(row.get("n_spills", 0))
+            local_ops = int(row.get("ptx_local_ops", 0))
+            assert spills == 0 and local_ops == 0, f"Spill/local ops in FP8 CE kernel {sym}: {row}"
+            found[sym] = int(row.get("n_regs", -1))
+    assert set(found.keys()) == req_syms, f"Missing FP8 CE kernels in Triton cache: {found}"
+    print(f"[PASS] test_gate1_gpu_fp8_chunked_ce_parity_and_zero_spill (0 spills, regs={found})")
+
+
 if __name__ == "__main__":
     test_gate0_static_contract_and_fail_closed()
     test_gate0_cpu_parity_matrix()
     test_gate0_linear_ce_and_main_mtp_integration()
     test_gate1_and_gate3_cuda_triton()
     test_gate1_and_gate3_cuda_apple_cutce()
+    test_gate1_gpu_fp8_chunked_ce_parity_and_zero_spill()
     print("ALL TESTS PASSED")

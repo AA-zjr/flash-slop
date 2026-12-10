@@ -988,6 +988,7 @@ def inspect_triton_kernels(active_gpu: GpuSpec) -> list[dict[str, Any]]:
         "speed.mla",
         "speed.kda",
         "speed.rmsnorm",
+        "speed.fp8",
         "speed.nvfp4",
         "speed.loss",
         "fla.ops",
@@ -1520,9 +1521,22 @@ def _build_e2e_config(
     cfg.fp8_require_full_coverage = False
     cfg.fused_mlp_enabled = bool(use_te)
     cfg.fused_mlp_backend = "te"
+    cfg.fp8_mlp_compress_act = os.environ.get("FP8_MLP_COMPRESS_ACT", "1") == "1"
+    cfg.fp8_mlp_fuse_residual_add = os.environ.get("FP8_MLP_FUSE_RESIDUAL_ADD", "1") == "1"
+    cfg.fp8_wgrad_accum_inplace = os.environ.get("FP8_WGRAD_ACCUM_INPLACE", "1") == "1"
     cfg.fuse_rmsnorm = True
     cfg.compile_dense_mlp = False
     cfg.compile_fp8_attention_linears = False
+
+    req_loss = os.environ.get(
+        "LOSS_BACKEND", "fused_chunked" if cfg.fp8_enabled else "cut"
+    ).strip().lower()
+    if req_loss == "cut" and not use_cutce:
+        req_loss = "fused_chunked"
+    elif req_loss == "liger" and not use_liger:
+        req_loss = "fused_chunked"
+    cfg.loss_backend = req_loss
+    cfg.lm_head_chunk_size = 512
 
     # Activation checkpointing (fine-grained Pareto recompute planner when checkpoint_mode='auto')
     ckpt_req = checkpoint_mode.strip().lower()
@@ -1574,6 +1588,22 @@ def _build_e2e_config(
     ):
         from speed.model.config import plan_fine_grained_recompute_schedule
 
+        _eff_fp8_mlp_compress = bool(
+            cfg.fp8_enabled
+            and cfg.fused_mlp_enabled
+            and str(cfg.fused_mlp_backend).lower() == "te"
+            and cfg.fp8_mlp_compress_act
+            and cfg.fp8_recipe in ("delayed", "delayed_scaling", "hybrid", "tensorwise")
+        )
+        _eff_ce_extra_b = (
+            (480 << 20)
+            if (
+                cfg.loss_backend == "fused_chunked"
+                and cfg.fp8_enabled
+                and os.environ.get("FUSED_CHUNKED_CE_FP8", "auto").strip().lower() not in ("0", "off", "false")
+            )
+            else 0
+        )
         plan = plan_fine_grained_recompute_schedule(
             kda_mixer=mixer,
             sm120_fp4_enabled=(eff_prec == "nvfp4"),
@@ -1602,6 +1632,8 @@ def _build_e2e_config(
             muon_offload_cpu=bool(muon_offload_cpu),
             expand_v=cfg.gdn2_expand_v,
             gdn2_bw_rank=cfg.gdn2_bw_rank,
+            fp8_mlp_compress_act=_eff_fp8_mlp_compress,
+            extra_ce_scratch_b=_eff_ce_extra_b,
         )
         outer_ords = plan["gdn2_outer_ckpt_ordinals"]
         cfg.gdn2_outer_ckpt_ordinals = outer_ords if outer_ords else None
@@ -1660,13 +1692,6 @@ def _build_e2e_config(
     if cfg.fp8_enabled and cfg.fp8_include_mtp and (_mtp_pad % 16 != 0):
         _mtp_pad = ((_mtp_pad + 15) // 16) * 16
     cfg.mtp_pad_to_multiple = _mtp_pad
-    req_loss = os.environ.get("LOSS_BACKEND", "cut").strip().lower()
-    if req_loss == "cut" and not use_cutce:
-        req_loss = "fused_chunked"
-    elif req_loss == "liger" and not use_liger:
-        req_loss = "fused_chunked"
-    cfg.loss_backend = req_loss
-    cfg.lm_head_chunk_size = 512
 
     meta = {
         "effective_precision": eff_prec,
@@ -2362,6 +2387,11 @@ def run_e2e_anatomy(
             get_hisa_runtime_stats(reset=True)
         except Exception:
             pass
+        try:
+            from speed.fp8 import get_compressed_mlp_stats
+            get_compressed_mlp_stats(reset=True)
+        except Exception:
+            pass
 
         saved_records: list[tuple[int, int, tuple[int, ...], str]] = []
         seen_ptrs: set[int] = set()
@@ -2753,8 +2783,9 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
-            from speed.fp8 import get_fp8_gemm_accum_config
+            from speed.fp8 import get_compressed_mlp_stats, get_fp8_gemm_accum_config
             res["runtime_counters"]["fp8_gemm_accum"] = get_fp8_gemm_accum_config()
+            res["runtime_counters"]["compressed_mlp"] = get_compressed_mlp_stats(reset=False)
         except Exception:
             pass
         try:

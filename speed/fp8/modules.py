@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import Any, Callable
 
 import torch
@@ -9,6 +10,15 @@ import torch.nn.functional as F
 
 from speed.rmsnorm.native import rmsnorm_ref
 
+from .compressed_mlp import (
+    can_accum_wgrad_inplace,
+    can_use_compressed_fp8_mlp,
+    compressed_fp8_mlp_apply,
+    get_compressed_mlp_stats,
+    record_compressed_mlp_fallback,
+    record_wgrad_inplace_hit,
+    te_gemm_wgrad_inplace_or_return,
+)
 from .runtime import (
     USE_TE,
     get_te_first_microbatch,
@@ -188,12 +198,59 @@ if USE_TE:
             self.intermediate_size = int(intermediate_size)
             self.eps = float(eps)
 
-        def forward(self, inp):
+        def can_fuse_residual_add(self, inp: torch.Tensor, attn_delta: torch.Tensor | None = None) -> bool:
+            if os.environ.get("FP8_MLP_FUSE_RESIDUAL_ADD", "1").strip().lower() != "1":
+                return False
+            ok, _ = can_use_compressed_fp8_mlp(self, inp, attn_delta)
+            return ok
+
+        def _forward_te_base(self, inp: torch.Tensor) -> torch.Tensor:
             first_microbatch = get_te_first_microbatch() if self.training else None
             out = super().forward(inp, is_first_microbatch=first_microbatch)
             if isinstance(out, (tuple, list)):
                 out = out[0]
             return out
+
+        def forward_residual(self, inp: torch.Tensor, attn_delta: torch.Tensor | None = None) -> torch.Tensor:
+            fuse_add = os.environ.get("FP8_MLP_FUSE_RESIDUAL_ADD", "1").strip().lower() == "1"
+            ok, reason = (
+                can_use_compressed_fp8_mlp(self, inp, attn_delta)
+                if fuse_add
+                else (False, "disabled_by_env:FP8_MLP_FUSE_RESIDUAL_ADD")
+            )
+            if ok:
+                return compressed_fp8_mlp_apply(self, inp, attn_delta, add_residual_out=True)
+            req = os.environ.get("FP8_REQUIRE_COMPRESSED_MLP", "0").strip().lower() == "1"
+            if req and self.training and torch.is_grad_enabled():
+                raise RuntimeError(
+                    f"FP8_REQUIRE_COMPRESSED_MLP=1 but compressed FP8 MLP cannot run ({reason})"
+                )
+            if (
+                fuse_add
+                and os.environ.get("FP8_MLP_COMPRESS_ACT", "1").strip().lower() == "1"
+                and is_fp8_runtime_enabled()
+                and reason is not None
+            ):
+                record_compressed_mlp_fallback(reason)
+            x_sum = (inp + attn_delta) if attn_delta is not None else inp
+            return x_sum + self._forward_te_base(x_sum)
+
+        def forward(self, inp):
+            ok, reason = can_use_compressed_fp8_mlp(self, inp, None)
+            if ok:
+                return compressed_fp8_mlp_apply(self, inp, None, add_residual_out=False)
+            req = os.environ.get("FP8_REQUIRE_COMPRESSED_MLP", "0").strip().lower() == "1"
+            if req and self.training and torch.is_grad_enabled():
+                raise RuntimeError(
+                    f"FP8_REQUIRE_COMPRESSED_MLP=1 but compressed FP8 MLP cannot run ({reason})"
+                )
+            if (
+                os.environ.get("FP8_MLP_COMPRESS_ACT", "1").strip().lower() == "1"
+                and is_fp8_runtime_enabled()
+                and reason is not None
+            ):
+                record_compressed_mlp_fallback(reason)
+            return self._forward_te_base(inp)
 
         def _parameter_by_candidates(self, *names):
             for name in names:
@@ -802,6 +859,10 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 ctx.req_wfg = bool(w_fg is not None and w_fg.requires_grad)
                 ctx.req_wf = bool(w_f is not None and w_f.requires_grad)
                 ctx.req_wg = bool(w_g is not None and w_g.requires_grad)
+                ctx.w_qkv_param = w_qkv
+                ctx.w_b_param = w_b
+                ctx.w_w_param = w_w
+                ctx.w_fg_param = w_fg
                 ctx.in_go_q = in_go_q
                 ctx.b_go_q = b_go_q
                 ctx.w_go_q = w_go_q
@@ -863,15 +924,15 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
             fp8_wgrads: list[torch.Tensor | None] = [None, None, None]
 
             fp8_entries = (
-                ((dqkv, ctx.in_go_q, w_qkv_fp8, ctx.req_wqkv, ctx.w_qkv_dtype),)
+                ((dqkv, ctx.in_go_q, w_qkv_fp8, ctx.req_wqkv, ctx.w_qkv_dtype, ctx.w_qkv_param),)
                 if ctx.bw_rank > 0
                 else (
-                    (dqkv, ctx.in_go_q, w_qkv_fp8, ctx.req_wqkv, ctx.w_qkv_dtype),
-                    (db, ctx.b_go_q, w_b_fp8, ctx.req_wb, ctx.w_b_dtype),
-                    (dw, ctx.w_go_q, w_w_fp8, ctx.req_ww, ctx.w_w_dtype),
+                    (dqkv, ctx.in_go_q, w_qkv_fp8, ctx.req_wqkv, ctx.w_qkv_dtype, ctx.w_qkv_param),
+                    (db, ctx.b_go_q, w_b_fp8, ctx.req_wb, ctx.w_b_dtype, ctx.w_b_param),
+                    (dw, ctx.w_go_q, w_w_fp8, ctx.req_ww, ctx.w_w_dtype, ctx.w_w_param),
                 )
             )
-            for idx, (grad_out, grad_q, w_fp8, req_w, w_dtype) in enumerate(fp8_entries):
+            for idx, (grad_out, grad_q, w_fp8, req_w, w_dtype, w_param) in enumerate(fp8_entries):
                 if grad_out is None:
                     continue
                 if not (ctx.needs_dx_norm or req_w):
@@ -914,17 +975,14 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                         x_norm_fp8.update_usage(columnwise_usage=True)
                     if isinstance(grad_fp8, _te_QuantizedTensorStorage):
                         grad_fp8.update_usage(columnwise_usage=True)
-                    dw_t, *_ = _te_general_gemm(
+                    fp8_wgrads[idx] = te_gemm_wgrad_inplace_or_return(
                         x_norm_fp8,
                         grad_fp8,
-                        layout="NT",
-                        grad=True,
-                        out=None,
-                        out_dtype=ctx.activation_dtype,
-                        accumulate=False,
-                        use_split_accumulator=wgrad_split_acc,
+                        w_param,
+                        act_dtype=ctx.activation_dtype,
+                        w_dtype=w_dtype,
+                        split_acc=wgrad_split_acc,
                     )
-                    fp8_wgrads[idx] = _te_cast_if_needed(dw_t, w_dtype)
 
             if x_norm_fp8 is not None and isinstance(x_norm_fp8, _te_QuantizedTensorStorage):
                 _te_clear_tensor_data(x_norm_fp8)
@@ -985,16 +1043,53 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                             dx_norm_2d.addmm_(dy_2d, w_slice, beta=1.0, alpha=1.0)
                 if ctx.req_wfg and any(dy_2d is not None for dy_2d, _, _ in fg_slices):
                     assert x_norm_2d is not None
+                    w_fg_p = ctx.w_fg_param
                     in_dim = x_norm_2d.shape[-1]
-                    dW_fg_buf = torch.empty(
-                        (fg_total_rows, in_dim), device=x_norm_2d.device, dtype=act_dtype
-                    )
-                    for dy_2d, s_idx, e_idx in fg_slices:
-                        if dy_2d is not None:
-                            torch.mm(dy_2d.t(), x_norm_2d, out=dW_fg_buf[s_idx:e_idx])
+                    if can_accum_wgrad_inplace(w_fg_p, ctx.w_fg_dtype) and w_fg_p.dtype == act_dtype:
+                        existing_fg = w_fg_p.grad
+                        if existing_fg is None:
+                            fg_buf = torch.empty(
+                                (fg_total_rows, in_dim), device=x_norm_2d.device, dtype=act_dtype
+                            )
+                            for dy_2d, s_idx, e_idx in fg_slices:
+                                if dy_2d is not None:
+                                    torch.mm(dy_2d.t(), x_norm_2d, out=fg_buf[s_idx:e_idx])
+                                else:
+                                    fg_buf[s_idx:e_idx].zero_()
+                            w_fg_p.grad = fg_buf
+                            record_wgrad_inplace_hit()
+                            dW_fg = None
+                        elif (
+                            existing_fg.dtype == act_dtype
+                            and existing_fg.device == w_fg_p.device
+                            and existing_fg.shape == w_fg_p.shape
+                            and existing_fg.is_contiguous()
+                        ):
+                            for dy_2d, s_idx, e_idx in fg_slices:
+                                if dy_2d is not None:
+                                    existing_fg[s_idx:e_idx].addmm_(dy_2d.t(), x_norm_2d, beta=1.0, alpha=1.0)
+                            record_wgrad_inplace_hit()
+                            dW_fg = None
                         else:
-                            dW_fg_buf[s_idx:e_idx].zero_()
-                    dW_fg = _te_cast_if_needed(dW_fg_buf, ctx.w_fg_dtype)
+                            dW_fg_buf = torch.empty(
+                                (fg_total_rows, in_dim), device=x_norm_2d.device, dtype=act_dtype
+                            )
+                            for dy_2d, s_idx, e_idx in fg_slices:
+                                if dy_2d is not None:
+                                    torch.mm(dy_2d.t(), x_norm_2d, out=dW_fg_buf[s_idx:e_idx])
+                                else:
+                                    dW_fg_buf[s_idx:e_idx].zero_()
+                            dW_fg = _te_cast_if_needed(dW_fg_buf, ctx.w_fg_dtype)
+                    else:
+                        dW_fg_buf = torch.empty(
+                            (fg_total_rows, in_dim), device=x_norm_2d.device, dtype=act_dtype
+                        )
+                        for dy_2d, s_idx, e_idx in fg_slices:
+                            if dy_2d is not None:
+                                torch.mm(dy_2d.t(), x_norm_2d, out=dW_fg_buf[s_idx:e_idx])
+                            else:
+                                dW_fg_buf[s_idx:e_idx].zero_()
+                        dW_fg = _te_cast_if_needed(dW_fg_buf, ctx.w_fg_dtype)
             else:
                 if ctx.needs_dx_norm:
                     for dy_2d, w_slice in ((df0_2d, w_f_c), (dg0_2d, w_g_c)):

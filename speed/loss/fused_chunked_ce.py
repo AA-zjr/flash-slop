@@ -19,6 +19,7 @@ Architecture:
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
@@ -36,6 +37,54 @@ except Exception as _exc:  # pragma: no cover - CPU-only hosts without Triton
     TRITON_AVAILABLE = False
     TRITON_IMPORT_ERROR = repr(_exc)
 
+_TE_FP8_CE_OK: bool = False
+_TE_FP8_CE_ERROR: str | None = None
+_te_tex: Any = None
+_te_general_gemm: Any = None
+_te_Float8CurrentScalingQuantizer: Any = None
+_te_Float8TensorStorage: Any = None
+_te_clear_tensor_data: Any = None
+
+try:
+    import transformer_engine.pytorch as _te_pytorch_mod  # noqa: F401 - loads transformer_engine_torch
+    import transformer_engine_torch as _te_tex
+    from transformer_engine.pytorch.cpp_extensions import general_gemm as _te_general_gemm
+    from transformer_engine.pytorch.tensor.float8_tensor import (
+        Float8CurrentScalingQuantizer as _te_Float8CurrentScalingQuantizer,
+    )
+    try:
+        from transformer_engine.pytorch.tensor.storage.float8_tensor_storage import (
+            Float8TensorStorage as _te_Float8TensorStorage,
+        )
+    except ImportError:
+        from transformer_engine.pytorch.tensor.float8_tensor import (
+            Float8TensorStorage as _te_Float8TensorStorage,
+        )
+    from transformer_engine.pytorch.utils import (
+        clear_tensor_data as _te_clear_tensor_data,
+    )
+
+    _TE_FP8_CE_OK = True
+except Exception as _exc:  # pragma: no cover - TE not installed
+    try:
+        import transformer_engine.pytorch as _te_pytorch_mod  # noqa: F401
+        import transformer_engine_torch as _te_tex
+        from transformer_engine.pytorch.cpp_extensions import general_gemm as _te_general_gemm
+        from transformer_engine.pytorch.quantized_tensor import (
+            Float8CurrentScalingQuantizer as _te_Float8CurrentScalingQuantizer,
+        )
+        from transformer_engine.pytorch.tensor.storage.float8_tensor_storage import (
+            Float8TensorStorage as _te_Float8TensorStorage,
+        )
+        from transformer_engine.pytorch.utils import (
+            clear_tensor_data as _te_clear_tensor_data,
+        )
+
+        _TE_FP8_CE_OK = True
+    except Exception as _exc2:
+        _TE_FP8_CE_OK = False
+        _TE_FP8_CE_ERROR = f"{_exc!r}; fallback={_exc2!r}"
+
 
 _FUSED_CHUNKED_CE_STATS: dict[str, Any] = {
     "triton_fwd_hits": 0,
@@ -43,6 +92,9 @@ _FUSED_CHUNKED_CE_STATS: dict[str, Any] = {
     "triton_bwd_lse_hits": 0,
     "main_mtp_fused_hits": 0,
     "main_mtp_shared_dw_hits": 0,
+    "fp8_hybrid_hits": 0,
+    "fp8_full_hits": 0,
+    "fp8_fallback_hits": 0,
     "torch_fallback_hits": 0,
     "last_fallback_reason": None,
 }
@@ -51,13 +103,8 @@ _FUSED_CHUNKED_CE_STATS: dict[str, Any] = {
 def get_fused_chunked_ce_stats(reset: bool = False) -> dict[str, Any]:
     stats = dict(_FUSED_CHUNKED_CE_STATS)
     if reset:
-        _FUSED_CHUNKED_CE_STATS["triton_fwd_hits"] = 0
-        _FUSED_CHUNKED_CE_STATS["triton_fwd_bwd_hits"] = 0
-        _FUSED_CHUNKED_CE_STATS["triton_bwd_lse_hits"] = 0
-        _FUSED_CHUNKED_CE_STATS["main_mtp_fused_hits"] = 0
-        _FUSED_CHUNKED_CE_STATS["main_mtp_shared_dw_hits"] = 0
-        _FUSED_CHUNKED_CE_STATS["torch_fallback_hits"] = 0
-        _FUSED_CHUNKED_CE_STATS["last_fallback_reason"] = None
+        for k in list(_FUSED_CHUNKED_CE_STATS):
+            _FUSED_CHUNKED_CE_STATS[k] = None if k == "last_fallback_reason" else 0
     return stats
 
 
@@ -219,6 +266,502 @@ if TRITON_AVAILABLE:
             p = tl.exp(x - lse)
             grad = tl.where(v_offs == target, p - 1.0, p) * g_out
             tl.store(row_ptr + v_offs, grad.to(row_ptr.dtype.element_ty), mask=v_mask)
+
+    @triton.jit
+    def _fused_ce_lse_loss_kernel(
+        logits_ptr,
+        targets_ptr,
+        loss_ptr,
+        lse_ptr,
+        stride_m,
+        V,
+        ignore_index,
+        BLOCK_V: tl.constexpr,
+        SINGLE_TILE: tl.constexpr,
+    ):
+        """Row-parallel streaming LSE + CE loss in FP32 without mutating logits."""
+        row = tl.program_id(0).to(tl.int64)
+        row_ptr = logits_ptr + row * stride_m
+        target = tl.load(targets_ptr + row).to(tl.int64)
+        valid = (target != ignore_index) & (target >= 0) & (target < V)
+        if not valid:
+            tl.store(loss_ptr + row, 0.0)
+            tl.store(lse_ptr + row, 0.0)
+            return
+
+        tgt_logit = tl.load(row_ptr + target).to(tl.float32)
+        if SINGLE_TILE:
+            vo = tl.arange(0, BLOCK_V)
+            vm = vo < V
+            x = tl.load(row_ptr + vo, mask=vm, other=-float("inf")).to(tl.float32)
+            m_i = tl.max(x, axis=0)
+            d_i = tl.sum(tl.exp(x - m_i), axis=0)
+            lse = m_i + tl.log(d_i)
+            tl.store(loss_ptr + row, lse - tgt_logit)
+            tl.store(lse_ptr + row, lse)
+            return
+
+        m_i = -float("inf")
+        d_i = 0.0
+        for v_start in range(0, V, BLOCK_V):
+            vo = v_start + tl.arange(0, BLOCK_V)
+            vm = vo < V
+            x = tl.load(row_ptr + vo, mask=vm, other=-float("inf")).to(tl.float32)
+            bm = tl.max(x, axis=0)
+            nm = tl.maximum(m_i, bm)
+            os_v = tl.where(m_i == -float("inf"), 0.0, tl.exp(m_i - nm))
+            cs_v = tl.where(nm == -float("inf"), 0.0, tl.sum(tl.exp(x - nm), axis=0))
+            d_i = d_i * os_v + cs_v
+            m_i = nm
+        lse = m_i + tl.log(d_i)
+        tl.store(loss_ptr + row, lse - tgt_logit)
+        tl.store(lse_ptr + row, lse)
+
+    @triton.jit
+    def _fused_ce_dlogits_e5m2_col_kernel(
+        logits_ptr,
+        targets_ptr,
+        lse_ptr,
+        d_row_ptr,
+        d_col_ptr,
+        M_valid,
+        M_pad,
+        V,
+        ignore_index,
+        Q_SCALE: tl.constexpr,
+        BM: tl.constexpr,
+        BV: tl.constexpr,
+    ):
+        """Fused CE gradient -> E5M2 row + col layouts using analytical Q_SCALE."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_v = tl.program_id(1).to(tl.int64)
+        rows = pid_m * BM + tl.arange(0, BM)
+        cols = pid_v * BV + tl.arange(0, BV)
+        m_valid_mask = rows < M_valid
+        m_pad_mask = rows < M_pad
+        v_mask = cols < V
+        valid_mask = m_valid_mask[:, None] & v_mask[None, :]
+        pad_mask = m_pad_mask[:, None] & v_mask[None, :]
+        t_pad_mask = v_mask[:, None] & m_pad_mask[None, :]
+
+        row_offs = rows[:, None] * V + cols[None, :]
+        col_offs = cols[:, None] * M_pad + rows[None, :]
+
+        t = tl.load(targets_ptr + rows, mask=m_valid_mask, other=ignore_index).to(tl.int64)
+        valid = m_valid_mask & (t != ignore_index) & (t >= 0) & (t < V)
+        lse = tl.load(lse_ptr + rows, mask=m_valid_mask, other=0.0).to(tl.float32)
+        x = tl.load(logits_ptr + row_offs, mask=valid_mask, other=-float("inf")).to(tl.float32)
+
+        p = tl.exp(x - lse[:, None])
+        is_tgt = cols[None, :] == t[:, None]
+        grad = tl.where(is_tgt, p - 1.0, p)
+        grad = tl.where(valid[:, None], grad, 0.0) * Q_SCALE
+
+        dq = tl.clamp(grad, -57344.0, 57344.0).to(d_row_ptr.dtype.element_ty)
+        tl.store(d_row_ptr + row_offs, dq, mask=pad_mask)
+        tl.store(d_col_ptr + col_offs, tl.trans(dq), mask=t_pad_mask)
+
+    @triton.jit
+    def _fused_ce_mask_quant_e4m3_kernel(
+        h_ptr,
+        valid_ptr,
+        scale_ptr,
+        h_row_ptr,
+        h_col_ptr,
+        M_valid,
+        M_pad,
+        D: tl.constexpr,
+        BM: tl.constexpr,
+        BD: tl.constexpr,
+        WRITE_ROW: tl.constexpr,
+    ):
+        """Mask ignored/padded hidden rows to 0 and quantize to E4M3 col (+ optional row)."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
+        rows = pid_m * BM + tl.arange(0, BM)
+        cols = pid_d * BD + tl.arange(0, BD)
+        m_valid_mask = rows < M_valid
+        m_pad_mask = rows < M_pad
+        d_mask = cols < D
+        valid_mask = m_valid_mask[:, None] & d_mask[None, :]
+        pad_mask = m_pad_mask[:, None] & d_mask[None, :]
+        t_pad_mask = d_mask[:, None] & m_pad_mask[None, :]
+
+        row_offs = rows[:, None] * D + cols[None, :]
+        col_offs = cols[:, None] * M_pad + rows[None, :]
+        h = tl.load(h_ptr + row_offs, mask=valid_mask, other=0.0).to(tl.float32)
+        v = tl.load(valid_ptr + rows, mask=m_valid_mask, other=0).to(tl.int32) != 0
+        h = tl.where(v[:, None], h, 0.0)
+        sc = tl.load(scale_ptr).to(tl.float32)
+        hq = tl.clamp(h * sc, -448.0, 448.0).to(h_col_ptr.dtype.element_ty)
+        if WRITE_ROW:
+            tl.store(h_row_ptr + row_offs, hq, mask=pad_mask)
+        tl.store(h_col_ptr + col_offs, tl.trans(hq), mask=t_pad_mask)
+
+
+def resolve_fp8_ce_mode(
+    raw: str | None = None,
+    *,
+    fp8_runtime_active: bool | None = None,
+) -> str:
+    """Normalize ``FUSED_CHUNKED_CE_FP8`` (``auto|0|hybrid|full`` -> ``0|hybrid|full``)."""
+    val = (
+        os.environ.get("FUSED_CHUNKED_CE_FP8", "auto")
+        if raw is None
+        else str(raw)
+    ).strip().lower()
+    if val in ("", "auto"):
+        if fp8_runtime_active is None:
+            try:
+                from speed.fp8.runtime import is_fp8_runtime_enabled
+
+                fp8_runtime_active = is_fp8_runtime_enabled()
+            except Exception:
+                fp8_runtime_active = False
+        return "hybrid" if fp8_runtime_active else "0"
+    if val in ("0", "off", "false", "no", "none"):
+        return "0"
+    if val in ("hybrid", "full"):
+        return val
+    raise RuntimeError(
+        f"FUSED_CHUNKED_CE_FP8 must be auto|0|hybrid|full, got {raw!r}"
+    )
+
+
+def _check_fp8_ce_eligibility(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    reduction: str,
+    *,
+    fp8_mode: str,
+) -> tuple[bool, str | None]:
+    if fp8_mode not in ("hybrid", "full"):
+        return False, "disabled"
+    if not TRITON_AVAILABLE:
+        return False, f"triton_unavailable:{TRITON_IMPORT_ERROR}"
+    if not _TE_FP8_CE_OK:
+        return False, f"te_fp8_ce_unavailable:{_TE_FP8_CE_ERROR}"
+    if not hidden.is_cuda:
+        return False, f"non_cuda_device:{hidden.device}"
+    if torch.cuda.get_device_capability(hidden.device) < (8, 9):
+        return False, f"cc_below_sm89:{torch.cuda.get_device_capability(hidden.device)}"
+    if hidden.dtype != torch.bfloat16:
+        return False, f"unsupported_hidden_dtype:{hidden.dtype}"
+    if weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return False, f"unsupported_weight_dtype:{weight.dtype}"
+    if reduction not in ("mean", "sum"):
+        return False, f"unsupported_reduction:{reduction}"
+    D = int(hidden.shape[-1])
+    V = int(weight.shape[0])
+    if D <= 0 or (D % 16) != 0 or V <= 0 or (V % 16) != 0:
+        return False, f"unaligned_dims:D={D},V={V}"
+    return True, None
+
+
+def _get_fp8_ce_gemm_accum_flags() -> tuple[bool, bool]:
+    """Return ``(dgrad_split_acc, wgrad_split_acc)`` aligned with TE FP8 config."""
+    try:
+        from speed.fp8.runtime import get_fp8_gemm_accum_config
+
+        cfg = get_fp8_gemm_accum_config()
+        return (not bool(cfg["dgrad_fast_accum"])), (not bool(cfg["wgrad_fast_accum"]))
+    except Exception:
+        return False, True
+
+
+def _wrap_fp8_ce_storage(
+    row_fp8: torch.Tensor | None,
+    col_fp8: torch.Tensor | None,
+    quantizer: Any,
+    scale_inv: torch.Tensor,
+    fp8_dtype: Any,
+) -> Any:
+    return _te_Float8TensorStorage(
+        data=row_fp8.view(torch.uint8) if row_fp8 is not None else None,
+        fp8_scale_inv=scale_inv,
+        fp8_dtype=fp8_dtype,
+        data_transpose=col_fp8.view(torch.uint8) if col_fp8 is not None else None,
+        quantizer=quantizer,
+    )
+
+
+def _prepare_fp8_ce_workspace(
+    w_mat: torch.Tensor,
+    *,
+    max_n: int,
+    chunk_size: int,
+    fp8_fwd: bool,
+    need_dh: bool,
+    need_dw: bool,
+    need_dh_pad: bool,
+) -> dict[str, Any]:
+    """Allocate shared TE FP8 weight/quantizers and chunked scratchpads for CE."""
+    V, D = w_mat.shape
+    chunk_cap = min(
+        ((max(max_n, 1) + 15) // 16) * 16,
+        max(16, ((int(chunk_size) + 15) // 16) * 16),
+    )
+    inline_bwd = bool(need_dh or need_dw)
+    if fp8_fwd or need_dh:
+        w_q = _te_Float8CurrentScalingQuantizer(
+            _te_tex.DType.kFloat8E4M3,
+            w_mat.device,
+            rowwise=True,
+            columnwise=bool(need_dh),
+        )
+        w_fp8 = w_q(w_mat)
+        if not fp8_fwd:
+            w_fp8.update_usage(rowwise_usage=False, columnwise_usage=bool(need_dh))
+    else:
+        w_fp8 = None
+    h_q = (
+        _te_Float8CurrentScalingQuantizer(
+            _te_tex.DType.kFloat8E4M3,
+            w_mat.device,
+            rowwise=fp8_fwd,
+            columnwise=bool(need_dw),
+        )
+        if (fp8_fwd or inline_bwd)
+        else None
+    )
+    g_q = (
+        _te_Float8CurrentScalingQuantizer(
+            _te_tex.DType.kFloat8E5M2,
+            w_mat.device,
+            rowwise=True,
+            columnwise=bool(need_dw),
+        )
+        if inline_bwd
+        else None
+    )
+    dgrad_sacc, wgrad_sacc = _get_fp8_ce_gemm_accum_flags()
+    return {
+        "chunk_cap": chunk_cap,
+        "w_fp8": w_fp8,
+        "h_q": h_q,
+        "g_q": g_q,
+        "logits_buf": torch.empty((chunk_cap, V), device=w_mat.device, dtype=torch.bfloat16),
+        "lse_buf": torch.empty((chunk_cap,), device=w_mat.device, dtype=torch.float32),
+        "loss_chunk_buf": torch.empty((chunk_cap,), device=w_mat.device, dtype=torch.float32),
+        "h_safe_buf": torch.empty((chunk_cap, D), device=w_mat.device, dtype=torch.bfloat16),
+        "zero_scalar": torch.zeros((), device=w_mat.device, dtype=torch.bfloat16),
+        "drow_buf": torch.empty((chunk_cap, V), device=w_mat.device, dtype=torch.float8_e5m2) if inline_bwd else None,
+        "dcol_flat": torch.empty((V * chunk_cap,), device=w_mat.device, dtype=torch.float8_e5m2) if inline_bwd else None,
+        "hrow_buf": torch.empty((chunk_cap, D), device=w_mat.device, dtype=torch.float8_e4m3fn) if fp8_fwd else None,
+        "hcol_flat": torch.empty((D * chunk_cap,), device=w_mat.device, dtype=torch.float8_e4m3fn) if (fp8_fwd or inline_bwd) else None,
+        "dh_pad_buf": torch.empty((chunk_cap, D), device=w_mat.device, dtype=torch.bfloat16) if (inline_bwd and need_dh and need_dh_pad) else None,
+        "dgrad_sacc": dgrad_sacc,
+        "wgrad_sacc": wgrad_sacc,
+    }
+
+
+def _release_fp8_ce_workspace(ws: dict[str, Any]) -> None:
+    if ws.get("w_fp8") is not None:
+        _te_clear_tensor_data(ws["w_fp8"])
+    ws.clear()
+
+
+def _fp8_run_head_inline(
+    h_flat: torch.Tensor,
+    t_flat: torch.Tensor,
+    valid_all: torch.Tensor,
+    w_fp8: Any,
+    w_t: torch.Tensor,
+    *,
+    h_q: Any,
+    g_q: Any,
+    logits_buf: torch.Tensor,
+    lse_buf: torch.Tensor,
+    loss_chunk_buf: torch.Tensor,
+    h_safe_buf: torch.Tensor | None,
+    zero_scalar: torch.Tensor | None,
+    drow_buf: torch.Tensor | None,
+    dcol_flat: torch.Tensor | None,
+    hrow_buf: torch.Tensor | None,
+    hcol_flat: torch.Tensor | None,
+    dh_pad_buf: torch.Tensor | None,
+    ignore_index: int,
+    chunk_cap: int,
+    fp8_fwd: bool,
+    need_dh: bool,
+    need_dw: bool,
+    dgrad_split_acc: bool,
+    wgrad_split_acc: bool,
+    head_scale: float | torch.Tensor = 1.0,
+    d_weight_out: torch.Tensor | None = None,
+    d_weight_accum_into_existing: bool = False,
+    reduction: str = "mean",
+):
+    N, D = h_flat.shape
+    V = w_t.shape[1]
+    Q_E5M2_CONST = 16384.0
+    inv_q_const = 1.0 / Q_E5M2_CONST
+    inline_bwd = need_dh or need_dw
+    block_v, lse_warps, single_tile = _select_block_v_and_warps(V)
+
+    d_hidden = torch.empty((N, D), device=h_flat.device, dtype=torch.bfloat16) if need_dh else None
+    if need_dw:
+        d_weight = (
+            d_weight_out
+            if d_weight_out is not None
+            else torch.empty((V, D), device=h_flat.device, dtype=torch.bfloat16)
+        )
+    else:
+        d_weight = None
+    tot_loss = torch.zeros((), device=h_flat.device, dtype=torch.float32)
+
+    if isinstance(head_scale, torch.Tensor):
+        d_sc_inv = (head_scale * inv_q_const).view(1).to(torch.float32)
+    else:
+        d_sc_inv = torch.full((1,), float(head_scale) * inv_q_const, device=h_flat.device, dtype=torch.float32)
+
+    for start in range(0, N, chunk_cap):
+        end = min(start + chunk_cap, N)
+        m = end - start
+        m_pad = ((m + 15) // 16) * 16
+        h_c = h_flat[start:end]
+        t_c = t_flat[start:end]
+        v_c = valid_all[start:end]
+        lse_c = lse_buf[:m]
+        loss_c = loss_chunk_buf[:m]
+
+        if h_safe_buf is not None and zero_scalar is not None:
+            h_safe_c = h_safe_buf[:m]
+            torch.where(v_c[:, None], h_c, zero_scalar, out=h_safe_c)
+        else:
+            h_safe_c = h_c
+
+        if fp8_fwd or inline_bwd:
+            assert h_q is not None and hcol_flat is not None
+            h_amax = h_safe_c.abs().amax().clamp_min(1e-12).to(torch.float32)
+            h_sc = (448.0 / h_amax).view(1)
+            h_sc_inv = (h_amax / 448.0).view(1)
+            hrow_c = hrow_buf[:m_pad] if (fp8_fwd and hrow_buf is not None) else None
+            hcol_c = hcol_flat[: D * m_pad].view(D, m_pad)
+            _fused_ce_mask_quant_e4m3_kernel[(triton.cdiv(m_pad, 32), triton.cdiv(D, 64))](
+                h_safe_c,
+                v_c,
+                h_sc,
+                hrow_c if hrow_c is not None else hcol_c,
+                hcol_c,
+                m,
+                m_pad,
+                D=D,
+                BM=32,
+                BD=64,
+                WRITE_ROW=bool(hrow_c is not None),
+                num_warps=4,
+                num_stages=1,
+            )
+            h_fp8 = _wrap_fp8_ce_storage(
+                hrow_c, hcol_c, h_q, h_sc_inv, _te_tex.DType.kFloat8E4M3
+            )
+        else:
+            h_fp8 = None
+
+        if fp8_fwd:
+            logits_pad = logits_buf[:m_pad]
+            w_fp8.update_usage(rowwise_usage=True)
+            _te_general_gemm(
+                w_fp8,
+                h_fp8,
+                layout="TN",
+                out=logits_pad,
+                out_dtype=torch.bfloat16,
+                use_split_accumulator=False,
+            )
+            logits_c = logits_pad[:m]
+        else:
+            logits_c = logits_buf[:m]
+            torch.mm(h_safe_c, w_t, out=logits_c)
+
+        _fused_ce_lse_loss_kernel[(m,)](
+            logits_c,
+            t_c,
+            loss_c,
+            lse_c,
+            logits_c.stride(0),
+            V,
+            int(ignore_index),
+            BLOCK_V=block_v,
+            SINGLE_TILE=single_tile,
+            num_warps=lse_warps,
+        )
+        tot_loss.add_(loss_c.sum())
+
+        if inline_bwd:
+            assert drow_buf is not None and dcol_flat is not None and g_q is not None
+            drow_c = drow_buf[:m_pad]
+            dcol_c = dcol_flat[: V * m_pad].view(V, m_pad)
+            _fused_ce_dlogits_e5m2_col_kernel[(triton.cdiv(m_pad, 64), triton.cdiv(V, 64))](
+                logits_c,
+                t_c,
+                lse_c,
+                drow_c,
+                dcol_c,
+                m,
+                m_pad,
+                V,
+                int(ignore_index),
+                Q_SCALE=Q_E5M2_CONST,
+                BM=64,
+                BV=64,
+                num_warps=4,
+                num_stages=1,
+            )
+            d_fp8 = _wrap_fp8_ce_storage(
+                drow_c, dcol_c, g_q, d_sc_inv, _te_tex.DType.kFloat8E5M2
+            )
+
+            if d_hidden is not None:
+                w_fp8.update_usage(columnwise_usage=True)
+                if m == m_pad:
+                    _te_general_gemm(
+                        w_fp8,
+                        d_fp8,
+                        layout="NN",
+                        grad=True,
+                        out=d_hidden[start:end],
+                        out_dtype=torch.bfloat16,
+                        use_split_accumulator=dgrad_split_acc,
+                    )
+                else:
+                    assert dh_pad_buf is not None
+                    out_pad = dh_pad_buf[:m_pad]
+                    _te_general_gemm(
+                        w_fp8,
+                        d_fp8,
+                        layout="NN",
+                        grad=True,
+                        out=out_pad,
+                        out_dtype=torch.bfloat16,
+                        use_split_accumulator=dgrad_split_acc,
+                    )
+                    d_hidden[start:end].copy_(out_pad[:m])
+
+            if d_weight is not None:
+                acc = bool(d_weight_accum_into_existing or start > 0)
+                _te_general_gemm(
+                    h_fp8,
+                    d_fp8,
+                    layout="NT",
+                    grad=True,
+                    out=d_weight,
+                    accumulate=acc,
+                    alpha=1.0,
+                    beta=(1.0 if acc else None),
+                    out_dtype=torch.bfloat16,
+                    use_split_accumulator=wgrad_split_acc,
+                )
+
+    if reduction == "mean":
+        valid_count = valid_all.sum().clamp_min(1).to(torch.float32)
+        inv_denom = torch.reciprocal(valid_count)
+        loss_out = tot_loss * inv_denom
+    else:
+        inv_denom = torch.ones((), device=h_flat.device, dtype=torch.float32)
+        loss_out = tot_loss
+    return loss_out, d_hidden, d_weight, inv_denom, 1.0
 
 
 def _select_block_v_and_warps(vocab_size: int) -> tuple[int, int, bool]:
@@ -490,6 +1033,8 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
         reduction: str,
         chunk_size: int,
         require_triton: bool,
+        fp8_mode: str | None = None,
+        require_fp8: bool = False,
     ) -> torch.Tensor:
         if hidden.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
             raise ValueError(
@@ -528,6 +1073,60 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
         # For scalar reductions ("mean"/"sum"), compute gradients inline while the
         # [chunk_size, V] logits scratchpad is hot (3 GEMMs total, zero recompute).
         inline_bwd = need_any_grad and reduction in ("mean", "sum")
+
+        eff_fp8_mode = resolve_fp8_ce_mode(fp8_mode)
+        if eff_fp8_mode != "0":
+            fp8_ok, fp8_reason = _check_fp8_ce_eligibility(
+                h_flat, w_mat, reduction, fp8_mode=eff_fp8_mode
+            )
+            if fp8_ok:
+                fp8_fwd = (eff_fp8_mode == "full")
+                if inline_bwd or fp8_fwd:
+                    ws = _prepare_fp8_ce_workspace(
+                        w_mat,
+                        max_n=N,
+                        chunk_size=chunk_size,
+                        fp8_fwd=fp8_fwd,
+                        need_dh=bool(inline_bwd and need_dh),
+                        need_dw=bool(inline_bwd and need_dw),
+                        need_dh_pad=(N % 16 != 0 or N > int(chunk_size)),
+                    )
+                    chunk_cap = ws["chunk_cap"]
+                    valid_all = (t_flat != ignore_index) & (t_flat >= 0) & (t_flat < V)
+                    loss_out, d_hidden, d_weight, inv_denom, _ = _fp8_run_head_inline(
+                        h_flat, t_flat, valid_all, ws["w_fp8"], w_mat.t(),
+                        h_q=ws["h_q"], g_q=ws["g_q"],
+                        logits_buf=ws["logits_buf"], lse_buf=ws["lse_buf"], loss_chunk_buf=ws["loss_chunk_buf"],
+                        h_safe_buf=ws["h_safe_buf"], zero_scalar=ws["zero_scalar"],
+                        drow_buf=ws["drow_buf"], dcol_flat=ws["dcol_flat"],
+                        hrow_buf=ws["hrow_buf"], hcol_flat=ws["hcol_flat"], dh_pad_buf=ws["dh_pad_buf"],
+                        ignore_index=ignore_index, chunk_cap=chunk_cap, fp8_fwd=fp8_fwd,
+                        need_dh=(inline_bwd and need_dh), need_dw=(inline_bwd and need_dw),
+                        dgrad_split_acc=ws["dgrad_sacc"], wgrad_split_acc=ws["wgrad_sacc"],
+                        reduction=reduction,
+                    )
+                    _release_fp8_ce_workspace(ws)
+                    del ws
+
+                    _FUSED_CHUNKED_CE_STATS["fp8_full_hits" if fp8_fwd else "fp8_hybrid_hits"] += 1
+                    ctx.reduction = reduction
+                    ctx.ignore_index = int(ignore_index)
+                    ctx.chunk_size = chunk_cap
+                    ctx.require_triton = bool(require_triton)
+                    ctx.hidden_dtype = hidden.dtype
+                    ctx.weight_dtype = weight.dtype
+                    ctx.inline_bwd = inline_bwd
+                    ctx.dw_unscale = 1.0
+                    if inline_bwd:
+                        ctx.save_for_backward(d_hidden, d_weight, inv_denom)
+                    return loss_out
+            else:
+                if require_fp8:
+                    raise RuntimeError(
+                        f"FUSED_CHUNKED_CE_REQUIRE_FP8=1 but FP8 chunked CE cannot run ({fp8_reason})"
+                    )
+                _FUSED_CHUNKED_CE_STATS["fp8_fallback_hits"] += 1
+                _FUSED_CHUNKED_CE_STATS["last_fallback_reason"] = str(fp8_reason)
 
         chunk_cap = min(N, max(1, int(chunk_size)))
         logits_buf = torch.empty((chunk_cap, V), device=h_flat.device, dtype=compute_dtype)
@@ -666,7 +1265,7 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
         need_dh = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
         if not (need_dh or need_dw):
-            return None, None, None, None, None, None, None
+            return (None,) * 9
 
         if ctx.inline_bwd:
             d_hidden, d_weight, inv_denom = ctx.saved_tensors
@@ -678,7 +1277,7 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
             if need_dw and d_weight is not None:
                 dw_scale = eff_scale * ctx.dw_unscale
                 dw_out = _scale_grad_inplace_or_cast(d_weight, dw_scale, ctx.weight_dtype)
-            return dh_out, dw_out, None, None, None, None, None
+            return dh_out, dw_out, None, None, None, None, None, None, None
 
         # reduction == "none": 1-pass chunked backward using saved FP32 LSE
         h_flat, w_mat, t_flat, all_lse, valid_all = ctx.saved_tensors
@@ -757,7 +1356,7 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
                 dw_out = d_weight.to(ctx.weight_dtype)
         else:
             dw_out = None
-        return dh_out, dw_out, None, None, None, None, None
+        return dh_out, dw_out, None, None, None, None, None, None, None
 
 
 def fused_chunked_linear_cross_entropy(
@@ -769,8 +1368,10 @@ def fused_chunked_linear_cross_entropy(
     reduction: str = "mean",
     chunk_size: int = 1024,
     require_triton: bool = False,
+    fp8_mode: str | None = None,
+    require_fp8: bool = False,
 ) -> torch.Tensor:
-    """Compute exact fused chunked linear cross entropy with zero atomics.
+    """Compute fused chunked linear cross entropy with zero atomics (BF16 or hybrid/full FP8).
 
     Args:
         hidden: Hidden states of shape ``[..., D]`` (BF16/FP16/FP32).
@@ -780,6 +1381,8 @@ def fused_chunked_linear_cross_entropy(
         reduction: ``"mean"``, ``"sum"``, or ``"none"``.
         chunk_size: Token chunk size (1024 => 128 MiB scratchpad at V=65536 BF16).
         require_triton: Fail closed if Triton CUDA kernel cannot execute.
+        fp8_mode: ``auto|0|hybrid|full`` (defaults to ``FUSED_CHUNKED_CE_FP8`` env).
+        require_fp8: Fail closed if FP8 path cannot execute when requested.
     """
     orig_shape = targets.shape
     D = hidden.size(-1)
@@ -797,6 +1400,8 @@ def fused_chunked_linear_cross_entropy(
         str(reduction),
         int(chunk_size),
         bool(require_triton),
+        fp8_mode,
+        bool(require_fp8),
     )
     if reduction == "none":
         return out.reshape(orig_shape)
@@ -908,6 +1513,8 @@ class _FusedChunkedMainMTPCEFunction(torch.autograd.Function):
         ignore_index: int,
         chunk_size: int,
         require_triton: bool,
+        fp8_mode: str | None = None,
+        require_fp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ctx.set_materialize_grads(False)
         compute_dtype = main_hidden.dtype
@@ -940,6 +1547,66 @@ class _FusedChunkedMainMTPCEFunction(torch.autograd.Function):
         need_dh1 = bool(ctx.needs_input_grad[0])
         need_dh2 = bool(ctx.needs_input_grad[1])
         need_dw = bool(ctx.needs_input_grad[2])
+
+        eff_fp8_mode = resolve_fp8_ce_mode(fp8_mode)
+        if eff_fp8_mode != "0":
+            fp8_ok, fp8_reason = _check_fp8_ce_eligibility(
+                h1, w_mat, "mean", fp8_mode=eff_fp8_mode
+            )
+            if fp8_ok and (need_dh1 or need_dh2 or need_dw or eff_fp8_mode == "full"):
+                fp8_fwd = (eff_fp8_mode == "full")
+                ws = _prepare_fp8_ce_workspace(
+                    w_mat,
+                    max_n=max(N1, N2),
+                    chunk_size=chunk_size,
+                    fp8_fwd=fp8_fwd,
+                    need_dh=bool(need_dh1 or need_dh2),
+                    need_dw=bool(need_dw),
+                    need_dh_pad=True,
+                )
+                w_t = w_mat.t()
+                v1_mask = (t1 != ignore_index) & (t1 >= 0) & (t1 < V)
+                v2_mask = (t2 != ignore_index) & (t2 >= 0) & (t2 < V)
+                l1, dh1, dw1, inv1, unscale1 = _fp8_run_head_inline(
+                    h1, t1, v1_mask, ws["w_fp8"], w_t,
+                    h_q=ws["h_q"], g_q=ws["g_q"],
+                    logits_buf=ws["logits_buf"], lse_buf=ws["lse_buf"], loss_chunk_buf=ws["loss_chunk_buf"],
+                    h_safe_buf=ws["h_safe_buf"], zero_scalar=ws["zero_scalar"],
+                    drow_buf=ws["drow_buf"], dcol_flat=ws["dcol_flat"],
+                    hrow_buf=ws["hrow_buf"], hcol_flat=ws["hcol_flat"], dh_pad_buf=ws["dh_pad_buf"],
+                    ignore_index=ignore_index, chunk_cap=ws["chunk_cap"], fp8_fwd=fp8_fwd,
+                    need_dh=need_dh1, need_dw=need_dw,
+                    dgrad_split_acc=ws["dgrad_sacc"], wgrad_split_acc=ws["wgrad_sacc"],
+                )
+                l2, dh2, dw2, inv2, unscale2 = _fp8_run_head_inline(
+                    h2, t2, v2_mask, ws["w_fp8"], w_t,
+                    h_q=ws["h_q"], g_q=ws["g_q"],
+                    logits_buf=ws["logits_buf"], lse_buf=ws["lse_buf"], loss_chunk_buf=ws["loss_chunk_buf"],
+                    h_safe_buf=ws["h_safe_buf"], zero_scalar=ws["zero_scalar"],
+                    drow_buf=ws["drow_buf"], dcol_flat=ws["dcol_flat"],
+                    hrow_buf=ws["hrow_buf"], hcol_flat=ws["hcol_flat"], dh_pad_buf=ws["dh_pad_buf"],
+                    ignore_index=ignore_index, chunk_cap=ws["chunk_cap"], fp8_fwd=fp8_fwd,
+                    need_dh=need_dh2, need_dw=need_dw,
+                    dgrad_split_acc=ws["dgrad_sacc"], wgrad_split_acc=ws["wgrad_sacc"],
+                )
+                _release_fp8_ce_workspace(ws)
+                del ws
+                ctx.save_for_backward(dh1, dw1, inv1, dh2, dw2, inv2)
+                ctx.h1_dtype = main_hidden.dtype
+                ctx.h2_dtype = mtp_hidden.dtype
+                ctx.w_dtype = weight.dtype
+                ctx.unscale1 = unscale1
+                ctx.unscale2 = unscale2
+                _FUSED_CHUNKED_CE_STATS["main_mtp_fused_hits"] += 1
+                _FUSED_CHUNKED_CE_STATS["fp8_full_hits" if fp8_fwd else "fp8_hybrid_hits"] += 1
+                return l1, l2
+            elif not fp8_ok:
+                if require_fp8:
+                    raise RuntimeError(
+                        f"FUSED_CHUNKED_CE_REQUIRE_FP8=1 but FP8 Main+MTP CE cannot run ({fp8_reason})"
+                    )
+                _FUSED_CHUNKED_CE_STATS["fp8_fallback_hits"] += 1
+                _FUSED_CHUNKED_CE_STATS["last_fallback_reason"] = str(fp8_reason)
 
         chunk_cap = min(max(N1, N2), max(1, int(chunk_size)))
         logits_buf = torch.empty((chunk_cap, V), device=h1.device, dtype=compute_dtype)
@@ -1009,7 +1676,7 @@ class _FusedChunkedMainMTPCEFunction(torch.autograd.Function):
             elif eff2 is not None and dw2 is not None:
                 dw_out = _scale_grad_inplace_or_cast(dw2, eff2 * ctx.unscale2, ctx.w_dtype)
 
-        return dh1_out, dh2_out, dw_out, None, None, None, None, None
+        return dh1_out, dh2_out, dw_out, None, None, None, None, None, None, None
 
 
 def fused_chunked_main_mtp_linear_cross_entropy(
@@ -1022,6 +1689,8 @@ def fused_chunked_main_mtp_linear_cross_entropy(
     ignore_index: int = -1,
     chunk_size: int = 1024,
     require_triton: bool = False,
+    fp8_mode: str | None = None,
+    require_fp8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     D = main_hidden.size(-1)
     return _FusedChunkedMainMTPCEFunction.apply(
@@ -1033,6 +1702,8 @@ def fused_chunked_main_mtp_linear_cross_entropy(
         int(ignore_index),
         int(chunk_size),
         bool(require_triton),
+        fp8_mode,
+        bool(require_fp8),
     )
 
 
@@ -1061,6 +1732,8 @@ class _FusedChunkedMainMTPCombinedCEFunction(torch.autograd.Function):
         ignore_index: int,
         chunk_size: int,
         require_triton: bool,
+        fp8_mode: str | None = None,
+        require_fp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ctx.set_materialize_grads(False)
         compute_dtype = main_hidden.dtype
@@ -1095,6 +1768,75 @@ class _FusedChunkedMainMTPCombinedCEFunction(torch.autograd.Function):
         need_dh1 = bool(ctx.needs_input_grad[0])
         need_dh2 = bool(ctx.needs_input_grad[1])
         need_dw = bool(ctx.needs_input_grad[2])
+
+        eff_fp8_mode = resolve_fp8_ce_mode(fp8_mode)
+        if eff_fp8_mode != "0":
+            fp8_ok, fp8_reason = _check_fp8_ce_eligibility(
+                h1, w_mat, "mean", fp8_mode=eff_fp8_mode
+            )
+            if fp8_ok and (need_dh1 or need_dh2 or need_dw or eff_fp8_mode == "full"):
+                fp8_fwd = (eff_fp8_mode == "full")
+                ws = _prepare_fp8_ce_workspace(
+                    w_mat,
+                    max_n=max(N1, N2),
+                    chunk_size=chunk_size,
+                    fp8_fwd=fp8_fwd,
+                    need_dh=bool(need_dh1 or need_dh2),
+                    need_dw=bool(need_dw),
+                    need_dh_pad=True,
+                )
+                w_t = w_mat.t()
+                v1_mask = (t1 != ignore_index) & (t1 >= 0) & (t1 < V)
+                v2_mask = (t2 != ignore_index) & (t2 >= 0) & (t2 < V)
+                v1_cnt = v1_mask.sum().clamp_min(1).to(torch.float32)
+                v2_cnt = v2_mask.sum().clamp_min(1).to(torch.float32)
+                scale2 = (v1_cnt / v2_cnt) * float(mtp_loss_weight)
+
+                l1, dh1, dw_shared, inv1, _ = _fp8_run_head_inline(
+                    h1, t1, v1_mask, ws["w_fp8"], w_t,
+                    h_q=ws["h_q"], g_q=ws["g_q"],
+                    logits_buf=ws["logits_buf"], lse_buf=ws["lse_buf"], loss_chunk_buf=ws["loss_chunk_buf"],
+                    h_safe_buf=ws["h_safe_buf"], zero_scalar=ws["zero_scalar"],
+                    drow_buf=ws["drow_buf"], dcol_flat=ws["dcol_flat"],
+                    hrow_buf=ws["hrow_buf"], hcol_flat=ws["hcol_flat"], dh_pad_buf=ws["dh_pad_buf"],
+                    ignore_index=ignore_index, chunk_cap=ws["chunk_cap"], fp8_fwd=fp8_fwd,
+                    need_dh=need_dh1, need_dw=need_dw,
+                    dgrad_split_acc=ws["dgrad_sacc"], wgrad_split_acc=ws["wgrad_sacc"],
+                    head_scale=1.0, d_weight_out=None, d_weight_accum_into_existing=False,
+                )
+                l2, dh2, dw_shared, _inv2, _ = _fp8_run_head_inline(
+                    h2, t2, v2_mask, ws["w_fp8"], w_t,
+                    h_q=ws["h_q"], g_q=ws["g_q"],
+                    logits_buf=ws["logits_buf"], lse_buf=ws["lse_buf"], loss_chunk_buf=ws["loss_chunk_buf"],
+                    h_safe_buf=ws["h_safe_buf"], zero_scalar=ws["zero_scalar"],
+                    drow_buf=ws["drow_buf"], dcol_flat=ws["dcol_flat"],
+                    hrow_buf=ws["hrow_buf"], hcol_flat=ws["hcol_flat"], dh_pad_buf=ws["dh_pad_buf"],
+                    ignore_index=ignore_index, chunk_cap=ws["chunk_cap"], fp8_fwd=fp8_fwd,
+                    need_dh=need_dh2, need_dw=need_dw,
+                    dgrad_split_acc=ws["dgrad_sacc"], wgrad_split_acc=ws["wgrad_sacc"],
+                    head_scale=scale2, d_weight_out=dw_shared, d_weight_accum_into_existing=(dw_shared is not None),
+                )
+                _release_fp8_ce_workspace(ws)
+                del ws
+                ctx.save_for_backward(dh1, dh2, dw_shared, inv1)
+                ctx.use_shared_dw = True
+                ctx.h1_dtype = main_hidden.dtype
+                ctx.h2_dtype = mtp_hidden.dtype
+                ctx.w_dtype = weight.dtype
+                ctx.mtp_loss_weight = float(mtp_loss_weight)
+                _FUSED_CHUNKED_CE_STATS["main_mtp_fused_hits"] += 1
+                _FUSED_CHUNKED_CE_STATS["main_mtp_shared_dw_hits"] += 1
+                _FUSED_CHUNKED_CE_STATS["fp8_full_hits" if fp8_fwd else "fp8_hybrid_hits"] += 1
+                combined = l1 + float(mtp_loss_weight) * l2
+                ctx.mark_non_differentiable(l1, l2)
+                return combined, l1.detach(), l2.detach()
+            elif not fp8_ok:
+                if require_fp8:
+                    raise RuntimeError(
+                        f"FUSED_CHUNKED_CE_REQUIRE_FP8=1 but FP8 Main+MTP Combined CE cannot run ({fp8_reason})"
+                    )
+                _FUSED_CHUNKED_CE_STATS["fp8_fallback_hits"] += 1
+                _FUSED_CHUNKED_CE_STATS["last_fallback_reason"] = str(fp8_reason)
 
         chunk_cap = min(max(N1, N2), max(1, int(chunk_size)))
         logits_buf = torch.empty((chunk_cap, V), device=h1.device, dtype=compute_dtype)
@@ -1183,7 +1925,7 @@ class _FusedChunkedMainMTPCombinedCEFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_combined: torch.Tensor | None, _grad_l1=None, _grad_l2=None):
         if grad_combined is None:
-            return (None,) * 9
+            return (None,) * 11
         need_dh1 = bool(ctx.needs_input_grad[0])
         need_dh2 = bool(ctx.needs_input_grad[1])
         need_dw = bool(ctx.needs_input_grad[2])
@@ -1206,7 +1948,7 @@ class _FusedChunkedMainMTPCombinedCEFunction(torch.autograd.Function):
                 if (need_dw and dw_shared is not None)
                 else None
             )
-            return dh1_out, dh2_out, dw_out, None, None, None, None, None, None
+            return dh1_out, dh2_out, dw_out, None, None, None, None, None, None, None, None
 
         dh1, dw1, inv1, dh2, dw2, inv2 = ctx.saved_tensors
         eff1 = grad_combined.to(torch.float32) * inv1
@@ -1231,7 +1973,7 @@ class _FusedChunkedMainMTPCombinedCEFunction(torch.autograd.Function):
                 dw_out = _scale_grad_inplace_or_cast(dw1, eff1 * ctx.unscale1, ctx.w_dtype)
             elif dw2 is not None:
                 dw_out = _scale_grad_inplace_or_cast(dw2, eff2 * ctx.unscale2, ctx.w_dtype)
-        return dh1_out, dh2_out, dw_out, None, None, None, None, None, None
+        return dh1_out, dh2_out, dw_out, None, None, None, None, None, None, None, None
 
 
 def fused_chunked_main_mtp_combined_linear_cross_entropy(
@@ -1245,6 +1987,8 @@ def fused_chunked_main_mtp_combined_linear_cross_entropy(
     ignore_index: int = -1,
     chunk_size: int = 1024,
     require_triton: bool = False,
+    fp8_mode: str | None = None,
+    require_fp8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return ``(combined_loss, main_loss_detached, mtp_loss_detached)`` using one shared ``dw`` buffer."""
     D = main_hidden.size(-1)
@@ -1258,4 +2002,6 @@ def fused_chunked_main_mtp_combined_linear_cross_entropy(
         int(ignore_index),
         int(chunk_size),
         bool(require_triton),
+        fp8_mode,
+        bool(require_fp8),
     )

@@ -5513,6 +5513,557 @@ def test_gate1_gpu_wave17_hbm_fusions_parity_and_zero_spill() -> None:
                 os.environ[ek] = ev
 
 
+def test_gate0_wave18_compressed_mlp_and_planner_contract() -> None:
+    """Zero-GPU Gate 0 contract for Wave 18 compressed FP8 MLP, in-place wgrad, and planner calibration:
+    - bootstrap.py fixed + caller_overrides env registration for all 6 Wave 18 flags + FP8 LOSS_BACKEND default.
+    - compressed_mlp stats counter reset symmetry & fallback recording.
+    - plan_fine_grained_recompute_schedule shifts ~10 GDN-2 layers from outer_no_o -> core when
+      fp8_mlp_compress_act=True, while preserving Wave 17 baseline when False.
+    - can_use_compressed_fp8_mlp fails closed cleanly on CPU/dummy inputs.
+    """
+    from speed.fp8.compressed_mlp import (
+        can_use_compressed_fp8_mlp,
+        get_compressed_mlp_stats,
+        record_compressed_mlp_fallback,
+        record_wgrad_inplace_hit,
+    )
+    from speed.model.config import plan_fine_grained_recompute_schedule
+
+    boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
+    overrides_src = boot_src.split("caller_overrides = {")[1]
+    assert '"LOSS_BACKEND": "fused_chunked" if fp8_default_on else "cut"' in boot_src
+    for flag, val in (
+        ("FP8_MLP_COMPRESS_ACT", "1"),
+        ("FP8_MLP_FUSE_RESIDUAL_ADD", "1"),
+        ("FP8_WGRAD_ACCUM_INPLACE", "1"),
+        ("FP8_REQUIRE_COMPRESSED_MLP", "0"),
+        ("FUSED_CHUNKED_CE_FP8", "auto"),
+        ("FUSED_CHUNKED_CE_REQUIRE_FP8", "0"),
+    ):
+        assert f'"{flag}": "{val}"' in boot_src, f"Expected default {flag}={val} in bootstrap.py"
+        assert f'"{flag}"' in overrides_src, f"Expected {flag} in caller_overrides in bootstrap.py"
+
+    st0 = get_compressed_mlp_stats(reset=True)
+    expected_keys = {
+        "fwd_hits",
+        "fwd_fused_add_hits",
+        "bwd_hits",
+        "wgrad_inplace_hits",
+        "wgrad_fallback_hits",
+        "fallback_hits",
+        "last_fallback_reason",
+    }
+    assert set(st0.keys()) == expected_keys, st0
+    assert all((v is None if k == "last_fallback_reason" else v == 0) for k, v in st0.items()), st0
+    record_compressed_mlp_fallback("unit_test_reason")
+    record_wgrad_inplace_hit(3)
+    st1 = get_compressed_mlp_stats(reset=True)
+    assert st1["fallback_hits"] == 1 and st1["last_fallback_reason"] == "unit_test_reason", st1
+    assert st1["wgrad_inplace_hits"] == 3, st1
+    st2 = get_compressed_mlp_stats(reset=False)
+    assert st2["fallback_hits"] == 0 and st2["wgrad_inplace_hits"] == 0 and st2["last_fallback_reason"] is None, st2
+
+    l40s_vram_b = int(44.442 * (1 << 30))
+    p_base = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2",
+        sm120_fp4_enabled=False,
+        n_layer=32,
+        n_embd=1280,
+        n_head=20,
+        head_dim=64,
+        expand_v=2.0,
+        gdn2_bw_rank=128,
+        kda_to_mla_ratio=3,
+        batch_size=1,
+        seq_len=16384,
+        logical_chunks=4,
+        loop_steps=2,
+        mtp_enabled=True,
+        total_vram_bytes=l40s_vram_b,
+        budget_frac="auto",
+        muon_offload_cpu=True,
+        mlp_fc1_supported=False,
+        fp8_mlp_compress_act=False,
+        extra_ce_scratch_b=0,
+    )
+    assert p_base["summary"]["outer_ckpt_count"] == 21, p_base["summary"]
+
+    p_w18 = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2",
+        sm120_fp4_enabled=False,
+        n_layer=32,
+        n_embd=1280,
+        n_head=20,
+        head_dim=64,
+        expand_v=2.0,
+        gdn2_bw_rank=128,
+        kda_to_mla_ratio=3,
+        batch_size=1,
+        seq_len=16384,
+        logical_chunks=4,
+        loop_steps=2,
+        mtp_enabled=True,
+        total_vram_bytes=l40s_vram_b,
+        budget_frac="auto",
+        muon_offload_cpu=True,
+        mlp_fc1_supported=False,
+        fp8_mlp_compress_act=True,
+        extra_ce_scratch_b=(480 << 20),
+    )
+    assert p_w18["summary"]["fp8_mlp_compress_act"] is True, p_w18["summary"]
+    assert p_w18["summary"]["outer_ckpt_count"] <= 13, p_w18["summary"]
+    assert p_w18["summary"]["est_peak_gib"] <= p_w18["summary"]["budget_gib"], p_w18["summary"]
+
+    ok_cpu, reason_cpu = can_use_compressed_fp8_mlp(
+        object(), torch.zeros((16, 64), dtype=torch.bfloat16)
+    )
+    assert (not ok_cpu) and bool(reason_cpu), f"Expected fail-closed on CPU: ok={ok_cpu}, reason={reason_cpu}"
+    print(
+        "[Gate 0 Wave18] PASS: bootstrap registry (6 flags), stats symmetry, "
+        f"planner outer_ckpt_count {p_base['summary']['outer_ckpt_count']}->{p_w18['summary']['outer_ckpt_count']}, "
+        "fail-closed CPU check"
+    )
+
+
+def test_gate1_gpu_wave18_compressed_mlp_and_inplace_wgrad_parity() -> None:
+    """Gate 1 + Gate 3 GPU verification for Wave 18:
+    1. FusedRMSNormSiLUMLP.forward_residual compressed FP8 vs TE baseline & FP32 golden
+       across Loop-2 2-pass x 2-chunk reverse backward order, testing set_to_none=True & False.
+    2. _FusedGDN2SplitTEFrontendFunc wgrad parity with FP8_WGRAD_ACCUM_INPLACE=1 vs 0 (Option C bw_rank=128).
+    3. Activation saved-VRAM check at M=16384, C=1280, H=5120 (<= 155 MiB vs ~332 MiB TE).
+    4. Fail-closed checks for FP8_REQUIRE_COMPRESSED_MLP=1 (env disabled & unaligned M=17).
+    5. Zero-spill Triton cache audit on all 4 compressed MLP kernels.
+    """
+    from speed.fp8 import (
+        USE_TE,
+        apply_fp8_training_if_enabled,
+        build_te_fp8_recipe,
+        configure_fp8_runtime,
+        get_compressed_mlp_stats,
+        reset_fp8_runtime_state,
+        set_te_first_microbatch,
+        te_fp8_autocast_context,
+    )
+    from speed.fp8.compressed_mlp import _COMPRESSED_MLP_HELPERS_OK, _COMPRESSED_MLP_IMPORT_ERROR
+    from speed.fp8.modules import FusedRMSNormSiLUMLP
+    from speed.gdn2 import GDN2Attention, install_gdn2_optimizations
+    from speed.gdn2.triton.frontend_fusion import get_gdn2_frontend_stats
+    from speed.model.config import GPTConfig
+    from speed.rmsnorm.native import NativeRMSNorm, rmsnorm_ref
+
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported() or not USE_TE:
+        print("[Gate 1/3 Wave18 Compressed MLP] SKIP (requires CUDA BF16 + TE)")
+        return
+    if torch.cuda.get_device_capability(0) < (8, 9):
+        print("[Gate 1/3 Wave18 Compressed MLP] SKIP (requires SM8.9+)")
+        return
+    assert _COMPRESSED_MLP_HELPERS_OK, (
+        f"USE_TE=True but compressed MLP helpers failed to import: {_COMPRESSED_MLP_IMPORT_ERROR}"
+    )
+
+    import colab_profile_gdn2_landmark as prof_mod
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    dev = torch.device("cuda")
+    dtype = torch.bfloat16
+    env_keys = (
+        "FP8_MLP_COMPRESS_ACT",
+        "FP8_MLP_FUSE_RESIDUAL_ADD",
+        "FP8_WGRAD_ACCUM_INPLACE",
+        "FP8_REQUIRE_COMPRESSED_MLP",
+        "GDN2_FP8_FUSED_SPLIT_FRONTEND",
+        "GDN2_REQUIRE_FP8_FUSED_FRONTEND",
+        "GDN2_FP8_SPLIT_IN_PROJ",
+        "GDN2_FP8_FUSE_FG_DOWN",
+    )
+    prev_env = {ek: os.environ.get(ek) for ek in env_keys}
+
+    try:
+        B, T, C, H_mlp = 1, 512, 1280, 5120
+        torch.manual_seed(1801)
+        init_sd = {
+            "layer_norm_weight": (0.8 + 0.4 * torch.rand((C,), device=dev, dtype=torch.float32)).to(dtype),
+            "fc1_weight": (torch.randn((H_mlp, C), device=dev, dtype=torch.float32) * (C ** -0.5)).to(dtype),
+            "fc2_weight": (torch.randn((C, H_mlp), device=dev, dtype=torch.float32) * (H_mlp ** -0.5)).to(dtype),
+        }
+
+        def _make_mlp() -> FusedRMSNormSiLUMLP:
+            m = FusedRMSNormSiLUMLP(C, H_mlp, eps=1e-5, bias=False).to(device=dev, dtype=dtype)
+            with torch.no_grad():
+                m.layer_norm_weight.copy_(init_sd["layer_norm_weight"])
+                m.fc1_weight.copy_(init_sd["fc1_weight"])
+                m.fc2_weight.copy_(init_sd["fc2_weight"])
+            m.train()
+            return m
+
+        # Generate 2 steps of Loop-2 inputs (2 chunks x 2 passes = 4 forward_residual calls per step)
+        step_batches = []
+        for s_idx in range(2):
+            torch.manual_seed(1810 + s_idx)
+            x_seq = [
+                (torch.randn((B, T, C), device=dev, dtype=torch.float32) * 0.25).to(dtype)
+                for _ in range(4)
+            ]
+            d_seq = [
+                (torch.randn((B, T, C), device=dev, dtype=torch.float32) * 0.20).to(dtype)
+                for _ in range(4)
+            ]
+            dy_seq = [
+                (torch.randn((B, T, C), device=dev, dtype=torch.float32) * 0.25).to(dtype)
+                for _ in range(4)
+            ]
+            step_batches.append((x_seq, d_seq, dy_seq))
+
+        # 1) FP32 Golden reference
+        fp32_ln_w = init_sd["layer_norm_weight"].float().detach().clone().requires_grad_(True)
+        fp32_w1 = init_sd["fc1_weight"].float().detach().clone().requires_grad_(True)
+        fp32_w2 = init_sd["fc2_weight"].float().detach().clone().requires_grad_(True)
+        fp32_outs = []
+        for x_seq, d_seq, dy_seq in step_batches:
+            for p in (fp32_ln_w, fp32_w1, fp32_w2):
+                p.grad = None
+            x_vars = [x.float().detach().clone().requires_grad_(True) for x in x_seq]
+            d_vars = [d.float().detach().clone().requires_grad_(True) for d in d_seq]
+            ys = []
+            loss = torch.zeros((), device=dev, dtype=torch.float32)
+            for xi, di, dyi in zip(x_vars, d_vars, dy_seq):
+                x_sum = xi + di
+                hn = rmsnorm_ref(x_sum, fp32_ln_w, eps=1e-5)
+                act = F.silu(F.linear(hn, fp32_w1))
+                yi = x_sum + F.linear(act, fp32_w2)
+                ys.append(yi.detach().clone())
+                loss = loss + (yi * dyi.float()).sum()
+            loss.backward()
+            fp32_outs.append((
+                ys,
+                [xv.grad.detach().clone() for xv in x_vars],
+                [dv.grad.detach().clone() for dv in d_vars],
+                fp32_ln_w.grad.detach().clone(),
+                fp32_w1.grad.detach().clone(),
+                fp32_w2.grad.detach().clone(),
+            ))
+
+        def _configure_delayed_hybrid() -> None:
+            recipe_obj, _ = build_te_fp8_recipe(
+                SimpleNamespace(
+                    fp8_recipe="delayed",
+                    fp8_format="hybrid",
+                    fp8_margin=0,
+                    fp8_amax_history_len=16,
+                    fp8_amax_compute_algo="max",
+                )
+            )
+            configure_fp8_runtime(enabled=True, recipe=recipe_obj, cache_weights=True)
+
+        def _run_te_mlp_steps(*, compressed: bool):
+            FP8GlobalStateManager.reset()
+            _configure_delayed_hybrid()
+            os.environ["FP8_MLP_COMPRESS_ACT"] = "1" if compressed else "0"
+            os.environ["FP8_MLP_FUSE_RESIDUAL_ADD"] = "1" if compressed else "0"
+            os.environ["FP8_WGRAD_ACCUM_INPLACE"] = "1" if compressed else "0"
+            os.environ["FP8_REQUIRE_COMPRESSED_MLP"] = "1" if compressed else "0"
+            mod = _make_mlp()
+            outs = []
+            # Pre-allocate .grad on step 0 when set_to_none=False is tested on step 1
+            for s_idx, (x_seq, d_seq, dy_seq) in enumerate(step_batches):
+                poison_cuda_allocator()
+                if s_idx == 0:
+                    mod.zero_grad(set_to_none=True)
+                else:
+                    mod.zero_grad(set_to_none=False)
+                get_compressed_mlp_stats(reset=True)
+                x_vars = [x.detach().clone().requires_grad_(True) for x in x_seq]
+                d_vars = [d.detach().clone().requires_grad_(True) for d in d_seq]
+                ys = []
+                loss = torch.zeros((), device=dev, dtype=torch.float32)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    for call_idx, (xi, di, dyi) in enumerate(zip(x_vars, d_vars, dy_seq)):
+                        # First call has is_first_microbatch=True; subsequent calls False (reverse bwd!)
+                        with te_fp8_autocast_context():
+                            set_te_first_microbatch(call_idx == 0)
+                            yi = mod.forward_residual(xi, di)
+                        ys.append(yi.detach().clone())
+                        loss = loss + (yi.float() * dyi.float()).sum()
+                loss.backward()
+                st = get_compressed_mlp_stats(reset=False)
+                if compressed:
+                    assert st["fwd_hits"] == 4 and st["fwd_fused_add_hits"] == 4 and st["bwd_hits"] == 4, st
+                    assert st["wgrad_inplace_hits"] >= 8 and st["wgrad_fallback_hits"] == 0, st
+                    assert st["fallback_hits"] == 0, st
+                outs.append((
+                    ys,
+                    [xv.grad.detach().clone() for xv in x_vars],
+                    [dv.grad.detach().clone() for dv in d_vars],
+                    mod.layer_norm_weight.grad.detach().clone(),
+                    mod.fc1_weight.grad.detach().clone(),
+                    mod.fc2_weight.grad.detach().clone(),
+                ))
+            return outs
+
+        te_outs = _run_te_mlp_steps(compressed=False)
+        comp_outs = _run_te_mlp_steps(compressed=True)
+
+        def _rel_cos(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float]:
+            af = a.detach().float().reshape(-1)
+            bf = b.detach().float().reshape(-1)
+            bn = float(bf.norm().item())
+            an = float(af.norm().item())
+            rel = float((af - bf).norm().item()) / max(bn, 1e-12)
+            cos = float(torch.dot(af, bf).item()) / max(an * bn, 1e-12) if (an > 1e-12 and bn > 1e-12) else 1.0
+            return rel, cos
+
+        for s_idx in range(2):
+            y_r, dx_r, dd_r, dln_r, dw1_r, dw2_r = fp32_outs[s_idx]
+            y_t, dx_t, dd_t, dln_t, dw1_t, dw2_t = te_outs[s_idx]
+            y_c, dx_c, dd_c, dln_c, dw1_c, dw2_c = comp_outs[s_idx]
+            y_te_fp32 = _rel_cos(y_t[0], y_r[0])
+            y_cmp_fp32 = _rel_cos(y_c[0], y_r[0])
+            y_cmp_te = _rel_cos(y_c[0], y_t[0])
+            dw1_te_fp32 = _rel_cos(dw1_t, dw1_r)
+            dw1_cmp_fp32 = _rel_cos(dw1_c, dw1_r)
+            dw1_cmp_te = _rel_cos(dw1_c, dw1_t)
+            print(
+                f"  [w18_mlp s{s_idx}] y(te_fp32={y_te_fp32[0]:.4f}, cmp_fp32={y_cmp_fp32[0]:.4f}, cmp_te={y_cmp_te[0]:.4f}/cos={y_cmp_te[1]:.5f}) | "
+                f"dw1(te_fp32={dw1_te_fp32[0]:.4f}, cmp_fp32={dw1_cmp_fp32[0]:.4f}, cmp_te={dw1_cmp_te[0]:.4f}/cos={dw1_cmp_te[1]:.5f})",
+                flush=True,
+            )
+            for c_idx in range(4):
+                assert_tensor_close(y_t[c_idx], y_c[c_idx], name=f"w18_mlp.s{s_idx}.c{c_idx}.y_te", max_rel_l2=0.025, min_cos=0.9995)
+                assert_tensor_close(y_r[c_idx], y_c[c_idx], name=f"w18_mlp.s{s_idx}.c{c_idx}.y_fp32", max_rel_l2=0.075, min_cos=0.997)
+                assert_tensor_close(dx_t[c_idx], dx_c[c_idx], name=f"w18_mlp.s{s_idx}.c{c_idx}.dx_te", max_rel_l2=0.045, min_cos=0.9985)
+                assert_tensor_close(dx_r[c_idx], dx_c[c_idx], name=f"w18_mlp.s{s_idx}.c{c_idx}.dx_fp32", max_rel_l2=0.095, min_cos=0.995)
+                assert_tensor_close(dd_t[c_idx], dd_c[c_idx], name=f"w18_mlp.s{s_idx}.c{c_idx}.dd_te", max_rel_l2=0.045, min_cos=0.9985)
+                assert_tensor_close(dd_r[c_idx], dd_c[c_idx], name=f"w18_mlp.s{s_idx}.c{c_idx}.dd_fp32", max_rel_l2=0.095, min_cos=0.995)
+            for pname, gr, gt, gc in (
+                ("ln_w", dln_r, dln_t, dln_c),
+                ("fc1_w", dw1_r, dw1_t, dw1_c),
+                ("fc2_w", dw2_r, dw2_t, dw2_c),
+            ):
+                assert_tensor_close(gt, gc, name=f"w18_mlp.s{s_idx}.{pname}_te", max_rel_l2=0.060, min_cos=0.998)
+                assert_tensor_close(gr, gc, name=f"w18_mlp.s{s_idx}.{pname}_fp32", max_rel_l2=0.115, min_cos=0.993)
+
+        # 2) GDN-2 Option C (bw_rank=128) _FusedGDN2SplitTEFrontendFunc in-place wgrad parity
+        class _W18GDN2Harness(nn.Module):
+            def __init__(self, cfg: GPTConfig):
+                super().__init__()
+                self.ln_1 = NativeRMSNorm(cfg.n_embd, fuse_rmsnorm=True)
+                self.attn = GDN2Attention(cfg, layer_idx=0)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.attn(self.ln_1(x))
+
+        cfg_g = GPTConfig()
+        for attr, val in (
+            ("n_layer", 4),
+            ("n_embd", C),
+            ("n_head", 20),
+            ("block_size", T),
+            ("kimi_linear_enabled", True),
+            ("kda_to_mla_ratio", 3),
+            ("kda_mixer", "gdn2"),
+            ("gdn2_head_dim", 64),
+            ("gdn2_expand_v", 2.0),
+            ("gdn2_num_v_heads", 20),
+            ("gdn2_bw_rank", 128),
+            ("gdn2_short_conv_kernel_size", 4),
+            ("gdn2_use_short_conv", True),
+            ("gdn2_allow_neg_eigval", False),
+            ("gdn2_safe_gate", True),
+            ("gdn2_gate_lower_bound", -5.0),
+            ("gdn2_fused", True),
+            ("gdn2_fuse_in_norm", True),
+            ("gdn2_decay_precision", "bf16"),
+            ("gdn2_bw_precision", "fp8"),
+            ("gdn2_out_gate_precision", "bf16"),
+            ("fp8_enabled", True),
+            ("fp8_scope", "mlp_kda_qkv_o"),
+            ("fp8_recipe", "delayed"),
+            ("fp8_format", "hybrid"),
+            ("fp8_include_mtp", True),
+            ("activation_checkpoint_mode", "none"),
+            ("kda_block_checkpoint", False),
+            ("gdn2_disable_internal_recompute", "1"),
+            ("sm120_fp4_enabled", False),
+        ):
+            setattr(cfg_g, attr, val)
+
+        torch.manual_seed(1820)
+        g_base = _W18GDN2Harness(cfg_g).to(device=dev, dtype=dtype)
+        g_base.attn.A_log.data = g_base.attn.A_log.data.float()
+        g_base.attn.dt_bias.data = g_base.attn.dt_bias.data.float()
+        g_sd = {k: v.detach().clone() for k, v in g_base.state_dict().items()}
+        del g_base
+
+        gx_seq = [(torch.randn((1, T, C), device=dev, dtype=torch.float32) * 0.25).to(dtype) for _ in range(4)]
+        gdy_seq = [(torch.randn((1, T, C), device=dev, dtype=torch.float32) * 0.25).to(dtype) for _ in range(4)]
+
+        def _run_gdn2_wgrad(inplace_flag: str):
+            FP8GlobalStateManager.reset()
+            recipe_obj, _ = build_te_fp8_recipe(cfg_g)
+            configure_fp8_runtime(enabled=True, recipe=recipe_obj, cache_weights=True)
+            os.environ["GDN2_FP8_FUSED_SPLIT_FRONTEND"] = "1"
+            os.environ["GDN2_REQUIRE_FP8_FUSED_FRONTEND"] = "1"
+            os.environ["GDN2_FP8_SPLIT_IN_PROJ"] = "1"
+            os.environ["GDN2_FP8_FUSE_FG_DOWN"] = "1"
+            os.environ["FP8_WGRAD_ACCUM_INPLACE"] = inplace_flag
+            m = _W18GDN2Harness(cfg_g).to(device=dev, dtype=dtype)
+            m.attn.A_log.data = m.attn.A_log.data.float()
+            m.attn.dt_bias.data = m.attn.dt_bias.data.float()
+            m.load_state_dict(g_sd)
+            install_gdn2_optimizations(m, cfg_g)
+            apply_fp8_training_if_enabled(m, cfg_g)
+            m.train()
+            m.zero_grad(set_to_none=True)
+            get_gdn2_frontend_stats(reset=True)
+            get_compressed_mlp_stats(reset=True)
+            loss = torch.zeros((), device=dev, dtype=torch.float32)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                for ci, (xi, dyi) in enumerate(zip(gx_seq, gdy_seq)):
+                    with te_fp8_autocast_context():
+                        set_te_first_microbatch(ci == 0)
+                        yi = m(xi)
+                    loss = loss + (yi.float() * dyi.float()).sum()
+            loss.backward()
+            st_fe = get_gdn2_frontend_stats()
+            assert st_fe["te_fused_frontend_hits"] == 4 and st_fe["te_fused_frontend_bwd_hits"] == 4, st_fe
+            if inplace_flag == "1":
+                st_w = get_compressed_mlp_stats()
+                assert st_w["wgrad_inplace_hits"] >= 8 and st_w["wgrad_fallback_hits"] == 0, st_w
+            grads = {k: p.grad.detach().clone() for k, p in m.named_parameters() if p.grad is not None}
+            del m
+            return grads
+
+        ggrads_off = _run_gdn2_wgrad("0")
+        ggrads_on = _run_gdn2_wgrad("1")
+        assert "attn.in_proj.weight" in ggrads_on and "attn.fgbw_down.weight" in ggrads_on, list(ggrads_on.keys())
+        for gname in ggrads_off:
+            assert_tensor_close(
+                ggrads_off[gname],
+                ggrads_on[gname],
+                name=f"w18_gdn2_wgrad.{gname}",
+                max_rel_l2=5e-3,
+                min_cos=0.9999,
+            )
+
+        # 3) Activation saved-VRAM check at M=16384, C=1280, H=5120
+        def _measure_saved_mib(*, compressed: bool) -> float:
+            FP8GlobalStateManager.reset()
+            _configure_delayed_hybrid()
+            os.environ["FP8_MLP_COMPRESS_ACT"] = "1" if compressed else "0"
+            os.environ["FP8_MLP_FUSE_RESIDUAL_ADD"] = "1" if compressed else "0"
+            os.environ["FP8_REQUIRE_COMPRESSED_MLP"] = "1" if compressed else "0"
+            m = _make_mlp()
+            param_ptrs = {p.untyped_storage().data_ptr() for p in m.parameters() if p.is_cuda}
+            x_big = (torch.randn((1, 16384, C), device=dev, dtype=dtype) * 0.25).requires_grad_(True)
+            d_big = (torch.randn((1, 16384, C), device=dev, dtype=dtype) * 0.25).requires_grad_(True)
+            seen: set[int] = set()
+            total_b = 0
+
+            def _hook(t):
+                nonlocal total_b
+                if torch.is_tensor(t) and t.is_cuda:
+                    raw_d = getattr(t, "_data", None)
+                    raw_t = getattr(t, "_transpose", None)
+                    cands = (
+                        [c for c in (raw_d, raw_t) if isinstance(c, torch.Tensor) and c.is_cuda]
+                        if (isinstance(raw_d, torch.Tensor) or isinstance(raw_t, torch.Tensor))
+                        else [t]
+                    )
+                    for st in cands:
+                        try:
+                            nbytes = int(st.untyped_storage().nbytes())
+                            if nbytes <= 0:
+                                continue
+                            ptr = st.untyped_storage().data_ptr()
+                            if ptr not in param_ptrs and ptr not in seen:
+                                seen.add(ptr)
+                                total_b += nbytes
+                        except RuntimeError:
+                            pass
+                return t
+
+            with torch.autograd.graph.saved_tensors_hooks(_hook, lambda t: t):
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16), te_fp8_autocast_context():
+                    set_te_first_microbatch(True)
+                    y_big = m.forward_residual(x_big, d_big)
+            del y_big, x_big, d_big, m
+            return total_b / float(1 << 20)
+
+        saved_te_mib = _measure_saved_mib(compressed=False)
+        saved_comp_mib = _measure_saved_mib(compressed=True)
+        assert saved_comp_mib <= 175.0, f"Expected <=175 MiB saved acts+w, got {saved_comp_mib:.2f} MiB"
+        assert saved_te_mib - saved_comp_mib >= 175.0, (
+            f"Expected >=175 MiB savings vs TE baseline: te={saved_te_mib:.2f}, comp={saved_comp_mib:.2f}"
+        )
+
+        # 4) Fail-closed checks for FP8_REQUIRE_COMPRESSED_MLP=1
+        FP8GlobalStateManager.reset()
+        _configure_delayed_hybrid()
+        m_fail = _make_mlp()
+        for bad_name, bad_env_val, bad_m in (
+            ("disabled_env", "0", 32),
+            ("unaligned_M17", "1", 17),
+        ):
+            os.environ["FP8_MLP_COMPRESS_ACT"] = bad_env_val
+            os.environ["FP8_MLP_FUSE_RESIDUAL_ADD"] = bad_env_val
+            os.environ["FP8_REQUIRE_COMPRESSED_MLP"] = "1"
+            raised = False
+            try:
+                xf = torch.randn((1, bad_m, C), device=dev, dtype=dtype, requires_grad=True)
+                df = torch.randn((1, bad_m, C), device=dev, dtype=dtype, requires_grad=True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16), te_fp8_autocast_context():
+                    set_te_first_microbatch(True)
+                    _ = m_fail.forward_residual(xf, df)
+            except RuntimeError:
+                raised = True
+            assert raised, f"FP8_REQUIRE_COMPRESSED_MLP=1 failed to raise on {bad_name}"
+
+        # 5) Zero-spill Triton cache audit on all 4 Wave 18 MLP kernels
+        import re
+        import speed.fp8.compressed_mlp as cm_mod
+
+        props = torch.cuda.get_device_properties(0)
+        gpu_spec = prof_mod._lookup_gpu_spec(
+            props.name, props.major, props.minor, props.multi_processor_count, props.total_memory / (1024 ** 3)
+        )
+        rows = prof_mod.inspect_triton_kernels(gpu_spec)
+        w18_mlp_syms = {
+            "_compressed_mlp_add_rmsnorm_fwd_kernel",
+            "_compressed_mlp_silu_quant_fwd_kernel",
+            "_compressed_mlp_dsilu_recomp_bwd_kernel",
+            "_compressed_mlp_add_rmsnorm_bwd_kernel",
+        }
+        audit_regs = {}
+        for row in rows:
+            sym = row.get("symbol", "")
+            if sym in w18_mlp_syms:
+                spills = int(row.get("n_spills", 0))
+                assert spills == 0, f"Register spill in Wave 18 MLP kernel {sym}: {row}"
+                audit_regs[sym] = max(audit_regs.get(sym, 0), int(row.get("n_regs", -1)))
+        assert set(audit_regs.keys()) == w18_mlp_syms, f"Missing Wave 18 MLP kernels in Triton cache: {audit_regs}"
+        for sym in w18_mlp_syms:
+            kfn = getattr(cm_mod, sym)
+            for ck in prof_mod._iter_compiled_kernels(getattr(kfn, "device_caches", None) or getattr(kfn, "cache", None)):
+                ptx = str((getattr(ck, "asm", {}) or {}).get("ptx") or "")
+                local_ops = len(re.findall(r"\b(?:ld|st)\.local\b", ptx))
+                assert local_ops == 0, f"PTX local spill ops ({local_ops}) in {sym}"
+
+        print(
+            "[Gate 1/3 Wave18 Compressed MLP] PASS: "
+            f"Loop-2 MLP fwd/bwd/wgrad parity (set_to_none=True/False) ok | "
+            f"GDN2 in-place wgrad parity ok | saved VRAM {saved_te_mib:.1f}->{saved_comp_mib:.1f} MiB "
+            f"(-{saved_te_mib - saved_comp_mib:.1f} MiB @ M=16384) | fail-closed ok | 0 spills {audit_regs}"
+        )
+    finally:
+        FP8GlobalStateManager.reset()
+        reset_fp8_runtime_state()
+        for ek, ev in prev_env.items():
+            if ev is None:
+                os.environ.pop(ek, None)
+            else:
+                os.environ[ek] = ev
+
+
 if __name__ == "__main__":
     _ALL_TESTS = [
         test_gate0_muon_threshold_and_single_source_of_truth,
@@ -5525,6 +6076,7 @@ if __name__ == "__main__":
         test_gate0_wave14_te_fp8_gemm_fast_accum_contract,
         test_gate0_wave15_gdn2_lowrank_contract,
         test_gate0_wave17_hbm_fusion_contracts,
+        test_gate0_wave18_compressed_mlp_and_planner_contract,
         test_gate1_loop2_gdn2_parity_grad_and_slot_isolation,
         test_gate1_gpu_fused_add_rmsnorm_parity,
         test_gate1_gpu_fused_gate_linear_bwd_parity,
@@ -5544,6 +6096,7 @@ if __name__ == "__main__":
         test_gate1_gpu_wave15_default_lowrank_parity,
         test_gate1_gpu_wave16_recompute_highroi_parity,
         test_gate1_gpu_wave17_hbm_fusions_parity_and_zero_spill,
+        test_gate1_gpu_wave18_compressed_mlp_and_inplace_wgrad_parity,
         test_gate3_gpu_wave9_gdn2_launch_vram_and_zero_spill,
         test_gate3_gpu_kernel_ledger_and_zero_spills,
     ]

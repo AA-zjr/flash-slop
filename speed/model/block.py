@@ -156,17 +156,23 @@ class Block(nn.Module):
 
     def _mlp_residual(self, x, attn_delta=None):
         with nvtx_range(self._profile_prefix() + "/MLP"):
+            if self.mlp_fuses_norm:
+                if (
+                    hasattr(self.mlp, "can_fuse_residual_add")
+                    and self.mlp.can_fuse_residual_add(x, attn_delta)
+                ):
+                    return self.mlp.forward_residual(x, attn_delta)
+                if attn_delta is not None:
+                    x = x + attn_delta
+                return x + self.mlp(x)
             if attn_delta is not None:
                 if (
-                    not self.mlp_fuses_norm
-                    and hasattr(self.ln_2, "forward_add")
+                    hasattr(self.ln_2, "forward_add")
                     and self.ln_2.can_fuse_residual_add(x, attn_delta)
                 ):
                     x_sum, h = self.ln_2.forward_add(x, attn_delta)
                     return x_sum + self._run_mlp(h)
                 x = x + attn_delta
-            if self.mlp_fuses_norm:
-                return x + self.mlp(x)
             return x + self._run_mlp(self.ln_2(x))
 
     def _should_checkpoint_fp8_mlp(self, x):

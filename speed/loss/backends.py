@@ -22,6 +22,7 @@ from .fused_chunked_ce import (
     fused_chunked_main_mtp_combined_linear_cross_entropy,
     fused_chunked_main_mtp_linear_cross_entropy,
     get_fused_chunked_ce_stats,
+    resolve_fp8_ce_mode,
 )
 
 LOSS_REQUIRE_BACKEND: bool = os.environ.get("LOSS_REQUIRE_BACKEND", "0") == "1"
@@ -34,12 +35,14 @@ def resolve_default_fused_chunked_ce_chunk_size(
     *,
     vocab_size: int = 65536,
     total_vram_bytes: int | None = None,
+    fp8_mode: str | None = None,
 ) -> int:
     """Resolve safe, high-throughput chunk size for zero-atomic Fused Chunked CE.
 
     On >=20 GiB GPUs (L4 22G, RTX 4090/5090 24-32G, A100/H100/H200 40-141G) with
-    V<=65536, chunk_size=4096 cuts [V, D] d_weight read-modify-write traffic by 4x
-    (-32.7 ms/step on L4) for a 512 MiB transient logits buffer freed before backward.
+    V<=65536:
+      - BF16 mode: chunk_size=4096 (512 MiB transient logits buffer).
+      - Hybrid/Full FP8 mode: chunk_size=2048 (accounts for E5M2 row/col scratchpads).
     Larger vocabs or <20 GiB GPUs automatically scale down to keep scratchpad bounded.
     """
     raw = (
@@ -63,9 +66,11 @@ def resolve_default_fused_chunked_ce_chunk_size(
             vram = None
     if vram is None or int(vram) < (20 << 30):
         return 1024
-    # Cap transient BF16 logits scratchpad at <= 512 MiB (4096 rows at V=65536).
+    # Cap transient scratchpad at <= 512 MiB (2B/elem BF16 => 4096 rows; 4B/elem FP8 => 2048 rows at V=65536).
     max_scratch_bytes = 512 << 20
-    row_bytes = max(1, int(vocab_size)) * 2
+    eff_fp8 = resolve_fp8_ce_mode(fp8_mode) if fp8_mode is not None else "0"
+    bytes_per_vocab_elem = 4 if eff_fp8 in ("hybrid", "full") else 2
+    row_bytes = max(1, int(vocab_size)) * bytes_per_vocab_elem
     for cand in (4096, 2048, 1024):
         if cand * row_bytes <= max_scratch_bytes:
             return cand
@@ -75,6 +80,14 @@ def resolve_default_fused_chunked_ce_chunk_size(
 USE_FUSED_CHUNKED_CE: bool = True
 FUSED_CHUNKED_CE_TRITON_AVAILABLE: bool = bool(_FUSED_CHUNKED_CE_TRITON_AVAILABLE)
 FUSED_CHUNKED_CE_TRITON_ERROR: str | None = _FUSED_CHUNKED_CE_TRITON_ERROR
+FUSED_CHUNKED_CE_FP8_MODE_RAW: str = resolve_fp8_ce_mode(
+    os.environ.get("FUSED_CHUNKED_CE_FP8", "auto")
+    if os.environ.get("FUSED_CHUNKED_CE_FP8", "auto").strip().lower() not in ("", "auto")
+    else "0"
+)
+FUSED_CHUNKED_CE_REQUIRE_FP8: bool = (
+    os.environ.get("FUSED_CHUNKED_CE_REQUIRE_FP8", "0") == "1"
+)
 FUSED_CHUNKED_CE_CHUNK_SIZE: int = resolve_default_fused_chunked_ce_chunk_size(
     vocab_size=int(os.environ.get("VOCAB_SIZE", "65536"))
 )

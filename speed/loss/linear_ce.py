@@ -16,6 +16,7 @@ from .backends import (
     CUTCE_ZERO_SPILL_ERROR,
     CUTCE_ZERO_SPILL_PATCHED,
     FUSED_CHUNKED_CE_CHUNK_SIZE,
+    FUSED_CHUNKED_CE_REQUIRE_FP8,
     FUSED_CHUNKED_CE_REQUIRE_TRITON,
     LOSS_REQUIRE_BACKEND,
     LOSS_VALIDATION_ATOL,
@@ -30,6 +31,7 @@ from .backends import (
     get_fused_chunked_ce_stats,
     linear_cross_entropy,
     resolve_default_fused_chunked_ce_chunk_size,
+    resolve_fp8_ce_mode,
 )
 
 _dynamo_disable = getattr(getattr(torch, "_dynamo", None), "disable", lambda fn: fn)
@@ -222,14 +224,19 @@ def _validate_linear_ce_backend_once(
                 elif name == "fused_chunked":
                     if not USE_FUSED_CHUNKED_CE:
                         raise RuntimeError("fused_chunked CE is not available")
+                    fp8_ce_m = resolve_fp8_ce_mode()
                     cand = fused_chunked_linear_cross_entropy(
                         h_ce,
                         w_ce,
                         t,
                         ignore_index=ignore_index,
                         reduction="mean",
-                        chunk_size=FUSED_CHUNKED_CE_CHUNK_SIZE,
+                        chunk_size=resolve_default_fused_chunked_ce_chunk_size(
+                            vocab_size=int(w_ce.shape[0]), fp8_mode=fp8_ce_m
+                        ),
                         require_triton=FUSED_CHUNKED_CE_REQUIRE_TRITON and h_ce.is_cuda,
+                        fp8_mode=fp8_ce_m,
+                        require_fp8=False,
                     ).float()
                 elif name == "chunked":
                     _LOSS_BACKEND_STATE["active"] = "chunked"
@@ -319,10 +326,13 @@ def compute_lm_loss_eager(
     if active_backend == "liger" and liger_flce_loss is not None and reduction == "mean":
         return _as_loss_scalar(liger_flce_loss(weight_ce, hidden_ce, targets_flat))
 
-    # 2) Zero-atomic in-place Fused Chunked Linear CE (cuBLAS + Triton).
+    # 2) Zero-atomic in-place Fused Chunked Linear CE (cuBLAS / TE FP8 + Triton).
     if active_backend == "fused_chunked" and USE_FUSED_CHUNKED_CE:
+        fp8_ce_m = resolve_fp8_ce_mode()
+        req_fp8 = FUSED_CHUNKED_CE_REQUIRE_FP8 and hidden_ce.is_cuda and fp8_ce_m != "0"
         eff_chunk = resolve_default_fused_chunked_ce_chunk_size(
-            vocab_size=int(weight_ce.shape[0])
+            vocab_size=int(weight_ce.shape[0]),
+            fp8_mode=fp8_ce_m,
         )
         return fused_chunked_linear_cross_entropy(
             hidden_ce,
@@ -332,6 +342,8 @@ def compute_lm_loss_eager(
             reduction=reduction,
             chunk_size=eff_chunk,
             require_triton=FUSED_CHUNKED_CE_REQUIRE_TRITON and hidden_ce.is_cuda,
+            fp8_mode=fp8_ce_m,
+            require_fp8=req_fp8,
         )
 
     # 3) Cut Cross Entropy (Apple CutCE — zero logits materialization).
@@ -433,8 +445,11 @@ def compute_main_mtp_cutce_eager(
     active_backend = _LOSS_BACKEND_STATE["active"] or loss_backend
     if active_backend == "fused_chunked" and USE_FUSED_CHUNKED_CE:
         req_triton = FUSED_CHUNKED_CE_REQUIRE_TRITON and main_hidden_ce.is_cuda
+        fp8_ce_m = resolve_fp8_ce_mode()
+        req_fp8 = FUSED_CHUNKED_CE_REQUIRE_FP8 and main_hidden_ce.is_cuda and fp8_ce_m != "0"
         eff_chunk = resolve_default_fused_chunked_ce_chunk_size(
-            vocab_size=int(weight_ce.shape[0])
+            vocab_size=int(weight_ce.shape[0]),
+            fp8_mode=fp8_ce_m,
         )
         if mtp_loss_weight is not None:
             return fused_chunked_main_mtp_combined_linear_cross_entropy(
@@ -447,6 +462,8 @@ def compute_main_mtp_cutce_eager(
                 ignore_index=ignore_index,
                 chunk_size=eff_chunk,
                 require_triton=req_triton,
+                fp8_mode=fp8_ce_m,
+                require_fp8=req_fp8,
             )
         return fused_chunked_main_mtp_linear_cross_entropy(
             main_hidden_ce,
@@ -457,6 +474,8 @@ def compute_main_mtp_cutce_eager(
             ignore_index=ignore_index,
             chunk_size=eff_chunk,
             require_triton=req_triton,
+            fp8_mode=fp8_ce_m,
+            require_fp8=req_fp8,
         )
     if active_backend != "cut" or not USE_CUT_CE:
         raise RuntimeError(

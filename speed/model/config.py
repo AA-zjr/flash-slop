@@ -254,6 +254,8 @@ def plan_fine_grained_recompute_schedule(
     muon_offload_cpu: bool = False,
     expand_v: float = 1.0,
     gdn2_bw_rank: int = 0,
+    fp8_mlp_compress_act: bool = False,
+    extra_ce_scratch_b: int = 0,
 ) -> dict[str, object]:
     """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
 
@@ -340,13 +342,15 @@ def plan_fine_grained_recompute_schedule(
     eff_mla = n_mla * loops
     static_per_layer_gib = 0.115 if bool(muon_offload_cpu) else 0.175
     static_b = int((static_per_layer_gib * int(n_layer) + 0.50) * (1 << 30))
-    non_gdn2_b = int((eff_mlp * 140 + eff_mla * 215 + 160) * scale * (1 << 20))
+    # Compressed FP8 MLP frees 190 MiB/call at 16K (-95 MiB at 8K scale=1); credit conservatively 90 MiB at scale=1.
+    mlp_per_eff_mib = 50.0 if bool(fp8_mlp_compress_act) else 140.0
+    non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * 215 + 160) * scale * (1 << 20))
     extra_loop_mem_b = (
         (loops - 1) * n_lin * (4 * b * int(n_head) * int(head_dim) * head_v_dim)
         if (loops > 1 and int(logical_chunks) > 1)
         else 0
     )
-    ws_b = int(1.65 * scale * (1 << 30))
+    ws_b = int(1.65 * scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
     prefix_len = max(0, (max(1, int(logical_chunks)) - 1) * s_len)
     mla_prefix_b = eff_mla * (2 * b * int(n_head) * prefix_len * 64 * 2)
 
@@ -632,6 +636,8 @@ def plan_fine_grained_recompute_schedule(
             "gdn2_head_dim": int(head_dim),
             "gdn2_head_v_dim": int(head_v_dim),
             "gdn2_bw_rank": int(gdn2_bw_rank),
+            "fp8_mlp_compress_act": bool(fp8_mlp_compress_act),
+            "extra_ce_scratch_mib": round(max(0, int(extra_ce_scratch_b)) / float(1 << 20), 1),
         },
     }
 
@@ -669,23 +675,6 @@ class GPTConfig:
     tie_embeddings = True
     init_std = float(os.environ.get("INIT_STD", "0.02"))
 
-    # Large-vocab CE. Default is Apple Cut Cross-Entropy (zero logits materialization,
-    # bundled overlay with sync-free dense_ignore), with fused_chunked / liger / chunked
-    # overrides available via LOSS_BACKEND.
-    loss_backend = os.environ.get("LOSS_BACKEND", "cut").lower()
-    lm_head_chunk_size = int(os.environ.get("LM_HEAD_CHUNK_SIZE", "512"))
-    loss_sanity_max = float(os.environ.get("LOSS_SANITY_MAX", "50.0"))
-
-    # Fixed optimizer recipe: Muon hidden matrices + Lion8bit auxiliary params.
-    optimizer_backend = "muon_lion8bit"
-    bnb_min_8bit_size = int(os.environ.get("BNB_MIN_8BIT_SIZE", "4096"))
-    muon_lr = float(os.environ.get("MUON_LR", "0.01"))
-    muon_momentum = float(os.environ.get("MUON_MOMENTUM", "0.95"))
-    muon_ns_steps = int(os.environ.get("MUON_NS_STEPS", "5"))
-    muon_nesterov = os.environ.get("MUON_NESTEROV", "1") == "1"
-    muon_weight_decay = float(os.environ.get("MUON_WEIGHT_DECAY", "0.0"))
-    muon_aux_weight_decay = float(os.environ.get("MUON_AUX_WEIGHT_DECAY", "0.0"))
-
     # NVIDIA Transformer Engine FP8 Linear training. MODEL_DTYPE remains BF16;
     # TE internally quantizes selected GEMMs and maintains scaling metadata.
     _fp8_env = os.environ.get("FP8_ENABLED")
@@ -704,11 +693,32 @@ class GPTConfig:
             "FP8_ENABLED=1 and SM120_FP4_ENABLED=1 are mutually exclusive; "
             "choose either TE FP8 or SM120 NVFP4"
         )
+
+    # Large-vocab CE. Default is fused_chunked when TE FP8 is active (hybrid E4M3/E5M2
+    # backward GEMMs with exact BF16 forward loss) or Apple Cut Cross-Entropy in BF16/FP4.
+    loss_backend = os.environ.get(
+        "LOSS_BACKEND", "fused_chunked" if fp8_enabled else "cut"
+    ).lower()
+    lm_head_chunk_size = int(os.environ.get("LM_HEAD_CHUNK_SIZE", "512"))
+    loss_sanity_max = float(os.environ.get("LOSS_SANITY_MAX", "50.0"))
+
+    # Fixed optimizer recipe: Muon hidden matrices + Lion8bit auxiliary params.
+    optimizer_backend = "muon_lion8bit"
+    bnb_min_8bit_size = int(os.environ.get("BNB_MIN_8BIT_SIZE", "4096"))
+    muon_lr = float(os.environ.get("MUON_LR", "0.01"))
+    muon_momentum = float(os.environ.get("MUON_MOMENTUM", "0.95"))
+    muon_ns_steps = int(os.environ.get("MUON_NS_STEPS", "5"))
+    muon_nesterov = os.environ.get("MUON_NESTEROV", "1") == "1"
+    muon_weight_decay = float(os.environ.get("MUON_WEIGHT_DECAY", "0.0"))
+    muon_aux_weight_decay = float(os.environ.get("MUON_AUX_WEIGHT_DECAY", "0.0"))
     fp8_mlp_checkpoint = os.environ.get("FP8_MLP_CHECKPOINT", "auto").lower()
     if fp8_mlp_checkpoint not in ("0", "1", "auto"):
         raise RuntimeError(
             f"FP8_MLP_CHECKPOINT must be one of '0', '1', 'auto'; got {fp8_mlp_checkpoint!r}"
         )
+    fp8_mlp_compress_act = os.environ.get("FP8_MLP_COMPRESS_ACT", "1") == "1"
+    fp8_mlp_fuse_residual_add = os.environ.get("FP8_MLP_FUSE_RESIDUAL_ADD", "1") == "1"
+    fp8_wgrad_accum_inplace = os.environ.get("FP8_WGRAD_ACCUM_INPLACE", "1") == "1"
     fp8_recipe = os.environ.get("TE_FP8_RECIPE", os.environ.get("FP8_RECIPE", "delayed")).lower()
     fp8_format = os.environ.get("TE_FP8_FORMAT", "hybrid").lower()
     fp8_margin = int(os.environ.get("TE_FP8_MARGIN", "0"))
@@ -936,6 +946,22 @@ class GPTConfig:
         and (_kda_ckpt_env is None or _kda_ckpt_env.strip().lower() == "auto")
         and _kda_stride_raw in ("", "auto")
     )
+    _eff_fp8_mlp_compress = bool(
+        fp8_enabled
+        and fused_mlp_enabled
+        and str(fused_mlp_backend).lower() == "te"
+        and fp8_mlp_compress_act
+        and fp8_recipe in ("delayed", "delayed_scaling", "hybrid", "tensorwise")
+    )
+    _eff_ce_extra_b = (
+        (480 << 20)
+        if (
+            loss_backend == "fused_chunked"
+            and fp8_enabled
+            and os.environ.get("FUSED_CHUNKED_CE_FP8", "auto").strip().lower() not in ("0", "off", "false")
+        )
+        else 0
+    )
     if _use_fine_grained_auto:
         _fg_plan = plan_fine_grained_recompute_schedule(
             kda_mixer=kda_mixer,
@@ -963,6 +989,8 @@ class GPTConfig:
             gdn2_outer_save_o=gdn2_outer_save_o_for_replay,
             expand_v=gdn2_expand_v,
             gdn2_bw_rank=gdn2_bw_rank,
+            fp8_mlp_compress_act=_eff_fp8_mlp_compress,
+            extra_ce_scratch_b=_eff_ce_extra_b,
         )
         _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
         gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None

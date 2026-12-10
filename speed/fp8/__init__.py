@@ -5,6 +5,11 @@ from .compile_islands import (
     compile_fp8_attention_linears_inplace,
     module_contains_te_linear,
 )
+from .compressed_mlp import (
+    can_use_compressed_fp8_mlp,
+    compressed_fp8_mlp_apply,
+    get_compressed_mlp_stats,
+)
 from .converter import (
     VALID_FP8_SCOPES,
     apply_fp8_training_if_enabled,
@@ -56,6 +61,7 @@ from .runtime import (
 FP8_SOURCE_FILES: tuple[str, ...] = (
     "speed/fp8/__init__.py",
     "speed/fp8/runtime.py",
+    "speed/fp8/compressed_mlp.py",
     "speed/fp8/modules.py",
     "speed/fp8/converter.py",
     "speed/fp8/compile_islands.py",
@@ -78,11 +84,14 @@ __all__ = [
     "VALID_FP8_SCOPES",
     "apply_fp8_training_if_enabled",
     "build_fused_norm_linear",
+    "can_use_compressed_fp8_mlp",
     "can_use_fused_gdn2_te_frontend",
     "build_te_fp8_recipe",
     "compile_dense_mlp_inplace",
     "compile_fp8_attention_linears_inplace",
+    "compressed_fp8_mlp_apply",
     "configure_fp8_runtime",
+    "get_compressed_mlp_stats",
     "get_fp8_cache_weights",
     "get_fp8_gemm_accum_config",
     "get_fp8_recipe",
