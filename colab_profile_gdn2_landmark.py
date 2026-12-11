@@ -49,6 +49,7 @@ import json
 import math
 import os
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -297,14 +298,34 @@ def categorize_kernel_name(name: str) -> str:
         return "LOSS_CUTCE"
     if any(k in n for k in ("gdn2", "kda", "chunk_", "fla_", "wy_", "solve_tril", "fused_qkv_conv", "fused_bw", "headwise_rmsnorm", "causal_conv", "chunk_bwd", "chunk_fwd")):
         return "LINEAR_ATTN"
-    if any(k in n for k in ("landmark", "hisa", "flash_fwd", "flash_bwd", "fmha", "sdpa", "remote_sparse", "candidate_", "mla_pack", "_mla_", "rope", "split_", "_delta_kernel", "_dq_kernel", "_dkdv_kernel")):
+    if any(k in n for k in ("landmark", "hisa", "flash_fwd", "flash_bwd", "fmha", "sdpa", "remote_sparse", "candidate_", "mla_pack", "_mla_", "_fused_gate_", "mla_landmark", "mla_topk", "mla_remote", "rope", "split_", "_delta_kernel", "_dq_kernel", "_dkdv_kernel")):
         return "MLA_LANDMARK"
     if any(k in n for k in ("muon", "newtonschulz", "lion", "adam", "foreach_", "multi_tensor", "clip_grad", "vector_norm", "l2_norm")):
         return "OPTIM_CLIP"
-    if any(k in n for k in ("gemm", "cutlass", "cublas", "xmma", "nvjet", "sgemm", "hgemm", "bgemm", "bmm", "addmm", "fp8", "nvfp4", "cublaslt", "ampere_bf16", "hopper_", "blackwell_", "sm80_", "sm89_", "sm90_", "sm120_")):
-        return "GEMM_TC"
-    if any(k in n for k in ("rmsnorm", "rms_norm", "layer_norm", "layernorm", "silu", "sigmoid", "gelu", "elementwise", "reduce_kernel", "softmax", "dropout")):
+    if "splitkreduce" in n:
         return "NORM_ACT_ELEM"
+    if "gemm" not in n and any(
+        k in n
+        for k in (
+            "rmsnorm",
+            "rms_norm",
+            "layer_norm",
+            "layernorm",
+            "unary_kernel",
+            "silu",
+            "sigmoid",
+            "gelu",
+            "elementwise",
+            "reduce_kernel",
+            "softmax",
+            "dropout",
+            "quantize",
+            "amax",
+        )
+    ):
+        return "NORM_ACT_ELEM"
+    if any(k in n for k in ("gemm", "cutlass", "cublas", "xmma", "nvjet", "sgemm", "hgemm", "bgemm", "bmm", "addmm", "cublaslt", "ampere_bf16", "hopper_", "blackwell_", "sm80_", "sm89_", "sm90_", "sm120_")):
+        return "GEMM_TC"
     return "OTHER"
 
 
@@ -329,6 +350,7 @@ def estimate_model_flops_per_step(
     mla_nope_dim: int = 48,
     mla_rope_dim: int = 16,
     mla_v_dim: int = 64,
+    mla_gate_dim: int | None = None,
     landmark_block_size: int = 64,
     remote_top_m: int = 32,
     mtp_enabled: bool = True,
@@ -381,8 +403,9 @@ def estimate_model_flops_per_step(
 
     # 2) MLA layer
     mla_dqk = mla_nope_dim + mla_rope_dim
+    eff_mla_gate_dim = H if mla_gate_dim is None else max(0, int(mla_gate_dim))
     mla_proj_params = (
-        D * (mla_q_rank + mla_kv_rank + mla_rope_dim + H)
+        D * (mla_q_rank + mla_kv_rank + mla_rope_dim + eff_mla_gate_dim)
         + mla_q_rank * (H * mla_dqk)
         + mla_kv_rank * (H * (mla_nope_dim + mla_v_dim))
         + (H * mla_v_dim) * D
@@ -444,6 +467,7 @@ def estimate_model_flops_per_step(
     return {
         "n_linear_layers": n_lin,
         "n_mla_layers": n_mla,
+        "mla_gate_dim": eff_mla_gate_dim,
         "useful_fwd_tflops": round(total_useful_fwd / 1e12, 4),
         "useful_total_tflops": round(useful_total_flops / 1e12, 4),
         "recompute_tflops": round(total_recompute_fwd / 1e12, 4),
@@ -967,10 +991,17 @@ def _extract_kernel_stats(ck: Any) -> dict[str, Any]:
     kname = getattr(meta, "name", None) if meta is not None else None
     if not kname:
         kname = getattr(ck, "name", "<unknown>")
+    asm = getattr(ck, "asm", None) or {}
+    ptx_text = asm.get("ptx") if isinstance(asm, dict) else None
+    if isinstance(ptx_text, str) and ptx_text:
+        ptx_local_ops = len(re.findall(r"\b(?:ld|st)\.local\b", ptx_text))
+    else:
+        ptx_local_ops = -1
     return {
         "kernel_name": str(kname),
         "n_regs": int(n_regs or 0),
         "n_spills": int(n_spills or 0),
+        "ptx_local_ops": int(ptx_local_ops),
         "shared": int(shared or 0),
         "num_warps": int(num_warps or 4),
         "num_stages": int(num_stages or 1),
@@ -1022,7 +1053,12 @@ def inspect_triton_kernels(active_gpu: GpuSpec) -> list[dict[str, Any]]:
                     occ_active = compute_occupancy(active_gpu, st["n_regs"], st["shared"], st["num_warps"])
                     occ_sm120 = compute_occupancy(SM120_REF, st["n_regs"], st["shared"], st["num_warps"])
                     flags: list[str] = []
-                    if st["n_spills"] > 0:
+                    ptx_loc = int(st.get("ptx_local_ops", -1))
+                    if ptx_loc > 0:
+                        flags.append(f"PTX_LOCAL_SPILLS={ptx_loc}")
+                    elif st["n_spills"] > 0 and ptx_loc == 0:
+                        flags.append(f"IR_SPILLS={st['n_spills']}_PTX_LOCAL=0")
+                    elif st["n_spills"] > 0:
                         flags.append(f"SPILLS={st['n_spills']}")
                     if st["n_regs"] > 128:
                         flags.append(f"REGS={st['n_regs']}>128")
@@ -1040,6 +1076,7 @@ def inspect_triton_kernels(active_gpu: GpuSpec) -> list[dict[str, Any]]:
                         "kernel_name": st["kernel_name"],
                         "n_regs": st["n_regs"],
                         "n_spills": st["n_spills"],
+                        "ptx_local_ops": st["ptx_local_ops"],
                         "shared_bytes": st["shared"],
                         "num_warps": st["num_warps"],
                         "num_stages": st["num_stages"],
@@ -1500,6 +1537,11 @@ def _build_e2e_config(
     cfg.mla_v_head_dim = 64
     cfg.mla_fuse_qkv_rope_pack = True
     cfg.mla_recompute_prefix = "auto"
+    cfg.gated_attention_enabled = os.environ.get("GATED_ATTENTION", "1").strip() == "1"
+    cfg.gated_attention_position = "sdpa"
+    cfg.gated_attention_granularity = (os.environ.get("GATED_ATTENTION_GRANULARITY") or "headwise").strip().lower()
+    cfg.gated_attention_head_specific = os.environ.get("GATED_ATTENTION_HEAD_SPECIFIC", "1").strip() == "1"
+    cfg.gated_attention_activation = (os.environ.get("GATED_ATTENTION_ACTIVATION") or "sigmoid").strip().lower()
 
     # Precision & fusion flags (mutually exclusive & Colab-safe)
     cfg.fp8_enabled = (eff_prec == "fp8")
@@ -1508,10 +1550,21 @@ def _build_e2e_config(
     cfg.fp8_recipe = _fp8_recipe_env if _fp8_recipe_env else "delayed"
     cfg.fp8_format = "hybrid"
     _fp8_scope_env = (os.environ.get("FP8_SCOPE") or "").strip().lower()
-    cfg.fp8_scope = _fp8_scope_env if _fp8_scope_env else "mlp_kda_qkv_o"
+    cfg.fp8_scope = _fp8_scope_env if _fp8_scope_env else "mlp_mla_kda_qkv_o"
     _mla_in_fp8 = (eff_prec == "fp8") and (
         cfg.fp8_scope in ("mla_proj", "mlp_mla", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear")
     )
+    cfg.mla_qkv_a_precision = (
+        os.environ.get("MLA_QKV_A_PRECISION") or "bf16"
+    ).strip().lower()
+    _mla_fused_pipe_env = (os.environ.get("MLA_FUSED_PIPELINE") or "1").strip().lower()
+    _mla_slim_act_env = (os.environ.get("MLA_SLIM_SAVED_ACT") or "auto").strip().lower()
+    _eff_mla_fp8_slim_act = bool(
+        _mla_fused_pipe_env not in ("0", "off", "false")
+        and _mla_slim_act_env not in ("0", "off", "false")
+        and (_mla_in_fp8 or _mla_slim_act_env in ("1", "true", "on"))
+    )
+    cfg.mla_fp8_slim_act = _eff_mla_fp8_slim_act
     _mla_gate_env = (os.environ.get("MLA_FUSE_GATE_O_PROJ") or "").strip().lower()
     cfg.mla_fuse_gate_o_proj = (
         (_mla_gate_env in ("1", "true", "yes")) if _mla_gate_env else (not _mla_in_fp8)
@@ -1634,6 +1687,8 @@ def _build_e2e_config(
             gdn2_bw_rank=cfg.gdn2_bw_rank,
             fp8_mlp_compress_act=_eff_fp8_mlp_compress,
             extra_ce_scratch_b=_eff_ce_extra_b,
+            gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
+            mla_fp8_slim_act=_eff_mla_fp8_slim_act,
         )
         outer_ords = plan["gdn2_outer_ckpt_ordinals"]
         cfg.gdn2_outer_ckpt_ordinals = outer_ords if outer_ords else None
@@ -1695,6 +1750,10 @@ def _build_e2e_config(
 
     meta = {
         "effective_precision": eff_prec,
+        "fp8_scope": cfg.fp8_scope,
+        "mla_qkv_a_precision": cfg.mla_qkv_a_precision,
+        "mla_fp8_slim_act": cfg.mla_fp8_slim_act,
+        "gated_attention_granularity": cfg.gated_attention_granularity,
         "loss_backend": cfg.loss_backend,
         "fused_mlp_enabled": cfg.fused_mlp_enabled,
         "gdn2_fuse_in_norm": cfg.gdn2_fuse_in_norm,
@@ -1736,10 +1795,27 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
         cat_calls[cat] = cat_calls.get(cat, 0) + 1
         rec = kernel_agg.get(name)
         if rec is None:
-            rec = {"name": name, "category": cat, "calls": 0, "total_us": 0.0}
+            rec = {
+                "name": name,
+                "category": cat,
+                "calls": 0,
+                "total_us": 0.0,
+                "min_us": ev_dur,
+                "max_us": ev_dur,
+                "micro_lt10us_calls": 0,
+                "sub50us_calls": 0,
+            }
             kernel_agg[name] = rec
         rec["calls"] += 1
         rec["total_us"] += ev_dur
+        if ev_dur < rec["min_us"]:
+            rec["min_us"] = ev_dur
+        if ev_dur > rec["max_us"]:
+            rec["max_us"] = ev_dur
+        if ev_dur < 10.0:
+            rec["micro_lt10us_calls"] += 1
+        if ev_dur < 50.0:
+            rec["sub50us_calls"] += 1
 
     # 1) Prefer raw Kineto device events (exact GPU hardware timestamps across PyTorch 2.1-2.7+)
     kineto_events = []
@@ -1804,9 +1880,19 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
                 cat_us[cat] = cat_us.get(cat, 0.0) + cuda_us
                 cat_calls[cat] = cat_calls.get(cat, 0) + calls
                 total_launches += calls
-                if (cuda_us / max(1, calls)) < 10.0:
+                avg_us = cuda_us / max(1, calls)
+                if avg_us < 10.0:
                     micro_launches += calls
-                kernel_agg[name] = {"name": name, "category": cat, "calls": calls, "total_us": cuda_us}
+                kernel_agg[name] = {
+                    "name": name,
+                    "category": cat,
+                    "calls": calls,
+                    "total_us": cuda_us,
+                    "min_us": avg_us,
+                    "max_us": avg_us,
+                    "micro_lt10us_calls": calls if avg_us < 10.0 else 0,
+                    "sub50us_calls": calls if avg_us < 50.0 else 0,
+                }
         except Exception:
             pass
 
@@ -1836,8 +1922,9 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
             "calls": cat_calls.get(cat, 0),
         })
 
+    sorted_kernels = sorted(kernel_agg.values(), key=lambda r: -r["total_us"])
     top_kernels = []
-    for rec in sorted(kernel_agg.values(), key=lambda r: -r["total_us"])[:20]:
+    for rec in sorted_kernels[:20]:
         top_kernels.append({
             "name": rec["name"][:96],
             "category": rec["category"],
@@ -1845,6 +1932,21 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
             "total_ms": round(rec["total_us"] / 1000.0, 3),
             "share_pct": round(100.0 * rec["total_us"] / sum_k_safe, 1),
             "avg_us": round(rec["total_us"] / max(1, rec["calls"]), 1),
+        })
+
+    all_kernels = []
+    for rec in sorted_kernels:
+        all_kernels.append({
+            "name": rec["name"][:160],
+            "category": rec["category"],
+            "calls": rec["calls"],
+            "total_ms": round(rec["total_us"] / 1000.0, 3),
+            "share_pct": round(100.0 * rec["total_us"] / sum_k_safe, 2),
+            "avg_us": round(rec["total_us"] / max(1, rec["calls"]), 2),
+            "min_us": round(float(rec.get("min_us", 0.0)), 2),
+            "max_us": round(float(rec.get("max_us", 0.0)), 2),
+            "micro_lt10us_calls": int(rec.get("micro_lt10us_calls", 0)),
+            "sub50us_calls": int(rec.get("sub50us_calls", 0)),
         })
 
     return {
@@ -1860,6 +1962,7 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
         "micro_kernel_lt10us_pct": round(100.0 * micro_launches / max(1, total_launches), 1),
         "categories": categories,
         "top_kernels": top_kernels,
+        "all_kernels": all_kernels,
     }
 
 
@@ -2149,6 +2252,15 @@ def run_e2e_anatomy(
                 liger_flce_loss = None
 
         # Compute analytical FLOPs model
+        from speed.mla import compute_sdpa_output_gate_dim
+
+        _mla_gate_dim = compute_sdpa_output_gate_dim(
+            bool(getattr(cfg, "gated_attention_enabled", True)),
+            str(getattr(cfg, "gated_attention_granularity", "headwise")),
+            bool(getattr(cfg, "gated_attention_head_specific", True)),
+            int(cfg.n_head),
+            int(cfg.mla_v_head_dim),
+        )
         flops_info = estimate_model_flops_per_step(
             batch_size=batch_size,
             seq_len=cfg.block_size,
@@ -2169,6 +2281,7 @@ def run_e2e_anatomy(
             mla_nope_dim=cfg.mla_qk_nope_head_dim,
             mla_rope_dim=cfg.mla_qk_rope_head_dim,
             mla_v_dim=cfg.mla_v_head_dim,
+            mla_gate_dim=_mla_gate_dim,
             landmark_block_size=cfg.landmark_block_size,
             remote_top_m=cfg.landmark_remote_top_m,
             mtp_enabled=cfg.mtp_enabled,
@@ -2388,8 +2501,25 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
-            from speed.fp8 import get_compressed_mlp_stats
+            from speed.fp8 import get_compressed_mlp_stats, get_wave19_defrag_stats, get_wave20_bw_stats
             get_compressed_mlp_stats(reset=True)
+            get_wave19_defrag_stats(reset=True)
+            get_wave20_bw_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from speed.mla.fused_pipeline import get_wave24_mla_stats
+            get_wave24_mla_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from speed.mla.landmark_bwd_tilelang import get_mla_tilelang_bwd_stats
+            get_mla_tilelang_bwd_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from speed.mla.remote_router_triton import get_mla_remote_router_stats
+            get_mla_remote_router_stats(reset=True)
         except Exception:
             pass
 
@@ -2783,9 +2913,16 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
-            from speed.fp8 import get_compressed_mlp_stats, get_fp8_gemm_accum_config
+            from speed.fp8 import (
+                get_compressed_mlp_stats,
+                get_fp8_gemm_accum_config,
+                get_wave19_defrag_stats,
+                get_wave20_bw_stats,
+            )
             res["runtime_counters"]["fp8_gemm_accum"] = get_fp8_gemm_accum_config()
             res["runtime_counters"]["compressed_mlp"] = get_compressed_mlp_stats(reset=False)
+            res["runtime_counters"]["wave19_defrag"] = get_wave19_defrag_stats(reset=False)
+            res["runtime_counters"]["wave20_bw"] = get_wave20_bw_stats(reset=False)
         except Exception:
             pass
         try:
@@ -2845,6 +2982,21 @@ def run_e2e_anatomy(
         try:
             from speed.mla import get_mla_pipeline_stats
             res["runtime_counters"]["mla_pipeline"] = get_mla_pipeline_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.mla.fused_pipeline import get_wave24_mla_stats
+            res["runtime_counters"]["wave24_mla"] = get_wave24_mla_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.mla.landmark_bwd_tilelang import get_mla_tilelang_bwd_stats
+            res["runtime_counters"]["mla_tilelang_bwd"] = get_mla_tilelang_bwd_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.mla.remote_router_triton import get_mla_remote_router_stats
+            res["runtime_counters"]["mla_remote_router"] = get_mla_remote_router_stats(reset=False)
         except Exception:
             pass
 
@@ -4334,7 +4486,11 @@ def diagnose_bottlenecks(report: dict[str, Any]) -> list[dict[str, str]]:
     # 5) Triton Over-Fusion flags
     tk = report.get("triton_kernels", [])
     smem_fail = [k for k in tk if k.get("sm120_smem_overflow")]
-    spills = [k for k in tk if k.get("n_spills", 0) > 0]
+    spills = [
+        k for k in tk
+        if (k.get("ptx_local_ops", -1) > 0)
+        or (k.get("n_spills", 0) > 0 and k.get("ptx_local_ops", -1) != 0)
+    ]
     if smem_fail:
         _add("P0", "TRITON_SM120", f"{len(smem_fail)} Triton kernel(s) exceed SM120 99 KiB SMEM limit!",
              ", ".join(f"{k['symbol']}({k['shared_bytes']//1024}KiB)" for k in smem_fail[:4]))

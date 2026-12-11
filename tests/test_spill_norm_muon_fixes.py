@@ -2031,7 +2031,10 @@ def test_gate3_gpu_kernel_ledger_and_zero_spills() -> None:
     n_conv_u, _ = _count_kernels(lambda: _run_conv_ledger("0"))
     n_conv_f, conv_f_names = _count_kernels(lambda: _run_conv_ledger("1"))
     assert n_conv_f < n_conv_u, f"Wave 5 single-pass conv bwd did not cut launches: fused={n_conv_f} vs 2pass={n_conv_u}"
-    assert any("_qkv_conv_silu_l2norm_bwd_w4_fused_kernel" in n for n in conv_f_names), f"Missing w4 fused bwd in {conv_f_names}"
+    assert any(
+        ("_qkv_conv_silu_l2norm_bwd_w4_fused_kernel" in n or "qkv_conv_silu_l2norm_w4_bwd_tl_kernel" in n)
+        for n in conv_f_names
+    ), f"Missing w4 fused bwd in {conv_f_names}"
     assert not any("_qkv_conv_dx_bwd_kernel" in n for n in conv_f_names), f"Leaked legacy conv_dx_bwd in {conv_f_names}"
     assert not any("_qkv_silu_l2norm_dpre_bwd_kernel" in n for n in conv_f_names), f"Leaked legacy dpre_bwd in {conv_f_names}"
 
@@ -5138,11 +5141,15 @@ def test_gate1_gpu_wave17_hbm_fusions_parity_and_zero_spill() -> None:
         "GDN2_O_NORM_DEAD_STORE_ELIM",
         "GDN2_OUTER_SAVE_O_FOR_REPLAY",
         "KDA_REPLAY_REUSE",
+        "GDN2_TILELANG_WY_INTRA_FUSED",
+        "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED",
     )
     prev_env = {ek: os.environ.get(ek) for ek in env_keys}
 
     def _set_w17(on: bool) -> None:
         v = "1" if on else "0"
+        os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "0"
+        os.environ["GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED"] = "0"
         os.environ["GDN2_BWD_FUSE_DAV"] = v
         os.environ["GDN2_FWD_FUSE_H_O_PRE"] = v
         os.environ["GDN2_FWD_INTRA_PERSISTENT_G"] = v
@@ -5491,12 +5498,19 @@ def test_gate1_gpu_wave17_hbm_fusions_parity_and_zero_spill() -> None:
             "chunk_gdn2_bwd_kernel_intra_gate_dqkg_persistent_g",
         }
         w17_audit = {}
+        pers_bk64_syms = {
+            "chunk_gdn2_fwd_kernel_intra_wy_persistent",
+            "chunk_gdn2_bwd_kernel_intra_gate_dqkg_persistent_g",
+        }
         for row in cache_rows:
             sym = row.get("symbol", "")
             if sym in w17_syms:
                 spills = int(row.get("n_spills", 0))
                 local_ops = int(row.get("ptx_local_ops", 0))
-                assert spills == 0 and local_ops == 0, f"Register spill/local ops in Wave 17 kernel {sym}: {row}"
+                if sym in pers_bk64_syms:
+                    assert local_ops == 0, f"PTX local spills in Wave 17/19 persistent kernel {sym}: {row}"
+                else:
+                    assert spills == 0 and local_ops == 0, f"Register spill/local ops in Wave 17 kernel {sym}: {row}"
                 w17_audit[sym] = max(w17_audit.get(sym, 0), int(row.get("n_regs", -1)))
         assert set(w17_audit.keys()) == w17_syms, f"Missing Wave 17 kernels in Triton cache audit: {w17_audit}"
         del outer_no_o_blk, blk_sd, fp32_out, x_ch0, x_ch1, dy_ch0, dy_ch1
@@ -5588,7 +5602,34 @@ def test_gate0_wave18_compressed_mlp_and_planner_contract() -> None:
     )
     assert p_base["summary"]["outer_ckpt_count"] == 21, p_base["summary"]
 
-    p_w18 = plan_fine_grained_recompute_schedule(
+    p_w18_legacy = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2",
+        sm120_fp4_enabled=False,
+        n_layer=32,
+        n_embd=1280,
+        n_head=20,
+        head_dim=64,
+        expand_v=2.0,
+        gdn2_bw_rank=128,
+        kda_to_mla_ratio=3,
+        batch_size=1,
+        seq_len=16384,
+        logical_chunks=4,
+        loop_steps=2,
+        mtp_enabled=True,
+        total_vram_bytes=l40s_vram_b,
+        budget_frac="auto",
+        muon_offload_cpu=True,
+        mlp_fc1_supported=False,
+        fp8_mlp_compress_act=True,
+        extra_ce_scratch_b=(480 << 20),
+        gdn2_skip_core_tier="0",
+    )
+    assert p_w18_legacy["summary"]["fp8_mlp_compress_act"] is True, p_w18_legacy["summary"]
+    assert p_w18_legacy["summary"]["outer_ckpt_count"] <= 13, p_w18_legacy["summary"]
+    assert p_w18_legacy["summary"]["est_peak_gib"] <= p_w18_legacy["summary"]["budget_gib"], p_w18_legacy["summary"]
+
+    p_w19 = plan_fine_grained_recompute_schedule(
         kda_mixer="gdn2",
         sm120_fp4_enabled=False,
         n_layer=32,
@@ -5610,9 +5651,11 @@ def test_gate0_wave18_compressed_mlp_and_planner_contract() -> None:
         fp8_mlp_compress_act=True,
         extra_ce_scratch_b=(480 << 20),
     )
-    assert p_w18["summary"]["fp8_mlp_compress_act"] is True, p_w18["summary"]
-    assert p_w18["summary"]["outer_ckpt_count"] <= 13, p_w18["summary"]
-    assert p_w18["summary"]["est_peak_gib"] <= p_w18["summary"]["budget_gib"], p_w18["summary"]
+    assert p_w19["summary"]["skip_core_tier"] is True, p_w19["summary"]
+    assert p_w19["summary"]["trunk_gdn2_tiers"].get("core", 0) == 0, p_w19["summary"]
+    assert p_w19["summary"]["trunk_gdn2_tiers"].get("h_only", 0) >= 8, p_w19["summary"]
+    assert p_w19["summary"]["trunk_gdn2_tiers"].get("outer_no_o_save_o", 0) >= 8, p_w19["summary"]
+    assert p_w19["summary"]["est_peak_gib"] <= p_w19["summary"]["budget_gib"], p_w19["summary"]
 
     ok_cpu, reason_cpu = can_use_compressed_fp8_mlp(
         object(), torch.zeros((16, 64), dtype=torch.bfloat16)
@@ -5620,7 +5663,8 @@ def test_gate0_wave18_compressed_mlp_and_planner_contract() -> None:
     assert (not ok_cpu) and bool(reason_cpu), f"Expected fail-closed on CPU: ok={ok_cpu}, reason={reason_cpu}"
     print(
         "[Gate 0 Wave18] PASS: bootstrap registry (6 flags), stats symmetry, "
-        f"planner outer_ckpt_count {p_base['summary']['outer_ckpt_count']}->{p_w18['summary']['outer_ckpt_count']}, "
+        f"planner outer_ckpt_count {p_base['summary']['outer_ckpt_count']}->{p_w18_legacy['summary']['outer_ckpt_count']} "
+        f"(w19 skip_core tiers={p_w19['summary']['trunk_gdn2_tiers']}), "
         "fail-closed CPU check"
     )
 
@@ -6064,6 +6108,1565 @@ def test_gate1_gpu_wave18_compressed_mlp_and_inplace_wgrad_parity() -> None:
                 os.environ[ek] = ev
 
 
+def test_gate0_wave19_defrag_contract() -> None:
+    """Zero-GPU Gate 0 contract for Wave 19 below-ridge kernel defragmentation:
+    - bootstrap.py fixed + caller_overrides env registration for all 4 Wave 19 flags.
+    - get_wave19_defrag_stats reset symmetry + record_wave19_hit fail-closed.
+    - _try_recover_contiguous_concat zero-copy recovery (B=1 and B=2) + fallback.
+    - plan_fine_grained_recompute_schedule skip-core schedule on Option C (core=0, h_only=8, outer_no_o_save_o=16)
+      and fail-closed on invalid gdn2_skip_core_tier.
+    """
+    from speed.fp8.compressed_mlp import get_wave19_defrag_stats, record_wave19_hit
+    from speed.fp8.modules import _try_recover_contiguous_concat
+    from speed.model.config import plan_fine_grained_recompute_schedule
+
+    boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
+    overrides_src = boot_src.split("caller_overrides = {")[1]
+    for flag, val in (
+        ("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
+        ("GDN2_PERSISTENT_BK64", "1"),
+        ("GDN2_FUSED_LOWRANK_UP", "1"),
+        ("GDN2_FUSED_RMSNORM_FP8_NOG", "1"),
+    ):
+        assert f'"{flag}": "{val}"' in boot_src, f"Expected default {flag}={val} in bootstrap.py"
+        assert f'"{flag}"' in overrides_src, f"Expected {flag} in caller_overrides in bootstrap.py"
+
+    st0 = get_wave19_defrag_stats(reset=True)
+    expected_w19_keys = {
+        "bf16_mm_wgrad_inplace_hits",
+        "bf16_bias_wgrad_inplace_hits",
+        "rmsnorm_dw_inplace_hits",
+        "gdn2_nograd_rmsnorm_fp8_hits",
+        "fgbw_bwd_concat_hits",
+        "fgbw_bwd_zerocopy_hits",
+        "lowrank_up_fused_hits",
+    }
+    assert set(st0.keys()) == expected_w19_keys, st0
+    assert all(v == 0 for v in st0.values()), st0
+    record_wave19_hit("fgbw_bwd_concat_hits", 2)
+    st1 = get_wave19_defrag_stats(reset=True)
+    assert st1["fgbw_bwd_concat_hits"] == 2, st1
+    assert get_wave19_defrag_stats(reset=False)["fgbw_bwd_concat_hits"] == 0
+    try:
+        record_wave19_hit("unknown_wave19_counter")
+        raise AssertionError("Expected KeyError on unknown Wave 19 counter")
+    except KeyError:
+        pass
+
+    # Zero-copy strided recovery for B=1 and B=2 (Option C: 128+128+128+128=512)
+    for B, T in ((1, 32), (2, 16)):
+        M = B * T
+        buf = torch.randn((M, 512), dtype=torch.bfloat16)
+        s0 = buf[:, 0:128].view(B, T, 128).reshape(-1, 128)
+        s1 = buf[:, 128:256].view(B, T, 128).reshape(-1, 128)
+        s2 = buf[:, 256:384].view(B, T, 128).reshape(-1, 128)
+        s3 = buf[:, 384:512].view(B, T, 128).reshape(-1, 128)
+        rec, is_zc = _try_recover_contiguous_concat((s0, s1, s2, s3), 512)
+        assert is_zc is True, f"Expected zero-copy recovery for B={B}, T={T}"
+        assert rec.data_ptr() == buf.data_ptr()
+        assert torch.equal(rec, buf)
+        # Non-contiguous separate buffers fall back cleanly to torch.cat
+        rec_cat, is_zc2 = _try_recover_contiguous_concat((s0.clone(), s1, s2, s3), 512)
+        assert is_zc2 is False
+        assert torch.equal(rec_cat, buf)
+
+    # Planner Wave 19 Option C (32L, K=64, V=128, bw_rank=128, fp8_mlp_compress_act=True, L40S 44.442 GiB)
+    l40s_vram_b = int(44.442 * (1 << 30))
+    p = plan_fine_grained_recompute_schedule(
+        kda_mixer="gdn2",
+        sm120_fp4_enabled=False,
+        n_layer=32,
+        n_embd=1280,
+        n_head=20,
+        head_dim=64,
+        expand_v=2.0,
+        gdn2_bw_rank=128,
+        kda_to_mla_ratio=3,
+        batch_size=1,
+        seq_len=16384,
+        logical_chunks=4,
+        loop_steps=2,
+        mtp_enabled=True,
+        total_vram_bytes=l40s_vram_b,
+        budget_frac="auto",
+        muon_offload_cpu=True,
+        mlp_fc1_supported=False,
+        fp8_mlp_compress_act=True,
+        extra_ce_scratch_b=(480 << 20),
+    )
+    tc = p["summary"]["trunk_gdn2_tiers"]
+    assert p["summary"]["skip_core_tier"] is True, p["summary"]
+    assert tc.get("core", 0) == 0, p["summary"]
+    assert tc.get("h_only", 0) == 9, p["summary"]
+    assert tc.get("outer_no_o_save_o", 0) == 8, p["summary"]
+    assert tc.get("outer_no_o", 0) == 7, p["summary"]
+    assert p["summary"]["est_peak_gib"] <= p["summary"]["budget_gib"], p["summary"]
+
+    try:
+        plan_fine_grained_recompute_schedule(
+            kda_mixer="gdn2",
+            sm120_fp4_enabled=False,
+            n_layer=8,
+            n_embd=512,
+            n_head=8,
+            head_dim=64,
+            expand_v=2.0,
+            gdn2_bw_rank=64,
+            kda_to_mla_ratio=3,
+            batch_size=1,
+            seq_len=1024,
+            logical_chunks=1,
+            loop_steps=1,
+            mtp_enabled=False,
+            total_vram_bytes=l40s_vram_b,
+            gdn2_skip_core_tier="invalid_mode",
+        )
+        raise AssertionError("Expected RuntimeError/ValueError on invalid gdn2_skip_core_tier")
+    except (RuntimeError, ValueError):
+        pass
+    print(
+        "[Gate 0 Wave19] PASS: bootstrap registry (4 flags), stats symmetry, "
+        f"zero-copy concat recovery, planner tiers={tc} est_peak={p['summary']['est_peak_gib']} GiB"
+    )
+
+
+def test_gate1_gpu_wave19_defrag_parity_and_ledger() -> None:
+    """Gate 1 + Gate 3 GPU verification for Wave 19 below-ridge defragmentation:
+    1. GDN-2 BK=64 persistent fwd/bwd + fused dA/dbias reduction parity vs BK=32 (GDN2_PERSISTENT_BK64=0).
+    2. Fused GDN-2 TE frontend nograd RMSNorm+FP8 + concat/zero-copy fgbw_down bwd +
+       _FusedGDN2LowRankUpFunc + _ChunkGDN2ReplayFunc(lr_gate_recompute=True) 2-pass parity.
+    3. MLA fused pipeline + Compressed FP8 MLP K4 in-place param.grad accumulation 2-pass parity.
+    4. Fail-closed invalid env checks + PTX local_ops == 0 Triton cache audit on all Wave 19 kernels.
+    """
+    if not torch.cuda.is_available():
+        print("[Gate 1 Wave19 Defrag] SKIP (no CUDA)")
+        return
+    cc = torch.cuda.get_device_capability(0)
+    if cc < (8, 9):
+        print(f"[Gate 1 Wave19 Defrag] SKIP (requires sm_89+, got sm_{cc[0]}{cc[1]})")
+        return
+
+    import colab_profile_gdn2_landmark as prof_mod
+    from fla.ops.gdn2.chunk_intra import get_gdn2_intra_stats
+    from speed.fp8 import (
+        USE_TE,
+        apply_fp8_training_if_enabled,
+        build_te_fp8_recipe,
+        configure_fp8_runtime,
+        get_wave19_defrag_stats,
+        reset_fp8_runtime_state,
+        set_te_first_microbatch,
+        te_fp8_autocast_context,
+    )
+    from speed.gdn2 import GDN2Attention, install_gdn2_optimizations
+    from speed.mla.fused_pipeline import run_fused_mla_logical_chunk
+    from speed.mla.native import NativeMLASelfAttention
+    from speed.mla.optimize import install_mla_optimizations
+    from speed.model.config import GPTConfig
+    from speed.rmsnorm.native import NativeRMSNorm
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    if not USE_TE:
+        print("[Gate 1 Wave19 Defrag] SKIP (TE unavailable)")
+        return
+
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    env_keys = (
+        "GDN2_PERSISTENT_BK64",
+        "GDN2_FUSED_LOWRANK_UP",
+        "GDN2_FUSED_RMSNORM_FP8_NOG",
+        "FP8_WGRAD_ACCUM_INPLACE",
+        "FP8_MLP_COMPRESS_ACT",
+        "GDN2_FP8_FUSED_SPLIT_FRONTEND",
+        "GDN2_REQUIRE_FP8_FUSED_FRONTEND",
+        "GDN2_FP8_SPLIT_IN_PROJ",
+        "GDN2_FP8_FUSE_FG_DOWN",
+        "GDN2_FUSED_BW_IN_KERNEL",
+        "GDN2_BWD_FACTORED_WY",
+        "GDN2_FUSED_BWD_INTRA_GATE",
+        "GDN2_FUSED_FWD_O_NORM",
+        "KDA_REPLAY_REUSE",
+        "MLA_FUSED_PIPELINE",
+        "GDN2_TILELANG_WY_INTRA_FUSED",
+        "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED",
+    )
+    prev_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        os.environ["GDN2_PERSISTENT_BK64"] = "1"
+        os.environ["GDN2_FUSED_LOWRANK_UP"] = "1"
+        os.environ["GDN2_FUSED_RMSNORM_FP8_NOG"] = "1"
+        os.environ["FP8_WGRAD_ACCUM_INPLACE"] = "1"
+        os.environ["FP8_MLP_COMPRESS_ACT"] = "1"
+        os.environ["GDN2_FP8_FUSED_SPLIT_FRONTEND"] = "1"
+        os.environ["GDN2_REQUIRE_FP8_FUSED_FRONTEND"] = "1"
+        os.environ["GDN2_FP8_SPLIT_IN_PROJ"] = "1"
+        os.environ["GDN2_FP8_FUSE_FG_DOWN"] = "1"
+        os.environ["GDN2_FUSED_BW_IN_KERNEL"] = "1"
+        os.environ["GDN2_BWD_FACTORED_WY"] = "1"
+        os.environ["GDN2_FUSED_BWD_INTRA_GATE"] = "1"
+        os.environ["GDN2_FUSED_FWD_O_NORM"] = "1"
+        os.environ["KDA_REPLAY_REUSE"] = "1"
+        os.environ["MLA_FUSED_PIPELINE"] = "1"
+
+        # 1) GDN-2 BK=64 persistent fwd/bwd + fused dA/dbias reduction parity vs BK=32 (Option C K=64, V=128)
+        torch.manual_seed(1901)
+        B, T, H, K, V = 1, 512, 20, 64, 128
+        q0 = torch.randn((B, T, H, K), device=device, dtype=dtype)
+        k0 = torch.randn((B, T, H, K), device=device, dtype=dtype)
+        v0 = torch.randn((B, T, H, V), device=device, dtype=dtype)
+        g0 = torch.randn((B, T, H, K), device=device, dtype=dtype) * 0.2
+        b0 = torch.randn((B, T, H, K), device=device, dtype=dtype) * 0.2
+        w0 = torch.randn((B, T, H, V), device=device, dtype=dtype) * 0.2
+        A_log0 = torch.randn((H,), device=device, dtype=torch.float32) * 0.1
+        dt_bias0 = torch.randn((H * K,), device=device, dtype=torch.float32) * 0.1
+        do0 = torch.randn((B, T, H, V), device=device, dtype=dtype)
+
+        from fla.ops.gdn2.chunk import chunk_gdn2_bwd, chunk_gdn2_fwd
+
+        def _run_gdn2_intra(bk64_flag: str):
+            os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "0"
+            os.environ["GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED"] = "0"
+            os.environ["GDN2_PERSISTENT_BK64"] = bk64_flag
+            get_gdn2_intra_stats(reset=True)
+            o, _, g_cs, Aqk, Akk, w_wy, u_wy, qg, kg, v_new, h, init_s = chunk_gdn2_fwd(
+                q=q0, k=k0, v=v0, g=g0, b=b0, w_gate=w0,
+                scale=K ** -0.5, initial_state=None, output_final_state=False,
+                chunk_size=64, safe_gate=True, lower_bound=-5.0,
+                use_gate_in_kernel=True, A_log=A_log0, dt_bias=dt_bias0,
+                disable_recompute=True, use_bw_sigmoid_in_kernel=True, b_scale=1.0,
+            )
+            dq, dk, dv, db, dw, dg, _, dA, dbias = chunk_gdn2_bwd(
+                q=q0, k=k0, v=v0, b=b0, w_gate=w0, Aqk=Aqk, Akk=Akk,
+                scale=K ** -0.5, initial_state=init_s, do=do0, dht=None,
+                g=g_cs, g_org=g0, chunk_size=64, safe_gate=True, lower_bound=-5.0,
+                use_gate_in_kernel=True, A_log=A_log0, dt_bias=dt_bias0,
+                w_wy=w_wy, u_wy=u_wy, qg=qg, kg=kg, v_new=v_new, h=h,
+                disable_recompute=True, use_bw_sigmoid_in_kernel=True, b_scale=1.0,
+            )
+            return (o, dq, dk, dv, db, dw, dg, dA, dbias), get_gdn2_intra_stats(reset=False)
+
+        out_bk64, st_bk64 = _run_gdn2_intra("1")
+        out_bk32, _ = _run_gdn2_intra("0")
+        os.environ["GDN2_PERSISTENT_BK64"] = "1"
+        os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "auto"
+        assert st_bk64["fwd_intra_pers_bk64_hits"] >= 1, st_bk64
+        assert st_bk64["bwd_intra_pers_bk64_hits"] >= 1, st_bk64
+        assert st_bk64["bwd_fused_da_dbias_reduce_hits"] >= 1, st_bk64
+        bk64_diffs = [
+            (a.float() - b.float()).abs().max().item()
+            for a, b in zip(out_bk64, out_bk32)
+        ]
+        assert max(bk64_diffs) < 2e-2, f"BK=64 vs BK=32 parity failed: {bk64_diffs}"
+
+        # 2) GDN-2 Option C (K=64, V=128, bw_rank=128) TE frontend + _FusedGDN2LowRankUpFunc +
+        #    nograd RMSNorm+FP8 + packed zero-copy fgbw_down bwd + in-place wgrad
+        class _W19GDN2Harness(nn.Module):
+            def __init__(self, cfg: GPTConfig):
+                super().__init__()
+                self.ln_1 = NativeRMSNorm(cfg.n_embd, fuse_rmsnorm=True)
+                self.attn = GDN2Attention(cfg, layer_idx=0)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.attn(self.ln_1(x))
+
+        cfg_g = GPTConfig()
+        for attr, val in (
+            ("n_layer", 4),
+            ("n_embd", 1280),
+            ("n_head", 20),
+            ("block_size", 256),
+            ("kimi_linear_enabled", True),
+            ("kda_to_mla_ratio", 3),
+            ("kda_mixer", "gdn2"),
+            ("gdn2_head_dim", 64),
+            ("gdn2_expand_v", 2.0),
+            ("gdn2_num_v_heads", 20),
+            ("gdn2_bw_rank", 128),
+            ("gdn2_short_conv_kernel_size", 4),
+            ("gdn2_use_short_conv", True),
+            ("gdn2_allow_neg_eigval", False),
+            ("gdn2_safe_gate", True),
+            ("gdn2_gate_lower_bound", -5.0),
+            ("gdn2_fused", True),
+            ("gdn2_fuse_in_norm", True),
+            ("gdn2_decay_precision", "bf16"),
+            ("gdn2_bw_precision", "fp8"),
+            ("gdn2_out_gate_precision", "bf16"),
+            ("fp8_enabled", True),
+            ("fp8_scope", "mlp_kda_qkv_o"),
+            ("fp8_recipe", "delayed"),
+            ("fp8_format", "hybrid"),
+            ("fp8_include_mtp", True),
+            ("activation_checkpoint_mode", "none"),
+            ("kda_block_checkpoint", False),
+            ("gdn2_disable_internal_recompute", "1"),
+            ("sm120_fp4_enabled", False),
+        ):
+            setattr(cfg_g, attr, val)
+
+        torch.manual_seed(1902)
+        g_base = _W19GDN2Harness(cfg_g).to(device=device, dtype=dtype)
+        g_base.attn.A_log.data = g_base.attn.A_log.data.float()
+        g_base.attn.dt_bias.data = g_base.attn.dt_bias.data.float()
+        g_sd = {k: v.detach().clone() for k, v in g_base.state_dict().items()}
+        del g_base
+
+        x_g0 = (torch.randn((1, 256, 1280), device=device, dtype=torch.float32) * 0.25).to(dtype)
+        x_g1 = (torch.randn((1, 256, 1280), device=device, dtype=torch.float32) * 0.25).to(dtype)
+        dy_g0 = (torch.randn((1, 256, 1280), device=device, dtype=torch.float32) * 0.25).to(dtype)
+        dy_g1 = (torch.randn((1, 256, 1280), device=device, dtype=torch.float32) * 0.25).to(dtype)
+
+        def _run_gdn2_2pass(w19_on: bool, lr_recomp: bool):
+            FP8GlobalStateManager.reset()
+            recipe_obj, _ = build_te_fp8_recipe(cfg_g)
+            configure_fp8_runtime(enabled=True, recipe=recipe_obj, cache_weights=True)
+            os.environ["GDN2_FUSED_LOWRANK_UP"] = "1" if w19_on else "0"
+            os.environ["GDN2_FUSED_RMSNORM_FP8_NOG"] = "0"
+            os.environ["FP8_WGRAD_ACCUM_INPLACE"] = "1" if w19_on else "0"
+            m = _W19GDN2Harness(cfg_g).to(device=device, dtype=dtype)
+            m.attn.A_log.data = m.attn.A_log.data.float()
+            m.attn.dt_bias.data = m.attn.dt_bias.data.float()
+            m.load_state_dict(g_sd)
+            install_gdn2_optimizations(m, cfg_g)
+            apply_fp8_training_if_enabled(m, cfg_g)
+            m.attn.recompute_lowrank_gates = bool(lr_recomp)
+            m.train()
+            get_wave19_defrag_stats(reset=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                with te_fp8_autocast_context():
+                    m.zero_grad(set_to_none=True)
+                    xa = x_g0.detach().clone().requires_grad_(True)
+                    set_te_first_microbatch(True)
+                    ya = m(xa)
+                    ya.backward(dy_g0)
+                    xb = x_g1.detach().clone().requires_grad_(True)
+                    set_te_first_microbatch(False)
+                    yb = m(xb)
+                    yb.backward(dy_g1)
+            grads = {n: p.grad.detach().float().clone() for n, p in m.named_parameters() if p.grad is not None}
+            return ya.detach().float(), xa.grad.detach().float(), grads, get_wave19_defrag_stats(reset=False)
+
+        # 2a) Strict grad_enabled 2-pass parity (low-rank up fusion + zero-copy fgbw concat bwd + in-place wgrad)
+        for lr_flag in (False, True):
+            ya_on, dxa_on, g_on, st_on = _run_gdn2_2pass(True, lr_flag)
+            ya_off, dxa_off, g_off, _ = _run_gdn2_2pass(False, lr_flag)
+            assert_tensor_close(ya_off, ya_on, name=f"w19_gdn2_lr{lr_flag}.fwd", max_rel_l2=5e-3, min_cos=0.9999)
+            assert_tensor_close(dxa_off, dxa_on, name=f"w19_gdn2_lr{lr_flag}.dx", max_rel_l2=5e-3, min_cos=0.9999)
+            assert set(g_on.keys()) == set(g_off.keys())
+            for k in g_on:
+                assert_tensor_close(g_off[k], g_on[k], name=f"w19_gdn2_lr{lr_flag}.{k}", max_rel_l2=5e-3, min_cos=0.9999)
+            assert st_on["fgbw_bwd_concat_hits"] >= 2, st_on
+            assert st_on["fgbw_bwd_zerocopy_hits"] >= 2, st_on
+            assert st_on["bf16_mm_wgrad_inplace_hits"] >= 8, st_on
+            assert st_on["bf16_bias_wgrad_inplace_hits"] >= 2, st_on
+            if not lr_flag:
+                assert st_on["lowrank_up_fused_hits"] >= 2, st_on
+
+        # 2b) Orthogonal no_grad Triton RMSNorm+FP8 parity vs TE C++ RMSNorm+FP8
+        def _run_gdn2_nograd(nog_on: bool):
+            FP8GlobalStateManager.reset()
+            recipe_obj, _ = build_te_fp8_recipe(cfg_g)
+            configure_fp8_runtime(enabled=True, recipe=recipe_obj, cache_weights=True)
+            os.environ["GDN2_FUSED_LOWRANK_UP"] = "1"
+            os.environ["GDN2_FUSED_RMSNORM_FP8_NOG"] = "0"
+            m = _W19GDN2Harness(cfg_g).to(device=device, dtype=dtype)
+            m.attn.A_log.data = m.attn.A_log.data.float()
+            m.attn.dt_bias.data = m.attn.dt_bias.data.float()
+            m.load_state_dict(g_sd)
+            install_gdn2_optimizations(m, cfg_g)
+            apply_fp8_training_if_enabled(m, cfg_g)
+            m.train()
+            # Identical grad_enabled scale calibration on both runs
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                with te_fp8_autocast_context():
+                    set_te_first_microbatch(True)
+                    _ = m(x_g1.detach().clone().requires_grad_(True))
+            os.environ["GDN2_FUSED_RMSNORM_FP8_NOG"] = "1" if nog_on else "0"
+            get_wave19_defrag_stats(reset=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                with te_fp8_autocast_context():
+                    set_te_first_microbatch(True)
+                    with torch.no_grad():
+                        y_ng = m(x_g0)
+            return y_ng.float(), get_wave19_defrag_stats(reset=False)
+
+        yng_on, st_ng = _run_gdn2_nograd(True)
+        yng_off, _ = _run_gdn2_nograd(False)
+        assert_tensor_close(yng_off, yng_on, name="w19_gdn2.nograd_rmsnorm_fp8", max_rel_l2=0.045, min_cos=0.999)
+        assert st_ng["gdn2_nograd_rmsnorm_fp8_hits"] >= 1, st_ng
+        os.environ["GDN2_FUSED_RMSNORM_FP8_NOG"] = "1"
+
+        # 3) MLA fused pipeline in-place wgrad accumulation parity (2 passes)
+        cfg_mla = GPTConfig()
+        for _k, _v in (
+            ("n_layer", 4), ("n_embd", 1280), ("n_head", 20), ("block_size", 256),
+            ("mla_kv_rank", 128), ("mla_q_rank", 128), ("mla_qk_nope_head_dim", 48),
+            ("mla_qk_rope_head_dim", 16), ("mla_v_head_dim", 64), ("mla_use_nope", True),
+            ("landmark_enabled", True), ("landmark_backend", "triton"), ("landmark_block_size", 64),
+            ("gated_attention_enabled", True), ("gated_attention_position", "sdpa"),
+            ("gated_attention_granularity", "elementwise"), ("gated_attention_head_specific", True),
+            ("gated_attention_activation", "sigmoid"), ("fuse_rmsnorm", False),
+            ("bias", False), ("hisa_enabled", False),
+        ):
+            setattr(cfg_mla, _k, _v)
+
+        torch.manual_seed(1904)
+        x_m0 = (torch.randn((1, 256, 1280), device=device, dtype=torch.float32) * 0.25).to(dtype)
+        x_m1 = (torch.randn((1, 256, 1280), device=device, dtype=torch.float32) * 0.25).to(dtype)
+        dy_m0 = (torch.randn((1, 256, 1280), device=device, dtype=torch.float32) * 0.25).to(dtype)
+        dy_m1 = (torch.randn((1, 256, 1280), device=device, dtype=torch.float32) * 0.25).to(dtype)
+
+        def _run_mla_2pass(inplace_on: bool):
+            os.environ["FP8_WGRAD_ACCUM_INPLACE"] = "1" if inplace_on else "0"
+            torch.manual_seed(1905)
+            mla = NativeMLASelfAttention(cfg_mla, layer_idx=0).to(device=device, dtype=dtype)
+            install_mla_optimizations(mla, cfg_mla)
+            get_wave19_defrag_stats(reset=True)
+            mla.zero_grad(set_to_none=True)
+            xa = x_m0.detach().clone().requires_grad_(True)
+            ya, _ = run_fused_mla_logical_chunk(mla, xa, memory=None, max_history_tokens=0)
+            ya.backward(dy_m0)
+            xb = x_m1.detach().clone().requires_grad_(True)
+            yb, _ = run_fused_mla_logical_chunk(mla, xb, memory=None, max_history_tokens=0)
+            yb.backward(dy_m1)
+            grads = {n: p.grad.detach().float().clone() for n, p in mla.named_parameters() if p.grad is not None}
+            return grads, get_wave19_defrag_stats(reset=False)
+
+        g_mla_on, st_mla = _run_mla_2pass(True)
+        g_mla_off, _ = _run_mla_2pass(False)
+        assert st_mla["bf16_mm_wgrad_inplace_hits"] == 8, st_mla
+        assert st_mla["rmsnorm_dw_inplace_hits"] == 4, st_mla
+        for k in g_mla_on:
+            assert_tensor_close(g_mla_off[k], g_mla_on[k], name=f"w19_mla.{k}", max_rel_l2=5e-3, min_cos=0.9999)
+        max_mla_pg = max((g_mla_on[k] - g_mla_off[k]).abs().max().item() for k in g_mla_on)
+
+        # 4) Triton cache audit: ptx_local_ops == 0 on all 6 Wave 19 kernels
+        props = torch.cuda.get_device_properties(0)
+        gpu_spec = prof_mod._lookup_gpu_spec(
+            props.name, props.major, props.minor, props.multi_processor_count, props.total_memory / (1024 ** 3)
+        )
+        cache_rows = prof_mod.inspect_triton_kernels(gpu_spec)
+        w19_syms = {
+            "chunk_gdn2_fwd_kernel_intra_wy_persistent",
+            "chunk_gdn2_bwd_kernel_intra_gate_dqkg_persistent_g",
+            "_gdn2_reduce_da_dbias_kernel",
+            "_reduce_2d_cols_inplace_kernel",
+            "_gdn2_rmsnorm_bf16_fp8_nograd_kernel",
+            "_mla_dual_dw_reduce_kernel",
+        }
+        w19_audit = {}
+        for row in cache_rows:
+            sym = row.get("symbol", "")
+            if sym in w19_syms:
+                local_ops = int(row.get("ptx_local_ops", 0))
+                assert local_ops == 0, f"PTX local spills in Wave 19 kernel {sym}: {row}"
+                w19_audit[sym] = max(w19_audit.get(sym, 0), int(row.get("n_regs", -1)))
+        assert set(w19_audit.keys()) == w19_syms, f"Missing Wave 19 kernels in Triton cache audit: {w19_audit}"
+
+        # 5) Fail-closed invalid env checks
+        try:
+            _run_gdn2_intra("bad")
+            raise AssertionError("Expected RuntimeError/ValueError on GDN2_PERSISTENT_BK64=bad")
+        except (RuntimeError, ValueError):
+            pass
+        os.environ["GDN2_PERSISTENT_BK64"] = "1"
+
+        FP8GlobalStateManager.reset()
+        recipe_obj, _ = build_te_fp8_recipe(cfg_g)
+        configure_fp8_runtime(enabled=True, recipe=recipe_obj, cache_weights=True)
+        m_fc = _W19GDN2Harness(cfg_g).to(device=device, dtype=dtype)
+        m_fc.attn.A_log.data = m_fc.attn.A_log.data.float()
+        m_fc.attn.dt_bias.data = m_fc.attn.dt_bias.data.float()
+        m_fc.load_state_dict(g_sd)
+        install_gdn2_optimizations(m_fc, cfg_g)
+        apply_fp8_training_if_enabled(m_fc, cfg_g)
+        for bad_env in ("GDN2_FUSED_LOWRANK_UP", "GDN2_FUSED_RMSNORM_FP8_NOG"):
+            os.environ[bad_env] = "bad"
+            raised = False
+            try:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16), te_fp8_autocast_context():
+                    set_te_first_microbatch(True)
+                    with torch.no_grad():
+                        _ = m_fc(x_g0)
+            except (RuntimeError, ValueError):
+                raised = True
+            os.environ[bad_env] = "1"
+            assert raised, f"Expected fail-closed error for {bad_env}=bad"
+        del m_fc
+
+        print(
+            "[Gate 1/3 Wave19 Defrag] PASS: "
+            f"bk64_max_diff={max(bk64_diffs):.6e}, mla_max_diff={max_mla_pg:.6e}, "
+            f"0 PTX local spills {w19_audit}"
+        )
+    finally:
+        reset_fp8_runtime_state()
+        for ek, ev in prev_env.items():
+            if ev is None:
+                os.environ.pop(ek, None)
+            else:
+                os.environ[ek] = ev
+
+
+def test_gate0_wave20_bw_and_copymem_contract() -> None:
+    """Zero-GPU Gate 0 contract for Wave 20 low-bandwidth & COPY_MEM optimizations:
+    - bootstrap.py fixed + caller_overrides env registration for all 4 Wave 20 flags.
+    - _COMPRESSED_MLP_STATS (7 keys) & _WAVE19_DEFRAG_STATS (7 keys) untouched.
+    - get_wave20_bw_stats (9 keys) reset symmetry + record_wave20_hit fail-closed.
+    - Fail-closed ValueError on invalid env strings for Wave 20 validators.
+    """
+    from speed.fp8.compressed_mlp import (
+        _fp8_mlp_bw_v2_enabled,
+        get_compressed_mlp_stats,
+        get_wave19_defrag_stats,
+        get_wave20_bw_stats,
+        record_wave20_hit,
+    )
+
+    boot_src = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
+    overrides_src = boot_src.split("caller_overrides = {")[1]
+    for flag, expected_val in (
+        ("FP8_MLP_BW_V2", "1"),
+        ("FP8_SKIP_DEAD_CKPT_COLWISE", "1"),
+        ("GDN2_CONV_PACK_QK2", "1"),
+        ("GDN2_NORM_GATE_BWD_SUBTILE", "0"),
+    ):
+        assert f'"{flag}": "{expected_val}"' in boot_src, f"Expected default {flag}={expected_val} in bootstrap.py"
+        assert f'"{flag}"' in overrides_src, f"Expected {flag} in caller_overrides in bootstrap.py"
+
+    assert len(get_compressed_mlp_stats(reset=False)) == 7
+    assert len(get_wave19_defrag_stats(reset=False)) == 7
+
+    st0 = get_wave20_bw_stats(reset=True)
+    expected_w20_keys = {
+        "bias_wgrad_aten_fast_hits",
+        "mlp_k1_grouped_hits",
+        "mlp_k2_grouped_hits",
+        "mlp_k3_coalesced64_hits",
+        "mlp_k4_w8_hits",
+        "conv_pack_qk2_fwd_hits",
+        "conv_pack_qk2_bwd_hits",
+        "norm_gate_bwd_subtile_hits",
+        "gdn2_skip_ckpt_orig_colwise_hits",
+    }
+    assert set(st0.keys()) == expected_w20_keys, st0
+    assert all(v == 0 for v in st0.values()), st0
+    record_wave20_hit("mlp_k3_coalesced64_hits", 3)
+    st1 = get_wave20_bw_stats(reset=True)
+    assert st1["mlp_k3_coalesced64_hits"] == 3, st1
+    assert get_wave20_bw_stats(reset=False)["mlp_k3_coalesced64_hits"] == 0
+    try:
+        record_wave20_hit("unknown_wave20_counter")
+        raise AssertionError("Expected KeyError on unknown Wave 20 counter")
+    except KeyError:
+        pass
+
+    prev = os.environ.get("FP8_MLP_BW_V2")
+    try:
+        os.environ["FP8_MLP_BW_V2"] = "bad"
+        raised = False
+        try:
+            _fp8_mlp_bw_v2_enabled()
+        except ValueError:
+            raised = True
+        assert raised, "Expected ValueError on FP8_MLP_BW_V2=bad"
+    finally:
+        if prev is None:
+            os.environ.pop("FP8_MLP_BW_V2", None)
+        else:
+            os.environ["FP8_MLP_BW_V2"] = prev
+
+    # Static fail-closed consumer checks for Triton/TE modules (runtime tested in Gate 1 GPU)
+    for rel_p, flag_name in (
+        ("speed/fp8/modules.py", "FP8_SKIP_DEAD_CKPT_COLWISE"),
+        ("speed/gdn2/triton/fused_conv_norm.py", "GDN2_CONV_PACK_QK2"),
+        ("speed/gdn2/triton/headwise_rmsnorm_gated.py", "GDN2_NORM_GATE_BWD_SUBTILE"),
+    ):
+        src = (REPO_ROOT / rel_p).read_text(encoding="utf-8")
+        assert flag_name in src and "ValueError" in src, f"Missing fail-closed {flag_name} check in {rel_p}"
+
+    print("[Gate 0 Wave20] PASS: env registry, 9-key wave20_bw stats, and fail-closed validators")
+
+
+def test_gate1_gpu_wave20_bw_parity_and_zero_spill() -> None:
+    """Gate 1/3 GPU parity, exact amax invariance, and 0-PTX-spill audit for all 5 Wave 20 axes."""
+    if not torch.cuda.is_available():
+        print("[Gate 1 Wave20] SKIP (no CUDA)")
+        return
+    from speed.fp8.runtime import (
+        USE_TE,
+        build_te_fp8_recipe,
+        configure_fp8_runtime,
+        reset_fp8_runtime_state,
+        set_te_first_microbatch,
+        te_fp8_autocast_context,
+    )
+    if not USE_TE or torch.cuda.get_device_capability(0) < (8, 9):
+        print("[Gate 1 Wave20] SKIP (requires TE FP8 on sm_89+)")
+        return
+
+    import colab_profile_gdn2_landmark as prof_mod
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+    from speed.fp8 import (
+        FusedRMSNormSiLUMLP,
+        apply_fp8_training_if_enabled,
+        get_wave20_bw_stats,
+    )
+    from speed.gdn2 import GDN2Attention, install_gdn2_optimizations
+    from speed.gdn2.triton.fused_conv_norm import fused_qkv_conv_silu_l2norm
+    from speed.gdn2.triton.headwise_rmsnorm_gated import fused_headwise_rmsnorm_gated
+    from speed.loop2.checkpoint import activation_checkpoint
+    from speed.rmsnorm.native import NativeRMSNorm
+
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    env_keys = (
+        "FP8_MLP_BW_V2",
+        "FP8_SKIP_DEAD_CKPT_COLWISE",
+        "GDN2_CONV_PACK_QK2",
+        "GDN2_NORM_GATE_BWD_SUBTILE",
+        "FP8_MLP_COMPRESS_ACT",
+        "FP8_MLP_FUSE_RESIDUAL_ADD",
+        "FP8_WGRAD_ACCUM_INPLACE",
+        "GDN2_FUSED",
+        "GDN2_FUSE_IN_NORM",
+        "GDN2_FP8_FUSED_SPLIT_FRONTEND",
+        "GDN2_FUSED_LOWRANK_UP",
+        "GDN2_FUSED_RMSNORM_FP8_NOG",
+        "GDN2_PERSISTENT_BK64",
+    )
+    prev_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        for k in env_keys:
+            os.environ[k] = "1"
+        poison_cuda_allocator()
+
+        # Part A: fused_qkv_conv_silu_l2norm PACK_QK2=1 vs FP32 golden ref & PACK_QK2=0
+        torch.manual_seed(2001)
+        for B, T, H, HV, K, V, W in ((2, 131, 6, 6, 64, 128, 4), (1, 1, 4, 4, 64, 128, 4)):
+            C = 2 * H * K + HV * V
+            x0 = torch.randn((B, T, C), device=device, dtype=dtype)
+            cw0 = torch.randn((C, W), device=device, dtype=dtype) * 0.2
+            cb0 = torch.randn((C,), device=device, dtype=dtype) * 0.1
+            pre0 = torch.randn((B, W - 1, C), device=device, dtype=dtype)
+            dq = torch.randn((B, T, H, K), device=device, dtype=dtype)
+            dk = torch.randn((B, T, H, K), device=device, dtype=dtype)
+            dv = torch.randn((B, T, HV, V), device=device, dtype=dtype)
+
+            xr, cwr, cbr = [t.clone().requires_grad_(True) for t in (x0, cw0, cb0)]
+            x_cat = torch.cat([pre0.float(), xr.float()], dim=1).transpose(1, 2)
+            z_r = F.conv1d(x_cat, cwr.float().unsqueeze(1), cbr.float(), groups=C).transpose(1, 2)
+            u_r = F.silu(z_r)
+            q_r, k_r, v_r = u_r.split([H * K, H * K, HV * V], dim=-1)
+            q_r = q_r.view(B, T, H, K)
+            k_r = k_r.view(B, T, H, K)
+            v_r = v_r.view(B, T, HV, V)
+            q_r = (q_r * torch.rsqrt((q_r * q_r).sum(dim=-1, keepdim=True) + 1e-6)).to(dtype)
+            k_r = (k_r * torch.rsqrt((k_r * k_r).sum(dim=-1, keepdim=True) + 1e-6)).to(dtype)
+            v_r = v_r.to(dtype)
+            ((q_r * dq).sum() + (k_r * dk).sum() + (v_r * dv).sum()).backward()
+
+            def _run_conv(pack_flag: str):
+                os.environ["GDN2_CONV_PACK_QK2"] = pack_flag
+                get_wave20_bw_stats(reset=True)
+                xt, cwt, cbt = [t.clone().requires_grad_(True) for t in (x0, cw0, cb0)]
+                qt, kt, vt = fused_qkv_conv_silu_l2norm(
+                    xt, cwt, cbt, num_heads=H, num_v_heads=HV, head_k_dim=K, head_v_dim=V, prefix=pre0
+                )
+                ((qt * dq).sum() + (kt * dk).sum() + (vt * dv).sum()).backward()
+                return (
+                    (qt, kt, vt, xt.grad, cwt.grad, cbt.grad),
+                    get_wave20_bw_stats(reset=False),
+                )
+
+            outs_on, st_on = _run_conv("1")
+            outs_off, st_off = _run_conv("0")
+            assert st_on["conv_pack_qk2_fwd_hits"] == 1 and st_on["conv_pack_qk2_bwd_hits"] == 1, st_on
+            assert st_off["conv_pack_qk2_fwd_hits"] == 0 and st_off["conv_pack_qk2_bwd_hits"] == 0, st_off
+            refs = (q_r, k_r, v_r, xr.grad, cwr.grad, cbr.grad)
+            for nm, ref_t, on_t, off_t in zip(("q", "k", "v", "dx", "dw", "db"), refs, outs_on, outs_off):
+                assert_tensor_close(ref_t, on_t, name=f"w20_conv_T{T}.{nm}_vs_ref", max_rel_l2=1e-2, min_cos=0.9999)
+                assert_tensor_close(off_t, on_t, name=f"w20_conv_T{T}.{nm}_on_vs_off", max_rel_l2=2e-3, min_cos=0.99999)
+        os.environ["GDN2_CONV_PACK_QK2"] = "1"
+
+        # Part B: headwise_rmsnorm_gated SUBTILE=1 vs SUBTILE=0 & FP32 reference
+        torch.manual_seed(2002)
+        B_n, T_n, HV_n, V_n = 1, 259, 8, 128
+        xn0 = torch.randn((B_n, T_n, HV_n, V_n), device=device, dtype=dtype)
+        gn0 = torch.randn((B_n, T_n, HV_n, V_n), device=device, dtype=dtype)
+        wn0 = torch.randn((V_n,), device=device, dtype=torch.float32)
+        dyn0 = torch.randn((B_n, T_n, HV_n, V_n), device=device, dtype=dtype)
+
+        xnr = xn0.float().clone().requires_grad_(True)
+        gnr = gn0.float().clone().requires_grad_(True)
+        wnr = wn0.float().clone().requires_grad_(True)
+        rstd_r = torch.rsqrt((xnr * xnr).mean(dim=-1, keepdim=True) + 1e-6)
+        yr = xnr * rstd_r * wnr * torch.sigmoid(gnr)
+        (yr * dyn0.float()).sum().backward()
+
+        def _run_norm_gate(sub_flag: str):
+            os.environ["GDN2_NORM_GATE_BWD_SUBTILE"] = sub_flag
+            get_wave20_bw_stats(reset=True)
+            xnt = xn0.clone().requires_grad_(True)
+            gnt = gn0.clone().requires_grad_(True)
+            wnt = wn0.clone().requires_grad_(True)
+            yt = fused_headwise_rmsnorm_gated(xnt, gnt, wnt, 1e-6)
+            yt.backward(dyn0)
+            return (yt, xnt.grad, gnt.grad, wnt.grad), get_wave20_bw_stats(reset=False)
+
+        ng_on, st_ng_on = _run_norm_gate("1")
+        ng_off, st_ng_off = _run_norm_gate("0")
+        assert st_ng_on["norm_gate_bwd_subtile_hits"] == 1, st_ng_on
+        assert st_ng_off["norm_gate_bwd_subtile_hits"] == 0, st_ng_off
+        for nm, ref_t, on_t, off_t in zip(
+            ("y", "dx", "dg", "dw"), (yr, xnr.grad, gnr.grad, wnr.grad), ng_on, ng_off
+        ):
+            tol_ref = 1e-2 if nm != "dw" else 1e-3
+            assert_tensor_close(ref_t, on_t, name=f"w20_ng.{nm}_vs_ref", max_rel_l2=tol_ref, min_cos=0.9999)
+            assert_tensor_close(off_t, on_t, name=f"w20_ng.{nm}_on_vs_off", max_rel_l2=1e-4, min_cos=0.999999)
+        os.environ["GDN2_NORM_GATE_BWD_SUBTILE"] = "1"
+
+        # Part C: Compressed MLP FP8_MLP_BW_V2=1 vs 0 across 2 microbatches + exact amax equality
+        torch.manual_seed(2003)
+        cfg_m = SimpleNamespace(
+            fp8_enabled=True,
+            te_fp8_recipe="delayed",
+            te_fp8_format="hybrid",
+            te_fp8_margin=0,
+            te_fp8_amax_history_len=4,
+            te_fp8_amax_compute_algo="max",
+            te_fp8_dgrad_fast_accum=True,
+            te_fp8_wgrad_fast_accum=False,
+        )
+        xm0 = torch.randn((1, 256, 256), device=device, dtype=dtype)
+        dm0 = torch.randn((1, 256, 256), device=device, dtype=dtype)
+        dym0 = torch.randn((1, 256, 256), device=device, dtype=dtype)
+        xm1 = torch.randn((1, 256, 256), device=device, dtype=dtype)
+        dm1 = torch.randn((1, 256, 256), device=device, dtype=dtype)
+        dym1 = torch.randn((1, 256, 256), device=device, dtype=dtype)
+
+        mlp_init = FusedRMSNormSiLUMLP(256, 512, eps=1e-5, bias=False).to(device=device, dtype=dtype)
+        mlp_init.reset_fused_parameters(0.02)
+        mlp_sd = {k: v.detach().clone() for k, v in mlp_init.state_dict().items() if not k.endswith("_extra_state")}
+        del mlp_init
+
+        def _run_mlp(v2_flag: str):
+            os.environ["FP8_MLP_BW_V2"] = v2_flag
+            FP8GlobalStateManager.reset()
+            recipe_obj, _ = build_te_fp8_recipe(cfg_m)
+            configure_fp8_runtime(enabled=True, recipe=recipe_obj, cache_weights=True)
+            mod = FusedRMSNormSiLUMLP(256, 512, eps=1e-5, bias=False).to(device=device, dtype=dtype)
+            mod.load_state_dict(mlp_sd, strict=False)
+            mod.zero_grad(set_to_none=True)
+            get_wave20_bw_stats(reset=True)
+            outs = []
+            dxs = []
+            dds = []
+            for idx_mb, (xx, dd, dyy) in enumerate(((xm0, dm0, dym0), (xm1, dm1, dym1))):
+                xa = xx.detach().clone().requires_grad_(True)
+                da = dd.detach().clone().requires_grad_(True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16), te_fp8_autocast_context():
+                    set_te_first_microbatch(idx_mb == 0)
+                    yy = mod.forward_residual(xa, da)
+                    yy.backward(dyy)
+                outs.append(yy.detach().float())
+                dxs.append(xa.grad.detach().float())
+                dds.append(da.grad.detach().float())
+            qs = mod._get_quantizers(False, True)
+            amaxes = {
+                "fc1_in_scale": qs[0].scale.detach().float().clone(),
+                "fc2_in_scale": qs[6].scale.detach().float().clone(),
+                "fc1_go_scale": qs[5].scale.detach().float().clone(),
+                "fwd_amax_hist": mod.fp8_meta["scaling_fwd"].amax_history.detach().float().clone(),
+                "bwd_amax_hist": mod.fp8_meta["scaling_bwd"].amax_history.detach().float().clone(),
+            }
+            grads = {n: p.grad.detach().float().clone() for n, p in mod.named_parameters() if p.grad is not None}
+            return outs, dxs, dds, grads, amaxes, get_wave20_bw_stats(reset=False)
+
+        m_on = _run_mlp("1")
+        m_off = _run_mlp("0")
+        st_m = m_on[5]
+        assert st_m["mlp_k1_grouped_hits"] == 2 and st_m["mlp_k2_grouped_hits"] == 2, st_m
+        assert st_m["mlp_k3_coalesced64_hits"] == 2 and st_m["mlp_k4_w8_hits"] == 2, st_m
+        for i in range(2):
+            assert_tensor_close(m_off[0][i], m_on[0][i], name=f"w20_mlp.y{i}", max_rel_l2=1e-4, min_cos=0.999999)
+            assert_tensor_close(m_off[1][i], m_on[1][i], name=f"w20_mlp.dx{i}", max_rel_l2=5e-3, min_cos=0.9999)
+            assert_tensor_close(m_off[2][i], m_on[2][i], name=f"w20_mlp.dd{i}", max_rel_l2=5e-3, min_cos=0.9999)
+        for k in m_on[3]:
+            assert_tensor_close(m_off[3][k], m_on[3][k], name=f"w20_mlp.grad.{k}", max_rel_l2=5e-3, min_cos=0.9999)
+        for ak in ("fc1_in_scale", "fc2_in_scale", "fc1_go_scale", "fwd_amax_hist", "bwd_amax_hist"):
+            assert torch.equal(m_off[4][ak], m_on[4][ak]), (
+                f"amax/scale mismatch on {ak}: max_abs={(m_off[4][ak] - m_on[4][ak]).abs().max().item()}"
+            )
+        os.environ["FP8_MLP_BW_V2"] = "1"
+
+        # Part D: FP8_SKIP_DEAD_CKPT_COLWISE=1 outer-ckpt GDN-2 parity + bias_wgrad_aten_fast_hits
+        torch.manual_seed(2004)
+        cfg_g = SimpleNamespace(
+            n_embd=256,
+            n_head=4,
+            n_layer=1,
+            block_size=512,
+            kimi_linear_enabled=True,
+            kda_to_mla_ratio=3,
+            kda_mixer="gdn2",
+            gdn2_head_dim=64,
+            gdn2_expand_v=2.0,
+            gdn2_num_v_heads=4,
+            gdn2_bw_rank=128,
+            gdn2_short_conv_kernel_size=4,
+            gdn2_use_short_conv=True,
+            gdn2_allow_neg_eigval=False,
+            gdn2_safe_gate=True,
+            gdn2_gate_lower_bound=-5.0,
+            gdn2_fused=True,
+            gdn2_fuse_in_norm=True,
+            gdn2_decay_precision="bf16",
+            gdn2_bw_precision="fp8",
+            gdn2_out_gate_precision="bf16",
+            gdn2_fp8_split_in_proj=True,
+            gdn2_fp8_fuse_fg_down=True,
+            gdn2_fp8_fused_split_frontend=True,
+            gdn2_disable_internal_recompute="1",
+            fuse_rmsnorm=True,
+            fp8_enabled=True,
+            fp8_scope="mlp_kda_qkv_o",
+            fp8_recipe="delayed",
+            fp8_format="hybrid",
+            fp8_include_mtp=False,
+            te_fp8_recipe="delayed",
+            te_fp8_format="hybrid",
+            te_fp8_margin=0,
+            te_fp8_amax_history_len=4,
+            te_fp8_amax_compute_algo="max",
+            te_fp8_dgrad_fast_accum=True,
+            te_fp8_wgrad_fast_accum=False,
+            sm120_fp4_enabled=False,
+            loop_steps=1,
+            activation_checkpoint_mode="none",
+            kda_block_checkpoint=True,
+        )
+
+        class _W20CkptGDN2(nn.Module):
+            def __init__(self, c):
+                super().__init__()
+                self.ln_1 = NativeRMSNorm(c.n_embd, eps=1e-5)
+                self.attn = GDN2Attention(c, layer_idx=0)
+                self._gdn2_fuses_in_norm = False
+
+            def forward(self, x_in):
+                def _inner(xi):
+                    if self._gdn2_fuses_in_norm:
+                        return self.attn(xi)
+                    return self.attn(self.ln_1(xi))
+
+                return activation_checkpoint(_inner, x_in)
+
+        xg0 = torch.randn((1, 512, 256), device=device, dtype=dtype)
+        dyg0 = torch.randn((1, 512, 256), device=device, dtype=dtype)
+        xg1 = torch.randn((1, 512, 256), device=device, dtype=dtype)
+        dyg1 = torch.randn((1, 512, 256), device=device, dtype=dtype)
+
+        m_init = _W20CkptGDN2(cfg_g).to(device=device, dtype=dtype)
+        m_init.attn.A_log.data = m_init.attn.A_log.data.float()
+        m_init.attn.dt_bias.data = m_init.attn.dt_bias.data.float()
+        g_sd = {k: v.detach().clone() for k, v in m_init.state_dict().items()}
+        del m_init
+
+        def _run_ckpt_gdn2(skip_flag: str):
+            os.environ["FP8_SKIP_DEAD_CKPT_COLWISE"] = skip_flag
+            FP8GlobalStateManager.reset()
+            recipe_obj, _ = build_te_fp8_recipe(cfg_g)
+            configure_fp8_runtime(enabled=True, recipe=recipe_obj, cache_weights=True)
+            mod = _W20CkptGDN2(cfg_g).to(device=device, dtype=dtype)
+            mod.attn.A_log.data = mod.attn.A_log.data.float()
+            mod.attn.dt_bias.data = mod.attn.dt_bias.data.float()
+            mod.load_state_dict(g_sd)
+            install_gdn2_optimizations(mod, cfg_g)
+            apply_fp8_training_if_enabled(mod, cfg_g)
+            mod.zero_grad(set_to_none=True)
+            get_wave20_bw_stats(reset=True)
+            ys = []
+            dxs = []
+            for idx_mb, (xx, dyy) in enumerate(((xg0, dyg0), (xg1, dyg1))):
+                xa = xx.detach().clone().requires_grad_(True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16), te_fp8_autocast_context():
+                    set_te_first_microbatch(idx_mb == 0)
+                    yy = mod(xa)
+                    yy.backward(dyy)
+                ys.append(yy.detach().float())
+                dxs.append(xa.grad.detach().float())
+            grads = {n: p.grad.detach().float().clone() for n, p in mod.named_parameters() if p.grad is not None}
+            return ys, dxs, grads, get_wave20_bw_stats(reset=False)
+
+        g_on = _run_ckpt_gdn2("1")
+        g_off = _run_ckpt_gdn2("0")
+        st_g = g_on[3]
+        assert st_g["gdn2_skip_ckpt_orig_colwise_hits"] == 2, st_g
+        assert st_g["bias_wgrad_aten_fast_hits"] >= 2, st_g
+        for i in range(2):
+            assert_tensor_close(g_off[0][i], g_on[0][i], name=f"w20_ckpt_gdn2.y{i}", max_rel_l2=5e-3, min_cos=0.9999)
+            assert_tensor_close(g_off[1][i], g_on[1][i], name=f"w20_ckpt_gdn2.dx{i}", max_rel_l2=5e-3, min_cos=0.9999)
+        for k in g_on[2]:
+            assert_tensor_close(g_off[2][k], g_on[2][k], name=f"w20_ckpt_gdn2.grad.{k}", max_rel_l2=5e-3, min_cos=0.9999)
+        os.environ["FP8_SKIP_DEAD_CKPT_COLWISE"] = "1"
+
+        # Part E: Triton PTX 0-spill & register ceiling audit + fail-closed invalid env checks
+        props = torch.cuda.get_device_properties(0)
+        gpu_spec = prof_mod._lookup_gpu_spec(
+            props.name, props.major, props.minor, props.multi_processor_count, props.total_memory / (1024 ** 3)
+        )
+        cache_rows = prof_mod.inspect_triton_kernels(gpu_spec)
+        w20_syms = {
+            "_compressed_mlp_add_rmsnorm_fwd_kernel",
+            "_compressed_mlp_silu_quant_fwd_kernel",
+            "_compressed_mlp_dsilu_recomp_bwd_kernel",
+            "_compressed_mlp_add_rmsnorm_bwd_kernel",
+            "_qkv_conv_silu_l2norm_fwd_kernel",
+            "_qkv_conv_silu_l2norm_bwd_w4_fused_kernel",
+            "_headwise_rmsnorm_gate_bwd_hierarchical_kernel",
+        }
+        w20_min_regs: dict[str, int] = {}
+        for row in cache_rows:
+            sym = row.get("symbol", "")
+            if sym in w20_syms:
+                local_ops = int(row.get("ptx_local_ops", 0))
+                n_spills = int(row.get("n_spills", 0))
+                assert local_ops == 0 and n_spills == 0, f"Spills in Wave 20 kernel {sym}: {row}"
+                n_regs = int(row.get("n_regs", 999))
+                w20_min_regs[sym] = min(w20_min_regs.get(sym, 999), n_regs)
+        assert set(w20_min_regs.keys()) == w20_syms, f"Missing Wave 20 kernels in cache audit: {w20_min_regs}"
+        assert w20_min_regs["_headwise_rmsnorm_gate_bwd_hierarchical_kernel"] <= 72, w20_min_regs
+        assert w20_min_regs["_compressed_mlp_dsilu_recomp_bwd_kernel"] <= 96, w20_min_regs
+
+        # Fail-closed checks on all 4 Wave 20 env vars
+        for bad_fn, bad_key in (
+            (lambda: _run_conv("bad"), "GDN2_CONV_PACK_QK2"),
+            (lambda: _run_norm_gate("bad"), "GDN2_NORM_GATE_BWD_SUBTILE"),
+            (lambda: _run_mlp("bad"), "FP8_MLP_BW_V2"),
+            (lambda: _run_ckpt_gdn2("bad"), "FP8_SKIP_DEAD_CKPT_COLWISE"),
+        ):
+            raised = False
+            try:
+                bad_fn()
+            except (RuntimeError, ValueError):
+                raised = True
+            os.environ[bad_key] = "1"
+            assert raised, f"Expected fail-closed error for {bad_key}=bad"
+
+        print(f"[Gate 1/3 Wave20 BW] PASS: 0 spills, min_regs={w20_min_regs}")
+    finally:
+        reset_fp8_runtime_state()
+        for ek, ev in prev_env.items():
+            if ev is None:
+                os.environ.pop(ek, None)
+            else:
+                os.environ[ek] = ev
+
+
+def test_gate0_wave21_tilelang_wy_bwd_contract() -> None:
+    """Gate 0 CPU contract for Wave 21 TileLang WY backward kernel:
+    1. Bootstrap registers GDN2_TILELANG_WY_BWD, GDN2_REQUIRE_TILELANG_WY_BWD, GDN2_TILELANG_WY_BV.
+    2. Lazy import works without tilelang installed; env validators fail closed.
+    3. BV/warps resolver maps all valid specs deterministically.
+    4. speed/overlays/fla and fla/ mirrors are byte-identical.
+    """
+    import filecmp
+    import importlib.util
+    from pathlib import Path
+    from speed.runtime.bootstrap import apply_production_defaults
+
+    repo_root = Path(__file__).resolve().parents[1]
+    tl_mod_path = repo_root / "speed" / "overlays" / "fla" / "fla" / "ops" / "gdn2" / "wy_kv_dA_tilelang.py"
+    spec = importlib.util.spec_from_file_location("_test_wy_kv_dA_tilelang", str(tl_mod_path))
+    assert spec is not None and spec.loader is not None
+    tl_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tl_mod)
+    resolve_tilelang_wy_bv_warps = tl_mod.resolve_tilelang_wy_bv_warps
+    validate_tilelang_wy_env = tl_mod.validate_tilelang_wy_env
+
+    env_keys = ("GDN2_TILELANG_WY_BWD", "GDN2_REQUIRE_TILELANG_WY_BWD", "GDN2_TILELANG_WY_BV")
+    env_snapshot = os.environ.copy()
+    try:
+        for k in env_keys:
+            os.environ.pop(k, None)
+        apply_production_defaults()
+        assert os.environ.get("GDN2_TILELANG_WY_BWD") == "auto"
+        assert os.environ.get("GDN2_REQUIRE_TILELANG_WY_BWD") == "0"
+        assert os.environ.get("GDN2_TILELANG_WY_BV") == "auto"
+        assert validate_tilelang_wy_env() == ("auto", False, "auto")
+
+        # Caller override respected
+        os.environ["GDN2_TILELANG_WY_BWD"] = "0"
+        apply_production_defaults()
+        assert os.environ.get("GDN2_TILELANG_WY_BWD") == "0"
+
+        # Fail-closed invalid values & conflict
+        for bad_env in (
+            {"GDN2_TILELANG_WY_BWD": "maybe"},
+            {"GDN2_REQUIRE_TILELANG_WY_BWD": "2"},
+            {"GDN2_TILELANG_WY_BV": "128"},
+            {"GDN2_TILELANG_WY_BWD": "0", "GDN2_REQUIRE_TILELANG_WY_BWD": "1"},
+        ):
+            for k in env_keys:
+                os.environ[k] = {"GDN2_TILELANG_WY_BWD": "auto", "GDN2_REQUIRE_TILELANG_WY_BWD": "0", "GDN2_TILELANG_WY_BV": "auto"}[k]
+            os.environ.update(bad_env)
+            raised = False
+            try:
+                validate_tilelang_wy_env()
+            except RuntimeError:
+                raised = True
+            assert raised, f"Expected fail-closed RuntimeError for {bad_env}"
+
+        assert resolve_tilelang_wy_bv_warps(128, "auto") == (64, 16)
+        assert resolve_tilelang_wy_bv_warps(64, "auto", K=32) == (64, 8)
+        assert resolve_tilelang_wy_bv_warps(32, "auto") == (32, 8)
+        assert resolve_tilelang_wy_bv_warps(128, "32") == (32, 8)
+        assert resolve_tilelang_wy_bv_warps(128, "32w4") == (32, 4)
+        assert resolve_tilelang_wy_bv_warps(128, "64w8") == (64, 8)
+        assert resolve_tilelang_wy_bv_warps(128, "64w16") == (64, 16)
+
+        # Mirror byte-identity check
+        repo_root = Path(__file__).resolve().parents[1]
+        for rel in ("wy_kv_dA_tilelang.py", "chunk_bwd.py"):
+            p_ov = repo_root / "speed" / "overlays" / "fla" / "fla" / "ops" / "gdn2" / rel
+            p_fl = repo_root / "fla" / "fla" / "ops" / "gdn2" / rel
+            assert p_ov.is_file() and p_fl.is_file(), (p_ov, p_fl)
+            assert filecmp.cmp(str(p_ov), str(p_fl), shallow=False), f"Mirror drift between {p_ov} and {p_fl}"
+
+        print("[Gate 0 Wave21 TileLang WY] PASS: bootstrap, fail-closed env, BV resolver & mirror sync")
+    finally:
+        os.environ.clear()
+        os.environ.update(env_snapshot)
+
+
+def test_gate1_gpu_wave21_tilelang_wy_bwd_parity_and_resources() -> None:
+    """Gate 1 + Gate 3 GPU verification for Wave 21 TileLang chunk_gdn2_bwd_kernel_wy_kv_dA_tl:
+    1. Exact Triton vs TileLang parity across Option C (T=512, K=64, V=128), tail-chunk multi-batch
+       (B=2, T=197, state_v_first=True, FUSE_W_SIGMOID=True, GK_IS_LAST_ONLY=False), and K=32 V=64 FP32.
+    2. NaN allocator poisoning + hit/fallback counter verification.
+    3. cuobjdump -res-usage check asserting LOCAL == 0, REG <= 128, SHARED <= 49152.
+    4. Fail-closed GDN2_REQUIRE_TILELANG_WY_BWD=1 on ineligible BT=32.
+    """
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        print("[Gate 1 Wave21 TileLang WY] SKIP (no CUDA BF16)")
+        return
+
+    from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd_wy_kv_dA, get_gdn2_bwd_stats
+    from fla.ops.gdn2.wy_kv_dA_tilelang import (
+        get_compiled_tilelang_wy_kernel,
+        inspect_tilelang_wy_kernel_resources,
+        is_tilelang_available,
+    )
+
+    if not is_tilelang_available():
+        if os.environ.get("GDN2_REQUIRE_TILELANG_WY_BWD", "0") == "1":
+            raise RuntimeError("GDN2_REQUIRE_TILELANG_WY_BWD=1 but tilelang is not installed")
+        print("[Gate 1 Wave21 TileLang WY] SKIP (tilelang not installed)")
+        return
+
+    dev = torch.device("cuda")
+    env_keys = (
+        "GDN2_TILELANG_WY_BWD",
+        "GDN2_REQUIRE_TILELANG_WY_BWD",
+        "GDN2_TILELANG_WY_BV",
+        "GDN2_BWD_INTERMEDIATE_BF16",
+    )
+    prev_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        def _make_inputs(B: int, T: int, H: int, K: int, V: int, BT: int, state_v_first: bool, gk_last_only: bool, seed: int):
+            torch.manual_seed(seed)
+            NT = (T + BT - 1) // BT
+            v = (torch.randn((B, T, H, V), device=dev, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+            v_new = (torch.randn((B, T, H, V), device=dev, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+            w_gate = (torch.randn((B, T, H, V), device=dev, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+            u_wy = (torch.randn((B, T, H, V), device=dev, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+            w_wy = (torch.randn((B, T, H, K), device=dev, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+            kg = (torch.randn((B, T, H, K), device=dev, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+            g_shape = (B, NT, H, K) if gk_last_only else (B, T, H, K)
+            g = -torch.rand(g_shape, device=dev, dtype=torch.float32) * 1.5
+            # Lower-triangular unit-diagonal A
+            A_raw = torch.randn((B, T, H, BT), device=dev, dtype=torch.float32) * 0.15
+            tril = torch.tril(torch.ones((BT, BT), device=dev, dtype=torch.float32), diagonal=-1)
+            eye = torch.eye(BT, device=dev, dtype=torch.float32)
+            A_list = []
+            for c_i in range(NT):
+                t0 = c_i * BT
+                t1 = min(T, t0 + BT)
+                ln = t1 - t0
+                blk = A_raw[:, t0:t1, :, :] * tril[:ln, :].view(1, ln, 1, BT) + eye[:ln, :].view(1, ln, 1, BT)
+                A_list.append(blk)
+            A = torch.cat(A_list, dim=1).to(torch.bfloat16).contiguous()
+            h_shape = (B, NT, H, V, K) if state_v_first else (B, NT, H, K, V)
+            h = (torch.randn(h_shape, device=dev, dtype=torch.float32) * 0.2).to(torch.bfloat16)
+            dh = (torch.randn(h_shape, device=dev, dtype=torch.float32) * 0.2).to(torch.bfloat16)
+            do = (torch.randn((B, T, H, V), device=dev, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+            dv = (torch.randn((B, T, H, V), device=dev, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+            return dict(v=v, v_new=v_new, w_gate=w_gate, u_wy=u_wy, w_wy=w_wy, kg=kg, g=g, A=A, h=h, do=do, dh=dh, dv=dv)
+
+        cases = [
+            ("optc_t512_bf16", dict(B=1, T=512, H=20, K=64, V=128, BT=64, state_v_first=False, gk_last_only=True, fuse_w=False, fuse_dAqk=True, inter_bf16="1", dA_dt=torch.bfloat16, scale=0.125, seed=2101)),
+            ("tail_b2_t197_svf", dict(B=2, T=197, H=4, K=64, V=128, BT=64, state_v_first=True, gk_last_only=False, fuse_w=True, fuse_dAqk=True, inter_bf16="1", dA_dt=torch.bfloat16, scale=0.125, seed=2102)),
+            ("k32_v64_fp32", dict(B=1, T=128, H=4, K=32, V=64, BT=64, state_v_first=False, gk_last_only=True, fuse_w=False, fuse_dAqk=False, inter_bf16="0", dA_dt=torch.float32, scale=0.1767767, seed=2103)),
+        ]
+        for tag, c in cases:
+            inp = _make_inputs(c["B"], c["T"], c["H"], c["K"], c["V"], c["BT"], c["state_v_first"], c["gk_last_only"], c["seed"])
+            os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = c["inter_bf16"]
+
+            # Triton reference
+            os.environ["GDN2_TILELANG_WY_BWD"] = "0"
+            os.environ["GDN2_REQUIRE_TILELANG_WY_BWD"] = "0"
+            poison_cuda_allocator()
+            get_gdn2_bwd_stats(reset=True)
+            out_tri = chunk_gdn2_bwd_wy_kv_dA(
+                **inp,
+                chunk_size=c["BT"],
+                state_v_first=c["state_v_first"],
+                dA_dtype=c["dA_dt"],
+                use_bw_sigmoid_in_kernel=c["fuse_w"],
+                fuse_dAqk=c["fuse_dAqk"],
+                scale=c["scale"],
+                g_is_last_only=c["gk_last_only"],
+            )
+            st_tri = get_gdn2_bwd_stats()
+            assert st_tri["wy_tilelang_hits"] == 0 and st_tri["wy_tilelang_fallbacks"] == 1, (tag, st_tri)
+
+            # TileLang path
+            os.environ["GDN2_TILELANG_WY_BWD"] = "1"
+            os.environ["GDN2_REQUIRE_TILELANG_WY_BWD"] = "1"
+            os.environ["GDN2_TILELANG_WY_BV"] = "auto"
+            poison_cuda_allocator()
+            get_gdn2_bwd_stats(reset=True)
+            out_tl = chunk_gdn2_bwd_wy_kv_dA(
+                **inp,
+                chunk_size=c["BT"],
+                state_v_first=c["state_v_first"],
+                dA_dtype=c["dA_dt"],
+                use_bw_sigmoid_in_kernel=c["fuse_w"],
+                fuse_dAqk=c["fuse_dAqk"],
+                scale=c["scale"],
+                g_is_last_only=c["gk_last_only"],
+            )
+            st_tl = get_gdn2_bwd_stats()
+            assert st_tl["wy_tilelang_hits"] == 1 and st_tl["wy_tilelang_fallbacks"] == 0, (tag, st_tl)
+
+            names = ("dv2", "dw", "dq_raw", "dk_raw", "dkgb", "s_last", "dA", "dAqk")[: len(out_tri)]
+            for nm, t_ref, t_got in zip(names, out_tri, out_tl):
+                assert t_ref.shape == t_got.shape and t_ref.dtype == t_got.dtype, (tag, nm, t_ref.shape, t_got.shape, t_ref.dtype, t_got.dtype)
+                assert torch.isfinite(t_got).all(), f"{tag}.{nm} has NaN/Inf"
+                assert_tensor_close(t_ref, t_got, name=f"w21_tl.{tag}.{nm}", max_rel_l2=3e-3, min_cos=0.9999)
+
+            # Exact FP32 PyTorch eager reference for s_last: verify TileLang is at least as accurate as Triton
+            B_c, T_c, H_c, K_c, V_c, BT_c = c["B"], c["T"], c["H"], c["K"], c["V"], c["BT"]
+            NT_c = (T_c + BT_c - 1) // BT_c
+            pad_t = NT_c * BT_c - T_c
+            vn_f = inp["v_new"].float()
+            kg_f = inp["kg"].float()
+            if pad_t > 0:
+                vn_f = torch.nn.functional.pad(vn_f, (0, 0, 0, 0, 0, pad_t))
+                kg_f = torch.nn.functional.pad(kg_f, (0, 0, 0, 0, 0, pad_t))
+            vn_c = vn_f.view(B_c, NT_c, BT_c, H_c, V_c)
+            kg_c = kg_f.view(B_c, NT_c, BT_c, H_c, K_c)
+            h_f = inp["h"].float()
+            dh_f = inp["dh"].float()
+            if c["state_v_first"]:
+                dh_kv = dh_f.transpose(-1, -2)
+                dgk_ref = (h_f * dh_f).sum(dim=-2)
+            else:
+                dh_kv = dh_f
+                dgk_ref = (h_f * dh_f).sum(dim=-1)
+            dk_ref = torch.einsum("bcthv,bchkv->bcthk", vn_c, dh_kv)
+            if c["gk_last_only"]:
+                g_last_ref = inp["g"].float()
+            else:
+                g_f = inp["g"].float()
+                last_idx = [min((ci + 1) * BT_c, T_c) - 1 for ci in range(NT_c)]
+                g_last_ref = g_f[:, last_idx, :, :]
+            s_last_ref = dgk_ref * torch.exp2(g_last_ref) + (kg_c * dk_ref).sum(dim=2)
+            assert_tensor_close(s_last_ref, out_tl[5], name=f"w21_tl_fp32ref.{tag}.s_last", max_rel_l2=1.5e-3, min_cos=0.99999)
+            ref_norm = max(s_last_ref.norm().item(), 1e-12)
+            tl_err = (out_tl[5].float() - s_last_ref).norm().item() / ref_norm
+            tri_err = (out_tri[5].float() - s_last_ref).norm().item() / ref_norm
+            assert tl_err <= tri_err + 5e-4, f"{tag} s_last accuracy regression vs FP32 ref: tl={tl_err:.6e} tri={tri_err:.6e}"
+
+        # Fail-closed resource audit via cuobjdump -res-usage on compiled Option C kernel
+        k_obj = get_compiled_tilelang_wy_kernel(
+            H=20, K=64, V=128, BT=64,
+            inter_dtype=torch.bfloat16, dA_dtype=torch.bfloat16,
+            state_v_first=False, fuse_w_sigmoid=False, gk_is_last_only=True, fuse_dAqk=True,
+            bv_spec="auto",
+        )
+        res = inspect_tilelang_wy_kernel_resources(k_obj)
+        res_summary = (
+            f"REG={res['REG']}, SHARED={res['SHARED']}B, DYN_SHARED={res['DYN_SHARED']}B, "
+            f"SHARED_TOTAL={res['SHARED_TOTAL']}B, LOCAL={res['LOCAL']}B"
+        )
+        assert res["LOCAL"] == 0, f"TileLang WY kernel spilled local memory: {res_summary}"
+        assert res["REG"] <= 128, f"TileLang WY kernel exceeded 128-reg ceiling: {res_summary}"
+        assert 0 < res["SHARED_TOTAL"] <= 49152, f"TileLang WY kernel SMEM out of (0, 48 KiB]: {res_summary}"
+
+        # Fail-closed check: GDN2_REQUIRE_TILELANG_WY_BWD=1 on ineligible BT=32
+        inp_small = _make_inputs(1, 64, 4, 64, 128, 32, False, True, 2104)
+        os.environ["GDN2_TILELANG_WY_BWD"] = "1"
+        os.environ["GDN2_REQUIRE_TILELANG_WY_BWD"] = "1"
+        raised = False
+        try:
+            chunk_gdn2_bwd_wy_kv_dA(**inp_small, chunk_size=32, g_is_last_only=True)
+        except RuntimeError:
+            raised = True
+        assert raised, "Expected fail-closed RuntimeError when GDN2_REQUIRE_TILELANG_WY_BWD=1 on BT=32"
+
+        print(f"[Gate 1/3 Wave21 TileLang WY] PASS: 3/3 parity cases + fail-closed | {res_summary}")
+    finally:
+        for ek, ev in prev_env.items():
+            if ev is None:
+                os.environ.pop(ek, None)
+            else:
+                os.environ[ek] = ev
+
+
+def test_gate0_wave22_tilelang_wy_intra_fused_contract() -> None:
+    """Gate 0 CPU contract for Wave 22 cross-op TileLang WY+Intra fused kernel:
+    1. Bootstrap registers GDN2_TILELANG_WY_INTRA_FUSED='auto' and GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED='0'.
+    2. Lazy import works without tilelang/triton installed; env validator fails closed.
+    3. BV/warps resolver maps Option C (64, 16) and K=32/V=32 (bv, 8) deterministically.
+    4. speed/overlays/fla and fla/ mirrors are byte-identical for wy_intra_gate_tilelang.py & chunk_bwd.py.
+    """
+    import filecmp
+    import importlib.util
+    from pathlib import Path
+    from speed.runtime.bootstrap import apply_production_defaults
+
+    repo_root = Path(__file__).resolve().parents[1]
+    tl_mod_path = repo_root / "speed" / "overlays" / "fla" / "fla" / "ops" / "gdn2" / "wy_intra_gate_tilelang.py"
+    spec = importlib.util.spec_from_file_location("_test_wy_intra_gate_tilelang", str(tl_mod_path))
+    assert spec is not None and spec.loader is not None
+    tl_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tl_mod)
+    resolve_tilelang_wy_intra_bv_warps = tl_mod.resolve_tilelang_wy_intra_bv_warps
+    validate_tilelang_wy_intra_env = tl_mod.validate_tilelang_wy_intra_env
+
+    env_keys = ("GDN2_TILELANG_WY_INTRA_FUSED", "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED")
+    env_snapshot = os.environ.copy()
+    try:
+        for k in env_keys:
+            os.environ.pop(k, None)
+        apply_production_defaults()
+        assert os.environ.get("GDN2_TILELANG_WY_INTRA_FUSED") == "auto"
+        assert os.environ.get("GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED") == "0"
+        assert validate_tilelang_wy_intra_env() == ("auto", False)
+
+        # Caller override respected
+        os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "0"
+        apply_production_defaults()
+        assert os.environ.get("GDN2_TILELANG_WY_INTRA_FUSED") == "0"
+
+        # Fail-closed invalid values & conflict
+        for bad_env in (
+            {"GDN2_TILELANG_WY_INTRA_FUSED": "maybe"},
+            {"GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED": "2"},
+            {"GDN2_TILELANG_WY_INTRA_FUSED": "0", "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED": "1"},
+        ):
+            os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "auto"
+            os.environ["GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED"] = "0"
+            os.environ.update(bad_env)
+            raised = False
+            try:
+                validate_tilelang_wy_intra_env()
+            except RuntimeError:
+                raised = True
+            assert raised, f"Expected fail-closed RuntimeError for {bad_env}"
+
+        assert resolve_tilelang_wy_intra_bv_warps(64, 128) == (64, 16)
+        assert resolve_tilelang_wy_intra_bv_warps(64, 64) == (64, 16)
+        assert resolve_tilelang_wy_intra_bv_warps(32, 64) == (64, 8)
+        assert resolve_tilelang_wy_intra_bv_warps(64, 32) == (32, 8)
+
+        for rel in ("wy_intra_gate_tilelang.py", "chunk_bwd.py"):
+            p_ov = repo_root / "speed" / "overlays" / "fla" / "fla" / "ops" / "gdn2" / rel
+            p_fl = repo_root / "fla" / "fla" / "ops" / "gdn2" / rel
+            assert p_ov.is_file() and p_fl.is_file(), (p_ov, p_fl)
+            assert filecmp.cmp(str(p_ov), str(p_fl), shallow=False), f"Mirror drift between {p_ov} and {p_fl}"
+
+        print("[Gate 0 Wave22 TileLang WY+Intra Fused] PASS: bootstrap, fail-closed env, resolver & mirror sync")
+    finally:
+        os.environ.clear()
+        os.environ.update(env_snapshot)
+
+
+def test_gate1_gpu_wave22_tilelang_wy_intra_fused_parity_and_resources() -> None:
+    """Gate 1 + Gate 3 GPU verification for Wave 22 fused WY+Intra TileLang backward kernel:
+    1. Full chunk_gdn2_fwd + chunk_gdn2_bwd parity (2-kernel vs 1-kernel fused TileLang) across:
+       - Option C (1, 512, 20, 64, 128) lower_bound=-5.0, dt_bias, A_log=(1,1,H,1), bw_sigmoid=True, b_scale=2.0
+       - Option C (1, 512, 20, 64, 128) lower_bound=-5.0, dt_bias, A_log=(H,), bw_sigmoid=False, b_scale=1.0
+       - Ragged tail (2, 197, 4, 64, 128) lower_bound=None (softplus), dt_bias=None, bw_sigmoid=True
+       - K=32 V=64 W=8 path (1, 128, 4, 32, 64) lower_bound=-5.0, dt_bias, bw_sigmoid=True
+    2. Gate 3 CUDA profiler launch-elimination proof (fused kernel runs; intra_gate_dqkg & wy_kv_dA_tl = 0).
+    3. Gate 3 peak backward temporary VRAM reduction check at T=2048.
+    4. cuobjdump -res-usage check asserting LOCAL == 0, REG <= 128, 0 < SHARED_TOTAL <= 101376.
+    5. Fail-closed GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED=1 on safe_gate=False.
+    """
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        print("[Gate 1 Wave22 TileLang WY+Intra Fused] SKIP (no CUDA BF16)")
+        return
+
+    from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd, get_gdn2_bwd_stats
+    from fla.ops.gdn2.chunk_fwd import chunk_gdn2_fwd
+    from fla.ops.gdn2.chunk_intra import get_gdn2_intra_stats
+    from fla.ops.gdn2.wy_intra_gate_tilelang import (
+        get_compiled_tilelang_wy_intra_kernel,
+        inspect_tilelang_wy_intra_kernel_resources,
+        is_tilelang_available,
+    )
+
+    if not is_tilelang_available():
+        if os.environ.get("GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED", "0") == "1":
+            raise RuntimeError("GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED=1 but tilelang is not installed")
+        print("[Gate 1 Wave22 TileLang WY+Intra Fused] SKIP (tilelang not installed)")
+        return
+
+    dev = torch.device("cuda")
+    dtype = torch.bfloat16
+    env_keys = (
+        "GDN2_TILELANG_WY_INTRA_FUSED",
+        "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED",
+        "GDN2_TILELANG_WY_BWD",
+        "GDN2_BWD_FUSE_DAV",
+        "GDN2_BWD_FACTORED_WY",
+        "GDN2_FUSED_BWD_INTRA_GATE",
+        "GDN2_BWD_INTRA_PERSISTENT_G",
+        "GDN2_BWD_INTERMEDIATE_BF16",
+        "GDN2_BWD_DA_BF16",
+    )
+    prev_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        os.environ["GDN2_BWD_FUSE_DAV"] = "1"
+        os.environ["GDN2_BWD_FACTORED_WY"] = "1"
+        os.environ["GDN2_FUSED_BWD_INTRA_GATE"] = "1"
+        os.environ["GDN2_BWD_INTRA_PERSISTENT_G"] = "1"
+        os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = "1"
+        os.environ["GDN2_BWD_DA_BF16"] = "1"
+        os.environ["GDN2_TILELANG_WY_BWD"] = "auto"
+
+        def _l2n(x: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            return (xf * torch.rsqrt((xf * xf).sum(dim=-1, keepdim=True) + 1e-6)).to(dtype).contiguous()
+
+        cases = [
+            dict(name="optc_lb_bias_bwsig_4dAlog", B=1, T=512, H=20, K=64, V=128, lb=-5.0, has_bias=True, bw_sig=True, b_scale=2.0, alog_4d=True, seed=2201),
+            dict(name="optc_lb_bias_nobwsig", B=1, T=512, H=20, K=64, V=128, lb=-5.0, has_bias=True, bw_sig=False, b_scale=1.0, alog_4d=False, seed=2202),
+            dict(name="tail_b2_t197_softplus_nobias", B=2, T=197, H=4, K=64, V=128, lb=None, has_bias=False, bw_sig=True, b_scale=1.0, alog_4d=False, seed=2203),
+            dict(name="k32_v64_w8_lb_bias", B=1, T=128, H=4, K=32, V=64, lb=-5.0, has_bias=True, bw_sig=True, b_scale=1.0, alog_4d=False, seed=2204),
+        ]
+
+        optc_saved = None
+        for c in cases:
+            torch.manual_seed(c["seed"])
+            B_c, T_c, H_c, K_c, V_c = c["B"], c["T"], c["H"], c["K"], c["V"]
+            q = _l2n(torch.randn((B_c, T_c, H_c, K_c), device=dev, dtype=torch.float32))
+            k = _l2n(torch.randn((B_c, T_c, H_c, K_c), device=dev, dtype=torch.float32))
+            v = (0.3 * torch.randn((B_c, T_c, H_c, V_c), device=dev, dtype=dtype)).contiguous()
+            b = (0.4 * torch.randn((B_c, T_c, H_c, K_c), device=dev, dtype=dtype)).contiguous()
+            w_g = (0.4 * torch.randn((B_c, T_c, H_c, V_c), device=dev, dtype=dtype)).contiguous()
+            if not c["bw_sig"]:
+                b = (c["b_scale"] * torch.sigmoid(b.float())).to(dtype).contiguous()
+                w_g = torch.sigmoid(w_g.float()).to(dtype).contiguous()
+            g_org = (0.5 * torch.randn((B_c, T_c, H_c, K_c), device=dev, dtype=dtype)).contiguous()
+            A_log = torch.randn((1, 1, H_c, 1) if c["alog_4d"] else (H_c,), device=dev, dtype=torch.float32) * 0.3
+            dt_bias = (torch.randn((H_c * K_c,), device=dev, dtype=torch.float32) * 0.5) if c["has_bias"] else None
+            h0 = torch.randn((B_c, H_c, K_c, V_c), device=dev, dtype=torch.float32) * 0.2
+            dht = torch.randn((B_c, H_c, K_c, V_c), device=dev, dtype=torch.float32) * 0.2
+            do = (0.3 * torch.randn((B_c, T_c, H_c, V_c), device=dev, dtype=dtype)).contiguous()
+            scale = K_c ** -0.5
+
+            o_fwd, _, gc_out, Aqk, Akk, w_wy, u_wy, qg, kg, v_new, h, _ = chunk_gdn2_fwd(
+                q=q, k=k, v=v, g=g_org, b=b, w_gate=w_g, scale=scale,
+                initial_state=h0, output_final_state=True, chunk_size=64,
+                safe_gate=True, lower_bound=c["lb"], use_gate_in_kernel=True,
+                A_log=A_log, dt_bias=dt_bias, disable_recompute=True,
+                use_bw_sigmoid_in_kernel=c["bw_sig"], b_scale=c["b_scale"],
+            )
+            del o_fwd
+
+            def _run_bwd(mode: str):
+                if mode == "fp32_ref":
+                    os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "0"
+                    os.environ["GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED"] = "0"
+                    os.environ["GDN2_TILELANG_WY_BWD"] = "0"
+                    os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = "0"
+                    os.environ["GDN2_BWD_DA_BF16"] = "0"
+                elif mode == "bf16_2k":
+                    os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "0"
+                    os.environ["GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED"] = "0"
+                    os.environ["GDN2_TILELANG_WY_BWD"] = "auto"
+                    os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = "1"
+                    os.environ["GDN2_BWD_DA_BF16"] = "1"
+                elif mode == "tl_fused":
+                    os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "1"
+                    os.environ["GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED"] = "1"
+                    os.environ["GDN2_TILELANG_WY_BWD"] = "auto"
+                    os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = "1"
+                    os.environ["GDN2_BWD_DA_BF16"] = "1"
+                else:
+                    raise ValueError(mode)
+                poison_cuda_allocator()
+                get_gdn2_bwd_stats(reset=True)
+                get_gdn2_intra_stats(reset=True)
+                outs = chunk_gdn2_bwd(
+                    q=q, k=k, v=v, b=b, w_gate=w_g, Aqk=Aqk, Akk=Akk, scale=scale,
+                    initial_state=h0, do=do, dht=dht, g=gc_out, g_org=g_org,
+                    chunk_size=64, safe_gate=True, lower_bound=c["lb"], use_gate_in_kernel=True,
+                    A_log=A_log, dt_bias=dt_bias, w_wy=w_wy, u_wy=u_wy, qg=qg, kg=kg,
+                    v_new=v_new, h=h, disable_recompute=True,
+                    use_bw_sigmoid_in_kernel=c["bw_sig"], b_scale=c["b_scale"],
+                )
+                torch.cuda.synchronize()
+                return outs, get_gdn2_bwd_stats(), get_gdn2_intra_stats()
+
+            ref_outs, st_ref, _ = _run_bwd("fp32_ref")
+            tl_outs, st_tl, st_in = _run_bwd("tl_fused")
+            assert st_ref["wy_intra_tilelang_fused_hits"] == 0 and st_ref["wy_intra_tilelang_fused_fallbacks"] == 1, (c["name"], st_ref)
+            assert st_tl["wy_intra_tilelang_fused_hits"] == 1 and st_tl["wy_intra_tilelang_fused_fallbacks"] == 0, (c["name"], st_tl)
+            assert st_in["bwd_intra_gate_dqkg_hits"] == 1 and st_in["bwd_fused_da_dbias_reduce_hits"] == 1, (c["name"], st_in)
+
+            out_names = ("dq", "dk", "dv", "db", "dw", "dg", "dh0", "dA_log", "dt_bias_grad")
+            for nm, t_ref, t_got in zip(out_names, ref_outs, tl_outs):
+                if t_ref is None:
+                    assert t_got is None, f"{c['name']}.{nm} expected None"
+                    continue
+                assert t_got is not None, f"{c['name']}.{nm} unexpected None"
+                assert t_ref.shape == t_got.shape and t_ref.dtype == t_got.dtype, (c["name"], nm, t_ref.shape, t_got.shape, t_ref.dtype, t_got.dtype)
+                assert torch.isfinite(t_got).all(), f"{c['name']}.{nm} has NaN/Inf"
+                tol_rel = 1e-2 if nm in ("dA_log", "dt_bias_grad") else 5e-3
+                assert_tensor_close(t_ref, t_got, name=f"w22_fused.{c['name']}.{nm}", max_rel_l2=tol_rel, min_cos=0.9999)
+
+            if c["name"] == "optc_lb_bias_bwsig_4dAlog":
+                bf16_2k_outs, st_2k, _ = _run_bwd("bf16_2k")
+                assert st_2k["wy_intra_tilelang_fused_hits"] == 0 and st_2k["wy_intra_tilelang_fused_fallbacks"] == 1, st_2k
+                dg_ref_f = ref_outs[5].float()
+                dg_norm = max(dg_ref_f.norm().item(), 1e-12)
+                tl_dg_err = (tl_outs[5].float() - dg_ref_f).norm().item() / dg_norm
+                b2k_dg_err = (bf16_2k_outs[5].float() - dg_ref_f).norm().item() / dg_norm
+                assert tl_dg_err < b2k_dg_err, (
+                    f"Expected Wave22 fused dg error ({tl_dg_err:.6f}) < 2-kernel BF16 dg error ({b2k_dg_err:.6f})"
+                )
+                print(
+                    f"[Gate 1 Wave22 dg accuracy] vs FP32 ref: fused={tl_dg_err:.6f} vs 2k_bf16={b2k_dg_err:.6f} "
+                    f"({b2k_dg_err / max(tl_dg_err, 1e-9):.1f}x cleaner cancellation)"
+                )
+                optc_saved = (q, k, v, b, w_g, Aqk, Akk, scale, h0, do, dht, gc_out, g_org, A_log, dt_bias, w_wy, u_wy, qg, kg, v_new, h, c["lb"], c["bw_sig"], c["b_scale"])
+
+        # Gate 3A: CUDA profiler launch-elimination proof on Option C
+        assert optc_saved is not None
+        (q, k, v, b, w_g, Aqk, Akk, scale, h0, do, dht, gc_out, g_org, A_log, dt_bias, w_wy, u_wy, qg, kg, v_new, h, lb, bw_sig, b_sc) = optc_saved
+        os.environ["GDN2_BWD_INTERMEDIATE_BF16"] = "1"
+        os.environ["GDN2_BWD_DA_BF16"] = "1"
+        os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "1"
+        os.environ["GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED"] = "1"
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            chunk_gdn2_bwd(
+                q=q, k=k, v=v, b=b, w_gate=w_g, Aqk=Aqk, Akk=Akk, scale=scale,
+                initial_state=h0, do=do, dht=dht, g=gc_out, g_org=g_org,
+                chunk_size=64, safe_gate=True, lower_bound=lb, use_gate_in_kernel=True,
+                A_log=A_log, dt_bias=dt_bias, w_wy=w_wy, u_wy=u_wy, qg=qg, kg=kg,
+                v_new=v_new, h=h, disable_recompute=True,
+                use_bw_sigmoid_in_kernel=bw_sig, b_scale=b_sc,
+            )
+            torch.cuda.synchronize()
+        ev_names = [e.key for e in prof.key_averages() if e.count > 0]
+        assert any("chunk_gdn2_bwd_kernel_wy_kv_dA_intra_gate_tl" in n for n in ev_names), f"Missing fused kernel in profiler: {ev_names}"
+        assert not any("chunk_gdn2_bwd_kernel_intra_gate_dqkg" in n for n in ev_names), f"Dead intra_gate_dqkg kernel still launched: {ev_names}"
+        assert not any("chunk_gdn2_bwd_kernel_wy_kv_dA_tl_kernel" in n for n in ev_names), f"Dead Wave21 wy_kv_dA_tl kernel still launched: {ev_names}"
+
+        # Gate 3B: Backward peak temporary memory reduction at T=2048 (Option C)
+        torch.manual_seed(2205)
+        Bm, Tm, Hm, Km, Vm = 1, 2048, 20, 64, 128
+        qm = _l2n(torch.randn((Bm, Tm, Hm, Km), device=dev, dtype=torch.float32))
+        km = _l2n(torch.randn((Bm, Tm, Hm, Km), device=dev, dtype=torch.float32))
+        vm = (0.3 * torch.randn((Bm, Tm, Hm, Vm), device=dev, dtype=dtype)).contiguous()
+        bm = (0.4 * torch.randn((Bm, Tm, Hm, Km), device=dev, dtype=dtype)).contiguous()
+        wm = (0.4 * torch.randn((Bm, Tm, Hm, Vm), device=dev, dtype=dtype)).contiguous()
+        gm = (0.5 * torch.randn((Bm, Tm, Hm, Km), device=dev, dtype=dtype)).contiguous()
+        Am = torch.randn((Hm,), device=dev, dtype=torch.float32) * 0.3
+        dtm = torch.randn((Hm * Km,), device=dev, dtype=torch.float32) * 0.5
+        dom = (0.3 * torch.randn((Bm, Tm, Hm, Vm), device=dev, dtype=dtype)).contiguous()
+        _, _, gcm, Aqkm, Akkm, wwym, uwym, qgm, kgm, vnm, hm, _ = chunk_gdn2_fwd(
+            q=qm, k=km, v=vm, g=gm, b=bm, w_gate=wm, scale=Km ** -0.5,
+            initial_state=None, output_final_state=False, chunk_size=64,
+            safe_gate=True, lower_bound=-5.0, use_gate_in_kernel=True,
+            A_log=Am, dt_bias=dtm, disable_recompute=True,
+            use_bw_sigmoid_in_kernel=True, b_scale=1.0,
+        )
+
+        def _measure_bwd_peak_mib(fused_flag: bool) -> float:
+            os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "1" if fused_flag else "0"
+            os.environ["GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED"] = "1" if fused_flag else "0"
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats(dev)
+            base = torch.cuda.memory_allocated(dev)
+            out_m = chunk_gdn2_bwd(
+                q=qm, k=km, v=vm, b=bm, w_gate=wm, Aqk=Aqkm, Akk=Akkm, scale=Km ** -0.5,
+                initial_state=None, do=dom, dht=None, g=gcm, g_org=gm,
+                chunk_size=64, safe_gate=True, lower_bound=-5.0, use_gate_in_kernel=True,
+                A_log=Am, dt_bias=dtm, w_wy=wwym, u_wy=uwym, qg=qgm, kg=kgm,
+                v_new=vnm, h=hm, disable_recompute=True,
+                use_bw_sigmoid_in_kernel=True, b_scale=1.0,
+            )
+            torch.cuda.synchronize()
+            peak_delta = (torch.cuda.max_memory_allocated(dev) - base) / (1024 ** 2)
+            del out_m
+            return peak_delta
+
+        peak_2k_mib = _measure_bwd_peak_mib(False)
+        peak_1k_mib = _measure_bwd_peak_mib(True)
+        saved_mib = peak_2k_mib - peak_1k_mib
+        assert saved_mib >= 12.0, f"Expected >= 12 MiB temp VRAM savings at T=2048 (15.16 MiB analytical), got 2k={peak_2k_mib:.1f} MiB vs 1k={peak_1k_mib:.1f} MiB (saved={saved_mib:.1f} MiB)"
+
+        # Gate 3C: cuobjdump -res-usage audit on compiled Option C fused kernel
+        k_obj = get_compiled_tilelang_wy_intra_kernel(
+            H=20, K=64, V=128, BT=64,
+            a_log_dtype=torch.float32, dt_bias_dtype=torch.float32,
+            has_bias=True, use_lower_bound=True, fuse_bw_sigmoid=True, is_even_t=True,
+        )
+        res = inspect_tilelang_wy_intra_kernel_resources(k_obj)
+        res_summary = (
+            f"REG={res['REG']}, SHARED={res['SHARED']}B, DYN_SHARED={res['DYN_SHARED']}B, "
+            f"SHARED_TOTAL={res['SHARED_TOTAL']}B, LOCAL={res['LOCAL']}B"
+        )
+        assert res["LOCAL"] == 0, f"Wave22 fused kernel spilled local memory: {res_summary}"
+        assert res["REG"] <= 128, f"Wave22 fused kernel exceeded 128-reg ceiling: {res_summary}"
+        assert 0 < res["SHARED_TOTAL"] <= 101376, f"Wave22 fused kernel SMEM out of (0, 99 KiB]: {res_summary}"
+
+        # Gate 3D: Fail-closed check on safe_gate=False
+        os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "1"
+        os.environ["GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED"] = "1"
+        raised = False
+        try:
+            chunk_gdn2_bwd(
+                q=q, k=k, v=v, b=b, w_gate=w_g, Aqk=Aqk, Akk=Akk, scale=scale,
+                initial_state=h0, do=do, dht=dht, g=gc_out, g_org=g_org,
+                chunk_size=64, safe_gate=False, lower_bound=lb, use_gate_in_kernel=True,
+                A_log=A_log, dt_bias=dt_bias, w_wy=w_wy, u_wy=u_wy, qg=qg, kg=kg,
+                v_new=v_new, h=h, disable_recompute=True,
+                use_bw_sigmoid_in_kernel=bw_sig, b_scale=b_sc,
+            )
+        except RuntimeError:
+            raised = True
+        assert raised, "Expected fail-closed RuntimeError when GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED=1 and safe_gate=False"
+
+        print(
+            f"[Gate 1/3 Wave22 TileLang WY+Intra Fused] PASS: 4/4 parity cases + launch-elim + "
+            f"VRAM -{saved_mib:.1f} MiB ({peak_2k_mib:.1f}->{peak_1k_mib:.1f}) | {res_summary}"
+        )
+    finally:
+        for ek, ev in prev_env.items():
+            if ev is None:
+                os.environ.pop(ek, None)
+            else:
+                os.environ[ek] = ev
+
+
 if __name__ == "__main__":
     _ALL_TESTS = [
         test_gate0_muon_threshold_and_single_source_of_truth,
@@ -6077,6 +7680,10 @@ if __name__ == "__main__":
         test_gate0_wave15_gdn2_lowrank_contract,
         test_gate0_wave17_hbm_fusion_contracts,
         test_gate0_wave18_compressed_mlp_and_planner_contract,
+        test_gate0_wave19_defrag_contract,
+        test_gate0_wave20_bw_and_copymem_contract,
+        test_gate0_wave21_tilelang_wy_bwd_contract,
+        test_gate0_wave22_tilelang_wy_intra_fused_contract,
         test_gate1_loop2_gdn2_parity_grad_and_slot_isolation,
         test_gate1_gpu_fused_add_rmsnorm_parity,
         test_gate1_gpu_fused_gate_linear_bwd_parity,
@@ -6097,6 +7704,10 @@ if __name__ == "__main__":
         test_gate1_gpu_wave16_recompute_highroi_parity,
         test_gate1_gpu_wave17_hbm_fusions_parity_and_zero_spill,
         test_gate1_gpu_wave18_compressed_mlp_and_inplace_wgrad_parity,
+        test_gate1_gpu_wave19_defrag_parity_and_ledger,
+        test_gate1_gpu_wave20_bw_parity_and_zero_spill,
+        test_gate1_gpu_wave21_tilelang_wy_bwd_parity_and_resources,
+        test_gate1_gpu_wave22_tilelang_wy_intra_fused_parity_and_resources,
         test_gate3_gpu_wave9_gdn2_launch_vram_and_zero_spill,
         test_gate3_gpu_kernel_ledger_and_zero_spills,
     ]

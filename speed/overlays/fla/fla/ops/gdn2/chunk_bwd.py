@@ -41,11 +41,18 @@ from fla.backends import dispatch
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
 from fla.ops.gdn2.chunk_intra import (
+    _GDN2_INTRA_STATS,
+    _reduce_da_dbias,
     chunk_gdn2_bwd_intra,
     chunk_gdn2_bwd_intra_gate_dqkg_fused,
     chunk_gdn2_bwd_intra_gate_fused,
 )
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
+from fla.ops.gdn2.wy_intra_gate_tilelang import (
+    can_use_tilelang_wy_intra_fused,
+    run_tilelang_wy_intra_gate_bwd_into,
+)
+from fla.ops.gdn2.wy_kv_dA_tilelang import can_use_tilelang_wy_kv_dA, run_tilelang_wy_kv_dA_into
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv
 from fla.ops.kda.gate import kda_gate_bwd, kda_gate_chunk_cumsum
 try:
@@ -76,6 +83,10 @@ _GDN2_BWD_STATS: dict[str, int] = {
     "bwd_fuse_dav_fallbacks": 0,
     "bwd_g_last_only_hits": 0,
     "bwd_g_last_materialized_fallbacks": 0,
+    "wy_tilelang_hits": 0,
+    "wy_tilelang_fallbacks": 0,
+    "wy_intra_tilelang_fused_hits": 0,
+    "wy_intra_tilelang_fused_fallbacks": 0,
 }
 
 
@@ -808,6 +819,61 @@ def chunk_gdn2_bwd_wy_kv_dA(
     dA = torch.empty_like(A, dtype=resolved_dA_dtype)
     dAqk = torch.empty((B, T, H, BT), device=v.device, dtype=resolved_dA_dtype) if fuse_dAqk else None
 
+    use_tl, _tl_reason = can_use_tilelang_wy_kv_dA(
+        v=v,
+        v_new=v_new,
+        w_gate=w_gate,
+        u_wy=u_wy,
+        w_wy=w_wy,
+        kg=kg,
+        g=g,
+        A=A,
+        h=h,
+        do=do,
+        dh=dh,
+        dv=dv,
+        cu_seqlens=cu_seqlens,
+        BT=BT,
+        K=K,
+        V=V,
+        inter_dtype=inter_dtype,
+        dA_dtype=resolved_dA_dtype,
+    )
+    if use_tl:
+        run_tilelang_wy_kv_dA_into(
+            v=v,
+            v_new=v_new,
+            w_gate=w_gate,
+            u_wy=u_wy,
+            w_wy=w_wy,
+            kg=kg,
+            g=g,
+            A=A,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            dv2=dv2,
+            dw=dw,
+            dq_raw=dq_raw,
+            dk_raw=dk_raw,
+            dkgb=dkgb,
+            s_last=s_last,
+            dA=dA,
+            dAqk=dAqk,
+            scale=scale,
+            BT=BT,
+            state_v_first=state_v_first,
+            fuse_w_sigmoid=bool(use_bw_sigmoid_in_kernel),
+            gk_is_last_only=gk_last_only,
+            fuse_dAqk=bool(fuse_dAqk),
+        )
+        _GDN2_BWD_STATS["wy_tilelang_hits"] += 1
+        if fuse_dAqk:
+            return dv2, dw, dq_raw, dk_raw, dkgb, s_last, dA, dAqk
+        return dv2, dw, dq_raw, dk_raw, dkgb, s_last, dA
+
+    _GDN2_BWD_STATS["wy_tilelang_fallbacks"] += 1
     BK, BV = resolve_wy_kv_dA_tile(inter_dtype, K, V)
 
     grid = (NT, B * H)
@@ -1078,6 +1144,98 @@ def chunk_gdn2_bwd(
             state_v_first=False,
             gk_is_last_only=g_is_last_only,
         )
+        _use_bf16_inter = (
+            os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "1") == "1"
+            and w_wy.dtype == torch.bfloat16
+        )
+        _inter_dtype = torch.bfloat16 if _use_bf16_inter else torch.float32
+        _use_tl_fused, _tl_fused_reason = can_use_tilelang_wy_intra_fused(
+            q=q,
+            k=k,
+            v=v,
+            v_new=v_new,
+            b=b,
+            w_gate=w_gate,
+            u_wy=u_wy,
+            w_wy=w_wy,
+            g_org=g_org,
+            Akk=Akk,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            cu_seqlens=cu_seqlens,
+            BT=chunk_size,
+            K=q.shape[-1],
+            V=v.shape[-1],
+            state_v_first=state_v_first,
+            safe_gate=safe_gate,
+            inter_dtype=_inter_dtype,
+            dA_dtype=dA_dtype,
+        )
+        if _use_tl_fused:
+            B_sz, T_len, H_sz, K_sz = q.shape
+            V_sz = v.shape[-1]
+            NT_sz = triton.cdiv(T_len, chunk_size)
+            dv2 = torch.empty_like(v)
+            dw = torch.empty((B_sz, T_len, H_sz, V_sz), device=w_gate.device, dtype=w_gate.dtype)
+            dq2 = torch.empty_like(q)
+            dk2 = torch.empty_like(k)
+            db2 = torch.empty((B_sz, T_len, H_sz, K_sz), device=b.device, dtype=b.dtype)
+            dg_out = torch.empty_like(g_org)
+            dA_partial = A_log.new_empty((B_sz, 1, NT_sz, H_sz), dtype=torch.float32)
+            dbias_partial = (
+                dt_bias.new_empty((B_sz * NT_sz, H_sz * K_sz), dtype=torch.float32)
+                if dt_bias is not None
+                else None
+            )
+            run_tilelang_wy_intra_gate_bwd_into(
+                q=q,
+                k=k,
+                v=v,
+                v_new=v_new,
+                b=b,
+                w_gate=w_gate,
+                u_wy=u_wy,
+                w_wy=w_wy,
+                g_org=g_org,
+                Akk=Akk,
+                h=h,
+                do=do,
+                dh=dh,
+                dv=dv,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                dv2=dv2,
+                dw=dw,
+                dq2=dq2,
+                dk2=dk2,
+                db2=db2,
+                dg_out=dg_out,
+                dA_partial=dA_partial,
+                dbias_partial=dbias_partial,
+                scale=scale,
+                lower_bound=lower_bound,
+                b_scale=b_scale,
+                BT=chunk_size,
+                fuse_bw_sigmoid=bool(use_bw_sigmoid_in_kernel),
+            )
+            dA_log, dt_bias_grad = _reduce_da_dbias(dA_partial, dbias_partial, A_log, dt_bias)
+            _GDN2_BWD_STATS["wy_intra_tilelang_fused_hits"] += 1
+            _GDN2_BWD_STATS["wy_bf16_intermediate_hits"] += 1
+            _GDN2_BWD_STATS["wy_factored_hits"] += 1
+            _GDN2_BWD_STATS["bwd_fuse_dav_hits"] += 1
+            if use_bw_sigmoid_in_kernel:
+                _GDN2_BWD_STATS["wy_bw_sigmoid_fused_hits"] += 1
+                _GDN2_INTRA_STATS["bwd_bw_sigmoid_fused_hits"] += 1
+            _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
+            _GDN2_INTRA_STATS["bwd_intra_gate_dqkg_hits"] += 1
+            _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
+            return dq2, dk2, dv2, db2, dw, dg_out, dh0, dA_log, dt_bias_grad
+
+        _GDN2_BWD_STATS["wy_intra_tilelang_fused_fallbacks"] += 1
         dv, dw, dq_raw, dk_raw, dkgb, s_last, dAkk, dAqk = chunk_gdn2_bwd_wy_kv_dA(
             v=v,
             v_new=v_new,

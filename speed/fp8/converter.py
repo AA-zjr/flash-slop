@@ -329,6 +329,13 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
             and parts[2] in {"h_proj", "e_proj"}
         )
 
+    _allow_fp8_mla_o_proj = (
+        not bool(getattr(config, "mla_fuse_gate_o_proj", True))
+    ) or (
+        os.environ.get("MLA_FUSED_PIPELINE", "1").strip() == "1"
+        and os.environ.get("MLA_FP8_FUSED_PIPELINE", "auto").strip().lower() != "0"
+    )
+
     def _matches_scope(fqn: str, mod: nn.Module) -> bool:
         if not isinstance(mod, nn.Linear):
             return False
@@ -337,9 +344,7 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
         include_mtp = bool(getattr(config, "fp8_include_mtp", False))
         if (not include_mtp) and fqn.startswith("mtp_modules."):
             return False
-        if bool(getattr(config, "mla_fuse_gate_o_proj", True)) and fqn.endswith(
-            ".attn.o_proj"
-        ):
+        if (not _allow_fp8_mla_o_proj) and fqn.endswith(".attn.o_proj"):
             attn_mod, _ = _resolve_attn_owner(model, fqn)
             if getattr(attn_mod, "attention_kind", "") == "native_mla":
                 if scope in _MLA_IN_SCOPES:
@@ -506,6 +511,10 @@ def verify_fp8_precision_contract(model: nn.Module, config: Any) -> dict[str, An
     scope = str(getattr(config, "fp8_scope", "mlp_kda_qkv_o")).lower()
     include_mtp = bool(getattr(config, "fp8_include_mtp", False))
     mla_fuse_gate_o = bool(getattr(config, "mla_fuse_gate_o_proj", True))
+    allow_fp8_mla_o = (not mla_fuse_gate_o) or (
+        os.environ.get("MLA_FUSED_PIPELINE", "1").strip() == "1"
+        and os.environ.get("MLA_FP8_FUSED_PIPELINE", "auto").strip().lower() != "0"
+    )
     policies = _read_precision_policies(config)
 
     def _expect(fqn: str, mod: Any, want_fp8: bool, label: str) -> None:
@@ -621,7 +630,7 @@ def verify_fp8_precision_contract(model: nn.Module, config: Any) -> dict[str, An
             _expect(f"{fqn}.q_b_proj", getattr(mod, "q_b_proj", None), True, "mla.q_b_proj")
             _expect(f"{fqn}.kv_b_proj", getattr(mod, "kv_b_proj", None), True, "mla.kv_b_proj")
             _expect(f"{fqn}.q_proj", getattr(mod, "q_proj", None), True, "mla.q_proj")
-            if not mla_fuse_gate_o:
+            if allow_fp8_mla_o:
                 _expect(f"{fqn}.o_proj", getattr(mod, "o_proj", None), True, "mla.o_proj")
             _expect(
                 f"{fqn}.qkv_a_proj",

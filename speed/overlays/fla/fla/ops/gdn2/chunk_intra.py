@@ -28,6 +28,11 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.gdn2.chunk_intra_token_parallel import chunk_gdn2_fwd_intra_token_parallel
+from fla.ops.gdn2.fwd_intra_wy_tilelang import (
+    can_use_tilelang_fwd_intra_wy,
+    run_tilelang_fwd_intra_wy_into,
+    validate_tilelang_fwd_intra_wy_env,
+)
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
@@ -53,7 +58,116 @@ _GDN2_INTRA_STATS: dict[str, int] = {
     "bwd_intra_unfused_hits": 0,
     "bwd_bf16_dot_hits": 0,
     "bwd_bw_sigmoid_fused_hits": 0,
+    "fwd_intra_pers_bk64_hits": 0,
+    "bwd_intra_pers_bk64_hits": 0,
+    "bwd_fused_da_dbias_reduce_hits": 0,
+    "fwd_intra_wy_tilelang_hits": 0,
+    "fwd_intra_wy_tilelang_fallbacks": 0,
 }
+
+
+def _use_persistent_bk64(device: torch.device) -> bool:
+    raw = os.environ.get("GDN2_PERSISTENT_BK64", "1").strip().lower()
+    if raw not in ("0", "1"):
+        raise RuntimeError(f"GDN2_PERSISTENT_BK64 must be 0|1, got {raw!r}")
+    if raw != "1" or device.type != "cuda":
+        return False
+    return bool(IS_NVIDIA_HOPPER or check_shared_mem('ada'))
+
+
+@triton.jit
+def _gdn2_reduce_da_dbias_kernel(
+    dA_partial_ptr,
+    dbias_partial_ptr,
+    dA_out_ptr,
+    dbias_out_ptr,
+    M_da,
+    M_db,
+    H: tl.constexpr,
+    HK: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid < H:
+        h = pid
+        acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        for m0 in range(0, M_da, BLOCK_M):
+            offs = m0 + tl.arange(0, BLOCK_M)
+            mask = offs < M_da
+            vals = tl.load(dA_partial_ptr + offs.to(tl.int64) * H + h, mask=mask, other=0.0).to(tl.float32)
+            acc += vals
+        tl.store(dA_out_ptr + h, tl.sum(acc, axis=0).to(dA_out_ptr.dtype.element_ty))
+    elif HAS_BIAS:
+        c_blk = pid - H
+        c_offs = c_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+        c_mask = c_offs < HK
+        acc_c = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        for m0 in range(0, M_db, 1):
+            row_ptr = dbias_partial_ptr + tl.full((), m0, tl.int64) * HK + c_offs
+            acc_c += tl.load(row_ptr, mask=c_mask, other=0.0).to(tl.float32)
+        tl.store(dbias_out_ptr + c_offs, acc_c.to(dbias_out_ptr.dtype.element_ty), mask=c_mask)
+
+
+def _reduce_da_dbias(
+    dA_partial: torch.Tensor,
+    dbias_partial: torch.Tensor | None,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    H = int(dA_partial.shape[-1])
+    M_da = int(dA_partial.numel() // max(1, H))
+    has_bias = dt_bias is not None and dbias_partial is not None
+    if dA_partial.is_cuda:
+        dA_flat = torch.empty((H,), device=A_log.device, dtype=A_log.dtype)
+        if has_bias:
+            assert dbias_partial is not None and dt_bias is not None
+            M_db = int(dbias_partial.shape[0])
+            HK = int(dbias_partial.shape[1])
+            dbias_flat = torch.empty((HK,), device=dt_bias.device, dtype=dt_bias.dtype)
+            block_c = 64
+            grid = (H + triton.cdiv(HK, block_c),)
+            _gdn2_reduce_da_dbias_kernel[grid](
+                dA_partial,
+                dbias_partial,
+                dA_flat,
+                dbias_flat,
+                M_da,
+                M_db,
+                H=H,
+                HK=HK,
+                HAS_BIAS=True,
+                BLOCK_M=128,
+                BLOCK_C=block_c,
+                num_warps=4,
+            )
+            dt_bias_grad = dbias_flat.view_as(dt_bias)
+        else:
+            _gdn2_reduce_da_dbias_kernel[(H,)](
+                dA_partial,
+                dA_partial,
+                dA_flat,
+                dA_flat,
+                M_da,
+                0,
+                H=H,
+                HK=1,
+                HAS_BIAS=False,
+                BLOCK_M=128,
+                BLOCK_C=64,
+                num_warps=4,
+            )
+            dt_bias_grad = None
+        _GDN2_INTRA_STATS["bwd_fused_da_dbias_reduce_hits"] += 1
+        return dA_flat.view_as(A_log), dt_bias_grad
+    dA_log = dA_partial.sum(dim=(0, 1, 2)).view_as(A_log).type_as(A_log)
+    dt_bias_grad = (
+        dbias_partial.sum(dim=0, dtype=torch.float32).to(dt_bias)
+        if has_bias
+        else None
+    )
+    return dA_log, dt_bias_grad
 
 _WAVE17_SCRATCH_CACHE: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor | None]] = {}
 
@@ -3273,6 +3387,14 @@ def chunk_gdn2_fwd_intra(
             f"K={K}, dtype={k.dtype}"
         )
 
+    _, _tl_fwd_require = validate_tilelang_fwd_intra_wy_env()
+    if _tl_fwd_require and not _can_pers_g:
+        raise RuntimeError(
+            "GDN2_REQUIRE_TILELANG_FWD_INTRA_WY=1 but fwd persistent-g preconditions are not met: "
+            f"want={_want_pers_g}, wy_fused={_use_fused_fwd_intra_wy}, fuse_gate={_fuse_gate_cumsum}, "
+            f"safe_gate={safe_gate}, BT={BT}, K={K}, dtype={k.dtype}"
+        )
+
     Aqk = torch.empty(B, T, H, BT, device=k.device, dtype=k.dtype)
 
     if _can_pers_g:
@@ -3282,6 +3404,65 @@ def chunk_gdn2_fwd_intra(
         qg = torch.empty_like(q)
         kg = torch.empty_like(k)
         g_last = torch.empty((B, NT, H, K), device=k.device, dtype=torch.float32)
+
+        _use_tl_fwd, _tl_fwd_reason = can_use_tilelang_fwd_intra_wy(
+            q=q,
+            k=k,
+            v=v,
+            g_org=g_org,
+            b=b,
+            w_gate=w_gate,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            BT=BT,
+            BC=BC,
+            K=K,
+            V=V,
+            safe_gate=safe_gate,
+        )
+        if _use_tl_fwd:
+            Akk = torch.empty(B, T, H, BT, device=k.device, dtype=k.dtype) if store_akk else None
+            run_tilelang_fwd_intra_wy_into(
+                q=q,
+                k=k,
+                v=v,
+                g_org=g_org,
+                b=b,
+                w_gate=w_gate,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                Aqk=Aqk,
+                Akk=Akk,
+                w_wy=w,
+                u_wy=u,
+                qg=qg,
+                kg=kg,
+                g_last=g_last,
+                scale=scale,
+                lower_bound=lower_bound,
+                b_scale=float(b_scale),
+                BT=BT,
+                fuse_bw_sigmoid=bool(use_bw_sigmoid_in_kernel),
+                store_akk=bool(store_akk),
+            )
+            _GDN2_INTRA_STATS["fwd_intra_wy_tilelang_hits"] += 1
+            _GDN2_INTRA_STATS["fwd_intra_persistent_g_hits"] += 1
+            if K == 64:
+                _GDN2_INTRA_STATS["fwd_intra_pers_bk64_hits"] += 1
+            if not store_akk:
+                _GDN2_INTRA_STATS["fwd_intra_persistent_g_skip_akk_hits"] += 1
+            _GDN2_INTRA_STATS["fwd_intra_fused_hits"] += 1
+            _GDN2_INTRA_STATS["fwd_intra_wy_fused_hits"] += 1
+            _GDN2_INTRA_STATS["fwd_bf16_dot_hits"] += 1
+            if use_bw_sigmoid_in_kernel:
+                _GDN2_INTRA_STATS["fwd_bw_sigmoid_fused_hits"] += 1
+            if return_g_cumsum:
+                return w, u, qg, kg, Aqk, Akk, g_last
+            return w, u, qg, kg, Aqk, Akk
+
+        _GDN2_INTRA_STATS["fwd_intra_wy_tilelang_fallbacks"] += 1
         sm_count = int(torch.cuda.get_device_properties(k.device).multi_processor_count)
         num_ctas = max(1, 2 * sm_count)
         has_bias = dt_bias is not None
@@ -3297,8 +3478,15 @@ def chunk_gdn2_fwd_intra(
                 k.device, num_ctas, BT, K, need_akk=True
             )
             assert akk_scratch is not None
-            BK_c = min(32, triton.next_power_of_2(max(16, K)))
-            BV_c = min(32, triton.next_power_of_2(max(16, V)))
+            _bk64_fwd = _use_persistent_bk64(k.device)
+            if _bk64_fwd:
+                BK_c = min(64, triton.next_power_of_2(max(16, K)))
+                BK_p2_c = min(32, BK_c)
+                BV_c = min(64, triton.next_power_of_2(max(16, V)))
+            else:
+                BK_c = min(32, triton.next_power_of_2(max(16, K)))
+                BK_p2_c = BK_c
+                BV_c = min(32, triton.next_power_of_2(max(16, V)))
             chunk_gdn2_fwd_kernel_intra_wy_persistent[(min(num_ctas, total_tasks),)](
                 q_ptr=q,
                 k_ptr=k,
@@ -3332,7 +3520,7 @@ def chunk_gdn2_fwd_intra(
                 BT=BT,
                 BC=BC,
                 BK=BK_c,
-                BK_P2=BK_c,
+                BK_P2=BK_p2_c,
                 BV=BV_c,
                 NUM_CTAS=num_ctas,
                 GATE_SHIFT=gate_shift,
@@ -3347,6 +3535,8 @@ def chunk_gdn2_fwd_intra(
                 num_stages=1,
             )
             _GDN2_INTRA_STATS["fwd_intra_persistent_g_hits"] += 1
+            if BK_c == 64:
+                _GDN2_INTRA_STATS["fwd_intra_pers_bk64_hits"] += 1
             if not store_akk:
                 _GDN2_INTRA_STATS["fwd_intra_persistent_g_skip_akk_hits"] += 1
         else:
@@ -3723,12 +3913,7 @@ def chunk_gdn2_bwd_intra_gate_fused(
         USE_GATHER=IS_GATHER_SUPPORTED,
         USE_BF16_DOT=_use_bf16_dot,
     )
-    dA_log = dA_partial.sum(dim=(0, 1, 2)).view_as(A_log).type_as(A_log)
-    dt_bias_grad = (
-        dbias_partial.sum(dim=0, dtype=torch.float32).to(dt_bias)
-        if dt_bias is not None and dbias_partial is not None
-        else None
-    )
+    dA_log, dt_bias_grad = _reduce_da_dbias(dA_partial, dbias_partial, A_log, dt_bias)
     _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
     if _use_bf16_dot:
         _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
@@ -4329,27 +4514,31 @@ def chunk_gdn2_bwd_intra_gate_dqkg_fused(
     dk2 = torch.empty_like(k)
     db2 = torch.empty((B, T, H, K), device=b.device, dtype=b.dtype)
     dg_out = torch.empty_like(g_org)
-    dA_partial = A_log.new_empty((B, NK, NT, H), dtype=torch.float32)
-    dbias_partial = (
-        dt_bias.new_empty((B * NT, H * K), dtype=torch.float32)
-        if dt_bias is not None
-        else None
-    )
     b_scale_f = float(b_scale)
     inv_b_scale_f = 0.0 if b_scale_f == 0.0 else (1.0 / b_scale_f)
 
     _want_bwd_pers_g = os.environ.get("GDN2_BWD_INTRA_PERSISTENT_G", "1") == "1"
     _need_pers_for_missing_g = (g is None) or (g.shape[1] != T)
+    _bk64_bwd = _use_persistent_bk64(k.device)
+    _force_bwd_pers = os.environ.get("GDN2_BWD_INTRA_PERSISTENT_G_FORCE", "auto").strip().lower()
+    if _force_bwd_pers not in ("auto", "0", "1"):
+        raise RuntimeError(
+            f"GDN2_BWD_INTRA_PERSISTENT_G_FORCE must be auto|0|1, got {_force_bwd_pers!r}"
+        )
     _use_bwd_pers_g = (
         _want_bwd_pers_g
         and safe_gate
         and BT == 64
         and K <= 64
         and q.dtype == torch.bfloat16
-        and (_need_pers_for_missing_g or os.environ.get("GDN2_BWD_INTRA_PERSISTENT_G_FORCE", "0") == "1")
+        and (
+            _force_bwd_pers == "1"
+            or (_need_pers_for_missing_g and _force_bwd_pers != "0")
+            or (_bk64_bwd and _force_bwd_pers != "0")
+        )
     )
     if _use_bwd_pers_g:
-        BK_p = min(32, triton.next_power_of_2(max(16, K)))
+        BK_p = min(64 if _bk64_bwd else 32, triton.next_power_of_2(max(16, K)))
         NK_p = triton.cdiv(K, BK_p)
         dA_partial = A_log.new_empty((B, NK_p, NT, H), dtype=torch.float32)
         dbias_partial = (
@@ -4410,19 +4599,23 @@ def chunk_gdn2_bwd_intra_gate_dqkg_fused(
             num_warps=4,
             num_stages=(2 if B == 1 else 1),
         )
-        dA_log = dA_partial.sum(dim=(0, 1, 2)).view_as(A_log).type_as(A_log)
-        dt_bias_grad = (
-            dbias_partial.sum(dim=0, dtype=torch.float32).to(dt_bias)
-            if dt_bias is not None and dbias_partial is not None
-            else None
-        )
+        dA_log, dt_bias_grad = _reduce_da_dbias(dA_partial, dbias_partial, A_log, dt_bias)
         _GDN2_INTRA_STATS["bwd_intra_persistent_g_hits"] += 1
+        if BK_p == 64:
+            _GDN2_INTRA_STATS["bwd_intra_pers_bk64_hits"] += 1
         _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
         _GDN2_INTRA_STATS["bwd_intra_gate_dqkg_hits"] += 1
         _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
         if use_bw_sigmoid_in_kernel:
             _GDN2_INTRA_STATS["bwd_bw_sigmoid_fused_hits"] += 1
         return dq2, dk2, db2, dg_out, dA_log, dt_bias_grad
+
+    dA_partial = A_log.new_empty((B, NK, NT, H), dtype=torch.float32)
+    dbias_partial = (
+        dt_bias.new_empty((B * NT, H * K), dtype=torch.float32)
+        if dt_bias is not None
+        else None
+    )
 
     if _need_pers_for_missing_g:
         _GDN2_INTRA_STATS["bwd_intra_persistent_g_fallbacks"] += 1
@@ -4484,12 +4677,7 @@ def chunk_gdn2_bwd_intra_gate_dqkg_fused(
         B_SCALE=b_scale_f,
         INV_B_SCALE=inv_b_scale_f,
     )
-    dA_log = dA_partial.sum(dim=(0, 1, 2)).view_as(A_log).type_as(A_log)
-    dt_bias_grad = (
-        dbias_partial.sum(dim=0, dtype=torch.float32).to(dt_bias)
-        if dt_bias is not None and dbias_partial is not None
-        else None
-    )
+    dA_log, dt_bias_grad = _reduce_da_dbias(dA_partial, dbias_partial, A_log, dt_bias)
     _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
     _GDN2_INTRA_STATS["bwd_intra_gate_dqkg_hits"] += 1
     if _use_bf16_dot:

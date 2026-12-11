@@ -6,6 +6,24 @@ from torch.autograd.function import once_differentiable
 import triton
 import triton.language as tl
 
+from speed.fp8.compressed_mlp import record_wave20_hit
+from .conv_norm_tilelang import (
+    _BWD_G_TOKENS as _TL_BWD_G_TOKENS,
+    can_use_tilelang_conv_norm,
+    get_tilelang_conv_norm_stats,
+    record_tilelang_conv_norm_fallback,
+    record_tilelang_conv_norm_hit,
+    run_tilelang_conv_norm_bwd_into,
+    run_tilelang_conv_norm_fwd_into,
+)
+
+
+def _gdn2_conv_pack_qk2_enabled() -> bool:
+    val = os.environ.get("GDN2_CONV_PACK_QK2", "1").strip()
+    if val not in ("0", "1"):
+        raise ValueError(f"Invalid GDN2_CONV_PACK_QK2={val!r}; expected '0' or '1'")
+    return val == "1"
+
 
 _FUSED_CONV_NORM_STATS: dict[str, object] = {
     "fwd_hits": 0,
@@ -44,20 +62,29 @@ def _qkv_conv_silu_l2norm_fwd_kernel(
     H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
     W: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr, EPS: tl.constexpr,
     HAS_PREFIX: tl.constexpr, HAS_BIAS: tl.constexpr,
+    PACK_QK2: tl.constexpr,
 ):
-    pid_bt = tl.program_id(0).to(tl.int64)
-    i_sh = tl.program_id(1).to(tl.int64)
-    i_b, i_t = pid_bt // NT, pid_bt % NT
+    pid_bt = tl.program_id(0)
+    i_sh = tl.program_id(1)
+    i_b = (pid_bt // NT).to(tl.int64)
+    i_t = pid_bt % NT
 
-    is_q = (i_sh < H).to(tl.int64)
-    is_k = ((i_sh >= H) & (i_sh < 2 * H)).to(tl.int64)
-    is_v = (i_sh >= 2 * H).to(tl.int64)
-    i_h = is_q * i_sh + is_k * (i_sh - H) + is_v * (i_sh - 2 * H)
-    d_cur = (1 - is_v) * K + is_v * V
-    ch_base = is_q * (i_h * K) + is_k * (H * K + i_h * K) + is_v * (2 * H * K + i_h * V)
+    H_HALF: tl.constexpr = H // 2
+    if PACK_QK2:
+        is_q = i_sh < H_HALF
+        is_k = (i_sh >= H_HALF) & (i_sh < 2 * H_HALF)
+        i_h = tl.where(is_q, i_sh, tl.where(is_k, i_sh - H_HALF, i_sh - 2 * H_HALF))
+        ch_base = tl.where(is_q, i_h * BD, tl.where(is_k, H * K + i_h * BD, 2 * H * K + i_h * V))
+        d_cur = BD
+    else:
+        is_q = i_sh < H
+        is_k = (i_sh >= H) & (i_sh < 2 * H)
+        i_h = tl.where(is_q, i_sh, tl.where(is_k, i_sh - H, i_sh - 2 * H))
+        d_cur = tl.where(i_sh < 2 * H, K, V)
+        ch_base = tl.where(is_q, i_h * K, tl.where(is_k, H * K + i_h * K, 2 * H * K + i_h * V))
 
-    o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
-    o_d = tl.arange(0, BD).to(tl.int64)
+    o_t = i_t * BT + tl.arange(0, BT)
+    o_d = tl.arange(0, BD)
     m_t = o_t < T
     m_d = o_d < d_cur
     m_td = m_t[:, None] & m_d[None, :]
@@ -73,14 +100,14 @@ def _qkv_conv_silu_l2norm_fwd_kernel(
     for tap in tl.static_range(W):
         src_t = o_t - (W - 1 - tap)
         xv = tl.load(
-            x_base + src_t[:, None] * stride_xt + i_c[None, :],
+            x_base + src_t.to(tl.int64)[:, None] * stride_xt + i_c[None, :],
             mask=(m_t & (src_t >= 0))[:, None] & m_d[None, :],
             other=0.0,
         ).to(tl.float32)
         if HAS_PREFIX:
             p_t = src_t + (W - 1)
             xv = xv + tl.load(
-                pre_base + p_t[:, None] * stride_pt + i_c[None, :],
+                pre_base + p_t.to(tl.int64)[:, None] * stride_pt + i_c[None, :],
                 mask=(m_t & (src_t < 0))[:, None] & m_d[None, :],
                 other=0.0,
             ).to(tl.float32)
@@ -88,19 +115,37 @@ def _qkv_conv_silu_l2norm_fwd_kernel(
         acc = acc + xv * wv[None, :]
 
     u = tl.where(m_td, acc * tl.sigmoid(acc), 0.0)
-    if i_sh < 2 * H:
-        rstd = tl.rsqrt(tl.sum(u * u, axis=1) + EPS)
-        u = u * rstd[:, None]
-
-    if i_sh < H:
-        off = (i_b * T + o_t[:, None]) * (H * K) + i_h * K + o_d[None, :]
-        tl.store(q_ptr + off, u.to(q_ptr.dtype.element_ty), mask=m_td)
-    elif i_sh < 2 * H:
-        off = (i_b * T + o_t[:, None]) * (H * K) + i_h * K + o_d[None, :]
-        tl.store(k_ptr + off, u.to(k_ptr.dtype.element_ty), mask=m_td)
+    if PACK_QK2:
+        if i_sh < 2 * H_HALF:
+            u_2d = tl.reshape(u, [BT * 2, K])
+            rstd = tl.rsqrt(tl.sum(u_2d * u_2d, axis=1) + EPS)
+            u = tl.reshape(u_2d * rstd[:, None], [BT, BD])
     else:
-        off = (i_b * T + o_t[:, None]) * (HV * V) + i_h * V + o_d[None, :]
-        tl.store(v_ptr + off, u.to(v_ptr.dtype.element_ty), mask=m_td)
+        if i_sh < 2 * H:
+            rstd = tl.rsqrt(tl.sum(u * u, axis=1) + EPS)
+            u = u * rstd[:, None]
+
+    row_off = i_b * T + o_t.to(tl.int64)
+    if PACK_QK2:
+        if i_sh < H_HALF:
+            off = row_off[:, None] * (H * K) + i_h * BD + o_d[None, :]
+            tl.store(q_ptr + off, u.to(q_ptr.dtype.element_ty), mask=m_td)
+        elif i_sh < 2 * H_HALF:
+            off = row_off[:, None] * (H * K) + i_h * BD + o_d[None, :]
+            tl.store(k_ptr + off, u.to(k_ptr.dtype.element_ty), mask=m_td)
+        else:
+            off = row_off[:, None] * (HV * V) + i_h * V + o_d[None, :]
+            tl.store(v_ptr + off, u.to(v_ptr.dtype.element_ty), mask=m_td)
+    else:
+        if i_sh < H:
+            off = row_off[:, None] * (H * K) + i_h * K + o_d[None, :]
+            tl.store(q_ptr + off, u.to(q_ptr.dtype.element_ty), mask=m_td)
+        elif i_sh < 2 * H:
+            off = row_off[:, None] * (H * K) + i_h * K + o_d[None, :]
+            tl.store(k_ptr + off, u.to(k_ptr.dtype.element_ty), mask=m_td)
+        else:
+            off = row_off[:, None] * (HV * V) + i_h * V + o_d[None, :]
+            tl.store(v_ptr + off, u.to(v_ptr.dtype.element_ty), mask=m_td)
 
 
 @triton.jit(do_not_specialize=["T", "NT", "N_GROUPS", "stride_xb", "stride_xt", "stride_pb", "stride_pt"])
@@ -231,30 +276,34 @@ def _qkv_conv_silu_l2norm_bwd_w4_fused_kernel(
     G_TOKENS: tl.constexpr, BD: tl.constexpr, EPS: tl.constexpr,
     HAS_PREFIX: tl.constexpr, HAS_BIAS: tl.constexpr,
     HAS_DX: tl.constexpr, HAS_DW: tl.constexpr, HAS_DB: tl.constexpr,
+    PACK_QK2: tl.constexpr,
 ):
-    """Wave 5-P0A: Single-pass sliding-window backward for W=4 causal conv1d + SiLU + QK L2Norm.
-
-    Eliminates the 240 MiB FP32 dpre HBM buffer, the second _qkv_conv_dx_bwd_kernel
-    launch, and 7/8 redundant loads of x (840 MiB -> 360 MiB HBM traffic, 0 spills).
-    """
+    """Wave 5-P0A + Wave 20 PACK_QK2: Single-pass sliding-window backward for W=4 causal conv1d + SiLU + QK L2Norm."""
     pid_bg = tl.program_id(0).to(tl.int64)
-    i_sh = tl.program_id(1).to(tl.int64)
+    i_sh = tl.program_id(1)
     i_b, i_g = pid_bg // N_GROUPS, pid_bg % N_GROUPS
 
     t_start = i_g * G_TOKENS
     if t_start >= T:
         return
 
-    is_q = (i_sh < H).to(tl.int64)
-    is_k = ((i_sh >= H) & (i_sh < 2 * H)).to(tl.int64)
-    is_v = (i_sh >= 2 * H).to(tl.int64)
-    i_h = is_q * i_sh + is_k * (i_sh - H) + is_v * (i_sh - 2 * H)
-    d_cur = (1 - is_v) * K + is_v * V
-    ch_base = is_q * (i_h * K) + is_k * (H * K + i_h * K) + is_v * (2 * H * K + i_h * V)
+    H_HALF: tl.constexpr = H // 2
+    if PACK_QK2:
+        is_q = i_sh < H_HALF
+        is_k = (i_sh >= H_HALF) & (i_sh < 2 * H_HALF)
+        i_h = tl.where(is_q, i_sh, tl.where(is_k, i_sh - H_HALF, i_sh - 2 * H_HALF))
+        ch_base = tl.where(is_q, i_h * BD, tl.where(is_k, H * K + i_h * BD, 2 * H * K + i_h * V))
+        d_cur = BD
+    else:
+        is_q = i_sh < H
+        is_k = (i_sh >= H) & (i_sh < 2 * H)
+        i_h = tl.where(is_q, i_sh, tl.where(is_k, i_sh - H, i_sh - 2 * H))
+        d_cur = tl.where(i_sh < 2 * H, K, V)
+        ch_base = tl.where(is_q, i_h * K, tl.where(is_k, H * K + i_h * K, 2 * H * K + i_h * V))
 
     o_d = tl.arange(0, BD)
     m_d = o_d < d_cur
-    i_c = ch_base.to(tl.int32) + o_d
+    i_c = ch_base + o_d
 
     x_base = x_ptr + i_b * stride_xb
     pre_base = pre_ptr + i_b * stride_pb
@@ -292,15 +341,26 @@ def _qkv_conv_silu_l2norm_bwd_w4_fused_kernel(
     dx_m1 = tl.zeros([BD], dtype=tl.float32)
 
     b_t_base = i_b * T
-    if i_sh < H:
-        dy_base = dq_ptr + i_h * K + o_d
-        dy_stride_t = H * K
-    elif i_sh < 2 * H:
-        dy_base = dk_ptr + i_h * K + o_d
-        dy_stride_t = H * K
+    if PACK_QK2:
+        if i_sh < H_HALF:
+            dy_base = dq_ptr + i_h * BD + o_d
+            dy_stride_t = H * K
+        elif i_sh < 2 * H_HALF:
+            dy_base = dk_ptr + i_h * BD + o_d
+            dy_stride_t = H * K
+        else:
+            dy_base = dv_ptr + i_h * V + o_d
+            dy_stride_t = HV * V
     else:
-        dy_base = dv_ptr + i_h * V + o_d
-        dy_stride_t = HV * V
+        if i_sh < H:
+            dy_base = dq_ptr + i_h * K + o_d
+            dy_stride_t = H * K
+        elif i_sh < 2 * H:
+            dy_base = dk_ptr + i_h * K + o_d
+            dy_stride_t = H * K
+        else:
+            dy_base = dv_ptr + i_h * V + o_d
+            dy_stride_t = HV * V
 
     # When HAS_DX, march 3 extra halo steps so dx[t_end - 3 .. t_end - 1] collect all 4 taps.
     n_valid = tl.minimum(G_TOKENS, T - t_start)
@@ -315,12 +375,25 @@ def _qkv_conv_silu_l2norm_bwd_w4_fused_kernel(
             dsilu = sig * (1.0 + z * (1.0 - sig))
 
             dy = tl.load(dy_base + (b_t_base + t) * dy_stride_t, mask=m_d, other=0.0).to(tl.float32)
-            if i_sh < 2 * H:
-                rstd = tl.rsqrt(tl.sum(u * u, axis=0) + EPS)
-                dot = tl.sum(dy * u, axis=0)
-                du = rstd * dy - u * (rstd * rstd * rstd * dot)
+            if PACK_QK2:
+                if i_sh < 2 * H_HALF:
+                    u_pair = tl.reshape(u, [2, K])
+                    dy_pair = tl.reshape(dy, [2, K])
+                    rstd = tl.rsqrt(tl.sum(u_pair * u_pair, axis=1) + EPS)
+                    dot = tl.sum(dy_pair * u_pair, axis=1)
+                    du = tl.reshape(
+                        rstd[:, None] * dy_pair - u_pair * (rstd * rstd * rstd * dot)[:, None],
+                        [BD],
+                    )
+                else:
+                    du = dy
             else:
-                du = dy
+                if i_sh < 2 * H:
+                    rstd = tl.rsqrt(tl.sum(u * u, axis=0) + EPS)
+                    dot = tl.sum(dy * u, axis=0)
+                    du = rstd * dy - u * (rstd * rstd * rstd * dot)
+                else:
+                    du = dy
             dpre = tl.where(m_d, du * dsilu, 0.0)
 
             if step < G_TOKENS:
@@ -443,21 +516,62 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
         v = torch.empty((B, T, num_v_heads, head_v_dim), device=x.device, dtype=x.dtype)
 
         if B > 0 and T > 0:
-            bt = 1 if T == 1 else 16
+            pack_qk2_enabled = _gdn2_conv_pack_qk2_enabled()
             bd = max(16, triton.next_power_of_2(max(head_k_dim, head_v_dim)))
-            nt = triton.cdiv(T, bt)
-            pre_arg = x if prefix is None else prefix
-            with torch.cuda.device(x.device):
-                _qkv_conv_silu_l2norm_fwd_kernel[(B * nt, 2 * num_heads + num_v_heads)](
-                    x, pre_arg, weight, weight if bias is None else bias, q, k, v,
-                    x.stride(0), x.stride(1), pre_arg.stride(0), pre_arg.stride(1),
-                    T, nt,
-                    H=num_heads, HV=num_v_heads, K=head_k_dim, V=head_v_dim,
-                    W=W, BT=bt, BD=bd, EPS=eps,
-                    HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
-                    num_warps=4,
-                )
+            pack_qk2 = (
+                pack_qk2_enabled
+                and (num_heads % 2 == 0)
+                and (2 * head_k_dim == bd)
+                and (head_v_dim == bd)
+            )
+            use_tl, tl_reason = can_use_tilelang_conv_norm(
+                x=x,
+                weight=weight,
+                bias=bias,
+                prefix=prefix,
+                num_heads=num_heads,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                pack_qk2_enabled=pack_qk2_enabled,
+                is_backward=False,
+            )
+            if use_tl:
+                with torch.cuda.device(x.device):
+                    run_tilelang_conv_norm_fwd_into(
+                        x=x,
+                        weight=weight,
+                        bias=bias,
+                        prefix=prefix,
+                        q=q,
+                        k=k,
+                        v=v,
+                        num_heads=num_heads,
+                        head_k_dim=head_k_dim,
+                        head_v_dim=head_v_dim,
+                        eps=eps,
+                    )
+                record_tilelang_conv_norm_hit("fwd")
+            else:
+                record_tilelang_conv_norm_fallback("fwd", tl_reason)
+                bt = 1 if T == 1 else 16
+                nt = triton.cdiv(T, bt)
+                pre_arg = x if prefix is None else prefix
+                grid_heads = (num_heads + num_v_heads) if pack_qk2 else (2 * num_heads + num_v_heads)
+                with torch.cuda.device(x.device):
+                    _qkv_conv_silu_l2norm_fwd_kernel[(B * nt, grid_heads)](
+                        x, pre_arg, weight, weight if bias is None else bias, q, k, v,
+                        x.stride(0), x.stride(1), pre_arg.stride(0), pre_arg.stride(1),
+                        T, nt,
+                        H=num_heads, HV=num_v_heads, K=head_k_dim, V=head_v_dim,
+                        W=W, BT=bt, BD=bd, EPS=eps,
+                        HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
+                        PACK_QK2=pack_qk2,
+                        num_warps=4,
+                    )
             _FUSED_CONV_NORM_STATS["fwd_hits"] += 1
+            if pack_qk2:
+                record_wave20_hit("conv_pack_qk2_fwd_hits")
 
         ctx.save_for_backward(x, weight, bias, prefix)
         ctx.meta = (num_heads, num_v_heads, head_k_dim, head_v_dim, eps, has_prefix)
@@ -491,44 +605,99 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
         want_single_pass = os.environ.get("GDN2_FUSED_CONV_BWD", "1") == "1"
         require_fused = os.environ.get("GDN2_REQUIRE_FUSED", "0") == "1"
 
+        pack_qk2_enabled = _gdn2_conv_pack_qk2_enabled()
+        use_tl_bwd, tl_bwd_reason = can_use_tilelang_conv_norm(
+            x=x,
+            weight=weight,
+            bias=bias,
+            prefix=prefix,
+            num_heads=num_heads,
+            num_v_heads=num_v_heads,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            pack_qk2_enabled=pack_qk2_enabled,
+            is_backward=True,
+            want_single_pass=want_single_pass,
+            dq=dq,
+            dk=dk,
+            dv=dv,
+        )
+
         if want_single_pass and W == 4:
-            if T >= 128:
-                g_tokens = 128
-            elif T >= 64:
-                g_tokens = 64
-            else:
-                g_tokens = max(1, triton.next_power_of_2(T))
-            n_groups = triton.cdiv(T, g_tokens)
-            total_groups = B * n_groups
-            dx = torch.empty((B, T, C), device=x.device, dtype=x.dtype) if need_dx else None
-            dw_partial = torch.empty((total_groups, C, W), device=x.device, dtype=torch.float32) if need_dw else None
-            db_partial = torch.empty((total_groups, C), device=x.device, dtype=torch.float32) if need_db else None
-            dummy_f32 = (
-                None
-                if (dw_partial is not None and db_partial is not None)
-                else torch.empty(0, device=x.device, dtype=torch.float32)
+            pack_qk2 = (
+                pack_qk2_enabled
+                and (num_heads % 2 == 0)
+                and (2 * head_k_dim == bd)
+                and (head_v_dim == bd)
             )
-            dummy_x = x if dx is None else dx
-            nw_bwd = int(os.environ.get("GDN2_CONV_BWD_WARPS", "4"))
-            if nw_bwd not in (1, 2, 4, 8):
-                nw_bwd = 4
-            with torch.cuda.device(x.device):
-                _qkv_conv_silu_l2norm_bwd_w4_fused_kernel[(total_groups, 2 * num_heads + num_v_heads)](
-                    x, pre_arg, weight, weight if bias is None else bias, dq, dk, dv,
-                    dummy_x,
-                    dummy_f32 if dw_partial is None else dw_partial,
-                    dummy_f32 if db_partial is None else db_partial,
-                    x.stride(0), x.stride(1), pre_arg.stride(0), pre_arg.stride(1),
-                    T, n_groups,
-                    C=C, H=num_heads, HV=num_v_heads, K=head_k_dim, V=head_v_dim,
-                    G_TOKENS=g_tokens, BD=bd, EPS=eps,
-                    HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
-                    HAS_DX=need_dx, HAS_DW=need_dw, HAS_DB=need_db,
-                    num_warps=nw_bwd,
-                    num_stages=2,
+            if use_tl_bwd:
+                n_groups = triton.cdiv(T, _TL_BWD_G_TOKENS)
+                total_groups = B * n_groups
+                dx = torch.empty((B, T, C), device=x.device, dtype=x.dtype) if need_dx else None
+                dw_partial = torch.empty((total_groups, C, W), device=x.device, dtype=torch.float32) if need_dw else None
+                db_partial = torch.empty((total_groups, C), device=x.device, dtype=torch.float32) if need_db else None
+                with torch.cuda.device(x.device):
+                    run_tilelang_conv_norm_bwd_into(
+                        x=x,
+                        weight=weight,
+                        bias=bias,
+                        prefix=prefix,
+                        dq=dq,
+                        dk=dk,
+                        dv=dv,
+                        dx=dx,
+                        dw_partial=dw_partial,
+                        db_partial=db_partial,
+                        num_heads=num_heads,
+                        head_k_dim=head_k_dim,
+                        head_v_dim=head_v_dim,
+                        eps=eps,
+                    )
+                record_tilelang_conv_norm_hit("bwd")
+            else:
+                record_tilelang_conv_norm_fallback("bwd", tl_bwd_reason)
+                if T >= 128:
+                    g_tokens = 128
+                elif T >= 64:
+                    g_tokens = 64
+                else:
+                    g_tokens = max(1, triton.next_power_of_2(T))
+                n_groups = triton.cdiv(T, g_tokens)
+                total_groups = B * n_groups
+                dx = torch.empty((B, T, C), device=x.device, dtype=x.dtype) if need_dx else None
+                dw_partial = torch.empty((total_groups, C, W), device=x.device, dtype=torch.float32) if need_dw else None
+                db_partial = torch.empty((total_groups, C), device=x.device, dtype=torch.float32) if need_db else None
+                dummy_f32 = (
+                    None
+                    if (dw_partial is not None and db_partial is not None)
+                    else torch.empty(0, device=x.device, dtype=torch.float32)
                 )
+                dummy_x = x if dx is None else dx
+                nw_bwd = int(os.environ.get("GDN2_CONV_BWD_WARPS", "4"))
+                if nw_bwd not in (1, 2, 4, 8):
+                    nw_bwd = 4
+                grid_heads = (num_heads + num_v_heads) if pack_qk2 else (2 * num_heads + num_v_heads)
+                with torch.cuda.device(x.device):
+                    _qkv_conv_silu_l2norm_bwd_w4_fused_kernel[(total_groups, grid_heads)](
+                        x, pre_arg, weight, weight if bias is None else bias, dq, dk, dv,
+                        dummy_x,
+                        dummy_f32 if dw_partial is None else dw_partial,
+                        dummy_f32 if db_partial is None else db_partial,
+                        x.stride(0), x.stride(1), pre_arg.stride(0), pre_arg.stride(1),
+                        T, n_groups,
+                        C=C, H=num_heads, HV=num_v_heads, K=head_k_dim, V=head_v_dim,
+                        G_TOKENS=g_tokens, BD=bd, EPS=eps,
+                        HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
+                        HAS_DX=need_dx, HAS_DW=need_dw, HAS_DB=need_db,
+                        PACK_QK2=pack_qk2,
+                        num_warps=nw_bwd,
+                        num_stages=2,
+                    )
             _FUSED_CONV_NORM_STATS["bwd_single_pass_hits"] += 1
+            if pack_qk2:
+                record_wave20_hit("conv_pack_qk2_bwd_hits")
         else:
+            record_tilelang_conv_norm_fallback("bwd", tl_bwd_reason)
             if require_fused and W == 4:
                 raise RuntimeError(
                     f"GDN2_REQUIRE_FUSED=1 but single-pass conv_silu_l2norm bwd disabled "

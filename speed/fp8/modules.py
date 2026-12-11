@@ -11,12 +11,23 @@ import torch.nn.functional as F
 from speed.rmsnorm.native import rmsnorm_ref
 
 from .compressed_mlp import (
+    TRITON_AVAILABLE as _COMPRESSED_MLP_TRITON_OK,
+    _fp8_fused_gdn2_frontend_norm_enabled,
+    _fp8_te_linear_inplace_wgrad_enabled,
+    bf16_mm_wgrad_inplace_or_return,
     can_accum_wgrad_inplace,
     can_use_compressed_fp8_mlp,
     compressed_fp8_mlp_apply,
+    gdn2_frontend_rmsnorm_bwd,
+    gdn2_frontend_rmsnorm_fp8_fwd,
+    gdn2_rmsnorm_bf16_fp8_nograd_fwd,
     get_compressed_mlp_stats,
     record_compressed_mlp_fallback,
     record_wgrad_inplace_hit,
+    record_wave19_hit,
+    record_wave20_hit,
+    record_wave23_fallback,
+    record_wave23_hit,
     te_gemm_wgrad_inplace_or_return,
 )
 from .runtime import (
@@ -92,13 +103,142 @@ if USE_TE:
         _FUSED_FRONTEND_IMPORT_ERROR = repr(_exc)
 
 
+def _is_outer_ckpt_orig_fwd() -> bool:
+    """Return True iff executing the discarded original forward pass of an outer checkpoint."""
+    if (
+        _te_is_recompute_enabled is not None
+        and _te_in_recompute_phase is not None
+        and bool(_te_is_recompute_enabled())
+        and not bool(_te_in_recompute_phase())
+    ):
+        return True
+    try:
+        from fla.ops.kda import replay_cache
+
+        active = getattr(replay_cache, "_ACTIVE_REPLAY", None)
+        scope = active.get() if active is not None else None
+        if scope is not None and getattr(scope, "replay", True) is False:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _try_recover_contiguous_concat(
+    slices_2d: tuple[torch.Tensor, ...],
+    total_cols: int,
+) -> tuple[torch.Tensor, bool]:
+    """Recover a single [M, total_cols] view zero-copy when slices are consecutive columns."""
+    s0 = slices_2d[0]
+    m = int(s0.shape[0])
+    dtype = s0.dtype
+    device = s0.device
+    base_ptr = s0.untyped_storage().data_ptr()
+    base_off = int(s0.storage_offset())
+    col_off = 0
+    zero_copy_ok = True
+    for s in slices_2d:
+        if (
+            s.ndim != 2
+            or int(s.shape[0]) != m
+            or s.dtype != dtype
+            or s.device != device
+            or int(s.stride(1)) != 1
+            or int(s.stride(0)) != total_cols
+            or s.untyped_storage().data_ptr() != base_ptr
+            or int(s.storage_offset()) != base_off + col_off
+        ):
+            zero_copy_ok = False
+            break
+        col_off += int(s.shape[1])
+    if zero_copy_ok and col_off == total_cols:
+        return s0.as_strided((m, total_cols), (total_cols, 1), base_off), True
+    return torch.cat(slices_2d, dim=-1), False
+
+
+def _can_use_te_linear_inplace(mod: Any, inp: torch.Tensor) -> tuple[bool, str | None]:
+    """Return (eligible, reason_if_not) for TEManagedLinear in-place wgrad & dead-colwise skip."""
+    if not _fp8_te_linear_inplace_wgrad_enabled():
+        return False, "disabled_by_env"
+    if not (USE_TE and _FUSED_FRONTEND_HELPERS_OK):
+        return False, "te_helpers_unavailable"
+    if not getattr(mod, "training", False) or not torch.is_grad_enabled():
+        return False, "not_training_grad"
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return False, "torch_compiling"
+    if not is_fp8_runtime_enabled():
+        return False, "fp8_runtime_disabled"
+    if not _te_FP8GlobalStateManager.is_fp8_enabled():
+        return False, "fp8_autocast_inactive"
+    if _te_FP8GlobalStateManager.is_fp8_calibration():
+        return False, "fp8_calibration_active"
+    if _te_is_graph_capturing() or _te_FP8GlobalStateManager.fp8_graph_capturing():
+        return False, "graph_capturing_unsupported"
+    if _te_is_cpu_offload_enabled():
+        return False, "cpu_offload_unsupported"
+
+    recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
+    if recipe is None or not recipe.delayed():
+        return False, f"requires_delayed_scaling_recipe:{type(recipe).__name__}"
+
+    raw_bias = getattr(mod, "bias", None)
+    has_bias = bool(getattr(mod, "use_bias", False)) or (
+        isinstance(raw_bias, torch.Tensor) and raw_bias.numel() > 0
+    )
+    if has_bias or bool(getattr(mod, "return_bias", False)):
+        return False, "bias_unsupported"
+    if bool(getattr(mod, "gemm_bias_unfused_add", False)):
+        return False, "unfused_bias_add_unsupported"
+    if int(getattr(mod, "tp_size", 1)) != 1 or bool(getattr(mod, "sequence_parallel", False)):
+        return False, "tp_unsupported"
+    if bool(getattr(mod, "fuse_wgrad_accumulation", False)):
+        return False, "fuse_wgrad_accum_unsupported"
+    wgrad_store = getattr(mod, "wgrad_store", None)
+    if wgrad_store is not None and wgrad_store.delay_wgrad_compute():
+        return False, "delay_wgrad_unsupported"
+
+    if not inp.is_cuda or inp.ndim < 2:
+        return False, "inp_non_cuda_or_ndim_lt_2"
+    if torch.cuda.get_device_capability(inp.device) < (8, 9):
+        return False, "cc_below_sm89"
+    if isinstance(inp, _te_QuantizedTensor):
+        return False, "prequantized_inp_unsupported"
+    weight = getattr(mod, "weight", None)
+    if weight is None or isinstance(weight, _te_QuantizedTensor):
+        return False, "fp8_primary_weight_unsupported"
+
+    in_features = int(getattr(mod, "in_features", 0))
+    out_features = int(getattr(mod, "out_features", 0))
+    if in_features <= 0 or (in_features % 16) != 0 or out_features <= 0 or (out_features % 16) != 0:
+        return False, "unaligned_linear_dims"
+    if int(inp.shape[-1]) != in_features:
+        return False, "in_features_mismatch"
+    M = int(inp.numel() // in_features)
+    if M <= 0 or (M % 16) != 0:
+        return False, f"unaligned_M:{M}"
+    return True, None
+
+
 if USE_TE:
 
     class TEManagedLinear(te.Linear):
-        """TE Linear that enables FP8 weight-cache reuse across microbatches."""
+        """TE Linear with FP8 weight-cache reuse, decoupled in-place wgrad, and dead-colwise skip."""
 
         def forward(self, inp):
             first_microbatch = get_te_first_microbatch() if self.training else None
+            use_inplace, reason = _can_use_te_linear_inplace(self, inp)
+            if use_inplace:
+                return _te_managed_linear_inplace_apply(self, inp, first_microbatch)
+            if (
+                reason is not None
+                and reason != "disabled_by_env"
+                and self.training
+                and torch.is_grad_enabled()
+                and is_fp8_runtime_enabled()
+                and _te_FP8GlobalStateManager is not None
+                and _te_FP8GlobalStateManager.is_fp8_enabled()
+            ):
+                record_wave23_fallback("te_linear_inplace_fallback_hits", reason)
             return super().forward(inp, is_first_microbatch=first_microbatch)
 
 
@@ -619,6 +759,239 @@ def _quantize_te_grad(grad: torch.Tensor, quantizer: Any, *, need_wgrad: bool):
 
 if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
 
+    class _TEManagedLinearInplaceFunc(torch.autograd.Function):
+        """TE FP8 Linear autograd with decoupled in-place wgrad and dead-colwise skip."""
+
+        @staticmethod
+        def forward(
+            ctx,
+            inp: torch.Tensor,
+            weight: torch.Tensor,
+            non_tensor_args: tuple[Any, ...],
+        ) -> torch.Tensor:
+            (
+                mod,
+                is_first_microbatch,
+                skip_fp8_weight_update,
+                is_grad_enabled,
+                activation_dtype,
+                inp_q,
+                w_q,
+                go_q,
+                recipe,
+            ) = non_tensor_args
+
+            if ctx is not None:
+                ctx.set_materialize_grads(False)
+
+            in_features = int(mod.in_features)
+            out_features = int(mod.out_features)
+            inp_shape = inp.shape
+            inp_dtype = inp.dtype
+            inp_requires_grad = bool(inp.requires_grad)
+            w_requires_grad = bool(weight.requires_grad)
+            inp_2d = _te_cast_if_needed(inp.reshape(-1, in_features), activation_dtype).contiguous()
+
+            _skip_ckpt_col_env = os.environ.get("FP8_SKIP_DEAD_CKPT_COLWISE", "1").strip()
+            if _skip_ckpt_col_env not in ("0", "1"):
+                raise ValueError(
+                    f"Invalid FP8_SKIP_DEAD_CKPT_COLWISE={_skip_ckpt_col_env!r}; expected '0' or '1'"
+                )
+            _dev_cc = torch.cuda.get_device_capability(inp_2d.device)
+            _supports_col_skip = bool(_dev_cc[0] != 10 and _dev_cc >= (8, 9))
+            _skip_orig_col = (
+                _skip_ckpt_col_env == "1"
+                and is_grad_enabled
+                and _supports_col_skip
+                and _is_outer_ckpt_orig_fwd()
+            )
+            need_inp_colwise = bool(is_grad_enabled and w_requires_grad and not _skip_orig_col)
+            inp_q.set_usage(rowwise=True, columnwise=need_inp_colwise)
+            inp_fp8 = inp_q(inp_2d)
+            if _skip_orig_col and w_requires_grad:
+                record_wave23_hit("te_linear_inplace_skip_col_hits")
+
+            w_colwise = bool(
+                (is_grad_enabled and inp_requires_grad)
+                or (_te_is_recompute_enabled() and not _te_in_recompute_phase())
+            )
+            w_fp8 = _get_te_quantized_weight(
+                mod,
+                weight,
+                w_q,
+                is_first_microbatch=is_first_microbatch,
+                skip_fp8_weight_update=skip_fp8_weight_update,
+                columnwise_usage=w_colwise,
+                activation_dtype=activation_dtype,
+            )
+
+            fprop_split_acc = _te_acc_fprop
+            if hasattr(recipe, "fp8_gemm_fprop"):
+                fprop_split_acc = recipe.fp8_gemm_fprop.use_split_accumulator
+
+            out_2d, *_ = _te_general_gemm(
+                w_fp8,
+                inp_fp8,
+                out_dtype=activation_dtype,
+                use_split_accumulator=fprop_split_acc,
+            )
+
+            if is_grad_enabled and ctx is not None:
+                if w_requires_grad and isinstance(inp_fp8, _te_QuantizedTensorStorage):
+                    if need_inp_colwise:
+                        inp_fp8.update_usage(rowwise_usage=False, columnwise_usage=True)
+                    else:
+                        raw_d = getattr(inp_fp8, "_data", None)
+                        if raw_d is not None and raw_d.is_contiguous() and raw_d.ndim >= 2:
+                            inp_fp8._transpose = raw_d.view(raw_d.shape[-1], -1)
+                            inp_fp8._transpose_invalid = False
+                            inp_fp8._data = None
+                else:
+                    if isinstance(inp_fp8, _te_QuantizedTensorStorage):
+                        _te_clear_tensor_data(inp_fp8)
+                    inp_fp8 = None
+
+                saved_w = w_fp8 if inp_requires_grad else None
+                tensors_to_save, tensor_objects = _te_prepare_for_saving(
+                    inp_fp8,
+                    saved_w,
+                )
+                ctx.save_for_backward(*tensors_to_save)
+                ctx.tensor_objects = tensor_objects
+
+                ctx.inp_shape = inp_shape
+                ctx.inp_dtype = inp_dtype
+                ctx.w_dtype = weight.dtype
+                ctx.activation_dtype = activation_dtype
+                ctx.fp8_recipe = recipe
+                ctx.requires_dgrad = inp_requires_grad
+                ctx.requires_wgrad = w_requires_grad
+                ctx.weight_param = weight
+                ctx.go_q = go_q
+
+                ctx.reduce_and_update_bwd_fp8_tensors = False
+                if _te_requires_grad(inp, weight):
+                    _first_fp8_module = _te_FP8GlobalStateManager.IS_FIRST_FP8_MODULE
+                    ctx.reduce_and_update_bwd_fp8_tensors = (
+                        _te_FP8GlobalStateManager.is_first_fp8_module()
+                    )
+                    if _te_in_recompute_phase():
+                        _te_FP8GlobalStateManager.IS_FIRST_FP8_MODULE = _first_fp8_module
+
+            record_wave23_hit("te_linear_inplace_fwd_hits")
+            return out_2d.view(*inp_shape[:-1], out_features)
+
+        @staticmethod
+        def backward(ctx, grad_out: torch.Tensor | None):
+            inp_fp8, w_fp8 = _te_restore_from_saved(ctx.tensor_objects, ctx.saved_tensors)
+            ctx.tensor_objects = None
+
+            if grad_out is None:
+                if inp_fp8 is not None and isinstance(inp_fp8, _te_QuantizedTensorStorage):
+                    _te_clear_tensor_data(inp_fp8)
+                return (None, None, None)
+
+            recipe = ctx.fp8_recipe
+            dgrad_split_acc = (
+                recipe.fp8_gemm_dgrad.use_split_accumulator
+                if hasattr(recipe, "fp8_gemm_dgrad")
+                else _te_acc_dgrad
+            )
+            wgrad_split_acc = (
+                recipe.fp8_gemm_wgrad.use_split_accumulator
+                if hasattr(recipe, "fp8_gemm_wgrad")
+                else _te_acc_wgrad
+            )
+
+            dx = None
+            dw_ret = None
+            if ctx.requires_dgrad or ctx.requires_wgrad:
+                grad_out_c = _te_cast_if_needed(grad_out, ctx.activation_dtype)
+                grad_fp8 = _quantize_te_grad(
+                    grad_out_c, ctx.go_q, need_wgrad=ctx.requires_wgrad
+                )
+
+                if ctx.requires_dgrad:
+                    if isinstance(grad_fp8, _te_QuantizedTensorStorage):
+                        grad_fp8.update_usage(rowwise_usage=True)
+                    if isinstance(w_fp8, _te_QuantizedTensorStorage):
+                        w_fp8.update_usage(columnwise_usage=True)
+                    dx_2d, *_ = _te_general_gemm(
+                        w_fp8,
+                        grad_fp8,
+                        layout="NN",
+                        grad=True,
+                        out=None,
+                        out_dtype=ctx.activation_dtype,
+                        accumulate=False,
+                        use_split_accumulator=dgrad_split_acc,
+                    )
+                    dx = _te_cast_if_needed(dx_2d, ctx.inp_dtype).view(ctx.inp_shape)
+
+                if ctx.requires_wgrad:
+                    if inp_fp8 is None:
+                        raise RuntimeError(
+                            "inp_fp8 columnwise storage missing in _TEManagedLinearInplaceFunc.backward; "
+                            "unexpected backward on outer-ckpt orig_fwd"
+                        )
+                    if isinstance(inp_fp8, _te_QuantizedTensorStorage):
+                        inp_fp8.update_usage(columnwise_usage=True)
+                    if isinstance(grad_fp8, _te_QuantizedTensorStorage):
+                        grad_fp8.update_usage(columnwise_usage=True)
+                    dw_ret = te_gemm_wgrad_inplace_or_return(
+                        inp_fp8,
+                        grad_fp8,
+                        ctx.weight_param,
+                        act_dtype=ctx.activation_dtype,
+                        w_dtype=ctx.w_dtype,
+                        split_acc=wgrad_split_acc,
+                    )
+                    if dw_ret is None:
+                        record_wave23_hit("te_linear_inplace_wgrad_hits")
+
+            if inp_fp8 is not None and isinstance(inp_fp8, _te_QuantizedTensorStorage):
+                _te_clear_tensor_data(inp_fp8)
+
+            record_wave23_hit("te_linear_inplace_bwd_hits")
+
+            if ctx.reduce_and_update_bwd_fp8_tensors and not _te_is_graph_capturing():
+                _te_FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
+
+            return (dx, dw_ret, None)
+
+    def _te_managed_linear_inplace_apply(
+        mod: Any,
+        inp: torch.Tensor,
+        is_first_microbatch: bool | None,
+    ) -> torch.Tensor:
+        is_grad_enabled = torch.is_grad_enabled()
+        with mod.prepare_forward(inp, allow_non_contiguous=False) as inp_in:
+            inp_q, w_q, _, _, _, go_q = mod._get_quantizers(False, False, is_grad_enabled)
+            if (
+                inp_q is None
+                or w_q is None
+                or (is_grad_enabled and go_q is None)
+                or _te_is_custom(inp_q)
+                or _te_is_custom(w_q)
+                or (go_q is not None and _te_is_custom(go_q))
+            ):
+                raise RuntimeError(
+                    "Custom or missing TE quantizer is not supported by _TEManagedLinearInplaceFunc"
+                )
+            recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
+            non_tensor_args = (
+                mod,
+                is_first_microbatch,
+                None,
+                is_grad_enabled,
+                mod.activation_dtype,
+                inp_q,
+                w_q,
+                go_q,
+                recipe,
+            )
+            return _TEManagedLinearInplaceFunc.apply(inp_in, mod.weight, non_tensor_args)
+
     class _FusedGDN2SplitTEFrontendFunc(torch.autograd.Function):
         """Fused TE FP8 split GDN-2 frontend: 1x x_norm quant + 0-add dx_norm accum."""
 
@@ -675,27 +1048,6 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
 
             ln_w_cast = None
             rsigma = None
-            if fuses_in_norm:
-                assert ln_weight is not None
-                ln_w_cast = _te_cast_if_needed(ln_weight, activation_dtype)
-                fwd_margin = (
-                    in_proj.fwd_ln_sm_margin if is_grad_enabled else in_proj.inf_ln_sm_margin
-                )
-                x_norm_2d, _, rsigma = _te_apply_normalization(
-                    inp_2d,
-                    None,
-                    ln_w_cast,
-                    None,
-                    float(in_proj.eps),
-                    None,
-                    activation_dtype,
-                    "RMSNorm",
-                    fwd_margin,
-                    bool(in_proj.zero_centered_gamma),
-                )
-            else:
-                x_norm_2d = inp_2d
-
             any_fp8_wgrad = bool(
                 is_grad_enabled
                 and (
@@ -704,13 +1056,128 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                     or (w_w is not None and w_w.requires_grad)
                 )
             )
-            in_inp_q.set_usage(rowwise=True, columnwise=any_fp8_wgrad)
-            x_norm_fp8 = in_inp_q(x_norm_2d)
+            recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
+
+            _nograd_rmsnorm_env = os.environ.get("GDN2_FUSED_RMSNORM_FP8_NOG", "1").strip()
+            if _nograd_rmsnorm_env not in ("0", "1"):
+                raise ValueError(
+                    f"Invalid GDN2_FUSED_RMSNORM_FP8_NOG={_nograd_rmsnorm_env!r}; expected '0' or '1'"
+                )
+            _skip_ckpt_col_env = os.environ.get("FP8_SKIP_DEAD_CKPT_COLWISE", "1").strip()
+            if _skip_ckpt_col_env not in ("0", "1"):
+                raise ValueError(
+                    f"Invalid FP8_SKIP_DEAD_CKPT_COLWISE={_skip_ckpt_col_env!r}; expected '0' or '1'"
+                )
+            _fused_frontend_norm_on = _fp8_fused_gdn2_frontend_norm_enabled()
 
             needs_dx_norm = bool(
                 inp_requires_grad
                 or (fuses_in_norm and ln_weight is not None and ln_weight.requires_grad)
             )
+            _dev_cc = (
+                torch.cuda.get_device_capability(inp_2d.device)
+                if inp_2d.is_cuda
+                else (0, 0)
+            )
+            _supports_col_skip = bool(_dev_cc[0] != 10 and _dev_cc >= (8, 9))
+            _skip_orig_col = (
+                _skip_ckpt_col_env == "1"
+                and is_grad_enabled
+                and inp_2d.is_cuda
+                and _supports_col_skip
+                and _is_outer_ckpt_orig_fwd()
+            )
+            need_x_colwise = bool(any_fp8_wgrad and not _skip_orig_col)
+
+            _used_fused_rmsnorm_fp8 = False
+            if fuses_in_norm:
+                assert ln_weight is not None
+                ln_w_cast = _te_cast_if_needed(ln_weight, activation_dtype)
+                _fused_norm_caps_ok = (
+                    _COMPRESSED_MLP_TRITON_OK
+                    and recipe is not None
+                    and recipe.delayed()
+                    and activation_dtype == torch.bfloat16
+                    and inp_2d.is_cuda
+                    and _dev_cc >= (8, 9)
+                    and int(inp_2d.shape[-1]) <= 4096
+                    and not bool(in_proj.zero_centered_gamma)
+                    and hasattr(in_inp_q, "scale")
+                    and hasattr(in_inp_q, "amax")
+                    and getattr(in_inp_q, "dtype", None) == _te_tex.DType.kFloat8E4M3
+                    and not _te_is_custom(in_inp_q)
+                )
+                if (
+                    not is_grad_enabled
+                    and not any_fp8_wgrad
+                    and _nograd_rmsnorm_env == "1"
+                    and _fused_norm_caps_ok
+                ):
+                    in_inp_q.set_usage(rowwise=True, columnwise=False)
+                    x_norm_2d, x_norm_fp8 = gdn2_rmsnorm_bf16_fp8_nograd_fwd(
+                        inp_2d,
+                        ln_w_cast,
+                        float(in_proj.eps),
+                        in_inp_q,
+                    )
+                    rsigma = None
+                    _used_fused_rmsnorm_fp8 = True
+                elif is_grad_enabled and _fused_frontend_norm_on:
+                    if _fused_norm_caps_ok:
+                        in_inp_q.set_usage(rowwise=True, columnwise=need_x_colwise)
+                        x_norm_2d, x_norm_fp8, rsigma = gdn2_frontend_rmsnorm_fp8_fwd(
+                            inp_2d,
+                            ln_w_cast,
+                            float(in_proj.eps),
+                            in_inp_q,
+                            need_bf16=True,
+                            need_rstd=needs_dx_norm,
+                            need_colwise=need_x_colwise,
+                        )
+                        _used_fused_rmsnorm_fp8 = True
+                        if _skip_orig_col and any_fp8_wgrad:
+                            record_wave20_hit("gdn2_skip_ckpt_orig_colwise_hits")
+                            record_wave23_hit("gdn2_frontend_fused_norm_fwd_skip_col_hits")
+                    else:
+                        if not _COMPRESSED_MLP_TRITON_OK:
+                            _fb_reason = "triton_unavailable"
+                        elif recipe is None or not recipe.delayed():
+                            _fb_reason = f"non_delayed_recipe:{type(recipe).__name__}"
+                        elif activation_dtype != torch.bfloat16:
+                            _fb_reason = f"unsupported_act_dtype:{activation_dtype}"
+                        elif bool(in_proj.zero_centered_gamma):
+                            _fb_reason = "zero_centered_gamma_unsupported"
+                        elif int(inp_2d.shape[-1]) > 4096:
+                            _fb_reason = f"D_gt_4096:{int(inp_2d.shape[-1])}"
+                        else:
+                            _fb_reason = "unsupported_quantizer_or_device"
+                        record_wave23_fallback(
+                            "gdn2_frontend_fused_norm_fwd_fallback_hits", _fb_reason
+                        )
+                if not _used_fused_rmsnorm_fp8:
+                    fwd_margin = (
+                        in_proj.fwd_ln_sm_margin if is_grad_enabled else in_proj.inf_ln_sm_margin
+                    )
+                    x_norm_2d, _, rsigma = _te_apply_normalization(
+                        inp_2d,
+                        None,
+                        ln_w_cast,
+                        None,
+                        float(in_proj.eps),
+                        None,
+                        activation_dtype,
+                        "RMSNorm",
+                        fwd_margin,
+                        bool(in_proj.zero_centered_gamma),
+                    )
+            else:
+                x_norm_2d = inp_2d
+
+            if not _used_fused_rmsnorm_fp8:
+                in_inp_q.set_usage(rowwise=True, columnwise=need_x_colwise)
+                x_norm_fp8 = in_inp_q(x_norm_2d)
+                if _skip_orig_col and any_fp8_wgrad:
+                    record_wave20_hit("gdn2_skip_ckpt_orig_colwise_hits")
             w_colwise = bool(
                 (is_grad_enabled and needs_dx_norm)
                 or (
@@ -729,7 +1196,6 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 activation_dtype=activation_dtype,
             )
 
-            recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
             fprop_split_acc = _te_acc_fprop
             if hasattr(recipe, "fp8_gemm_fprop"):
                 fprop_split_acc = recipe.fp8_gemm_fprop.use_split_accumulator
@@ -800,7 +1266,14 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
 
             if is_grad_enabled and ctx is not None:
                 if any_fp8_wgrad and isinstance(x_norm_fp8, _te_QuantizedTensorStorage):
-                    x_norm_fp8.update_usage(rowwise_usage=False, columnwise_usage=True)
+                    if need_x_colwise:
+                        x_norm_fp8.update_usage(rowwise_usage=False, columnwise_usage=True)
+                    else:
+                        raw_d = getattr(x_norm_fp8, "_data", None)
+                        if raw_d is not None and raw_d.is_contiguous() and raw_d.ndim >= 2:
+                            x_norm_fp8._transpose = raw_d.view(raw_d.shape[-1], -1)
+                            x_norm_fp8._transpose_invalid = False
+                            x_norm_fp8._data = None
                 else:
                     if isinstance(x_norm_fp8, _te_QuantizedTensorStorage):
                         _te_clear_tensor_data(x_norm_fp8)
@@ -859,6 +1332,8 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 ctx.req_wfg = bool(w_fg is not None and w_fg.requires_grad)
                 ctx.req_wf = bool(w_f is not None and w_f.requires_grad)
                 ctx.req_wg = bool(w_g is not None and w_g.requires_grad)
+                ctx.ln_weight_param = ln_weight
+                ctx.fused_frontend_norm_enabled = bool(_fused_frontend_norm_on)
                 ctx.w_qkv_param = w_qkv
                 ctx.w_b_param = w_b
                 ctx.w_w_param = w_w
@@ -970,7 +1445,11 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                         )
 
                 if req_w:
-                    assert x_norm_fp8 is not None
+                    if x_norm_fp8 is None:
+                        raise RuntimeError(
+                            "x_norm_fp8 columnwise storage missing in backward; "
+                            "unexpected backward on outer-ckpt orig_fwd"
+                        )
                     if isinstance(x_norm_fp8, _te_QuantizedTensorStorage):
                         x_norm_fp8.update_usage(columnwise_usage=True)
                     if isinstance(grad_fp8, _te_QuantizedTensorStorage):
@@ -1032,44 +1511,79 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                     )
                     fg_total_rows = 2 * hv
 
-                if ctx.needs_dx_norm and w_fg_c is not None:
-                    for dy_2d, s_idx, e_idx in fg_slices:
-                        if dy_2d is None:
-                            continue
-                        w_slice = w_fg_c[s_idx:e_idx]
+                _all_fg_present = all(dy_2d is not None for dy_2d, _, _ in fg_slices)
+                if _all_fg_present and (br > 0 and len(fg_slices) >= 2):
+                    dfgbw_2d, _is_zc = _try_recover_contiguous_concat(
+                        tuple(dy_2d for dy_2d, _, _ in fg_slices),
+                        fg_total_rows,
+                    )
+                    record_wave19_hit("fgbw_bwd_concat_hits")
+                    if _is_zc:
+                        record_wave19_hit("fgbw_bwd_zerocopy_hits")
+                    if ctx.needs_dx_norm and w_fg_c is not None:
                         if dx_norm_2d is None:
-                            dx_norm_2d = torch.mm(dy_2d, w_slice)
+                            dx_norm_2d = torch.mm(dfgbw_2d, w_fg_c)
                         else:
-                            dx_norm_2d.addmm_(dy_2d, w_slice, beta=1.0, alpha=1.0)
-                if ctx.req_wfg and any(dy_2d is not None for dy_2d, _, _ in fg_slices):
-                    assert x_norm_2d is not None
-                    w_fg_p = ctx.w_fg_param
-                    in_dim = x_norm_2d.shape[-1]
-                    if can_accum_wgrad_inplace(w_fg_p, ctx.w_fg_dtype) and w_fg_p.dtype == act_dtype:
-                        existing_fg = w_fg_p.grad
-                        if existing_fg is None:
-                            fg_buf = torch.empty(
-                                (fg_total_rows, in_dim), device=x_norm_2d.device, dtype=act_dtype
-                            )
-                            for dy_2d, s_idx, e_idx in fg_slices:
-                                if dy_2d is not None:
-                                    torch.mm(dy_2d.t(), x_norm_2d, out=fg_buf[s_idx:e_idx])
-                                else:
-                                    fg_buf[s_idx:e_idx].zero_()
-                            w_fg_p.grad = fg_buf
+                            dx_norm_2d.addmm_(dfgbw_2d, w_fg_c, beta=1.0, alpha=1.0)
+                    if ctx.req_wfg:
+                        assert x_norm_2d is not None
+                        dW_fg = bf16_mm_wgrad_inplace_or_return(
+                            dfgbw_2d.t(),
+                            x_norm_2d,
+                            ctx.w_fg_param,
+                            out_dtype=ctx.w_fg_dtype,
+                        )
+                        if dW_fg is None:
                             record_wgrad_inplace_hit()
-                            dW_fg = None
-                        elif (
-                            existing_fg.dtype == act_dtype
-                            and existing_fg.device == w_fg_p.device
-                            and existing_fg.shape == w_fg_p.shape
-                            and existing_fg.is_contiguous()
-                        ):
-                            for dy_2d, s_idx, e_idx in fg_slices:
-                                if dy_2d is not None:
-                                    existing_fg[s_idx:e_idx].addmm_(dy_2d.t(), x_norm_2d, beta=1.0, alpha=1.0)
-                            record_wgrad_inplace_hit()
-                            dW_fg = None
+                else:
+                    if ctx.needs_dx_norm and w_fg_c is not None:
+                        for dy_2d, s_idx, e_idx in fg_slices:
+                            if dy_2d is None:
+                                continue
+                            w_slice = w_fg_c[s_idx:e_idx]
+                            if dx_norm_2d is None:
+                                dx_norm_2d = torch.mm(dy_2d, w_slice)
+                            else:
+                                dx_norm_2d.addmm_(dy_2d, w_slice, beta=1.0, alpha=1.0)
+                    if ctx.req_wfg and any(dy_2d is not None for dy_2d, _, _ in fg_slices):
+                        assert x_norm_2d is not None
+                        w_fg_p = ctx.w_fg_param
+                        in_dim = x_norm_2d.shape[-1]
+                        if can_accum_wgrad_inplace(w_fg_p, ctx.w_fg_dtype) and w_fg_p.dtype == act_dtype:
+                            existing_fg = w_fg_p.grad
+                            if existing_fg is None:
+                                fg_buf = torch.empty(
+                                    (fg_total_rows, in_dim), device=x_norm_2d.device, dtype=act_dtype
+                                )
+                                for dy_2d, s_idx, e_idx in fg_slices:
+                                    if dy_2d is not None:
+                                        torch.mm(dy_2d.t(), x_norm_2d, out=fg_buf[s_idx:e_idx])
+                                    else:
+                                        fg_buf[s_idx:e_idx].zero_()
+                                w_fg_p.grad = fg_buf
+                                record_wgrad_inplace_hit()
+                                dW_fg = None
+                            elif (
+                                existing_fg.dtype == act_dtype
+                                and existing_fg.device == w_fg_p.device
+                                and existing_fg.shape == w_fg_p.shape
+                                and existing_fg.is_contiguous()
+                            ):
+                                for dy_2d, s_idx, e_idx in fg_slices:
+                                    if dy_2d is not None:
+                                        existing_fg[s_idx:e_idx].addmm_(dy_2d.t(), x_norm_2d, beta=1.0, alpha=1.0)
+                                record_wgrad_inplace_hit()
+                                dW_fg = None
+                            else:
+                                dW_fg_buf = torch.empty(
+                                    (fg_total_rows, in_dim), device=x_norm_2d.device, dtype=act_dtype
+                                )
+                                for dy_2d, s_idx, e_idx in fg_slices:
+                                    if dy_2d is not None:
+                                        torch.mm(dy_2d.t(), x_norm_2d, out=dW_fg_buf[s_idx:e_idx])
+                                    else:
+                                        dW_fg_buf[s_idx:e_idx].zero_()
+                                dW_fg = _te_cast_if_needed(dW_fg_buf, ctx.w_fg_dtype)
                         else:
                             dW_fg_buf = torch.empty(
                                 (fg_total_rows, in_dim), device=x_norm_2d.device, dtype=act_dtype
@@ -1080,16 +1594,6 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                                 else:
                                     dW_fg_buf[s_idx:e_idx].zero_()
                             dW_fg = _te_cast_if_needed(dW_fg_buf, ctx.w_fg_dtype)
-                    else:
-                        dW_fg_buf = torch.empty(
-                            (fg_total_rows, in_dim), device=x_norm_2d.device, dtype=act_dtype
-                        )
-                        for dy_2d, s_idx, e_idx in fg_slices:
-                            if dy_2d is not None:
-                                torch.mm(dy_2d.t(), x_norm_2d, out=dW_fg_buf[s_idx:e_idx])
-                            else:
-                                dW_fg_buf[s_idx:e_idx].zero_()
-                        dW_fg = _te_cast_if_needed(dW_fg_buf, ctx.w_fg_dtype)
             else:
                 if ctx.needs_dx_norm:
                     for dy_2d, w_slice in ((df0_2d, w_f_c), (dg0_2d, w_g_c)):
@@ -1110,18 +1614,38 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
             d_ln_w = None
             if ctx.fuses_in_norm:
                 if (ctx.requires_dgrad or ctx.requires_ln_wgrad) and dx_norm_2d is not None:
-                    dx_2d, d_ln_w_raw = _te_tex.rmsnorm_bwd(
-                        dx_norm_2d,
-                        inp_2d,
-                        rsigma,
-                        ln_w_cast,
-                        ctx.bwd_ln_sm_margin,
-                        ctx.zero_centered_gamma,
-                    )
-                    if ctx.requires_dgrad:
-                        dx = _te_cast_if_needed(dx_2d, ctx.inp_dtype).view(ctx.inp_shape)
-                    if ctx.requires_ln_wgrad and ctx.ln_w_dtype is not None:
-                        d_ln_w = _te_cast_if_needed(d_ln_w_raw, ctx.ln_w_dtype)
+                    if (
+                        ctx.fused_frontend_norm_enabled
+                        and _COMPRESSED_MLP_TRITON_OK
+                        and not ctx.zero_centered_gamma
+                        and dx_norm_2d.is_cuda
+                        and int(dx_norm_2d.shape[-1]) <= 4096
+                    ):
+                        dx_2d, d_ln_w = gdn2_frontend_rmsnorm_bwd(
+                            dx_norm_2d,
+                            inp_2d,
+                            ln_w_cast,
+                            rsigma,
+                            ln_weight_param=ctx.ln_weight_param,
+                            ln_w_dtype=ctx.ln_w_dtype,
+                            requires_dgrad=ctx.requires_dgrad,
+                            requires_ln_wgrad=ctx.requires_ln_wgrad,
+                        )
+                        if ctx.requires_dgrad and dx_2d is not None:
+                            dx = _te_cast_if_needed(dx_2d, ctx.inp_dtype).view(ctx.inp_shape)
+                    else:
+                        dx_2d, d_ln_w_raw = _te_tex.rmsnorm_bwd(
+                            dx_norm_2d,
+                            inp_2d,
+                            rsigma,
+                            ln_w_cast,
+                            ctx.bwd_ln_sm_margin,
+                            ctx.zero_centered_gamma,
+                        )
+                        if ctx.requires_dgrad:
+                            dx = _te_cast_if_needed(dx_2d, ctx.inp_dtype).view(ctx.inp_shape)
+                        if ctx.requires_ln_wgrad and ctx.ln_w_dtype is not None:
+                            d_ln_w = _te_cast_if_needed(d_ln_w_raw, ctx.ln_w_dtype)
                 if rsigma is not None:
                     _te_clear_tensor_data(rsigma)
             elif ctx.requires_dgrad and dx_norm_2d is not None:

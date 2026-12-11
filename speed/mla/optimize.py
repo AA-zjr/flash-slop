@@ -374,15 +374,43 @@ def _opt_fused_pipeline_logical(self: NativeMLASelfAttention, x, memory=None, ma
     return run_fused_mla_logical_chunk(self, x, memory=memory, max_history_tokens=max_history_tokens)
 
 
+def _iter_mla_with_blocks(root: nn.Module) -> list[tuple[nn.Module | None, NativeMLASelfAttention]]:
+    if isinstance(root, NativeMLASelfAttention):
+        return [(None, root)]
+    found: list[tuple[nn.Module | None, NativeMLASelfAttention]] = []
+    seen: set[int] = set()
+    for _, mod in root.named_modules():
+        attn = getattr(mod, "attn", None)
+        if isinstance(attn, NativeMLASelfAttention) and id(attn) not in seen:
+            seen.add(id(attn))
+            found.append((mod, attn))
+    for _, mod in root.named_modules():
+        if isinstance(mod, NativeMLASelfAttention) and id(mod) not in seen:
+            seen.add(id(mod))
+            found.append((None, mod))
+    return found
+
+
+def _resolve_mla_fuse_in_norm() -> bool:
+    raw = os.environ.get("MLA_FUSE_IN_NORM", "auto").strip().lower()
+    if raw in ("auto", "1"):
+        return True
+    if raw == "0":
+        return False
+    raise RuntimeError(f"MLA_FUSE_IN_NORM must be auto|0|1, got {raw!r}")
+
+
 def install_mla_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
     """Install RMSNorm, Triton RoPE/Pack/Gate, FlashAttn/Landmark/HISA/Unified onto native MLA."""
-    modules = (
-        [root]
-        if isinstance(root, NativeMLASelfAttention)
-        else [m for _, m in root.named_modules() if isinstance(m, NativeMLASelfAttention)]
-    )
-    if not modules:
-        return {"mla_layers": 0, "rmsnorm_upgraded": 0, "unified": False, "fused_pipeline": False}
+    pairs = _iter_mla_with_blocks(root)
+    if not pairs:
+        return {
+            "mla_layers": 0,
+            "rmsnorm_upgraded": 0,
+            "unified": False,
+            "fused_pipeline": False,
+            "fused_in_norm": 0,
+        }
 
     if bool(getattr(config, "hisa_enabled", False)):
         from speed.landmark.hisa_training import validate_hisa_config
@@ -393,12 +421,14 @@ def install_mla_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
     recompute_policy = str(getattr(config, "mla_recompute_prefix", "auto")).lower()
     use_unified = os.environ.get("LANDMARK_MLA_UNIFIED", "0") == "1"
     use_fused_pipeline = (not use_unified) and (os.environ.get("MLA_FUSED_PIPELINE", "1") == "1")
+    want_fuse_in_norm = use_fused_pipeline and _resolve_mla_fuse_in_norm()
 
     rmsnorm_upgraded = 0
-    for attn in modules:
+    fused_in_norm = 0
+    for block, attn in pairs:
         rmsnorm_upgraded += install_rmsnorm_optimizations(attn, fuse_rmsnorm=fuse_rmsnorm)
         attn.recompute_prefix_policy = recompute_policy
-        attn._total_mla_layers = len(modules)
+        attn._total_mla_layers = len(pairs)
         attn._apply_rope = types.MethodType(_opt_apply_rope, attn)
         attn._pack_qk = types.MethodType(_opt_pack_qk, attn)
         attn._pack_qkv_heads = types.MethodType(_opt_pack_qkv_heads, attn)
@@ -412,10 +442,32 @@ def install_mla_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
             attn.forward = types.MethodType(_opt_fused_pipeline_forward, attn)
             attn.forward_logical_chunk = types.MethodType(_opt_fused_pipeline_logical, attn)
 
+        if want_fuse_in_norm and block is not None and not bool(getattr(block, "is_mtp_block", False)):
+            ln_1 = getattr(block, "ln_1", None)
+            can_fuse_norm = (
+                attn.landmark_enabled
+                and attn.use_nope
+                and attn.q_rank > 0
+                and ln_1 is not None
+                and not isinstance(ln_1, nn.Identity)
+                and hasattr(ln_1, "weight")
+                and hasattr(ln_1, "eps")
+                and not bool(getattr(ln_1, "zero_centered_gamma", False))
+            )
+            if can_fuse_norm:
+                # 1-tuple holder avoids registering block.ln_1 as a duplicate submodule (state_dict invariant!)
+                attn._in_norm_holder = (ln_1,)
+                block.attn_fuses_norm = True
+                fused_in_norm += 1
+        elif block is not None and getattr(attn, "_in_norm_holder", None) is not None:
+            attn._in_norm_holder = None
+            block.attn_fuses_norm = False
+
     return {
-        "mla_layers": len(modules),
+        "mla_layers": len(pairs),
         "rmsnorm_upgraded": rmsnorm_upgraded,
         "unified": use_unified,
         "fused_pipeline": use_fused_pipeline,
         "recompute_prefix_policy": recompute_policy,
+        "fused_in_norm": fused_in_norm,
     }

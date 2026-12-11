@@ -8,6 +8,14 @@ import torch
 import torch.nn.functional as F
 
 from ..native import GDN2Attention, gdn2_log_gate, gdn2_recurrent_reference
+from .frontend_fusion import (
+    lowrank_dgrad_dual,
+    lowrank_dgrad_single,
+    lowrank_up_dual,
+    lowrank_up_single,
+    lowrank_wgrad_dual,
+    lowrank_wgrad_single,
+)
 from .chunk_gdn2 import (
     FLA_GDN2_IMPORT_ERROR,
     FLA_GDN2_RECURRENT_SUPPORTS_GATE_FUSION,
@@ -86,6 +94,16 @@ def _ensure_inner_contiguous(t: torch.Tensor) -> torch.Tensor:
     return t if t.is_contiguous() else t.contiguous()
 
 
+def _ensure_2d_mm_compatible(t: torch.Tensor) -> torch.Tensor:
+    """Keep zero-copy strided 3D/2D views (e.g. fgbw_down slices) that reshape to 2D for cuBLAS."""
+    if t.stride(-1) == 1:
+        if t.ndim == 2:
+            return t
+        if t.ndim == 3 and (t.size(0) <= 1 or t.stride(0) == t.size(1) * t.stride(1)):
+            return t
+    return t if t.is_contiguous() else t.contiguous()
+
+
 def _l2norm(t: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     t_f = t.float()
     return (t_f * torch.rsqrt((t_f * t_f).sum(dim=-1, keepdim=True) + eps)).to(t.dtype)
@@ -113,6 +131,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
         lr_g_weight=None,
         lr_g_bias=None,
         lr_gate_recompute=False,
+        lr_param_refs=None,
     ):
         lr_gate_recompute = bool(lr_gate_recompute)
         outer_ckpt_exclude_o = bool(outer_ckpt_exclude_o)
@@ -131,19 +150,22 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 f"GDN2_OUTER_SAVE_O_FOR_REPLAY must be auto|0|1, got {save_o_env!r}"
             )
 
-        q, k, v, g = (_ensure_contiguous(t) for t in (q, k, v, g))
+        q, k, v = (_ensure_contiguous(t) for t in (q, k, v))
         if lr_gate_recompute:
-            b = _ensure_contiguous(b)
-            w = _ensure_contiguous(w)
-        elif use_bw_sigmoid_in_kernel:
-            b = _ensure_inner_contiguous(b)
-            w = _ensure_inner_contiguous(w)
+            g = _ensure_2d_mm_compatible(g)
+            b = _ensure_2d_mm_compatible(b)
+            w = _ensure_2d_mm_compatible(w)
         else:
-            b = _ensure_contiguous(b)
-            w = _ensure_contiguous(w)
+            g = _ensure_contiguous(g)
+            if use_bw_sigmoid_in_kernel:
+                b = _ensure_inner_contiguous(b)
+                w = _ensure_inner_contiguous(w)
+            else:
+                b = _ensure_contiguous(b)
+                w = _ensure_contiguous(w)
         fuse_o_norm = out_gate is not None and out_norm_weight is not None
         if fuse_o_norm:
-            out_gate = _ensure_contiguous(out_gate)
+            out_gate = _ensure_2d_mm_compatible(out_gate) if lr_gate_recompute else _ensure_contiguous(out_gate)
             out_norm_weight = _ensure_contiguous(out_norm_weight)
         if lr_gate_recompute and not (
             fuse_o_norm
@@ -194,10 +216,13 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             b0_2d = (b if b.dtype == run_dtype else b.to(run_dtype)).reshape(-1, b.shape[-1])
             w0_2d = (w if w.dtype == run_dtype else w.to(run_dtype)).reshape(-1, w.shape[-1])
             g0_2d = (out_gate if out_gate.dtype == run_dtype else out_gate.to(run_dtype)).reshape(-1, out_gate.shape[-1])
-            g_fwd = torch.mm(f0_2d, fw.t()).view(B_s, T_s, H_s, K_s)
-            b_fwd = torch.mm(b0_2d, bw_mat.t()).view(B_s, T_s, H_s, K_s)
-            w_fwd = torch.mm(w0_2d, ww.t()).view(B_s, T_s, HV_s, V_s)
-            out_gate_fwd = F.linear(g0_2d, gw, gb).view(B_s, T_s, HV_s, V_s)
+            g_fwd_2d, b_fwd_2d = lowrank_up_dual(f0_2d, fw, b0_2d, bw_mat)
+            g_fwd = g_fwd_2d.view(B_s, T_s, H_s, K_s)
+            b_fwd = b_fwd_2d.view(B_s, T_s, H_s, K_s)
+            w_fwd_2d, out_gate_fwd_2d = lowrank_up_dual(w0_2d, ww, g0_2d, gw, bias1=gb)
+            w_fwd = w_fwd_2d.view(B_s, T_s, HV_s, V_s)
+            out_gate_fwd = out_gate_fwd_2d.view(B_s, T_s, HV_s, V_s)
+            del g_fwd_2d, b_fwd_2d, w_fwd_2d, out_gate_fwd_2d
             o_pre, y_norm, rstd_norm, final_state, g_cumsum, Aqk, Akk, w_wy, u_wy, qg, kg, v_new, h, init_s = fla_chunk_gdn2_fwd(
                 q=q, k=k, v=v, g=g_fwd, b=b_fwd, w_gate=w_fwd,
                 scale=scale, initial_state=initial_state, output_final_state=output_final_state,
@@ -383,6 +408,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             orig_init_dtype, retain_direct, retain_h_only, bool(use_bw_sigmoid_in_kernel),
             float(b_scale), fuse_o_norm, lr_gate_recompute,
         )
+        ctx.lr_param_refs = lr_param_refs
         return (ret_out if ret_out.dtype == q.dtype else ret_out.type_as(q)), final_state
 
     @staticmethod
@@ -438,25 +464,58 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 )
 
         if do is None and dht is None:
-            return (None,) * 30
+            return (None,) * 31
 
         dht = None if dht is None else _ensure_contiguous(dht)
 
         if lr_gate_recompute:
+            from speed.fp8.compressed_mlp import bf16_bias_wgrad_inplace_or_return
+
+            f_param, b_param, w_param, g_param, gb_param = (
+                ctx.lr_param_refs
+                if getattr(ctx, "lr_param_refs", None) is not None
+                else (None, None, None, None, None)
+            )
             run_dtype = q.dtype
             B_s, T_s, H_s, K_s = q.shape
             HV_s, V_s = v.shape[2], v.shape[3]
+            M_s = B_s * T_s
+            df_c = int(g_in.shape[-1])
+            db_c = int(b.shape[-1])
+            dw_c = int(w.shape[-1])
+            dg_c = int(out_gate.shape[-1])
+            use_packed_dfgbw = bool(
+                ctx.needs_input_grad[3]
+                and ctx.needs_input_grad[4]
+                and ctx.needs_input_grad[5]
+                and ctx.needs_input_grad[18]
+                and g_in.dtype == run_dtype
+                and b.dtype == run_dtype
+                and w.dtype == run_dtype
+                and out_gate.dtype == run_dtype
+            )
+            dfgbw_buf = (
+                torch.empty((M_s, df_c + db_c + dw_c + dg_c), device=q.device, dtype=run_dtype)
+                if use_packed_dfgbw
+                else None
+            )
+
             gw = lr_g_weight if lr_g_weight.dtype == run_dtype else lr_g_weight.to(run_dtype)
             gb = None if lr_g_bias is None else (lr_g_bias if lr_g_bias.dtype == run_dtype else lr_g_bias.to(run_dtype))
-            g0_2d = (out_gate if out_gate.dtype == run_dtype else out_gate.to(run_dtype)).reshape(-1, out_gate.shape[-1])
+            g0_2d = (out_gate if out_gate.dtype == run_dtype else out_gate.to(run_dtype)).reshape(-1, dg_c)
             if do is None:
                 do_core = torch.zeros(v.shape, device=v.device, dtype=q.dtype)
-                d_out_gate_ret = torch.zeros_like(out_gate) if ctx.needs_input_grad[18] else None
+                if dfgbw_buf is not None:
+                    dg_slot = dfgbw_buf[:, df_c + db_c + dw_c : df_c + db_c + dw_c + dg_c]
+                    dg_slot.zero_()
+                    d_out_gate_ret = dg_slot.view(B_s, T_s, dg_c)
+                else:
+                    d_out_gate_ret = torch.zeros_like(out_gate) if ctx.needs_input_grad[18] else None
                 d_out_norm_w = torch.zeros_like(out_norm_weight) if ctx.needs_input_grad[19] else None
                 dg_w = torch.zeros_like(lr_g_weight) if ctx.needs_input_grad[27] else None
                 dg_b = torch.zeros_like(lr_g_bias) if (lr_g_bias is not None and ctx.needs_input_grad[28]) else None
             else:
-                out_gate_full = F.linear(g0_2d, gw, gb).view(B_s, T_s, HV_s, V_s)
+                out_gate_full = lowrank_up_single(g0_2d, gw, bias=gb).view(B_s, T_s, HV_s, V_s)
                 do_core, d_out_gate_full, d_out_norm_w = headwise_rmsnorm_gated_bwd_direct(
                     do, o_pre, out_gate_full, out_norm_weight, rstd_norm,
                 )
@@ -464,37 +523,52 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 dg_out_2d = (
                     d_out_gate_full if d_out_gate_full.dtype == run_dtype else d_out_gate_full.to(run_dtype)
                 ).reshape(-1, HV_s * V_s)
+                if dg_out_2d.stride(-1) != 1:
+                    dg_out_2d = dg_out_2d.contiguous()
                 del d_out_gate_full
                 if ctx.needs_input_grad[18]:
-                    d_out_gate_ret = torch.mm(dg_out_2d, gw).view_as(out_gate)
-                    if d_out_gate_ret.dtype != out_gate.dtype:
-                        d_out_gate_ret = d_out_gate_ret.to(out_gate.dtype)
+                    if dfgbw_buf is not None:
+                        dg_slot = dfgbw_buf[:, df_c + db_c + dw_c : df_c + db_c + dw_c + dg_c]
+                        lowrank_dgrad_single(dg_out_2d, gw, out=dg_slot)
+                        d_out_gate_ret = dg_slot.view(B_s, T_s, dg_c)
+                    else:
+                        d_out_gate_ret = lowrank_dgrad_single(dg_out_2d, gw).view_as(out_gate)
+                        if d_out_gate_ret.dtype != out_gate.dtype:
+                            d_out_gate_ret = d_out_gate_ret.to(out_gate.dtype)
                 else:
                     d_out_gate_ret = None
+                need_dg_b = lr_g_bias is not None and ctx.needs_input_grad[28]
                 if ctx.needs_input_grad[27]:
-                    dg_w = torch.mm(dg_out_2d.t(), g0_2d)
-                    if dg_w.dtype != lr_g_weight.dtype:
-                        dg_w = dg_w.to(lr_g_weight.dtype)
+                    dg_w, dg_b = lowrank_wgrad_single(
+                        dg_out_2d,
+                        g0_2d,
+                        g_param,
+                        out_dtype=lr_g_weight.dtype,
+                        need_bias=need_dg_b,
+                        bias_param=gb_param,
+                        bias_out_dtype=lr_g_bias.dtype if lr_g_bias is not None else None,
+                    )
                 else:
                     dg_w = None
-                if lr_g_bias is not None and ctx.needs_input_grad[28]:
-                    dg_b = dg_out_2d.float().sum(dim=0)
-                    if dg_b.dtype != lr_g_bias.dtype:
-                        dg_b = dg_b.to(lr_g_bias.dtype)
-                else:
-                    dg_b = None
+                    dg_b = (
+                        bf16_bias_wgrad_inplace_or_return(dg_out_2d, gb_param, out_dtype=lr_g_bias.dtype)
+                        if need_dg_b
+                        else None
+                    )
                 del dg_out_2d
             del g0_2d, gw, gb
 
             fw = lr_f_weight if lr_f_weight.dtype == run_dtype else lr_f_weight.to(run_dtype)
             bw_mat = lr_b_weight if lr_b_weight.dtype == run_dtype else lr_b_weight.to(run_dtype)
             ww = lr_w_weight if lr_w_weight.dtype == run_dtype else lr_w_weight.to(run_dtype)
-            f0_2d = (g_in if g_in.dtype == run_dtype else g_in.to(run_dtype)).reshape(-1, g_in.shape[-1])
-            b0_2d = (b if b.dtype == run_dtype else b.to(run_dtype)).reshape(-1, b.shape[-1])
-            w0_2d = (w if w.dtype == run_dtype else w.to(run_dtype)).reshape(-1, w.shape[-1])
-            g_full = torch.mm(f0_2d, fw.t()).view(B_s, T_s, H_s, K_s)
-            b_full = torch.mm(b0_2d, bw_mat.t()).view(B_s, T_s, H_s, K_s)
-            w_full = torch.mm(w0_2d, ww.t()).view(B_s, T_s, HV_s, V_s)
+            f0_2d = (g_in if g_in.dtype == run_dtype else g_in.to(run_dtype)).reshape(-1, df_c)
+            b0_2d = (b if b.dtype == run_dtype else b.to(run_dtype)).reshape(-1, db_c)
+            w0_2d = (w if w.dtype == run_dtype else w.to(run_dtype)).reshape(-1, dw_c)
+            g_full_2d, b_full_2d = lowrank_up_dual(f0_2d, fw, b0_2d, bw_mat)
+            g_full = g_full_2d.view(B_s, T_s, H_s, K_s)
+            b_full = b_full_2d.view(B_s, T_s, H_s, K_s)
+            w_full = lowrank_up_single(w0_2d, ww).view(B_s, T_s, HV_s, V_s)
+            del g_full_2d, b_full_2d
             dq, dk, dv, db_full, dw_full, dg_full, dh0, dA, dbias = fla_chunk_gdn2_bwd(
                 q=q, k=k, v=v, b=b_full, w_gate=w_full, Aqk=Aqk, Akk=Akk,
                 scale=scale, initial_state=init_s, do=do_core, dht=dht,
@@ -509,49 +583,92 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             del g_full, b_full, w_full
 
             dg_2d = (dg_full if dg_full.dtype == run_dtype else dg_full.to(run_dtype)).reshape(-1, H_s * K_s)
+            if dg_2d.stride(-1) != 1:
+                dg_2d = dg_2d.contiguous()
             del dg_full
-            if ctx.needs_input_grad[3]:
-                dg_ret = torch.mm(dg_2d, fw).view_as(g_in)
-                if dg_ret.dtype != g_in.dtype:
-                    dg_ret = dg_ret.to(g_in.dtype)
+            db_2d = (db_full if db_full.dtype == run_dtype else db_full.to(run_dtype)).reshape(-1, H_s * K_s)
+            if db_2d.stride(-1) != 1:
+                db_2d = db_2d.contiguous()
+            del db_full
+
+            need_dg_ret = ctx.needs_input_grad[3]
+            need_db_ret = ctx.needs_input_grad[4]
+            if need_dg_ret and need_db_ret:
+                if dfgbw_buf is not None:
+                    df_slot = dfgbw_buf[:, 0:df_c]
+                    db_slot = dfgbw_buf[:, df_c : df_c + db_c]
+                    lowrank_dgrad_dual(dg_2d, fw, db_2d, bw_mat, out0=df_slot, out1=db_slot)
+                    dg_ret = df_slot.view(B_s, T_s, df_c)
+                    db_ret = db_slot.view(B_s, T_s, db_c)
+                else:
+                    dg_ret_2d, db_ret_2d = lowrank_dgrad_dual(dg_2d, fw, db_2d, bw_mat)
+                    dg_ret = dg_ret_2d.view_as(g_in)
+                    db_ret = db_ret_2d.view_as(b)
+                    if dg_ret.dtype != g_in.dtype:
+                        dg_ret = dg_ret.to(g_in.dtype)
+                    if db_ret.dtype != b.dtype:
+                        db_ret = db_ret.to(b.dtype)
             else:
-                dg_ret = None
-            if ctx.needs_input_grad[24]:
-                df_w = torch.mm(dg_2d.t(), f0_2d)
-                if df_w.dtype != lr_f_weight.dtype:
-                    df_w = df_w.to(lr_f_weight.dtype)
+                if need_dg_ret:
+                    if dfgbw_buf is not None:
+                        df_slot = dfgbw_buf[:, 0:df_c]
+                        lowrank_dgrad_single(dg_2d, fw, out=df_slot)
+                        dg_ret = df_slot.view(B_s, T_s, df_c)
+                    else:
+                        dg_ret = lowrank_dgrad_single(dg_2d, fw).view_as(g_in)
+                        if dg_ret.dtype != g_in.dtype:
+                            dg_ret = dg_ret.to(g_in.dtype)
+                else:
+                    dg_ret = None
+                if need_db_ret:
+                    if dfgbw_buf is not None:
+                        db_slot = dfgbw_buf[:, df_c : df_c + db_c]
+                        lowrank_dgrad_single(db_2d, bw_mat, out=db_slot)
+                        db_ret = db_slot.view(B_s, T_s, db_c)
+                    else:
+                        db_ret = lowrank_dgrad_single(db_2d, bw_mat).view_as(b)
+                        if db_ret.dtype != b.dtype:
+                            db_ret = db_ret.to(b.dtype)
+                else:
+                    db_ret = None
+
+            need_df_w = ctx.needs_input_grad[24]
+            need_db_w = ctx.needs_input_grad[25]
+            if need_df_w and need_db_w:
+                df_w, db_w, _ = lowrank_wgrad_dual(
+                    dg_2d, f0_2d, f_param,
+                    db_2d, b0_2d, b_param,
+                    out_dtype0=lr_f_weight.dtype,
+                    out_dtype1=lr_b_weight.dtype,
+                )
+            elif need_df_w:
+                df_w, _ = lowrank_wgrad_single(dg_2d, f0_2d, f_param, out_dtype=lr_f_weight.dtype)
+                db_w = None
+            elif need_db_w:
+                df_w = None
+                db_w, _ = lowrank_wgrad_single(db_2d, b0_2d, b_param, out_dtype=lr_b_weight.dtype)
             else:
                 df_w = None
-            del dg_2d, f0_2d, fw
-
-            db_2d = (db_full if db_full.dtype == run_dtype else db_full.to(run_dtype)).reshape(-1, H_s * K_s)
-            del db_full
-            if ctx.needs_input_grad[4]:
-                db_ret = torch.mm(db_2d, bw_mat).view_as(b)
-                if db_ret.dtype != b.dtype:
-                    db_ret = db_ret.to(b.dtype)
-            else:
-                db_ret = None
-            if ctx.needs_input_grad[25]:
-                db_w = torch.mm(db_2d.t(), b0_2d)
-                if db_w.dtype != lr_b_weight.dtype:
-                    db_w = db_w.to(lr_b_weight.dtype)
-            else:
                 db_w = None
-            del db_2d, b0_2d, bw_mat
+            del dg_2d, db_2d, f0_2d, b0_2d, fw, bw_mat
 
             dw_2d = (dw_full if dw_full.dtype == run_dtype else dw_full.to(run_dtype)).reshape(-1, HV_s * V_s)
+            if dw_2d.stride(-1) != 1:
+                dw_2d = dw_2d.contiguous()
             del dw_full
             if ctx.needs_input_grad[5]:
-                dw_ret = torch.mm(dw_2d, ww).view_as(w)
-                if dw_ret.dtype != w.dtype:
-                    dw_ret = dw_ret.to(w.dtype)
+                if dfgbw_buf is not None:
+                    dw_slot = dfgbw_buf[:, df_c + db_c : df_c + db_c + dw_c]
+                    lowrank_dgrad_single(dw_2d, ww, out=dw_slot)
+                    dw_ret = dw_slot.view(B_s, T_s, dw_c)
+                else:
+                    dw_ret = lowrank_dgrad_single(dw_2d, ww).view_as(w)
+                    if dw_ret.dtype != w.dtype:
+                        dw_ret = dw_ret.to(w.dtype)
             else:
                 dw_ret = None
             if ctx.needs_input_grad[26]:
-                dw_w = torch.mm(dw_2d.t(), w0_2d)
-                if dw_w.dtype != lr_w_weight.dtype:
-                    dw_w = dw_w.to(lr_w_weight.dtype)
+                dw_w, _ = lowrank_wgrad_single(dw_2d, w0_2d, w_param, out_dtype=lr_w_weight.dtype)
             else:
                 dw_w = None
             del dw_2d, w0_2d, ww
@@ -571,7 +688,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 None, dh0, None, None, None, None, None, None,
                 None, None, d_out_gate_ret, d_out_norm_w, None, None,
                 None, None,
-                df_w, db_w, dw_w, dg_w, dg_b, None,
+                df_w, db_w, dw_w, dg_w, dg_b, None, None,
             )
 
         d_out_gate = None
@@ -615,7 +732,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             db.to(b.dtype), dw.to(w.dtype), dA, dbias,
             None, dh0, None, None, None, None, None, None,
             None, None, d_out_gate, d_out_norm_w, None, None,
-            None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None,
         )
 
 
@@ -836,6 +953,11 @@ def chunk_gdn2_core(
             self.g_up.weight if lowrank_gate_recompute else None,
             self.g_up.bias if lowrank_gate_recompute else None,
             bool(lowrank_gate_recompute),
+            (
+                (self.f_up.weight, self.b_up.weight, self.w_up.weight, self.g_up.weight, self.g_up.bias)
+                if lowrank_gate_recompute
+                else None
+            ),
         )
         if out_gate is not None and not fuse_o_norm:
             o_ret = self.o_norm(o_ret, out_gate)

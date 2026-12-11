@@ -157,6 +157,83 @@ def _mla_gate_fwd_kernel(
 
 
 @triton.jit(do_not_specialize=["M", "T", "stride_y_b", "stride_y_t", "stride_y_h", "stride_g_b", "stride_g_t", "stride_g_h"])
+def _mla_gate_fp8_fwd_kernel(
+    y_ptr,
+    gate_ptr,
+    scale_ptr,
+    amax_i32_ptr,
+    gated_e4m3_ptr,
+    M,
+    T,
+    stride_y_b,
+    stride_y_t,
+    stride_y_h,
+    stride_g_b,
+    stride_g_t,
+    stride_g_h,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    GATE_KIND: tl.constexpr,
+    NS_SIGMOID: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """SM89+ zero-copy strided gate forward -> rowwise E4M3 + DelayedScaling amax update."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    dims = tl.arange(0, BLOCK_D)
+    m_r = rows < M
+    m_d = dims < D
+    m_rd = m_r[:, None] & m_d[None, :]
+
+    b = rows // T
+    t = rows - b * T
+    y_off = b[:, None] * stride_y_b + t[:, None] * stride_y_t + pid_h * stride_y_h + dims[None, :]
+    y = tl.load(y_ptr + y_off, mask=m_rd, other=0.0).to(tl.float32)
+
+    if GATE_KIND == 0:
+        raw = tl.load(gate_ptr + b * stride_g_b + t * stride_g_t + pid_h * stride_g_h, mask=m_r, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = (0.5 + 0.5 * sig if NS_SIGMOID else sig)[:, None]
+    elif GATE_KIND == 1:
+        raw = tl.load(gate_ptr + b * stride_g_b + t * stride_g_t, mask=m_r, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = (0.5 + 0.5 * sig if NS_SIGMOID else sig)[:, None]
+    elif GATE_KIND == 2:
+        g_off = b[:, None] * stride_g_b + t[:, None] * stride_g_t + pid_h * stride_g_h + dims[None, :]
+        raw = tl.load(gate_ptr + g_off, mask=m_rd, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
+    else:
+        g_off = b[:, None] * stride_g_b + t[:, None] * stride_g_t + dims[None, :]
+        raw = tl.load(gate_ptr + g_off, mask=m_rd, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(raw)
+        gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
+
+    # Match TE BF16 rounding boundary before amax & E4M3 quantization
+    gated_bf16 = (y * gate).to(y_ptr.dtype.element_ty)
+    gated_f = gated_bf16.to(tl.float32)
+
+    cta_amax = tl.max(tl.max(tl.where(m_rd, tl.abs(gated_f), 0.0), axis=1), axis=0)
+    amax_i32 = cta_amax.to(tl.int32, bitcast=True)
+    if amax_i32 > tl.load(amax_i32_ptr, cache_modifier=".cg"):
+        tl.atomic_max(amax_i32_ptr, amax_i32)
+
+    scale = tl.load(scale_ptr).to(tl.float32)
+    yq_u32 = tl.inline_asm_elementwise(
+        asm="{ .reg .b16 tmp; cvt.rn.satfinite.e4m3x2.f32 tmp, $1, $1; cvt.u32.u16 $0, tmp; }",
+        constraints="=r,f",
+        args=[gated_f * scale],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    )
+    out_off = rows[:, None] * (H * D) + pid_h * D + dims[None, :]
+    tl.store(gated_e4m3_ptr + out_off, yq_u32.to(tl.uint8), mask=m_rd)
+
+
+@triton.jit(do_not_specialize=["M", "T", "stride_y_b", "stride_y_t", "stride_y_h", "stride_g_b", "stride_g_t", "stride_g_h"])
 def _fused_gate_linear_fwd_kernel(
     y_ptr,
     gate_ptr,
@@ -257,6 +334,7 @@ def _fused_gate_bwd_kernel(
     grad_y_out_ptr,
     grad_gate_out_ptr,
     delta_out_ptr,
+    o_in_scale_ptr,
     M,
     T,
     stride_y_b,
@@ -278,6 +356,7 @@ def _fused_gate_bwd_kernel(
     COMPUTE_DELTA: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    FP8_GATED_COL: tl.constexpr = False,
 ):
     """Single-pass strided fused gate backward:
     - Reads strided y (BSHD or BHTD view) & strided gate_score (directly inside qkv_latent)
@@ -325,9 +404,23 @@ def _fused_gate_bwd_kernel(
         gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
         deriv = (0.5 if NS_SIGMOID else 1.0) * sig * (1.0 - sig)
 
-    gated = (y * gate).to(gated_out_ptr.dtype.element_ty)
+    gated_bf16 = (y * gate).to(y_ptr.dtype.element_ty)
     grad_y_cast = (gg * gate).to(grad_y_out_ptr.dtype.element_ty)
-    tl.store(gated_out_ptr + contig_off, gated, mask=m_rd)
+    if FP8_GATED_COL:
+        scale_o = tl.load(o_in_scale_ptr).to(tl.float32)
+        gq_u32 = tl.inline_asm_elementwise(
+            asm="{ .reg .b16 tmp; cvt.rn.satfinite.e4m3x2.f32 tmp, $1, $1; cvt.u32.u16 $0, tmp; }",
+            constraints="=r,f",
+            args=[gated_bf16.to(tl.float32) * scale_o],
+            dtype=tl.int32,
+            is_pure=True,
+            pack=1,
+        )
+        gq_t = tl.trans(gq_u32.to(tl.uint8))
+        col_off = (pid_h * D + dims[:, None]).to(tl.int64) * M + rows[None, :]
+        tl.store(gated_out_ptr + col_off, gq_t, mask=m_d[:, None] & m_r[None, :])
+    else:
+        tl.store(gated_out_ptr + contig_off, gated_bf16.to(gated_out_ptr.dtype.element_ty), mask=m_rd)
     gy_off = b[:, None] * stride_gy_b + t[:, None] * stride_gy_t + pid_h * stride_gy_h + dims[None, :]
     tl.store(grad_y_out_ptr + gy_off, grad_y_cast, mask=m_rd)
 
@@ -411,6 +504,49 @@ def launch_strided_gate_fwd(
     return gated
 
 
+def launch_strided_gate_fp8_fwd(
+    y: torch.Tensor,
+    gate_score: torch.Tensor,
+    scale: torch.Tensor,
+    amax_i32: torch.Tensor,
+    *,
+    kind: int,
+    activation: str,
+) -> torch.Tensor:
+    """Compute gated = y * act(gate_score) -> rowwise E4M3 [M, H*D] + amax update on SM89+."""
+    y_s = _norm_strided_y(y)
+    g_s = _norm_strided_gate(gate_score, kind)
+    B, T, H, D = y_s.shape
+    M = B * T
+    gated_e4m3 = torch.empty((M, H * D), device=y_s.device, dtype=torch.float8_e4m3fn)
+    block_d = 1 << (D - 1).bit_length()
+    block_m = 16 if block_d <= 128 else 8
+    grid = (triton.cdiv(M, block_m), H)
+    _mla_gate_fp8_fwd_kernel[grid](
+        y_s,
+        g_s,
+        scale,
+        amax_i32,
+        gated_e4m3.view(torch.uint8),
+        M,
+        T,
+        y_s.stride(0),
+        y_s.stride(1),
+        y_s.stride(2),
+        g_s.stride(0),
+        g_s.stride(1),
+        g_s.stride(2),
+        H=H,
+        D=D,
+        GATE_KIND=int(kind),
+        NS_SIGMOID=(str(activation) == "ns_sigmoid"),
+        BLOCK_M=block_m,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return gated_e4m3
+
+
 def launch_strided_gate_bwd(
     y: torch.Tensor,
     grad_gated: torch.Tensor,
@@ -421,10 +557,12 @@ def launch_strided_gate_bwd(
     grad_y_out: torch.Tensor | None = None,
     grad_gate_out: torch.Tensor | None = None,
     compute_delta: bool = False,
+    fp8_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Run strided single-pass gate backward with optional in-register Landmark Delta
-    and optional direct scatter of grad_gate into a pre-allocated buffer (e.g. dqkv_latent).
-    Returns (gated_2d, grad_y, grad_gate, delta_or_None).
+    """Run strided single-pass gate backward with optional in-register Landmark Delta,
+    optional direct scatter of grad_gate into a pre-allocated buffer (e.g. dqkv_latent),
+    and optional SM89+ transposed FP8 E4M3 columnwise gated output [H*D, M] for o_proj wgrad.
+    Returns (gated_2d_or_col_e4m3, grad_y, grad_gate, delta_or_None).
     """
     y_s = _norm_strided_y(y)
     g_s = _norm_strided_gate(gate_score, kind)
@@ -432,7 +570,15 @@ def launch_strided_gate_bwd(
     M, K = B * T, H * D
     grad_gated_c = grad_gated.reshape(M, K).contiguous()
     block_d = 1 << (D - 1).bit_length()
-    gated = torch.empty((M, K), device=y_s.device, dtype=y_s.dtype)
+    use_fp8_col = fp8_scale is not None
+    if use_fp8_col:
+        gated = torch.empty((K, M), device=y_s.device, dtype=torch.float8_e4m3fn)
+        gated_out_ptr = gated.view(torch.uint8)
+        o_scale_ptr = fp8_scale
+    else:
+        gated = torch.empty((M, K), device=y_s.device, dtype=y_s.dtype)
+        gated_out_ptr = gated
+        o_scale_ptr = y_s  # dummy non-null pointer (never accessed when FP8_GATED_COL=False)
     if grad_y_out is None:
         grad_y_buf = torch.empty((B, T, H, D), device=y_s.device, dtype=y_s.dtype)
     else:
@@ -464,16 +610,20 @@ def launch_strided_gate_bwd(
         delta_buf = None
         delta_ptr = y_s  # dummy non-null pointer (never accessed when COMPUTE_DELTA=False)
 
-    block_m = 8 if block_d <= 128 else 4
+    if use_fp8_col:
+        block_m = 16 if block_d <= 128 else 8
+    else:
+        block_m = 8 if block_d <= 128 else 4
     grid = (triton.cdiv(M, block_m), H)
     _fused_gate_bwd_kernel[grid](
         y_s,
         grad_gated_c,
         g_s,
-        gated,
+        gated_out_ptr,
         grad_y_buf,
         gg_buf,
         delta_ptr,
+        o_scale_ptr,
         M,
         T,
         y_s.stride(0),
@@ -495,6 +645,7 @@ def launch_strided_gate_bwd(
         COMPUTE_DELTA=bool(compute_delta),
         BLOCK_M=block_m,
         BLOCK_D=block_d,
+        FP8_GATED_COL=bool(use_fp8_col),
         num_warps=4,
     )
     _FUSED_GATE_STATS["bwd_triton_hits"] += 1
@@ -659,6 +810,37 @@ def fused_gate_linear(
     )
 
 
+class _StridedGateFunc(torch.autograd.Function):
+    """Zero-copy strided SDPA gate autograd wrapper for TE FP8 o_proj modules."""
+
+    @staticmethod
+    def forward(ctx, y, gate_score, gate_kind: int, activation: str):
+        y_s = _norm_strided_y(y)
+        g_s = _norm_strided_gate(gate_score, int(gate_kind))
+        gated_2d = launch_strided_gate_fwd(
+            y_s, g_s, kind=int(gate_kind), activation=str(activation)
+        )
+        ctx.save_for_backward(y_s, g_s)
+        ctx.meta = (int(gate_kind), str(activation))
+        return gated_2d
+
+    @staticmethod
+    def backward(ctx, grad_gated):
+        if grad_gated is None:
+            return None, None, None, None
+        y_s, g_s = ctx.saved_tensors
+        kind, activation = ctx.meta
+        _, grad_y, grad_gate, _ = launch_strided_gate_bwd(
+            y_s,
+            grad_gated,
+            g_s,
+            kind=kind,
+            activation=activation,
+            compute_delta=False,
+        )
+        return grad_y, grad_gate, None, None
+
+
 def project_gated_output(
     y,
     gate_score,
@@ -691,6 +873,20 @@ def project_gated_output(
             head_specific,
             activation,
         )
+    if (
+        gate_score is not None
+        and _HAS_TRITON
+        and y.is_cuda
+        and y.dtype == torch.bfloat16
+        and 0 < int(v_head_dim) <= 256
+    ):
+        from speed.fp8.modules import is_te_linear
+
+        if is_te_linear(o_proj):
+            B, T, _, _ = y.shape
+            kind = _gate_kind(granularity, head_specific)
+            gated_2d = _StridedGateFunc.apply(y, gate_score, int(kind), str(activation))
+            return o_proj(gated_2d.view(B, T, int(n_head) * int(v_head_dim)))
     y = apply_sdpa_output_gate(
         y,
         gate_score,

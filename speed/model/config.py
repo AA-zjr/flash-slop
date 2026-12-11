@@ -256,6 +256,8 @@ def plan_fine_grained_recompute_schedule(
     gdn2_bw_rank: int = 0,
     fp8_mlp_compress_act: bool = False,
     extra_ce_scratch_b: int = 0,
+    gdn2_skip_core_tier: str | None = None,
+    mla_fp8_slim_act: bool = False,
 ) -> dict[str, object]:
     """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
 
@@ -297,6 +299,16 @@ def plan_fine_grained_recompute_schedule(
     if save_o_req not in ("auto", "0", "1", "false", "true", "no", "yes"):
         raise RuntimeError(
             f"GDN2_OUTER_SAVE_O_FOR_REPLAY must be auto|0|1, got {gdn2_outer_save_o!r}"
+        )
+    skip_core_raw = (
+        os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto")
+        if gdn2_skip_core_tier is None
+        else gdn2_skip_core_tier
+    )
+    skip_req = str(skip_core_raw or "auto").strip().lower()
+    if skip_req not in ("auto", "0", "1", "false", "true", "no", "yes"):
+        raise RuntimeError(
+            f"GDN2_RECOMPUTE_SKIP_CORE must be auto|0|1, got {skip_core_raw!r}"
         )
 
     interval = max(1, int(kda_to_mla_ratio) + 1)
@@ -344,7 +356,10 @@ def plan_fine_grained_recompute_schedule(
     static_b = int((static_per_layer_gib * int(n_layer) + 0.50) * (1 << 30))
     # Compressed FP8 MLP frees 190 MiB/call at 16K (-95 MiB at 8K scale=1); credit conservatively 90 MiB at scale=1.
     mlp_per_eff_mib = 50.0 if bool(fp8_mlp_compress_act) else 140.0
-    non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * 215 + 160) * scale * (1 << 20))
+    # Wave 24 slim MLA FP8 saved-acts (headwise gate + slim saved tensors) use ~236.75 MiB/eff_layer at 16K;
+    # credit conservatively 150.0 MiB at 8K scale=1 (300 MiB/eff_layer at 16K, keeping ~1.0 GiB safety cushion).
+    mla_per_eff_mib = 150.0 if bool(mla_fp8_slim_act) else 215.0
+    non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 160) * scale * (1 << 20))
     extra_loop_mem_b = (
         (loops - 1) * n_lin * (4 * b * int(n_head) * int(head_dim) * head_v_dim)
         if (loops > 1 and int(logical_chunks) > 1)
@@ -359,15 +374,29 @@ def plan_fine_grained_recompute_schedule(
     is_calibrated_gdn2 = (
         int(head_dim) != 128 or abs(float(expand_v) - 1.0) > 1e-6 or int(gdn2_bw_rank) > 0
     )
+    skip_core_active = bool(
+        (skip_req in ("1", "true", "yes"))
+        or (
+            skip_req == "auto"
+            and is_calibrated_gdn2
+            and int(head_dim) <= 64
+            and bool(fp8_mlp_compress_act)
+        )
+    )
     if is_calibrated_gdn2:
         # Calibrated to L40S TE FP8 Option C (K=64, V=128, bw_rank=128) single-layer & 32L Loop-2 E2E:
         # outer_no_o -> core: +1,594.6 MiB/phys (+797.3 MiB/eff_L)
-        # core -> h_only:     +560.0 MiB/phys (+280.0 MiB/eff_L)
+        # core -> h_only:     +560.0 MiB/phys (+280.0 MiB/eff_L), or +402.5 MiB/phys with Wave 17 g_last
         # h_only -> none:     +320.0 MiB/phys (+160.0 MiB/eff_L)
         t3_b = int(0.625 * bthk + 0.625 * bthv)
         t2_b = int(1.25 * bthk + 2.0 * bthv)
         t1b_b = t2_b + int(16.0 * bthk + 10.0 * bthv) + 4 * b * s_len * int(n_embd)
-        t1a_b = t1b_b + int(10.0 * bthk + 2.0 * bthv)
+        if skip_core_active and int(head_dim) <= 64:
+            # Wave 17 persistent-g saves only g_last [B, NT, H, K] FP32 (1.25 MiB) instead of full g_cumsum (80 MiB).
+            g_last_b = 4 * b * nt * max(1, int(n_head)) * max(1, int(head_dim))
+            t1a_b = t1b_b + int(6.0 * bthk + 2.0 * bthv) + g_last_b
+        else:
+            t1a_b = t1b_b + int(10.0 * bthk + 2.0 * bthv)
         t0_b = t1a_b + 2 * bthv + h_b
     else:
         # Scaled by (bthk, bthv) so expand_v=1.0 reproduces exact Wave-9 numbers (37.5 / 23.25 / 3.25 / 1.25 * bthd).
@@ -475,14 +504,15 @@ def plan_fine_grained_recompute_schedule(
             if _est_bytes() > budget and n_mtp and not mtp_outer_ckpt and mtp_tier == "none":
                 mtp_tier = "h_only"
 
-            # Step 3: GDN-2 h_only -> core (11.1 ms/GiB)
-            for i in range(n_lin):
-                if _est_bytes() <= budget:
-                    break
-                if trunk_tiers[i] == "h_only":
-                    trunk_tiers[i] = "core"
-            if _est_bytes() > budget and n_mtp and not mtp_outer_ckpt and mtp_tier == "h_only":
-                mtp_tier = "core"
+            # Step 3: GDN-2 h_only -> core (skipped when skip_core_active because Wave 17+ core is Pareto-dominated)
+            if not skip_core_active:
+                for i in range(n_lin):
+                    if _est_bytes() <= budget:
+                        break
+                    if trunk_tiers[i] == "h_only":
+                        trunk_tiers[i] = "core"
+                if _est_bytes() > budget and n_mtp and not mtp_outer_ckpt and mtp_tier == "h_only":
+                    mtp_tier = "core"
 
         # Step 4: smaller MLA prefix (<16K, 13.1 ms/GiB)
         if _est_bytes() > budget and mla_pref_req == "auto" and mla_prefix_b > 0:
@@ -496,11 +526,12 @@ def plan_fine_grained_recompute_schedule(
             t0_b = max(t2_b, t0_b - lr_gate_save_b)
             _refresh_g_map()
 
-        # Step 5: GDN-2 trunk core -> outer_no_o (~23.5 ms/GiB measured on L4 8L/32L), spread evenly!
+        # Step 5: GDN-2 trunk -> outer_no_o (~23.5 ms/GiB measured on L4 8L/32L), spread evenly!
         if explicit_outer is None and _est_bytes() > budget and n_lin > 0:
             need_outer = 0
             cur_est = _est_bytes()
-            save_per_outer = max(1, loops * (t1b_b - g_map[outer_tier_label]))
+            base_tier_b = max(g_map[t] for t in trunk_tiers) if trunk_tiers else t1b_b
+            save_per_outer = max(1, loops * (base_tier_b - g_map[outer_tier_label]))
             for _ in range(n_lin):
                 if cur_est <= budget:
                     break
@@ -508,13 +539,24 @@ def plan_fine_grained_recompute_schedule(
                 cur_est -= save_per_outer
             for ord_i in _evenly_spaced_indices(need_outer, n_lin):
                 trunk_tiers[ord_i] = outer_tier_label
+            # Guard in case mixed tiers left residual overshoot after evenly spaced selection
+            while _est_bytes() > budget:
+                upgraded_one = False
+                for ord_i in range(n_lin):
+                    if trunk_tiers[ord_i] != outer_tier_label:
+                        trunk_tiers[ord_i] = outer_tier_label
+                        upgraded_one = True
+                        break
+                if not upgraded_one:
+                    break
 
         # Step 6: MTP outer block ckpt (~25.3 ms/GiB)
         if _est_bytes() > budget and n_mtp and mtp_req == "auto":
             mtp_outer_ckpt = True
 
-        # Step 6b: When layer-quantized outer checkpointing left < 1 layer of residual headroom under budget,
-        # promote high-ROI tiers (MTP core->h_only->none, then uncheckpointed trunk core->h_only->none).
+        # Step 6b: When layer-quantized outer checkpointing left residual headroom under budget,
+        # promote highest-ROI tiers first. Under skip_core_active, outer_no_o -> outer_no_o_save_o
+        # (55.5 ms/GiB) strictly beats h_only -> none (26.5 ms/GiB).
         if (
             int_mode_req == "auto"
             and any(t in ("outer_no_o", "outer_full") for t in trunk_tiers)
@@ -530,33 +572,56 @@ def plan_fine_grained_recompute_schedule(
                         if _est_bytes() > budget:
                             mtp_tier = prev_m
                             break
-            for i in range(n_lin):
-                if trunk_tiers[i] == "core":
-                    trunk_tiers[i] = "h_only"
-                    if _est_bytes() > budget:
-                        trunk_tiers[i] = "core"
-                        break
-            for i in range(n_lin):
-                if trunk_tiers[i] == "h_only":
-                    trunk_tiers[i] = "none"
-                    if _est_bytes() > budget:
+            if skip_core_active:
+                if (
+                    outer_tier_label == "outer_no_o"
+                    and save_o_req not in ("0", "false", "no")
+                    and save_o_extra_b > 0
+                ):
+                    outer_no_o_idxs = [i for i, t in enumerate(trunk_tiers) if t == "outer_no_o"]
+                    if outer_no_o_idxs:
+                        if save_o_req in ("1", "true", "yes"):
+                            for idx_so in outer_no_o_idxs:
+                                trunk_tiers[idx_so] = "outer_no_o_save_o"
+                        else:
+                            slack_b = max(0, budget - _est_bytes())
+                            k_save_o = min(len(outer_no_o_idxs), slack_b // max(1, loops * save_o_extra_b))
+                            for pick_j in _evenly_spaced_indices(k_save_o, len(outer_no_o_idxs)):
+                                trunk_tiers[outer_no_o_idxs[pick_j]] = "outer_no_o_save_o"
+                for i in range(n_lin):
+                    if trunk_tiers[i] == "h_only":
+                        trunk_tiers[i] = "none"
+                        if _est_bytes() > budget:
+                            trunk_tiers[i] = "h_only"
+                            break
+            else:
+                for i in range(n_lin):
+                    if trunk_tiers[i] == "core":
                         trunk_tiers[i] = "h_only"
-                        break
-            if (
-                outer_tier_label == "outer_no_o"
-                and save_o_req not in ("0", "false", "no")
-                and save_o_extra_b > 0
-            ):
-                outer_no_o_idxs = [i for i, t in enumerate(trunk_tiers) if t == "outer_no_o"]
-                if outer_no_o_idxs:
-                    if save_o_req in ("1", "true", "yes"):
-                        for idx_so in outer_no_o_idxs:
-                            trunk_tiers[idx_so] = "outer_no_o_save_o"
-                    else:
-                        slack_b = max(0, budget - _est_bytes())
-                        k_save_o = min(len(outer_no_o_idxs), slack_b // max(1, loops * save_o_extra_b))
-                        for pick_j in _evenly_spaced_indices(k_save_o, len(outer_no_o_idxs)):
-                            trunk_tiers[outer_no_o_idxs[pick_j]] = "outer_no_o_save_o"
+                        if _est_bytes() > budget:
+                            trunk_tiers[i] = "core"
+                            break
+                for i in range(n_lin):
+                    if trunk_tiers[i] == "h_only":
+                        trunk_tiers[i] = "none"
+                        if _est_bytes() > budget:
+                            trunk_tiers[i] = "h_only"
+                            break
+                if (
+                    outer_tier_label == "outer_no_o"
+                    and save_o_req not in ("0", "false", "no")
+                    and save_o_extra_b > 0
+                ):
+                    outer_no_o_idxs = [i for i, t in enumerate(trunk_tiers) if t == "outer_no_o"]
+                    if outer_no_o_idxs:
+                        if save_o_req in ("1", "true", "yes"):
+                            for idx_so in outer_no_o_idxs:
+                                trunk_tiers[idx_so] = "outer_no_o_save_o"
+                        else:
+                            slack_b = max(0, budget - _est_bytes())
+                            k_save_o = min(len(outer_no_o_idxs), slack_b // max(1, loops * save_o_extra_b))
+                            for pick_j in _evenly_spaced_indices(k_save_o, len(outer_no_o_idxs)):
+                                trunk_tiers[outer_no_o_idxs[pick_j]] = "outer_no_o_save_o"
 
         # Step 7: MLP fc1_only (~29.4 ms/GiB measured on L4 BF16 — bypassed when TE LayerNormMLP fuses norm+MLP)
         if explicit_mlp is None and mlp_req == "auto" and bool(mlp_fc1_supported) and _est_bytes() > budget:
@@ -637,7 +702,9 @@ def plan_fine_grained_recompute_schedule(
             "gdn2_head_v_dim": int(head_v_dim),
             "gdn2_bw_rank": int(gdn2_bw_rank),
             "fp8_mlp_compress_act": bool(fp8_mlp_compress_act),
+            "mla_fp8_slim_act": bool(mla_fp8_slim_act),
             "extra_ce_scratch_mib": round(max(0, int(extra_ce_scratch_b)) / float(1 << 20), 1),
+            "skip_core_tier": bool(skip_core_active),
         },
     }
 
@@ -724,14 +791,18 @@ class GPTConfig:
     fp8_margin = int(os.environ.get("TE_FP8_MARGIN", "0"))
     fp8_amax_history_len = int(os.environ.get("TE_FP8_AMAX_HISTORY_LEN", "16"))
     fp8_amax_compute_algo = os.environ.get("TE_FP8_AMAX_COMPUTE_ALGO", "max").lower()
-    # By default convert large MLP, GDN-2/KDA QKV+O+BW, and MTP projections, while
-    # keeping MLA (2% params; keeps fused MLA pipeline active), GDN-2 gates, embeddings,
-    # and the tied LM head in BF16.
-    fp8_scope = os.environ.get("FP8_SCOPE", "mlp_kda_qkv_o").lower()
+    # By default convert large MLP, MLA, GDN-2/KDA QKV+O+BW, and MTP projections, while
+    # keeping GDN-2 gates, embeddings, and the tied LM head in BF16.
+    _fp8_scope_env = (os.environ.get("FP8_SCOPE") or "").strip().lower()
+    fp8_scope = _fp8_scope_env if _fp8_scope_env else "mlp_mla_kda_qkv_o"
+    _mla_in_fp8 = fp8_enabled and fp8_scope in (
+        "mla_proj", "mlp_mla", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear"
+    )
     fp8_include_mtp = os.environ.get("FP8_INCLUDE_MTP", "1" if fp8_enabled else "0") == "1"
     fp8_cache_weights = os.environ.get("TE_FP8_CACHE_WEIGHTS", "1") == "1"
     fp8_require_full_coverage = os.environ.get("FP8_REQUIRE_FULL_COVERAGE", "0") == "1"
-    mla_qkv_a_precision = os.environ.get("MLA_QKV_A_PRECISION", "bf16").strip().lower()
+    _mla_qkv_a_env = (os.environ.get("MLA_QKV_A_PRECISION") or "").strip().lower()
+    mla_qkv_a_precision = _mla_qkv_a_env if _mla_qkv_a_env else "bf16"
     mla_recompute_prefix = os.environ.get("MLA_RECOMPUTE_PREFIX", "auto").strip().lower()
     gdn2_checkpoint_exclude_o_proj = os.environ.get("GDN2_CHECKPOINT_EXCLUDE_O_PROJ", "auto").strip().lower()
     gdn2_recompute_lowrank_gates = os.environ.get("GDN2_RECOMPUTE_LOWRANK_GATES", "auto").strip().lower()
@@ -785,9 +856,6 @@ class GPTConfig:
     fused_mlp_enabled = os.environ.get("FUSED_MLP", "1") == "1"
     fused_mlp_backend = os.environ.get("FUSED_MLP_BACKEND", "te").lower()
     mla_fuse_qkv_rope_pack = os.environ.get("MLA_FUSE_QKV_ROPE_PACK", "1") == "1"
-    _mla_in_fp8 = fp8_enabled and fp8_scope in (
-        "mla_proj", "mlp_mla", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear"
-    )
     mla_fuse_gate_o_proj = os.environ.get(
         "MLA_FUSE_GATE_O_PROJ", "0" if _mla_in_fp8 else "1"
     ) == "1"
@@ -962,6 +1030,14 @@ class GPTConfig:
         )
         else 0
     )
+    _mla_fused_pipe_env = (os.environ.get("MLA_FUSED_PIPELINE") or "1").strip().lower()
+    _mla_slim_act_env = (os.environ.get("MLA_SLIM_SAVED_ACT") or "auto").strip().lower()
+    _eff_mla_fp8_slim_act = bool(
+        _mla_fused_pipe_env not in ("0", "off", "false")
+        and _mla_slim_act_env not in ("0", "off", "false")
+        and (_mla_in_fp8 or _mla_slim_act_env in ("1", "true", "on"))
+    )
+    mla_fp8_slim_act = _eff_mla_fp8_slim_act
     if _use_fine_grained_auto:
         _fg_plan = plan_fine_grained_recompute_schedule(
             kda_mixer=kda_mixer,
@@ -991,6 +1067,8 @@ class GPTConfig:
             gdn2_bw_rank=gdn2_bw_rank,
             fp8_mlp_compress_act=_eff_fp8_mlp_compress,
             extra_ce_scratch_b=_eff_ce_extra_b,
+            gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
+            mla_fp8_slim_act=_eff_mla_fp8_slim_act,
         )
         _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
         gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None

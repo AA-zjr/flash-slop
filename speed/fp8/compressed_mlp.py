@@ -135,6 +135,295 @@ def record_wgrad_inplace_hit(n: int = 1) -> None:
     _COMPRESSED_MLP_STATS["wgrad_inplace_hits"] += int(n)
 
 
+_WAVE19_DEFRAG_STATS: dict[str, int] = {
+    "bf16_mm_wgrad_inplace_hits": 0,
+    "bf16_bias_wgrad_inplace_hits": 0,
+    "rmsnorm_dw_inplace_hits": 0,
+    "gdn2_nograd_rmsnorm_fp8_hits": 0,
+    "fgbw_bwd_concat_hits": 0,
+    "fgbw_bwd_zerocopy_hits": 0,
+    "lowrank_up_fused_hits": 0,
+}
+
+
+def get_wave19_defrag_stats(reset: bool = False) -> dict[str, int]:
+    """Return Wave 19 defragmentation hit counters."""
+    stats = dict(_WAVE19_DEFRAG_STATS)
+    if reset:
+        for k in list(_WAVE19_DEFRAG_STATS):
+            _WAVE19_DEFRAG_STATS[k] = 0
+    return stats
+
+
+def record_wave19_hit(key: str, n: int = 1) -> None:
+    """Increment a Wave 19 defragmentation counter (fail-closed on unknown key)."""
+    if key not in _WAVE19_DEFRAG_STATS:
+        raise KeyError(f"Unknown Wave 19 counter: {key!r}")
+    _WAVE19_DEFRAG_STATS[key] += int(n)
+
+
+_WAVE20_BW_STATS: dict[str, int] = {
+    "bias_wgrad_aten_fast_hits": 0,
+    "mlp_k1_grouped_hits": 0,
+    "mlp_k2_grouped_hits": 0,
+    "mlp_k3_coalesced64_hits": 0,
+    "mlp_k4_w8_hits": 0,
+    "conv_pack_qk2_fwd_hits": 0,
+    "conv_pack_qk2_bwd_hits": 0,
+    "norm_gate_bwd_subtile_hits": 0,
+    "gdn2_skip_ckpt_orig_colwise_hits": 0,
+}
+
+
+def get_wave20_bw_stats(reset: bool = False) -> dict[str, int]:
+    """Return Wave 20 bandwidth & COPY_MEM optimization hit counters."""
+    stats = dict(_WAVE20_BW_STATS)
+    if reset:
+        for k in list(_WAVE20_BW_STATS):
+            _WAVE20_BW_STATS[k] = 0
+    return stats
+
+
+def record_wave20_hit(key: str, n: int = 1) -> None:
+    """Increment a Wave 20 counter (fail-closed on unknown key)."""
+    if key not in _WAVE20_BW_STATS:
+        raise KeyError(f"Unknown Wave 20 counter: {key!r}")
+    _WAVE20_BW_STATS[key] += int(n)
+
+
+def _fp8_mlp_bw_v2_enabled() -> bool:
+    val = os.environ.get("FP8_MLP_BW_V2", "1").strip()
+    if val not in ("0", "1"):
+        raise ValueError(f"Invalid FP8_MLP_BW_V2={val!r}; expected '0' or '1'")
+    return val == "1"
+
+
+_WAVE23_FP8_STATS: dict[str, Any] = {
+    "gdn2_frontend_fused_norm_fwd_hits": 0,
+    "gdn2_frontend_fused_norm_fwd_colwise_hits": 0,
+    "gdn2_frontend_fused_norm_fwd_skip_col_hits": 0,
+    "gdn2_frontend_fused_norm_fwd_fallback_hits": 0,
+    "gdn2_frontend_fused_norm_bwd_hits": 0,
+    "gdn2_frontend_fused_norm_bwd_dw_inplace_hits": 0,
+    "te_linear_inplace_fwd_hits": 0,
+    "te_linear_inplace_skip_col_hits": 0,
+    "te_linear_inplace_bwd_hits": 0,
+    "te_linear_inplace_wgrad_hits": 0,
+    "te_linear_inplace_fallback_hits": 0,
+    "mlp_k3_grouped_hits": 0,
+    "last_fallback_reason": None,
+}
+
+
+def get_wave23_fp8_stats(reset: bool = False) -> dict[str, Any]:
+    """Return Wave 23 FP8 frontend norm, TEManagedLinear in-place wgrad, and K3 stats."""
+    stats = dict(_WAVE23_FP8_STATS)
+    if reset:
+        for k in list(_WAVE23_FP8_STATS):
+            _WAVE23_FP8_STATS[k] = None if k == "last_fallback_reason" else 0
+    return stats
+
+
+def record_wave23_hit(key: str, n: int = 1) -> None:
+    """Increment a Wave 23 integer counter (fail-closed on unknown/non-counter key)."""
+    if key not in _WAVE23_FP8_STATS or key == "last_fallback_reason":
+        raise KeyError(f"Unknown Wave 23 counter: {key!r}")
+    _WAVE23_FP8_STATS[key] += int(n)
+
+
+def record_wave23_fallback(key: str, reason: str) -> None:
+    """Increment a Wave 23 fallback counter and store the reason string."""
+    if key not in _WAVE23_FP8_STATS or key == "last_fallback_reason":
+        raise KeyError(f"Unknown Wave 23 fallback counter: {key!r}")
+    _WAVE23_FP8_STATS[key] += 1
+    _WAVE23_FP8_STATS["last_fallback_reason"] = str(reason)
+
+
+def _fp8_fused_gdn2_frontend_norm_enabled() -> bool:
+    val = os.environ.get("FP8_FUSED_GDN2_FRONTEND_NORM", "1").strip()
+    if val not in ("0", "1"):
+        raise ValueError(
+            f"Invalid FP8_FUSED_GDN2_FRONTEND_NORM={val!r}; expected '0' or '1'"
+        )
+    return val == "1"
+
+
+def _fp8_te_linear_inplace_wgrad_enabled() -> bool:
+    val = os.environ.get("FP8_TE_LINEAR_INPLACE_WGRAD", "1").strip()
+    if val not in ("0", "1"):
+        raise ValueError(
+            f"Invalid FP8_TE_LINEAR_INPLACE_WGRAD={val!r}; expected '0' or '1'"
+        )
+    return val == "1"
+
+
+def bf16_mm_wgrad_inplace_or_return(
+    lhs_2d: torch.Tensor,
+    rhs_2d: torch.Tensor,
+    param: Any,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor | None:
+    """Compute ``lhs_2d @ rhs_2d`` directly into ``param.grad`` when safe, else return dW."""
+    target_dtype = param.dtype if isinstance(param, nn.Parameter) else (out_dtype or lhs_2d.dtype)
+    if (
+        can_accum_wgrad_inplace(param, target_dtype)
+        and lhs_2d.dtype == target_dtype
+        and rhs_2d.dtype == target_dtype
+        and lhs_2d.device == param.device
+        and rhs_2d.device == param.device
+        and tuple(param.shape) == (int(lhs_2d.shape[0]), int(rhs_2d.shape[1]))
+    ):
+        existing = param.grad
+        if existing is None:
+            out_buf = torch.empty_like(param)
+            torch.mm(lhs_2d, rhs_2d, out=out_buf)
+            param.grad = out_buf
+            _WAVE19_DEFRAG_STATS["bf16_mm_wgrad_inplace_hits"] += 1
+            return None
+        if (
+            existing.dtype == target_dtype
+            and existing.device == param.device
+            and existing.shape == param.shape
+            and existing.is_contiguous()
+        ):
+            existing.addmm_(lhs_2d, rhs_2d, beta=1.0, alpha=1.0)
+            _WAVE19_DEFRAG_STATS["bf16_mm_wgrad_inplace_hits"] += 1
+            return None
+
+    res = torch.mm(lhs_2d, rhs_2d)
+    if out_dtype is not None and res.dtype != out_dtype:
+        res = res.to(out_dtype)
+    return res
+
+
+def bf16_bias_wgrad_inplace_or_return(
+    grad_2d: torch.Tensor,
+    param: Any,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor | None:
+    """Reduce ``grad_2d`` along dim 0 directly into ``param.grad`` when safe, else return dbias."""
+    target_dtype = param.dtype if isinstance(param, nn.Parameter) else (out_dtype or grad_2d.dtype)
+    n_rows = int(grad_2d.shape[0])
+    n_cols = int(grad_2d.shape[1])
+    if (
+        can_accum_wgrad_inplace(param, target_dtype)
+        and grad_2d.device == param.device
+        and tuple(param.shape) == (n_cols,)
+    ):
+        existing = param.grad
+        can_use_existing = (
+            existing is not None
+            and existing.dtype == target_dtype
+            and existing.device == param.device
+            and existing.shape == param.shape
+            and existing.is_contiguous()
+        )
+        if TRITON_AVAILABLE and grad_2d.is_contiguous() and n_rows <= 256:
+            if existing is None:
+                out_buf = torch.empty_like(param)
+                _reduce_2d_cols_inplace_kernel[(triton.cdiv(n_cols, 32),)](
+                    grad_2d,
+                    out_buf,
+                    n_rows,
+                    n_cols=n_cols,
+                    BLOCK_R=32,
+                    BLOCK_C=32,
+                    ACCUM=False,
+                    num_warps=4,
+                )
+                param.grad = out_buf
+                _WAVE19_DEFRAG_STATS["bf16_bias_wgrad_inplace_hits"] += 1
+                return None
+            if can_use_existing:
+                _reduce_2d_cols_inplace_kernel[(triton.cdiv(n_cols, 32),)](
+                    grad_2d,
+                    existing,
+                    n_rows,
+                    n_cols=n_cols,
+                    BLOCK_R=32,
+                    BLOCK_C=32,
+                    ACCUM=True,
+                    num_warps=4,
+                )
+                _WAVE19_DEFRAG_STATS["bf16_bias_wgrad_inplace_hits"] += 1
+                return None
+        else:
+            if existing is None:
+                out_buf = grad_2d.sum(dim=0, dtype=torch.float32).to(target_dtype)
+                param.grad = out_buf
+                _WAVE19_DEFRAG_STATS["bf16_bias_wgrad_inplace_hits"] += 1
+                _WAVE20_BW_STATS["bias_wgrad_aten_fast_hits"] += 1
+                return None
+            if can_use_existing:
+                existing.add_(grad_2d.sum(dim=0, dtype=torch.float32).to(target_dtype))
+                _WAVE19_DEFRAG_STATS["bf16_bias_wgrad_inplace_hits"] += 1
+                _WAVE20_BW_STATS["bias_wgrad_aten_fast_hits"] += 1
+                return None
+
+    res = grad_2d.sum(dim=0, dtype=torch.float32)
+    dst_dtype = out_dtype if out_dtype is not None else target_dtype
+    return res.to(dst_dtype) if res.dtype != dst_dtype else res
+
+
+def rmsnorm_dw_inplace_or_return(
+    dw_part: torch.Tensor,
+    param: Any,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor | None:
+    """Reduce K4 RMSNorm partial ``dw_part`` [n_prog, C] directly into ``param.grad`` when safe."""
+    target_dtype = param.dtype if isinstance(param, nn.Parameter) else (out_dtype or dw_part.dtype)
+    n_rows = int(dw_part.shape[0])
+    n_cols = int(dw_part.shape[1])
+    if (
+        TRITON_AVAILABLE
+        and dw_part.is_contiguous()
+        and can_accum_wgrad_inplace(param, target_dtype)
+        and dw_part.device == param.device
+        and tuple(param.shape) == (n_cols,)
+    ):
+        existing = param.grad
+        if existing is None:
+            out_buf = torch.empty_like(param)
+            _reduce_2d_cols_inplace_kernel[(triton.cdiv(n_cols, 32),)](
+                dw_part,
+                out_buf,
+                n_rows,
+                n_cols=n_cols,
+                BLOCK_R=32,
+                BLOCK_C=32,
+                ACCUM=False,
+                num_warps=4,
+            )
+            param.grad = out_buf
+            _WAVE19_DEFRAG_STATS["rmsnorm_dw_inplace_hits"] += 1
+            return None
+        if (
+            existing.dtype == target_dtype
+            and existing.device == param.device
+            and existing.shape == param.shape
+            and existing.is_contiguous()
+        ):
+            _reduce_2d_cols_inplace_kernel[(triton.cdiv(n_cols, 32),)](
+                dw_part,
+                existing,
+                n_rows,
+                n_cols=n_cols,
+                BLOCK_R=32,
+                BLOCK_C=32,
+                ACCUM=True,
+                num_warps=4,
+            )
+            _WAVE19_DEFRAG_STATS["rmsnorm_dw_inplace_hits"] += 1
+            return None
+
+    res = dw_part.sum(dim=0)
+    dst_dtype = out_dtype if out_dtype is not None else target_dtype
+    return res.to(dst_dtype) if res.dtype != dst_dtype else res
+
+
 def can_accum_wgrad_inplace(param: Any, expected_dtype: torch.dtype) -> bool:
     """Return True iff TE wgrad GEMM may accumulate directly into ``param.grad``."""
     if os.environ.get("FP8_WGRAD_ACCUM_INPLACE", "1").strip().lower() != "1":
@@ -239,39 +528,54 @@ if TRITON_AVAILABLE:
         x_sum_ptr,
         y_e4m3_ptr,
         rstd_ptr,
+        n_rows,
         n_cols: tl.constexpr,
         eps: tl.constexpr,
+        GROUP_M: tl.constexpr,
         BLOCK_C: tl.constexpr,
         HAS_DELTA: tl.constexpr,
         SAVE_X_SUM: tl.constexpr,
+        USE_CG_AMAX: tl.constexpr,
     ):
         """Fused optional residual add + RMSNorm + E4M3 quantization with amax update."""
-        row = tl.program_id(0).to(tl.int64)
+        pid = tl.program_id(0).to(tl.int64)
         offs = tl.arange(0, BLOCK_C)
         mask = offs < n_cols
-        base = row * n_cols
-
-        if HAS_DELTA:
-            res = tl.load(res_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
-            dlt = tl.load(delta_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
-            x_sum = (res + dlt).to(res_ptr.dtype.element_ty)
-            if SAVE_X_SUM:
-                tl.store(x_sum_ptr + base + offs, x_sum, mask=mask)
-        else:
-            x_sum = tl.load(res_ptr + base + offs, mask=mask, other=0.0)
-
-        xf = x_sum.to(tl.float32)
         w = tl.load(ln_w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        rstd = tl.rsqrt(tl.sum(xf * xf, axis=0) / n_cols + eps)
-        tl.store(rstd_ptr + row, rstd)
-
-        y_f = xf * rstd * w
-        row_amax = tl.max(tl.where(mask, tl.abs(y_f), 0.0), axis=0)
-        tl.atomic_max(amax_i32_ptr, row_amax.to(tl.int32, bitcast=True))
-
         scale = tl.load(scale_ptr).to(tl.float32)
-        yq = tl.clamp(y_f * scale, -448.0, 448.0).to(y_e4m3_ptr.dtype.element_ty)
-        tl.store(y_e4m3_ptr + base + offs, yq, mask=mask)
+        cta_amax = 0.0
+
+        row_begin = pid * GROUP_M
+        for r in range(0, GROUP_M):
+            row = row_begin + r
+            if row < n_rows:
+                base = row * n_cols
+                if HAS_DELTA:
+                    res = tl.load(res_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+                    dlt = tl.load(delta_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+                    x_sum = (res + dlt).to(res_ptr.dtype.element_ty)
+                    if SAVE_X_SUM:
+                        tl.store(x_sum_ptr + base + offs, x_sum, mask=mask)
+                else:
+                    x_sum = tl.load(res_ptr + base + offs, mask=mask, other=0.0)
+
+                xf = x_sum.to(tl.float32)
+                rstd = tl.rsqrt(tl.sum(xf * xf, axis=0) / n_cols + eps)
+                tl.store(rstd_ptr + row, rstd)
+
+                y_f = xf * rstd * w
+                row_amax = tl.max(tl.where(mask, tl.abs(y_f), 0.0), axis=0)
+                cta_amax = tl.maximum(cta_amax, row_amax)
+
+                yq = tl.clamp(y_f * scale, -448.0, 448.0).to(y_e4m3_ptr.dtype.element_ty)
+                tl.store(y_e4m3_ptr + base + offs, yq, mask=mask)
+
+        amax_i32 = cta_amax.to(tl.int32, bitcast=True)
+        if USE_CG_AMAX:
+            if amax_i32 > tl.load(amax_i32_ptr, cache_modifier=".cg"):
+                tl.atomic_max(amax_i32_ptr, amax_i32)
+        else:
+            tl.atomic_max(amax_i32_ptr, amax_i32)
 
     @triton.jit
     def _compressed_mlp_silu_quant_fwd_kernel(
@@ -285,35 +589,50 @@ if TRITON_AVAILABLE:
         N: tl.constexpr,
         BM: tl.constexpr,
         BN: tl.constexpr,
+        GROUP_M: tl.constexpr,
         SAVE_FC1_COMP: tl.constexpr,
+        USE_CG_AMAX: tl.constexpr,
     ):
         """Fused SiLU + E4M3 quantization and optional block-128 E4M3 fc1 compression."""
         pid_m = tl.program_id(0).to(tl.int64)
         pid_n = tl.program_id(1).to(tl.int64)
-        rows = pid_m * BM + tl.arange(0, BM)
         cols = pid_n * BN + tl.arange(0, BN)
-        m_mask = rows < M
-        mask = m_mask[:, None] & (cols[None, :] < N)
-
-        offs = rows[:, None] * N + cols[None, :]
-        x = tl.load(fc1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-
-        if SAVE_FC1_COMP:
-            row_amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
-            blk_scale = row_amax / 448.0
-            # Coalesced [N_BLK, M] scale layout across rows
-            tl.store(fc1_scale_ptr + pid_n * M + rows, blk_scale, mask=m_mask)
-            x_comp = tl.clamp(x / blk_scale[:, None], -448.0, 448.0).to(fc1_e4m3_ptr.dtype.element_ty)
-            tl.store(fc1_e4m3_ptr + offs, x_comp, mask=mask)
-
-        sig = tl.sigmoid(x)
-        act = x * sig
-        tile_amax = tl.max(tl.where(mask, tl.abs(act), 0.0))
-        tl.atomic_max(fc2_in_amax_i32_ptr, tile_amax.to(tl.int32, bitcast=True))
-
+        n_mask = cols < N
         fc2_scale = tl.load(fc2_in_scale_ptr).to(tl.float32)
-        act_q = tl.clamp(act * fc2_scale, -448.0, 448.0).to(act_e4m3_ptr.dtype.element_ty)
-        tl.store(act_e4m3_ptr + offs, act_q, mask=mask)
+        cta_amax = 0.0
+
+        for g in range(0, GROUP_M):
+            row_start = (pid_m * GROUP_M + g) * BM
+            if row_start < M:
+                rows = row_start + tl.arange(0, BM)
+                m_mask = rows < M
+                mask = m_mask[:, None] & n_mask[None, :]
+
+                offs = rows[:, None] * N + cols[None, :]
+                x = tl.load(fc1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+                if SAVE_FC1_COMP:
+                    row_amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
+                    blk_scale = row_amax / 448.0
+                    # Coalesced [N_BLK, M] scale layout across rows
+                    tl.store(fc1_scale_ptr + pid_n * M + rows, blk_scale, mask=m_mask)
+                    x_comp = tl.clamp(x / blk_scale[:, None], -448.0, 448.0).to(fc1_e4m3_ptr.dtype.element_ty)
+                    tl.store(fc1_e4m3_ptr + offs, x_comp, mask=mask)
+
+                sig = tl.sigmoid(x)
+                act = x * sig
+                tile_amax = tl.max(tl.where(mask, tl.abs(act), 0.0))
+                cta_amax = tl.maximum(cta_amax, tile_amax)
+
+                act_q = tl.clamp(act * fc2_scale, -448.0, 448.0).to(act_e4m3_ptr.dtype.element_ty)
+                tl.store(act_e4m3_ptr + offs, act_q, mask=mask)
+
+        amax_i32 = cta_amax.to(tl.int32, bitcast=True)
+        if USE_CG_AMAX:
+            if amax_i32 > tl.load(fc2_in_amax_i32_ptr, cache_modifier=".cg"):
+                tl.atomic_max(fc2_in_amax_i32_ptr, amax_i32)
+        else:
+            tl.atomic_max(fc2_in_amax_i32_ptr, amax_i32)
 
     @triton.jit
     def _compressed_mlp_dsilu_recomp_bwd_kernel(
@@ -334,6 +653,7 @@ if TRITON_AVAILABLE:
         COMPUTE_ACT_COL: tl.constexpr,
         COMPUTE_DFC1_ROW: tl.constexpr,
         COMPUTE_DFC1_COL: tl.constexpr,
+        USE_CG_AMAX: tl.constexpr,
     ):
         """Fused block-128 fc1 dequant + dSiLU + act_col E4M3 + dfc1 row/col quantization."""
         pid_m = tl.program_id(0).to(tl.int64)
@@ -359,15 +679,20 @@ if TRITON_AVAILABLE:
         if COMPUTE_ACT_COL:
             act = x * sig
             fc2_in_scale = tl.load(fc2_in_scale_ptr).to(tl.float32)
-            act_q_col = tl.clamp(tl.trans(act) * fc2_in_scale, -448.0, 448.0).to(
+            act_q = tl.clamp(act * fc2_in_scale, -448.0, 448.0).to(
                 act_col_ptr.dtype.element_ty
             )
-            tl.store(act_col_ptr + col_offs, act_q_col, mask=tmask)
+            tl.store(act_col_ptr + col_offs, tl.trans(act_q), mask=tmask)
 
         if COMPUTE_DFC1_ROW or COMPUTE_DFC1_COL:
             dfc1 = dact * sig * (1.0 + x * (1.0 - sig))
             tile_amax = tl.max(tl.where(mask, tl.abs(dfc1), 0.0))
-            tl.atomic_max(fc1_go_amax_i32_ptr, tile_amax.to(tl.int32, bitcast=True))
+            amax_i32 = tile_amax.to(tl.int32, bitcast=True)
+            if USE_CG_AMAX:
+                if amax_i32 > tl.load(fc1_go_amax_i32_ptr, cache_modifier=".cg"):
+                    tl.atomic_max(fc1_go_amax_i32_ptr, amax_i32)
+            else:
+                tl.atomic_max(fc1_go_amax_i32_ptr, amax_i32)
 
             fc1_go_scale = tl.load(fc1_go_scale_ptr).to(tl.float32)
             dfc1_q = tl.clamp(dfc1 * fc1_go_scale, -DFC1_MAX_VAL, DFC1_MAX_VAL).to(
@@ -419,6 +744,318 @@ if TRITON_AVAILABLE:
                 dw_acc += dy * x * rstd
 
         tl.store(dw_partial_ptr + pid * n_cols + offs, dw_acc, mask=mask)
+
+    @triton.jit
+    def _reduce_2d_cols_inplace_kernel(
+        src_ptr,
+        out_ptr,
+        n_rows,
+        n_cols: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        ACCUM: tl.constexpr,
+    ):
+        """Reduce [n_rows, n_cols] along dim 0 into [n_cols] with optional in-place accumulation."""
+        pid_c = tl.program_id(0).to(tl.int64)
+        cols = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        c_mask = cols < n_cols
+        acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+
+        for r_start in range(0, n_rows, BLOCK_R):
+            rows = r_start + tl.arange(0, BLOCK_R)
+            r_mask = rows < n_rows
+            mask = r_mask[:, None] & c_mask[None, :]
+            vals = tl.load(
+                src_ptr + rows[:, None] * n_cols + cols[None, :],
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(vals, axis=0)
+
+        if ACCUM:
+            prev = tl.load(out_ptr + cols, mask=c_mask, other=0.0).to(tl.float32)
+            acc = acc + prev
+        tl.store(out_ptr + cols, acc.to(out_ptr.dtype.element_ty), mask=c_mask)
+
+    @triton.jit
+    def _gdn2_rmsnorm_bf16_fp8_nograd_kernel(
+        x_ptr,
+        ln_w_ptr,
+        scale_ptr,
+        amax_i32_ptr,
+        y_bf16_ptr,
+        y_e4m3_ptr,
+        n_cols: tl.constexpr,
+        eps: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Single-pass no_grad RMSNorm -> (BF16, rowwise E4M3) with delayed-scaling amax update."""
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_C)
+        mask = offs < n_cols
+        base = row * n_cols
+
+        xf = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(ln_w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(xf * xf, axis=0) / n_cols + eps)
+
+        y_bf16 = (xf * rstd * w).to(y_bf16_ptr.dtype.element_ty)
+        tl.store(y_bf16_ptr + base + offs, y_bf16, mask=mask)
+        y_b = y_bf16.to(tl.float32)
+
+        row_amax = tl.max(tl.where(mask, tl.abs(y_b), 0.0), axis=0)
+        amax_i32 = row_amax.to(tl.int32, bitcast=True)
+        if amax_i32 > tl.load(amax_i32_ptr, cache_modifier=".cg"):
+            tl.atomic_max(amax_i32_ptr, amax_i32)
+
+        scale = tl.load(scale_ptr).to(tl.float32)
+        yq = tl.clamp(y_b * scale, -448.0, 448.0).to(y_e4m3_ptr.dtype.element_ty)
+        tl.store(y_e4m3_ptr + base + offs, yq, mask=mask)
+
+    @triton.jit
+    def _gdn2_frontend_rmsnorm_fp8_fwd_kernel(
+        x_ptr,
+        ln_w_ptr,
+        scale_ptr,
+        amax_i32_ptr,
+        y_bf16_ptr,
+        y_e4m3_ptr,
+        rstd_ptr,
+        n_rows,
+        n_cols: tl.constexpr,
+        eps: tl.constexpr,
+        GROUP_M: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        SAVE_BF16: tl.constexpr,
+        SAVE_RSTD: tl.constexpr,
+    ):
+        """Grouped single-pass RMSNorm -> optional BF16 + optional rstd + Delayed-FP8 E4M3 rowwise."""
+        pid = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_C)
+        mask = offs < n_cols
+        w = tl.load(ln_w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        scale = tl.load(scale_ptr).to(tl.float32)
+        cta_amax = 0.0
+
+        row_begin = pid * GROUP_M
+        for r in range(0, GROUP_M):
+            row = row_begin + r
+            if row < n_rows:
+                base = row * n_cols
+                xf = tl.load(x_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+                rstd = 1.0 / tl.sqrt(tl.sum(xf * xf, axis=0) / n_cols + eps)
+                if SAVE_RSTD:
+                    tl.store(rstd_ptr + row, rstd)
+
+                y_bf16 = (xf * rstd * w).to(y_bf16_ptr.dtype.element_ty)
+                if SAVE_BF16:
+                    tl.store(y_bf16_ptr + base + offs, y_bf16, mask=mask)
+                y_b = y_bf16.to(tl.float32)
+
+                row_amax = tl.max(tl.where(mask, tl.abs(y_b), 0.0), axis=0)
+                cta_amax = tl.maximum(cta_amax, row_amax)
+
+                yq_u32 = tl.inline_asm_elementwise(
+                    asm="{ .reg .b16 tmp; cvt.rn.satfinite.e4m3x2.f32 tmp, $1, $1; cvt.u32.u16 $0, tmp; }",
+                    constraints="=r,f",
+                    args=[y_b * scale],
+                    dtype=tl.int32,
+                    is_pure=True,
+                    pack=1,
+                )
+                tl.store(y_e4m3_ptr + base + offs, yq_u32.to(tl.uint8), mask=mask)
+
+        amax_i32 = cta_amax.to(tl.int32, bitcast=True)
+        if amax_i32 > tl.load(amax_i32_ptr, cache_modifier=".cg"):
+            tl.atomic_max(amax_i32_ptr, amax_i32)
+
+    @triton.jit
+    def _e4m3_transpose_2d_kernel(
+        src_ptr,
+        dst_ptr,
+        M,
+        N: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+    ):
+        """Coalesced 2D [BM, BN] 1-byte E4M3 transpose [M, N] -> [N, M]."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1).to(tl.int64)
+        rows = pid_m * BM + tl.arange(0, BM)
+        cols = pid_n * BN + tl.arange(0, BN)
+        m_mask = rows < M
+        n_mask = cols < N
+        mask = m_mask[:, None] & n_mask[None, :]
+        tmask = n_mask[:, None] & m_mask[None, :]
+        tile = tl.load(src_ptr + rows[:, None] * N + cols[None, :], mask=mask, other=0)
+        tl.store(dst_ptr + cols[:, None] * M + rows[None, :], tl.trans(tile), mask=tmask)
+
+
+def gdn2_frontend_rmsnorm_fp8_fwd(
+    x2d: torch.Tensor,
+    ln_w: torch.Tensor,
+    eps: float,
+    in_inp_q: Any,
+    *,
+    need_bf16: bool = True,
+    need_rstd: bool = True,
+    need_colwise: bool = False,
+) -> tuple[torch.Tensor | None, Any, torch.Tensor | None]:
+    """Single-pass GDN-2 frontend RMSNorm -> (y_bf16, TE Float8TensorStorage, rstd).
+
+    Reads ``x2d`` once to compute ``rstd``, optional BF16 ``y_bf16``, delayed-scaling
+    ``in_inp_q.amax`` update, and coalesced rowwise E4M3 ``y_e4m3``. When
+    ``need_colwise=True``, produces the columnwise E4M3 transpose via the coalesced
+    2D 1-byte Triton kernel ``_e4m3_transpose_2d_kernel`` (half the read traffic of
+    BF16 ``cast_transpose`` and immune to TE 2.10's ``fp8_transpose`` GIL bug);
+    when ``need_colwise=False``, performs zero transpose pass.
+    """
+    if not (USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE):
+        raise RuntimeError("gdn2_frontend_rmsnorm_fp8_fwd requires TE and Triton")
+    x_c = x2d.contiguous()
+    w_c = ln_w.contiguous()
+    M, C = int(x_c.shape[0]), int(x_c.shape[1])
+    block_c = max(128, 1 << (C - 1).bit_length())
+    group_m = 8 if M >= 128 else 1
+    norm_warps = 8 if block_c >= 2048 else 4
+
+    y_bf16 = (
+        torch.empty((M, C), device=x_c.device, dtype=x_c.dtype)
+        if need_bf16
+        else torch.empty((1,), device=x_c.device, dtype=x_c.dtype)
+    )
+    rstd = (
+        torch.empty((M,), device=x_c.device, dtype=torch.float32)
+        if need_rstd
+        else torch.empty((1,), device=x_c.device, dtype=torch.float32)
+    )
+    y_e4m3 = torch.empty((M, C), device=x_c.device, dtype=torch.float8_e4m3fn)
+    scale_inv = torch.reciprocal(in_inp_q.scale)
+
+    _gdn2_frontend_rmsnorm_fp8_fwd_kernel[(triton.cdiv(M, group_m),)](
+        x_c,
+        w_c,
+        in_inp_q.scale,
+        in_inp_q.amax.view(torch.int32),
+        y_bf16,
+        y_e4m3.view(torch.uint8),
+        rstd,
+        M,
+        n_cols=C,
+        eps=float(eps),
+        GROUP_M=group_m,
+        BLOCK_C=block_c,
+        SAVE_BF16=bool(need_bf16),
+        SAVE_RSTD=bool(need_rstd),
+        num_warps=norm_warps,
+    )
+    y_e4m3_col: torch.Tensor | None = None
+    if need_colwise:
+        y_e4m3_col = torch.empty((C, M), device=x_c.device, dtype=torch.float8_e4m3fn)
+        _e4m3_transpose_2d_kernel[(triton.cdiv(M, 64), triton.cdiv(C, 64))](
+            y_e4m3.view(torch.uint8),
+            y_e4m3_col.view(torch.uint8),
+            M,
+            N=C,
+            BM=64,
+            BN=64,
+            num_warps=4,
+            num_stages=1,
+        )
+        _WAVE23_FP8_STATS["gdn2_frontend_fused_norm_fwd_colwise_hits"] += 1
+    y_fp8 = _wrap_fp8_storage(y_e4m3, y_e4m3_col, in_inp_q, scale_inv, in_inp_q.dtype)
+    _WAVE23_FP8_STATS["gdn2_frontend_fused_norm_fwd_hits"] += 1
+    return (y_bf16 if need_bf16 else None), y_fp8, (rstd if need_rstd else None)
+
+
+def gdn2_frontend_rmsnorm_bwd(
+    dx_norm_2d: torch.Tensor,
+    inp_2d: torch.Tensor,
+    ln_w_cast: torch.Tensor,
+    rstd: torch.Tensor,
+    *,
+    ln_weight_param: Any,
+    ln_w_dtype: torch.dtype | None,
+    requires_dgrad: bool,
+    requires_ln_wgrad: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Spill-free Triton RMSNorm backward with in-place ``ln_weight.grad`` accumulation."""
+    if not TRITON_AVAILABLE:
+        raise RuntimeError("gdn2_frontend_rmsnorm_bwd requires Triton")
+    dy_c = dx_norm_2d.contiguous()
+    x_c = inp_2d.contiguous()
+    w_c = ln_w_cast.contiguous()
+    rstd_c = rstd.contiguous()
+    M, C = int(x_c.shape[0]), int(x_c.shape[1])
+    group_m = 32
+    n_prog = triton.cdiv(M, group_m)
+    block_c = max(128, 1 << (C - 1).bit_length())
+    norm_warps = 8 if block_c >= 2048 else 4
+
+    dx_2d = torch.empty((M, C), device=x_c.device, dtype=x_c.dtype)
+    dw_part = torch.empty((n_prog, C), device=x_c.device, dtype=torch.float32)
+    _compressed_mlp_add_rmsnorm_bwd_kernel[(n_prog,)](
+        dy_c,
+        dy_c,
+        x_c,
+        w_c,
+        rstd_c,
+        dx_2d,
+        dw_part,
+        M,
+        n_cols=C,
+        GROUP_M=group_m,
+        BLOCK_C=block_c,
+        HAS_DX_SUM=False,
+        num_warps=norm_warps,
+    )
+    _WAVE23_FP8_STATS["gdn2_frontend_fused_norm_bwd_hits"] += 1
+    d_ln_w = None
+    if requires_ln_wgrad and ln_w_dtype is not None:
+        d_ln_w = rmsnorm_dw_inplace_or_return(
+            dw_part,
+            ln_weight_param,
+            out_dtype=ln_w_dtype,
+        )
+        if d_ln_w is None:
+            _WAVE23_FP8_STATS["gdn2_frontend_fused_norm_bwd_dw_inplace_hits"] += 1
+    return (dx_2d if requires_dgrad else None), d_ln_w
+
+
+def gdn2_rmsnorm_bf16_fp8_nograd_fwd(
+    x2d: torch.Tensor,
+    ln_w: torch.Tensor,
+    eps: float,
+    in_inp_q: Any,
+) -> tuple[torch.Tensor, Any]:
+    """Single-pass no_grad RMSNorm returning (y_bf16, rowwise TE Float8TensorStorage)."""
+    if not (USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE):
+        raise RuntimeError("gdn2_rmsnorm_bf16_fp8_nograd_fwd requires TE and Triton")
+    x_c = x2d.contiguous()
+    w_c = ln_w.contiguous()
+    M, C = int(x_c.shape[0]), int(x_c.shape[1])
+    block_c = max(128, 1 << (C - 1).bit_length())
+    norm_warps = 4 if block_c <= 2048 else 8
+
+    y_bf16 = torch.empty((M, C), device=x_c.device, dtype=x_c.dtype)
+    y_e4m3 = torch.empty((M, C), device=x_c.device, dtype=torch.float8_e4m3fn)
+    scale_inv = torch.reciprocal(in_inp_q.scale)
+
+    _gdn2_rmsnorm_bf16_fp8_nograd_kernel[(M,)](
+        x_c,
+        w_c,
+        in_inp_q.scale,
+        in_inp_q.amax.view(torch.int32),
+        y_bf16,
+        y_e4m3,
+        n_cols=C,
+        eps=float(eps),
+        BLOCK_C=block_c,
+        num_warps=norm_warps,
+    )
+    y_fp8 = _wrap_fp8_storage(y_e4m3, None, in_inp_q, scale_inv, in_inp_q.dtype)
+    _WAVE19_DEFRAG_STATS["gdn2_nograd_rmsnorm_fp8_hits"] += 1
+    return y_bf16, y_fp8
 
 
 def can_use_compressed_fp8_mlp(
@@ -621,7 +1258,10 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                 d2d = x2d
                 x_sum = x2d
 
-            _compressed_mlp_add_rmsnorm_fwd_kernel[(M,)](
+            v2_on = _fp8_mlp_bw_v2_enabled()
+            k1_group_m = 8 if (v2_on and M >= 128) else 1
+            k1_warps = 8 if (v2_on and block_c >= 2048) else norm_warps
+            _compressed_mlp_add_rmsnorm_fwd_kernel[(triton.cdiv(M, k1_group_m),)](
                 x2d,
                 d2d,
                 ln_w_cast,
@@ -630,13 +1270,18 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                 x_sum,
                 ln_out_row,
                 rstd,
+                M,
                 n_cols=C,
                 eps=float(eps),
+                GROUP_M=k1_group_m,
                 BLOCK_C=block_c,
                 HAS_DELTA=has_delta,
                 SAVE_X_SUM=bool(has_delta and (save_x_sum or add_residual_out)),
-                num_warps=norm_warps,
+                USE_CG_AMAX=v2_on,
+                num_warps=k1_warps,
             )
+            if v2_on:
+                _WAVE20_BW_STATS["mlp_k1_grouped_hits"] += 1
             ln_out_fp8 = _wrap_fp8_storage(ln_out_row, None, fc1_in_q, ln_scale_inv, fc1_in_q.dtype)
 
             fc1_out, *_ = _te_general_gemm(
@@ -657,7 +1302,8 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
             fc2_in_scale_inv = torch.reciprocal(fc2_in_q.scale)
 
             BM2 = 16
-            _compressed_mlp_silu_quant_fwd_kernel[(triton.cdiv(M, BM2), N_BLK)](
+            k2_group_m = 1
+            _compressed_mlp_silu_quant_fwd_kernel[(triton.cdiv(M, BM2 * k2_group_m), N_BLK)](
                 fc1_out,
                 fc2_in_q.scale,
                 fc2_in_q.amax.view(torch.int32),
@@ -668,9 +1314,13 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                 N=H_mlp,
                 BM=BM2,
                 BN=128,
+                GROUP_M=k2_group_m,
                 SAVE_FC1_COMP=need_fc1_comp,
+                USE_CG_AMAX=v2_on,
                 num_warps=4,
             )
+            if v2_on:
+                _WAVE20_BW_STATS["mlp_k2_grouped_hits"] += 1
             del fc1_out
 
             act_fp8_wrap = _wrap_fp8_storage(act_fp8_row, None, fc2_in_q, fc2_in_scale_inv, fc2_in_q.dtype)
@@ -718,6 +1368,7 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                 ctx.ln_w_dtype = ln_weight.dtype
                 ctx.fc1_w_dtype = fc1_weight.dtype
                 ctx.fc2_w_dtype = fc2_weight.dtype
+                ctx.ln_weight_param = ln_weight
                 ctx.fc1_weight_param = fc1_weight
                 ctx.fc2_weight_param = fc2_weight
                 ctx.req_dx = bool(x.requires_grad)
@@ -826,8 +1477,12 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
             fc2_in_scale_inv = torch.reciprocal(fc2_in_scale)
             fc1_go_scale_inv = torch.reciprocal(fc1_go_scale)
 
+            v2_on = _fp8_mlp_bw_v2_enabled()
             if need_dact and (ctx.req_fc2_w or need_dfc1_row or need_dfc1_col):
-                k3_bm, k3_bn, k3_warps = 32, 128, 4
+                if v2_on:
+                    k3_bm, k3_bn, k3_warps = 32, 128, 8
+                else:
+                    k3_bm, k3_bn, k3_warps = 32, 128, 4
                 _compressed_mlp_dsilu_recomp_bwd_kernel[
                     (triton.cdiv(M, k3_bm), triton.cdiv(H_mlp, k3_bn))
                 ](
@@ -848,9 +1503,12 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                     COMPUTE_ACT_COL=ctx.req_fc2_w,
                     COMPUTE_DFC1_ROW=need_dfc1_row,
                     COMPUTE_DFC1_COL=need_dfc1_col,
+                    USE_CG_AMAX=v2_on,
                     num_warps=k3_warps,
                     num_stages=1,
                 )
+                if v2_on:
+                    _WAVE20_BW_STATS["mlp_k3_coalesced64_hits"] += 1
             if dact is not None:
                 del dact
 
@@ -927,7 +1585,7 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                 group_m = 32
                 n_prog = triton.cdiv(M, group_m)
                 block_c = max(128, 1 << (C - 1).bit_length())
-                norm_warps = 4 if block_c <= 2048 else 8
+                norm_warps = 8 if (v2_on and block_c >= 2048) else (4 if block_c <= 2048 else 8)
                 dx_total = torch.empty((M, C), device=dy.device, dtype=act_dtype)
                 dw_part = torch.empty((n_prog, C), device=dy.device, dtype=torch.float32)
                 _compressed_mlp_add_rmsnorm_bwd_kernel[(n_prog,)](
@@ -945,6 +1603,8 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                     HAS_DX_SUM=ctx.add_residual_out,
                     num_warps=norm_warps,
                 )
+                if v2_on:
+                    _WAVE20_BW_STATS["mlp_k4_w8_hits"] += 1
                 if ctx.req_dx:
                     dx_out = _te_cast_if_needed(dx_total, ctx.x_dtype).view(ctx.orig_shape)
                 if ctx.has_delta and ctx.req_ddelta:
@@ -954,7 +1614,11 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                         else _te_cast_if_needed(dx_total, ctx.delta_dtype).view(ctx.orig_shape)
                     )
                 if ctx.req_ln_w:
-                    d_ln_w = _te_cast_if_needed(dw_part.sum(dim=0), ctx.ln_w_dtype)
+                    d_ln_w = rmsnorm_dw_inplace_or_return(
+                        dw_part,
+                        ctx.ln_weight_param,
+                        out_dtype=ctx.ln_w_dtype,
+                    )
                 del dx_total, dw_part, dx_norm
             elif ctx.add_residual_out and (ctx.req_dx or (ctx.has_delta and ctx.req_ddelta)):
                 if ctx.req_dx:

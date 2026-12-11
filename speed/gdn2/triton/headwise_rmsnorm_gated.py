@@ -246,34 +246,45 @@ def _headwise_rmsnorm_gate_bwd_hierarchical_kernel(
     n_rows,
     n_cols: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
+    SUB_ROWS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
 ):
-    """Compute dx/dgate and one weight-gradient partial per row tile."""
-    pid = tl.program_id(0)
-    rows = pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    """Compute dx/dgate and one weight-gradient partial per row tile using low-reg sub-tile streaming."""
+    pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_COLS)
-    mask_r = rows < n_rows
     mask_c = cols < n_cols
-    offsets = rows[:, None] * n_cols + cols[None, :]
-    mask = mask_r[:, None] & mask_c[None, :]
-
-    grad_out = tl.load(grad_out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    gate = tl.load(gate_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     weight = tl.load(weight_ptr + cols, mask=mask_c, other=0.0).to(tl.float32)[None, :]
-    rstd = tl.load(rstd_ptr + rows, mask=mask_r, other=0.0).to(tl.float32)[:, None]
+    pw_acc = tl.zeros([BLOCK_COLS], dtype=tl.float32)
 
-    gate_sigmoid = 1.0 / (1.0 + tl.exp(-gate))
-    grad_norm = grad_out * weight * gate_sigmoid
-    dot = tl.sum(grad_norm * x, axis=1)[:, None]
-    rstd3 = rstd * rstd * rstd
-    grad_x = rstd * grad_norm - x * rstd3 * dot / n_cols
-    grad_gate = grad_out * x * rstd * weight * gate_sigmoid * (1.0 - gate_sigmoid)
-    partial_weight = tl.sum(grad_out * x * rstd * gate_sigmoid, axis=0)
+    row_tile_base = pid * BLOCK_ROWS
+    n_steps: tl.constexpr = BLOCK_ROWS // SUB_ROWS
+    for step in range(0, n_steps):
+        step_base = row_tile_base + step * SUB_ROWS
+        if step_base < n_rows:
+            sub_r = tl.arange(0, SUB_ROWS)
+            rows = step_base + sub_r
+            mask_r = rows < n_rows
+            base_off = step_base * n_cols
+            sub_offs = sub_r[:, None] * n_cols + cols[None, :]
+            mask = mask_r[:, None] & mask_c[None, :]
 
-    tl.store(grad_x_ptr + offsets, grad_x, mask=mask)
-    tl.store(grad_gate_ptr + offsets, grad_gate, mask=mask)
-    tl.store(partial_weight_ptr + pid * n_cols + cols, partial_weight, mask=mask_c)
+            grad_out = tl.load(grad_out_ptr + base_off + sub_offs, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + base_off + sub_offs, mask=mask, other=0.0).to(tl.float32)
+            gate = tl.load(gate_ptr + base_off + sub_offs, mask=mask, other=0.0).to(tl.float32)
+            rstd = tl.load(rstd_ptr + rows, mask=mask_r, other=0.0).to(tl.float32)[:, None]
+
+            gate_sigmoid = 1.0 / (1.0 + tl.exp(-gate))
+            grad_norm = grad_out * weight * gate_sigmoid
+            dot = tl.sum(grad_norm * x, axis=1)[:, None]
+            rstd3 = rstd * rstd * rstd
+            grad_x = rstd * grad_norm - x * rstd3 * dot / n_cols
+            grad_gate = grad_out * x * rstd * weight * gate_sigmoid * (1.0 - gate_sigmoid)
+            pw_acc += tl.sum(grad_out * x * rstd * gate_sigmoid, axis=0)
+
+            tl.store(grad_x_ptr + base_off + sub_offs, grad_x, mask=mask)
+            tl.store(grad_gate_ptr + base_off + sub_offs, grad_gate, mask=mask)
+
+    tl.store(partial_weight_ptr + pid * n_cols + cols, pw_acc, mask=mask_c)
 
 
 @triton.jit
@@ -321,7 +332,13 @@ def headwise_rmsnorm_gated_bwd_direct(
     n_rows = x.numel() // n_cols
     if KDA_NORM_GATE_BWD_SPLIT_REDUCTION:
         if KDA_NORM_GATE_BWD_HIERARCHICAL:
+            subtile_env = os.environ.get("GDN2_NORM_GATE_BWD_SUBTILE", "0").strip()
+            if subtile_env not in ("0", "1"):
+                raise ValueError(
+                    f"Invalid GDN2_NORM_GATE_BWD_SUBTILE={subtile_env!r}; expected '0' or '1'"
+                )
             block_rows = 32
+            sub_rows = 4 if (subtile_env == "1" and block_rows >= 4) else block_rows
             n_partials = triton.cdiv(n_rows, block_rows)
             partial_weight = torch.empty(
                 (n_partials, n_cols),
@@ -340,9 +357,14 @@ def headwise_rmsnorm_gated_bwd_direct(
                 n_rows,
                 n_cols,
                 BLOCK_ROWS=block_rows,
+                SUB_ROWS=sub_rows,
                 BLOCK_COLS=block_size,
                 num_warps=4,
             )
+            if sub_rows < block_rows:
+                from speed.fp8.compressed_mlp import record_wave20_hit
+
+                record_wave20_hit("norm_gate_bwd_subtile_hits")
             reduce_rows = 256
             reduce_cols = 32
             reduce_grid = (

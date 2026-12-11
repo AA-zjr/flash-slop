@@ -140,7 +140,8 @@ class Block(nn.Module):
 
     def _attn_residual(self, x):
         with nvtx_range(self._profile_prefix() + "/ATTN"):
-            return x + self.attn(self.ln_1(x))
+            inp = x if self.attn_fuses_norm else self.ln_1(x)
+            return x + self.attn(inp)
 
     def _run_mlp(self, h):
         from speed.mlp import can_fuse_silu_mlp, fused_silu_mlp
@@ -196,7 +197,8 @@ class Block(nn.Module):
             attn_out = None
         else:
             with nvtx_range(self._profile_prefix() + "/ATTN"):
-                attn_out = self.attn(self.ln_1(x))
+                inp = x if self.attn_fuses_norm else self.ln_1(x)
+                attn_out = self.attn(inp)
 
         if checkpoint_mlp and self.training:
             if attn_out is not None:
@@ -249,16 +251,17 @@ class Block(nn.Module):
                 save_o = exclude_o and self._should_save_o_for_gdn2_replay(x)
 
                 def _logical_gdn2_checkpoint(inp):
+                    inp_norm = inp if self.attn_fuses_norm else self.ln_1(inp)
                     if exclude_o:
                         out_t, checkpoint_memory = self.attn.forward_pre_o_logical_chunk(
-                            self.ln_1(inp),
+                            inp_norm,
                             memory=memory,
                             outer_ckpt_exclude_o=True,
                             save_o_for_replay=save_o,
                         )
                     else:
                         out_t, checkpoint_memory = self.attn.forward_logical_chunk(
-                            self.ln_1(inp), memory=memory
+                            inp_norm, memory=memory
                         )
                     rec_state = checkpoint_memory["recurrent_state"]
                     if not use_conv:
@@ -287,11 +290,11 @@ class Block(nn.Module):
                 attn_out = self.attn.o_proj(out_t) if exclude_o else out_t
             elif self.is_kda_layer:
                 attn_out, new_memory = self.attn.forward_logical_chunk(
-                    self.ln_1(x), memory=memory
+                    x if self.attn_fuses_norm else self.ln_1(x), memory=memory
                 )
             else:
                 attn_out, new_memory = self.attn.forward_logical_chunk(
-                    self.ln_1(x),
+                    x if self.attn_fuses_norm else self.ln_1(x),
                     memory=memory,
                     max_history_tokens=max_history_tokens,
                 )
