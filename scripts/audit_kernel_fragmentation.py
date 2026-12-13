@@ -38,7 +38,6 @@ _MLA_COMPUTE_KERNELS: tuple[str, ...] = (
     "_mla_landmark_bshd_fwd_kernel",
     "_mla_landmark_bshd_dq_kernel",
     "_mla_landmark_bshd_dkdv_kernel",
-    "_mla_landmark_local_seqk_bwd",
     "mla_landmark_bwd",
     "flash_fwd_",
     "flash_bwd_",

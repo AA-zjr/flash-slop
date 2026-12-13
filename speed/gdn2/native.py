@@ -56,7 +56,20 @@ def gdn2_conv_prefix(
     kernel_size: int,
 ) -> torch.Tensor | None:
     w = int(kernel_size) - 1
-    if not conv_cache or w <= 0 or any(conv_cache.get(n) is None for n in GDN2_BRANCHES):
+    if not conv_cache or w <= 0:
+        return None
+    packed = conv_cache.get("qkv")
+    if packed is not None:
+        total_ch = int(key_dim) * 2 + int(value_dim)
+        if packed.ndim != 3 or packed.shape[0] != x_qkv.shape[0] or packed.shape[2] != total_ch or packed.shape[1] < w:
+            raise RuntimeError(
+                f"GDN-2 packed conv cache 'qkv' expects [B={x_qkv.shape[0]}, >={w}, C={total_ch}], got {tuple(packed.shape)}"
+            )
+        pref = packed if packed.shape[1] == w else packed[:, -w:, :]
+        if pref.device != x_qkv.device or pref.dtype != x_qkv.dtype:
+            pref = pref.to(device=x_qkv.device, dtype=x_qkv.dtype)
+        return pref if pref.is_contiguous() else pref.contiguous()
+    if any(conv_cache.get(n) is None for n in GDN2_BRANCHES):
         return None
     parts = []
     for n, ch in zip(GDN2_BRANCHES, (int(key_dim), int(key_dim), int(value_dim))):
@@ -75,22 +88,29 @@ def gdn2_conv_tail_cache(
     key_dim: int,
     value_dim: int,
     kernel_size: int,
+    *,
+    packed: bool = False,
+    zero_copy_view: bool = False,
 ) -> dict[str, torch.Tensor]:
     B, T, C = x_qkv.shape
     kd, vd = int(key_dim), int(value_dim)
     w = int(kernel_size) - 1
     if w == 0:
+        if packed:
+            return {"qkv": x_qkv.new_empty(B, 0, kd * 2 + vd)}
         return {n: x_qkv.new_empty(B, ch, 0) for n, ch in zip(GDN2_BRANCHES, (kd, kd, vd))}
     if T >= w:
         tail = x_qkv[:, -w:, :].detach()
     else:
         prev = x_qkv.new_zeros(B, w, C) if prefix is None else prefix
         tail = torch.cat([prev[:, T:, :], x_qkv.detach()], dim=1)
-    pieces = torch.split(tail, [kd, kd, vd], dim=-1)
-    return {
-        n: p.clone(memory_format=torch.contiguous_format).transpose(1, 2)
-        for n, p in zip(GDN2_BRANCHES, pieces)
-    }
+    if packed:
+        if zero_copy_view:
+            return {"qkv": tail}
+        return {"qkv": tail.clone(memory_format=torch.contiguous_format)}
+    tail_t = tail.transpose(1, 2).contiguous()
+    pieces = torch.split(tail_t, [kd, kd, vd], dim=1)
+    return {n: p for n, p in zip(GDN2_BRANCHES, pieces)}
 
 
 @torch._dynamo.disable
@@ -141,6 +161,19 @@ class HeadwiseRMSNormGated(nn.Module):
         x_f = x.float()
         y = (x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype)
         return y * self.weight.to(x.dtype) * torch.sigmoid(gate).to(x.dtype)
+
+
+class _DummyShapeBridge(torch.autograd.Function):
+    """Zero-byte forward reshape bridge for fused-FP8 dummy tensors that preserves autograd."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, target_shape: tuple[int, ...]) -> torch.Tensor:
+        ctx.orig_shape = x.shape
+        return x.new_empty((1,), dtype=x.dtype).expand(target_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        return grad_out.reshape(ctx.orig_shape), None
 
 
 class GDN2Attention(nn.Module):
@@ -262,7 +295,14 @@ class GDN2Attention(nn.Module):
             x_qkv, prefix, self.key_dim, self.value_dim, self.short_conv_kernel_size
         )
 
-    def _project_unfused(self, x, conv_cache=None, output_final_state=False):
+    def _project_unfused(
+        self,
+        x,
+        conv_cache=None,
+        output_final_state=False,
+        *,
+        packed_conv_cache: bool = False,
+    ):
         B, T, _ = x.shape
         qp, kp, vp = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         new_cache = None
@@ -273,11 +313,23 @@ class GDN2Attention(nn.Module):
             k = self.k_conv1d(kp, activation="silu")
             v = self.v_conv1d(vp, activation="silu")
         else:
-            q, qc = self.q_conv1d.forward_with_state(qp, conv_cache.get("q"), output_final_state, "silu")
-            k, kc = self.k_conv1d.forward_with_state(kp, conv_cache.get("k"), output_final_state, "silu")
-            v, vc = self.v_conv1d.forward_with_state(vp, conv_cache.get("v"), output_final_state, "silu")
+            packed_in = conv_cache.get("qkv") if isinstance(conv_cache, dict) else None
+            if packed_in is not None:
+                c_q, c_k, c_v = torch.split(
+                    packed_in.transpose(1, 2),
+                    [self.key_dim, self.key_dim, self.value_dim],
+                    dim=1,
+                )
+            else:
+                c_q, c_k, c_v = conv_cache.get("q"), conv_cache.get("k"), conv_cache.get("v")
+            q, qc = self.q_conv1d.forward_with_state(qp, c_q, output_final_state, "silu")
+            k, kc = self.k_conv1d.forward_with_state(kp, c_k, output_final_state, "silu")
+            v, vc = self.v_conv1d.forward_with_state(vp, c_v, output_final_state, "silu")
             if output_final_state:
-                new_cache = {"q": qc, "k": kc, "v": vc}
+                if packed_conv_cache:
+                    new_cache = {"qkv": torch.cat([qc, kc, vc], dim=1).transpose(1, 2).contiguous()}
+                else:
+                    new_cache = {"q": qc, "k": kc, "v": vc}
 
         return (
             q.view(B, T, self.num_heads, self.head_k_dim),
@@ -292,8 +344,20 @@ class GDN2Attention(nn.Module):
             False,
         )
 
-    def _project_qkv_gates(self, x, conv_cache=None, output_final_state=False):
-        return self._project_unfused(x, conv_cache, output_final_state)
+    def _project_qkv_gates(
+        self,
+        x,
+        conv_cache=None,
+        output_final_state=False,
+        *,
+        packed_conv_cache: bool = False,
+    ):
+        return self._project_unfused(
+            x,
+            conv_cache,
+            output_final_state,
+            packed_conv_cache=packed_conv_cache,
+        )
 
     def _activate_gates(self, raw_g, b_logits, w_logits, dtype):
         return gdn2_activate_gates(
@@ -324,6 +388,7 @@ class GDN2Attention(nn.Module):
         outer_ckpt_exclude_o=False,
         save_o_for_replay=False,
         lowrank_gate_recompute=False,
+        fuse_o_proj_fp8=False,
     ):
         if lowrank_gate_recompute:
             raw_g = self.f_up(raw_g).view(q.shape[0], q.shape[1], self.num_heads, self.head_k_dim)
@@ -425,10 +490,19 @@ class GDN2Attention(nn.Module):
         if not o_normed:
             gate = self._eval_out_gate(gate, x_size)
             o = self.o_norm(o, gate)
-        return o.reshape(x_size[0], x_size[1], self.value_dim)
+        target_shape = (x_size[0], x_size[1], self.value_dim)
+        if o.numel() > 1 and o.untyped_storage().size() <= o.element_size():
+            if o.requires_grad:
+                return _DummyShapeBridge.apply(o, target_shape)
+            return o.new_empty((1,), dtype=o.dtype).expand(target_shape)
+        return o.reshape(target_shape)
 
     def _finish(self, o, gate, x_size, *, o_normed: bool = False):
-        return self.o_proj(self._finish_pre_o(o, gate, x_size, o_normed=o_normed))
+        try:
+            return self.o_proj(self._finish_pre_o(o, gate, x_size, o_normed=o_normed))
+        finally:
+            if getattr(self.o_proj, "_pending_fused_fp8_inp", None) is not None:
+                self.o_proj._pending_fused_fp8_inp = None
 
     def forward(self, x):
         if self._can_recompute_lowrank_gates(x):
@@ -438,7 +512,7 @@ class GDN2Attention(nn.Module):
             o, _ = self._gdn2_core(
                 q, k, v, f0, b0, w0,
                 output_final_state=False, qk_l2normed=qk_normed, bw_activated=bw_act,
-                out_gate=g0, lowrank_gate_recompute=True,
+                out_gate=g0, lowrank_gate_recompute=True, fuse_o_proj_fp8=True,
             )
             return self._finish(o, g0, x.shape, o_normed=True)
         q, k, v, raw_g, b_in, w_in, gate, _, qk_normed, bw_act = self._project_qkv_gates(x)
@@ -447,7 +521,7 @@ class GDN2Attention(nn.Module):
             o, _ = self._gdn2_core(
                 q, k, v, raw_g, b_in, w_in,
                 output_final_state=False, qk_l2normed=qk_normed, bw_activated=bw_act,
-                out_gate=gate_4d,
+                out_gate=gate_4d, fuse_o_proj_fp8=True,
             )
             return self._finish(o, gate_4d, x.shape, o_normed=True)
         o, _ = self._gdn2_core(
@@ -463,64 +537,106 @@ class GDN2Attention(nn.Module):
         *,
         outer_ckpt_exclude_o: bool = False,
         save_o_for_replay: bool = False,
+        output_final_state: bool = True,
+        packed_conv_cache: bool = False,
+        fuse_o_proj_fp8: bool = False,
     ):
         """Run logical-chunk GDN-2 up through gated output norm, before `o_proj`."""
         conv_cache = {} if memory is None else (memory.get("conv") or {})
         state = None if memory is None else memory.get("recurrent_state")
         if state is not None:
             state = state.detach()
+        need_state = bool(output_final_state)
         if self._can_recompute_lowrank_gates(x):
             q, k, v, f0, b0, w0, g0, new_conv, qk_normed, bw_act = self._project_qkv_gates(
-                x, conv_cache=conv_cache, output_final_state=True, return_lowrank_gates=True
+                x,
+                conv_cache=conv_cache,
+                output_final_state=need_state,
+                return_lowrank_gates=True,
+                packed_conv_cache=packed_conv_cache,
             )
             o, state = self._gdn2_core(
                 q, k, v, f0, b0, w0,
-                initial_state=state, output_final_state=True,
+                initial_state=state, output_final_state=need_state,
                 qk_l2normed=qk_normed, bw_activated=bw_act,
                 out_gate=g0, lowrank_gate_recompute=True,
+                fuse_o_proj_fp8=fuse_o_proj_fp8,
             )
-            if state is None:
+            if need_state and state is None:
                 raise RuntimeError("logical GDN-2 path did not return a recurrent_state")
-            return self._finish_pre_o(o, g0, x.shape, o_normed=True), {
-                "conv": detach_state_tree(new_conv),
-                "recurrent_state": state.detach(),
-            }
+            return self._finish_pre_o(o, g0, x.shape, o_normed=True), (
+                {
+                    "conv": detach_state_tree(new_conv),
+                    "recurrent_state": state.detach(),
+                }
+                if need_state
+                else {"conv": None, "recurrent_state": None}
+            )
         q, k, v, raw_g, b_in, w_in, gate, new_conv, qk_normed, bw_act = self._project_qkv_gates(
-            x, conv_cache=conv_cache, output_final_state=True
+            x,
+            conv_cache=conv_cache,
+            output_final_state=need_state,
+            packed_conv_cache=packed_conv_cache,
         )
         if self._can_fuse_o_norm_in_core(q):
             gate_4d = self._eval_out_gate(gate, x.shape)
             o, state = self._gdn2_core(
                 q, k, v, raw_g, b_in, w_in,
-                initial_state=state, output_final_state=True,
+                initial_state=state, output_final_state=need_state,
                 qk_l2normed=qk_normed, bw_activated=bw_act,
                 out_gate=gate_4d,
                 outer_ckpt_exclude_o=outer_ckpt_exclude_o,
                 save_o_for_replay=save_o_for_replay,
+                fuse_o_proj_fp8=fuse_o_proj_fp8,
             )
-            if state is None:
+            if need_state and state is None:
                 raise RuntimeError("logical GDN-2 path did not return a recurrent_state")
-            return self._finish_pre_o(o, gate_4d, x.shape, o_normed=True), {
-                "conv": detach_state_tree(new_conv),
-                "recurrent_state": state.detach(),
-            }
+            return self._finish_pre_o(o, gate_4d, x.shape, o_normed=True), (
+                {
+                    "conv": detach_state_tree(new_conv),
+                    "recurrent_state": state.detach(),
+                }
+                if need_state
+                else {"conv": None, "recurrent_state": None}
+            )
         o, state = self._gdn2_core(
             q, k, v, raw_g, b_in, w_in,
-            initial_state=state, output_final_state=True,
+            initial_state=state, output_final_state=need_state,
             qk_l2normed=qk_normed, bw_activated=bw_act,
             outer_ckpt_exclude_o=outer_ckpt_exclude_o,
             save_o_for_replay=save_o_for_replay,
         )
-        if state is None:
+        if need_state and state is None:
             raise RuntimeError("logical GDN-2 path did not return a recurrent_state")
-        return self._finish_pre_o(o, gate, x.shape), {
-            "conv": detach_state_tree(new_conv),
-            "recurrent_state": state.detach(),
-        }
+        return self._finish_pre_o(o, gate, x.shape), (
+            {
+                "conv": detach_state_tree(new_conv),
+                "recurrent_state": state.detach(),
+            }
+            if need_state
+            else {"conv": None, "recurrent_state": None}
+        )
 
-    def forward_logical_chunk(self, x, memory=None):
-        o_flat, new_memory = self.forward_pre_o_logical_chunk(x, memory=memory)
-        return self.o_proj(o_flat), new_memory
+    def forward_logical_chunk(
+        self,
+        x,
+        memory=None,
+        *,
+        output_final_state: bool = True,
+        packed_conv_cache: bool = False,
+    ):
+        o_flat, new_memory = self.forward_pre_o_logical_chunk(
+            x,
+            memory=memory,
+            output_final_state=output_final_state,
+            packed_conv_cache=packed_conv_cache,
+            fuse_o_proj_fp8=True,
+        )
+        try:
+            return self.o_proj(o_flat), new_memory
+        finally:
+            if getattr(self.o_proj, "_pending_fused_fp8_inp", None) is not None:
+                self.o_proj._pending_fused_fp8_inp = None
 
     def forward_prefill(self, x, max_cache_len=None, cache_dtype=None):
         q, k, v, raw_g, b_in, w_in, gate, conv_cache, qk_normed, bw_act = self._project_qkv_gates(

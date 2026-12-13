@@ -11,6 +11,11 @@ from speed.kda.memo import logical_kda_activation_checkpoint, r20_exact_attentio
 from speed.kda.native import KimiDeltaAttention, is_kimi_kda_layer
 from speed.loop2 import activation_checkpoint
 from speed.mla.native import NativeMLASelfAttention
+from speed.model.residual_passthrough import (
+    residual_passthrough_enabled,
+    residual_passthrough_scope,
+    resolve_residual,
+)
 from speed.rmsnorm.native import NativeRMSNorm
 
 
@@ -176,6 +181,19 @@ class Block(nn.Module):
                 x = x + attn_delta
             return x + self._run_mlp(self.ln_2(x))
 
+    def _should_use_residual_passthrough(self, x: torch.Tensor) -> bool:
+        if not (
+            self.attn_fuses_norm
+            and torch.is_grad_enabled()
+            and x.requires_grad
+            and x.is_cuda
+            and residual_passthrough_enabled()
+        ):
+            return False
+        if self.mixer_kind == "GDN2":
+            return bool(self._fp8_enabled and getattr(self.attn, "fused", False))
+        return self.mixer_kind == "MLA"
+
     def _should_checkpoint_fp8_mlp(self, x):
         if not (self._fp8_enabled and self.training and not self.is_mtp_block):
             return False
@@ -197,8 +215,11 @@ class Block(nn.Module):
             attn_out = None
         else:
             with nvtx_range(self._profile_prefix() + "/ATTN"):
-                inp = x if self.attn_fuses_norm else self.ln_1(x)
-                attn_out = self.attn(inp)
+                use_res_pt = self._should_use_residual_passthrough(x)
+                with residual_passthrough_scope(x, enabled=use_res_pt) as res_req:
+                    inp = x if self.attn_fuses_norm else self.ln_1(x)
+                    attn_out = self.attn(inp)
+                x = resolve_residual(res_req, x, where=f"{self._profile_prefix()}/forward")
 
         if checkpoint_mlp and self.training:
             if attn_out is not None:
@@ -221,7 +242,15 @@ class Block(nn.Module):
             x = self._mlp_residual(x, attn_out)
         return x
 
-    def forward_logical_chunk(self, x, memory=None, max_history_tokens=0):
+    def forward_logical_chunk(
+        self,
+        x,
+        memory=None,
+        max_history_tokens=0,
+        *,
+        output_final_state: bool = True,
+    ):
+        x_for_mlp = x
         with nvtx_range(self._profile_prefix() + "/ATTN_LOGICAL"):
             ckpt_linear = self._should_checkpoint_linear_attn()
             if self.mixer_kind == "KDA" and ckpt_linear:
@@ -249,60 +278,116 @@ class Block(nn.Module):
                 use_conv = bool(getattr(self.attn, "use_short_conv", True))
                 exclude_o = self._should_exclude_gdn2_o_proj_from_ckpt(x)
                 save_o = exclude_o and self._should_save_o_for_gdn2_replay(x)
+                need_state = bool(output_final_state)
+                use_res_pt = self._should_use_residual_passthrough(x)
 
                 def _logical_gdn2_checkpoint(inp):
-                    inp_norm = inp if self.attn_fuses_norm else self.ln_1(inp)
-                    if exclude_o:
-                        out_t, checkpoint_memory = self.attn.forward_pre_o_logical_chunk(
-                            inp_norm,
-                            memory=memory,
-                            outer_ckpt_exclude_o=True,
-                            save_o_for_replay=save_o,
+                    run_pt_scope = bool(use_res_pt and torch.is_grad_enabled())
+                    with residual_passthrough_scope(inp, enabled=run_pt_scope) as res_req:
+                        inp_norm = inp if self.attn_fuses_norm else self.ln_1(inp)
+                        if exclude_o:
+                            out_t, checkpoint_memory = self.attn.forward_pre_o_logical_chunk(
+                                inp_norm,
+                                memory=memory,
+                                outer_ckpt_exclude_o=True,
+                                save_o_for_replay=save_o,
+                                output_final_state=need_state,
+                                packed_conv_cache=True,
+                                fuse_o_proj_fp8=True,
+                            )
+                        else:
+                            out_t, checkpoint_memory = self.attn.forward_logical_chunk(
+                                inp_norm,
+                                memory=memory,
+                                output_final_state=need_state,
+                                packed_conv_cache=True,
+                            )
+                    if run_pt_scope:
+                        x_res = resolve_residual(
+                            res_req, inp, where=f"{self._profile_prefix()}/gdn2_ckpt"
                         )
+                    elif use_res_pt:
+                        x_res = inp.view_as(inp)
                     else:
-                        out_t, checkpoint_memory = self.attn.forward_logical_chunk(
-                            inp_norm, memory=memory
-                        )
+                        x_res = None
+                    if not need_state:
+                        return (out_t, x_res) if use_res_pt else out_t
                     rec_state = checkpoint_memory["recurrent_state"]
                     if not use_conv:
-                        return out_t, rec_state
+                        return (out_t, x_res, rec_state) if use_res_pt else (out_t, rec_state)
                     conv = checkpoint_memory.get("conv") or {}
-                    return out_t, rec_state, conv["q"], conv["k"], conv["v"]
-
-                if use_conv:
-                    out_t, recurrent_state, conv_q, conv_k, conv_v = activation_checkpoint(
-                        _logical_gdn2_checkpoint, x
+                    conv_qkv = conv.get("qkv")
+                    if conv_qkv is None:
+                        raise RuntimeError("logical GDN-2 checkpoint did not return packed qkv conv state")
+                    return (
+                        (out_t, x_res, rec_state, conv_qkv)
+                        if use_res_pt
+                        else (out_t, rec_state, conv_qkv)
                     )
+
+                if not need_state:
+                    if use_res_pt:
+                        out_t, x_for_mlp = activation_checkpoint(_logical_gdn2_checkpoint, x)
+                    else:
+                        out_t = activation_checkpoint(_logical_gdn2_checkpoint, x)
+                    new_memory = {"conv": None, "recurrent_state": None}
+                elif use_conv:
+                    if use_res_pt:
+                        out_t, x_for_mlp, recurrent_state, conv_qkv = activation_checkpoint(
+                            _logical_gdn2_checkpoint, x
+                        )
+                    else:
+                        out_t, recurrent_state, conv_qkv = activation_checkpoint(
+                            _logical_gdn2_checkpoint, x
+                        )
                     new_memory = {
-                        "conv": {
-                            "q": conv_q.detach(),
-                            "k": conv_k.detach(),
-                            "v": conv_v.detach(),
-                        },
+                        "conv": {"qkv": conv_qkv.detach()},
                         "recurrent_state": recurrent_state.detach(),
                     }
                 else:
-                    out_t, recurrent_state = activation_checkpoint(_logical_gdn2_checkpoint, x)
+                    if use_res_pt:
+                        out_t, x_for_mlp, recurrent_state = activation_checkpoint(
+                            _logical_gdn2_checkpoint, x
+                        )
+                    else:
+                        out_t, recurrent_state = activation_checkpoint(_logical_gdn2_checkpoint, x)
                     new_memory = {
                         "conv": None,
                         "recurrent_state": recurrent_state.detach(),
                     }
-                attn_out = self.attn.o_proj(out_t) if exclude_o else out_t
+                try:
+                    attn_out = self.attn.o_proj(out_t) if exclude_o else out_t
+                finally:
+                    if getattr(self.attn.o_proj, "_pending_fused_fp8_inp", None) is not None:
+                        self.attn.o_proj._pending_fused_fp8_inp = None
+            elif self.mixer_kind == "GDN2":
+                use_res_pt = self._should_use_residual_passthrough(x)
+                with residual_passthrough_scope(x, enabled=use_res_pt) as res_req:
+                    attn_out, new_memory = self.attn.forward_logical_chunk(
+                        x if self.attn_fuses_norm else self.ln_1(x),
+                        memory=memory,
+                        output_final_state=output_final_state,
+                        packed_conv_cache=True,
+                    )
+                x_for_mlp = resolve_residual(res_req, x, where=f"{self._profile_prefix()}/gdn2")
             elif self.is_kda_layer:
                 attn_out, new_memory = self.attn.forward_logical_chunk(
                     x if self.attn_fuses_norm else self.ln_1(x), memory=memory
                 )
             else:
-                attn_out, new_memory = self.attn.forward_logical_chunk(
-                    x if self.attn_fuses_norm else self.ln_1(x),
-                    memory=memory,
-                    max_history_tokens=max_history_tokens,
-                )
-        if self._should_checkpoint_fp8_mlp(x):
-            x = x + attn_out
+                use_res_pt = self._should_use_residual_passthrough(x)
+                with residual_passthrough_scope(x, enabled=use_res_pt) as res_req:
+                    attn_out, new_memory = self.attn.forward_logical_chunk(
+                        x if self.attn_fuses_norm else self.ln_1(x),
+                        memory=memory,
+                        max_history_tokens=max_history_tokens,
+                    )
+                x_for_mlp = resolve_residual(res_req, x, where=f"{self._profile_prefix()}/mla")
+        if self._should_checkpoint_fp8_mlp(x_for_mlp):
+            x = x_for_mlp + attn_out
             x = activation_checkpoint(self._mlp_residual, x)
         else:
-            x = self._mlp_residual(x, attn_out)
+            x = self._mlp_residual(x_for_mlp, attn_out)
         return x, new_memory
 
     def forward_prefill(self, x, max_cache_len=None, cache_dtype=None):

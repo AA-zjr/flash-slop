@@ -2513,11 +2513,6 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
-            from speed.mla.landmark_bwd_tilelang import get_mla_tilelang_bwd_stats
-            get_mla_tilelang_bwd_stats(reset=True)
-        except Exception:
-            pass
-        try:
             from speed.mla.remote_router_triton import get_mla_remote_router_stats
             get_mla_remote_router_stats(reset=True)
         except Exception:
@@ -2987,11 +2982,6 @@ def run_e2e_anatomy(
         try:
             from speed.mla.fused_pipeline import get_wave24_mla_stats
             res["runtime_counters"]["wave24_mla"] = get_wave24_mla_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.mla.landmark_bwd_tilelang import get_mla_tilelang_bwd_stats
-            res["runtime_counters"]["mla_tilelang_bwd"] = get_mla_tilelang_bwd_stats(reset=False)
         except Exception:
             pass
         try:

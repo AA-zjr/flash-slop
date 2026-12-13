@@ -289,8 +289,8 @@ def test_kernel_categorization_and_runtime_counters() -> None:
     mla_names = [
         "_fused_gate_bwd_kernel",
         "_fused_gate_fwd_kernel",
-        "mla_landmark_bwd_dq_kernel",
-        "_mla_landmark_local_seqk_bwd_kernel",
+        "_mla_landmark_bshd_dq_kernel",
+        "_mla_landmark_bshd_dkdv_kernel",
         "mla_topk_route_kernel",
         "mla_remote_score_kernel",
     ]
@@ -300,7 +300,8 @@ def test_kernel_categorization_and_runtime_counters() -> None:
         assert got_prof == "MLA_LANDMARK", f"profiler categorize({kname}) -> {got_prof}"
         assert got_akf == "MLA_LANDMARK", f"akf categorize({kname}) -> {got_akf}"
 
-    assert "_mla_landmark_local_seqk_bwd" in akf._MLA_COMPUTE_KERNELS
+    assert "_mla_landmark_bshd_dq_kernel" in akf._MLA_COMPUTE_KERNELS
+    assert "_mla_landmark_bshd_dkdv_kernel" in akf._MLA_COMPUTE_KERNELS
     assert "mla_landmark_bwd" in akf._MLA_COMPUTE_KERNELS
 
     # Synthetic E2E audit: TC MLA bwd kernels are excluded at ridge; _fused_gate_bwd stays below ridge
@@ -320,14 +321,14 @@ def test_kernel_categorization_and_runtime_counters() -> None:
                 ],
                 "top_kernels": [
                     {
-                        "name": "_mla_landmark_local_seqk_bwd_kernel",
+                        "name": "_mla_landmark_bshd_dq_kernel",
                         "category": "MLA_LANDMARK",
                         "calls": 100,
                         "total_ms": 200.0,
                         "avg_us": 2000.0,
                     },
                     {
-                        "name": "mla_landmark_bwd_tilelang_kernel",
+                        "name": "_mla_landmark_bshd_dkdv_kernel",
                         "category": "MLA_LANDMARK",
                         "calls": 100,
                         "total_ms": 200.0,
@@ -346,8 +347,8 @@ def test_kernel_categorization_and_runtime_counters() -> None:
     }
     audit = akf.audit_e2e_report(syn_report)
     excl_names = {k["name"] for k in audit["excluded_crossed_ridge_kernels"]}
-    assert "_mla_landmark_local_seqk_bwd_kernel" in excl_names, excl_names
-    assert "mla_landmark_bwd_tilelang_kernel" in excl_names, excl_names
+    assert "_mla_landmark_bshd_dq_kernel" in excl_names, excl_names
+    assert "_mla_landmark_bshd_dkdv_kernel" in excl_names, excl_names
     assert "_fused_gate_bwd_kernel" not in excl_names, excl_names
 
     # Verify Wave 24 runtime_counters hooks are wired in profiler
@@ -355,8 +356,6 @@ def test_kernel_categorization_and_runtime_counters() -> None:
     for expected_snippet in (
         'from speed.mla.fused_pipeline import get_wave24_mla_stats',
         'res["runtime_counters"]["wave24_mla"] = get_wave24_mla_stats(reset=False)',
-        'from speed.mla.landmark_bwd_tilelang import get_mla_tilelang_bwd_stats',
-        'res["runtime_counters"]["mla_tilelang_bwd"] = get_mla_tilelang_bwd_stats(reset=False)',
         'from speed.mla.remote_router_triton import get_mla_remote_router_stats',
         'res["runtime_counters"]["mla_remote_router"] = get_mla_remote_router_stats(reset=False)',
     ):

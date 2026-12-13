@@ -165,9 +165,7 @@ _WAVE24_MLA_STATS: dict[str, Any] = {
     "fp8_gate_fwd_hits": 0,
     "fp8_gate_bwd_col_hits": 0,
     "slim_act_hits": 0,
-    "packless_k_fwd_hits": 0,
     "k_remat_bwd_hits": 0,
-    "tilelang_bwd_hits": 0,
     "fused_remote_topk_hits": 0,
     "padded_qkv_a_hits": 0,
     "fp8_fallback_hits": 0,
@@ -234,25 +232,6 @@ def _record_fallback(reason: str) -> None:
 
 def _check_ok(res: Any) -> bool:
     return bool(res[0]) if isinstance(res, tuple) else bool(res)
-
-
-def _get_tilelang_mla_api():
-    try:
-        from speed.mla.landmark_bwd_tilelang import (
-            can_use_mla_packless_k,
-            can_use_mla_tilelang_bwd,
-            launch_mla_landmark_fused_bwd,
-            launch_mla_landmark_packless_fwd,
-        )
-
-        return (
-            can_use_mla_packless_k,
-            launch_mla_landmark_packless_fwd,
-            can_use_mla_tilelang_bwd,
-            launch_mla_landmark_fused_bwd,
-        )
-    except Exception:
-        return None
 
 
 def _get_remote_router_api():
@@ -1238,26 +1217,6 @@ def _run_mla_attention_fwd(
     B, T = int(q_bshd.size(0)), int(q_bshd.size(1))
     D = 64
     cc_major = torch.cuda.get_device_capability(q_bshd.device)[0]
-    tl_api = _get_tilelang_mla_api() if slim_act else None
-    if tl_api is not None and _check_ok(tl_api[0](q_bshd, kv_bshd, qkv_latent, r_rank=R)):
-        out_bshd, lse_buf = tl_api[1](
-            q_bshd,
-            kv_bshd,
-            qkv_latent,
-            prefix_k,
-            prefix_v,
-            routes,
-            r_rank=R,
-            scale=scale,
-            has_remote=has_remote,
-            top_m=int(top_m) if has_remote else 1,
-        )
-        _WAVE24_MLA_STATS["packless_k_fwd_hits"] += 1
-        _WAVE24_MLA_STATS["slim_act_hits"] += 1
-        if cc_major >= 8:
-            _MLA_PIPELINE_STATS["fwd_3cta_hits"] += 1
-        _MLA_PIPELINE_STATS["lse_log2_hits"] += 1
-        return out_bshd, lse_buf, None
 
     k_bhtd = torch.empty((B, H, T, D), device=q_bshd.device, dtype=q_bshd.dtype)
     _mla_pack_k_bhtd_fwd_kernel[(triton.cdiv(T, 32), B * H)](
@@ -1328,37 +1287,6 @@ def _run_mla_attention_bwd(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T = int(q_bshd.size(0)), int(q_bshd.size(1))
     D = 64
-    tl_api = _get_tilelang_mla_api()
-    if tl_api is not None and _check_ok(
-        tl_api[2](
-            q_bshd,
-            kv_bshd,
-            do_bhtd,
-            lse_buf,
-            delta_buf,
-            k_bhtd=k_bhtd_saved,
-            qkv_latent=qkv_latent,
-            r_rank=R,
-        )
-    ):
-        dq_bshd, dkv_bshd, dkr_partial = tl_api[3](
-            q_bshd,
-            kv_bshd,
-            do_bhtd,
-            lse_buf,
-            delta_buf,
-            k_bhtd=k_bhtd_saved,
-            qkv_latent=qkv_latent,
-            r_rank=R,
-            prefix_k=prefix_k,
-            prefix_v=prefix_v,
-            routes=routes,
-            scale=scale,
-            has_remote=has_remote,
-            top_m=int(top_m) if has_remote else 1,
-        )
-        _WAVE24_MLA_STATS["tilelang_bwd_hits"] += 1
-        return dq_bshd, dkv_bshd, dkr_partial
 
     if k_bhtd_saved is None:
         k_bhtd = torch.empty((B, H, T, D), device=q_bshd.device, dtype=q_bshd.dtype)
@@ -1575,6 +1503,7 @@ class _FusedNoPEMLAFunc(torch.autograd.Function):
         slim_act: bool = False,
         need_kv_out: bool = True,
         p_in_norm: Any = None,
+        residual_passthrough: bool = False,
     ):
         B, T, C = x.shape
         M = B * T
@@ -1760,6 +1689,7 @@ class _FusedNoPEMLAFunc(torch.autograd.Function):
         )
         ctx.param_refs = param_refs
         ctx.p_in_norm = p_in_norm
+        ctx.residual_passthrough = bool(residual_passthrough)
         kv_out = (
             kv_norm.detach().view(B, T, R)
             if need_kv_out
@@ -1767,12 +1697,19 @@ class _FusedNoPEMLAFunc(torch.autograd.Function):
         )
         k_rope_view = qkv_latent[:, 2 * R : 2 * R + 16].detach().view(B, T, 1, 16)
         ctx.mark_non_differentiable(kv_out, k_rope_view)
+        if residual_passthrough:
+            return y_out, kv_out, k_rope_view, x.view_as(x)
         return y_out, kv_out, k_rope_view
 
     @staticmethod
-    def backward(ctx, grad_y, _grad_kv_norm_unused, _grad_kr_unused):
+    def backward(ctx, *grad_outputs):
+        if ctx.residual_passthrough:
+            grad_y, _grad_kv_norm_unused, _grad_kr_unused, dres = grad_outputs
+        else:
+            grad_y, _grad_kv_norm_unused, _grad_kr_unused = grad_outputs
+            dres = None
         if grad_y is None:
-            return (None,) * 23
+            return (dres,) + (None,) * 23
         from speed.fp8.compressed_mlp import bf16_mm_wgrad_inplace_or_return
 
         p_qkv_a, p_q_norm, p_kv_norm, p_q_b, p_kv_b, p_o = (
@@ -1909,6 +1846,7 @@ class _FusedNoPEMLAFunc(torch.autograd.Function):
 
         # 8. qkv_a_proj + optional fused ln_1 backward
         dw_in_norm = None
+        dres_used = False
         if has_in_norm:
             assert w_in_norm_c is not None and ln1_rstd is not None
             dx_norm = torch.matmul(dqkv_latent, w_qkv_a)
@@ -1921,6 +1859,11 @@ class _FusedNoPEMLAFunc(torch.autograd.Function):
                 dqkv_latent.t(), x_norm_for_wgrad, p_qkv_a, out_dtype=w_qkv_a.dtype
             )
             del x_norm_for_wgrad
+            dres_2d = (
+                dres.reshape(M, C).to(dtype=x2d.dtype)
+                if (dres is not None and req_x)
+                else None
+            )
             dx_2d, dw_in_norm = gdn2_frontend_rmsnorm_bwd(
                 dx_norm,
                 x2d,
@@ -1930,7 +1873,13 @@ class _FusedNoPEMLAFunc(torch.autograd.Function):
                 ln_w_dtype=in_norm_w_dtype,
                 requires_dgrad=req_x,
                 requires_ln_wgrad=req_w_in_norm,
+                dx_residual=dres_2d,
             )
+            if dres_2d is not None:
+                dres_used = True
+                from speed.model.residual_passthrough import record_residual_bwd_fused
+
+                record_residual_bwd_fused()
             dx = dx_2d.view(B, T, C) if dx_2d is not None else None
             _WAVE24_MLA_STATS["bf16_in_norm_bwd_hits"] += 1
         else:
@@ -1938,6 +1887,9 @@ class _FusedNoPEMLAFunc(torch.autograd.Function):
             dw_qkv_a = bf16_mm_wgrad_inplace_or_return(
                 dqkv_latent.t(), x2d, p_qkv_a, out_dtype=w_qkv_a.dtype
             )
+        if dres is not None and not dres_used and req_x:
+            dres_v = dres.view(B, T, C).to(dtype=x2d.dtype)
+            dx = dres_v if dx is None else (dx + dres_v)
 
         return (
             dx,
@@ -1959,6 +1911,7 @@ class _FusedNoPEMLAFunc(torch.autograd.Function):
             None,
             None,
             dw_in_norm,
+            None,
             None,
             None,
             None,
@@ -2021,6 +1974,7 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                 slim_act,
                 need_kv_out,
                 param_refs,
+                residual_passthrough,
             ) = non_tensor_args
 
             if ctx is not None:
@@ -2528,15 +2482,23 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                         _te_FP8GlobalStateManager.IS_FIRST_FP8_MODULE = _first_fp8_module
 
                 ctx.mark_non_differentiable(kv_out_bf16, k_rope_view)
+                ctx.residual_passthrough = bool(residual_passthrough)
 
+            if residual_passthrough:
+                return y_out, kv_out_bf16, k_rope_view, x.view_as(x)
             return y_out, kv_out_bf16, k_rope_view
 
         @staticmethod
-        def backward(ctx, grad_y, _grad_kv_norm_unused, _grad_kr_unused):
+        def backward(ctx, *grad_outputs):
+            if ctx.residual_passthrough:
+                grad_y, _grad_kv_norm_unused, _grad_kr_unused, dres = grad_outputs
+            else:
+                grad_y, _grad_kv_norm_unused, _grad_kr_unused = grad_outputs
+                dres = None
             restored = _te_restore_from_saved(ctx.tensor_objects, ctx.saved_tensors)
             ctx.tensor_objects = None
             if grad_y is None:
-                return (None,) * 11
+                return (dres,) + (None,) * 10
 
             from speed.fp8.compressed_mlp import bf16_mm_wgrad_inplace_or_return
 
@@ -2935,8 +2897,14 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
 
             dx: torch.Tensor | None = None
             dw_in_norm: torch.Tensor | None = None
+            dres_used = False
             if has_in_norm:
                 if needs_dx_qkv_a and dx_norm is not None:
+                    dres_2d = (
+                        _te_cast_if_needed(dres.reshape(M, C), act_dtype)
+                        if (dres is not None and req_x)
+                        else None
+                    )
                     dx_2d, dw_in_norm = gdn2_frontend_rmsnorm_bwd(
                         dx_norm,
                         x2d,
@@ -2946,7 +2914,13 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                         ln_w_dtype=w_in_norm_dt,
                         requires_dgrad=req_x,
                         requires_ln_wgrad=req_w_in_norm,
+                        dx_residual=dres_2d,
                     )
+                    if dres_2d is not None:
+                        dres_used = True
+                        from speed.model.residual_passthrough import record_residual_bwd_fused
+
+                        record_residual_bwd_fused()
                     if req_x and dx_2d is not None:
                         dx = _te_cast_if_needed(dx_2d, ctx.x_dtype).view(B, T, C)
                     if use_fp8_qkv_a:
@@ -2955,6 +2929,10 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                         _WAVE24_MLA_STATS["bf16_in_norm_bwd_hits"] += 1
             elif req_x and dx_norm is not None:
                 dx = _te_cast_if_needed(dx_norm, ctx.x_dtype).view(B, T, C)
+
+            if dres is not None and not dres_used and req_x:
+                dres_cast = _te_cast_if_needed(dres, ctx.x_dtype).view(B, T, C)
+                dx = dres_cast if dx is None else (dx + dres_cast)
 
             _WAVE24_MLA_STATS["fp8_fused_bwd_hits"] += 1
 
@@ -3194,6 +3172,11 @@ def run_fused_mla_logical_chunk(
     has_te_linear = any(
         is_te_linear(m) for m in (attn.qkv_a_proj, attn.q_b_proj, attn.kv_b_proj, attn.o_proj)
     )
+    res_req = None
+    if in_norm is not None and torch.is_grad_enabled() and x.requires_grad:
+        from speed.model.residual_passthrough import claim_residual_passthrough
+
+        res_req = claim_residual_passthrough(x, "mla_fp8" if has_te_linear else "mla_bf16")
 
     if has_te_linear:
         if _te_FP8GlobalStateManager.fp8_graph_capturing():
@@ -3273,9 +3256,10 @@ def run_fused_mla_logical_chunk(
                     attn.kv_b_proj.weight,
                     attn.o_proj.weight,
                 ),
+                res_req is not None,
             )
             if is_grad_enabled:
-                y_out, current_kv_norm, current_k_rope = _FusedNoPEMLAFP8Func.apply(
+                mla_out = _FusedNoPEMLAFP8Func.apply(
                     x_in,
                     w_in_norm,
                     attn.qkv_a_proj.weight,
@@ -3288,6 +3272,11 @@ def run_fused_mla_logical_chunk(
                     prefix_r,
                     non_tensor_args,
                 )
+                if res_req is not None:
+                    y_out, current_kv_norm, current_k_rope, x_res = mla_out
+                    res_req.publish(x_res)
+                else:
+                    y_out, current_kv_norm, current_k_rope = mla_out
             else:
                 y_out, current_kv_norm, current_k_rope = _FusedNoPEMLAFP8Func.forward(
                     None,
@@ -3306,7 +3295,7 @@ def run_fused_mla_logical_chunk(
     else:
         w_in_norm = in_norm.weight if in_norm is not None else None
         in_norm_eps = float(in_norm.eps) if in_norm is not None else 1e-5
-        y_out, current_kv_norm, current_k_rope = _FusedNoPEMLAFunc.apply(
+        mla_out = _FusedNoPEMLAFunc.apply(
             x,
             attn.qkv_a_proj.weight,
             attn.q_a_layernorm.weight,
@@ -3337,7 +3326,13 @@ def run_fused_mla_logical_chunk(
             slim_act,
             need_kv_out,
             w_in_norm,
+            res_req is not None,
         )
+        if res_req is not None:
+            y_out, current_kv_norm, current_k_rope, x_res = mla_out
+            res_req.publish(x_res)
+        else:
+            y_out, current_kv_norm, current_k_rope = mla_out
 
     new_memory = _retain_detached_compressed_mla_tail(
         prefix_c,

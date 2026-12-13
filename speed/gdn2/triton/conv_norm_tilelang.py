@@ -49,6 +49,8 @@ _TILELANG_CONV_NORM_STATS: Dict[str, Any] = {
     "fwd_fallbacks": 0,
     "bwd_hits": 0,
     "bwd_fallbacks": 0,
+    "bwd_fp8_hits": 0,
+    "bwd_fp8_fallbacks": 0,
     "last_fallback_reason": None,
 }
 
@@ -66,6 +68,8 @@ def get_tilelang_conv_norm_stats(reset: bool = False) -> Dict[str, Any]:
         _TILELANG_CONV_NORM_STATS["fwd_fallbacks"] = 0
         _TILELANG_CONV_NORM_STATS["bwd_hits"] = 0
         _TILELANG_CONV_NORM_STATS["bwd_fallbacks"] = 0
+        _TILELANG_CONV_NORM_STATS["bwd_fp8_hits"] = 0
+        _TILELANG_CONV_NORM_STATS["bwd_fp8_fallbacks"] = 0
         _TILELANG_CONV_NORM_STATS["last_fallback_reason"] = None
     return stats
 
@@ -75,6 +79,8 @@ def record_tilelang_conv_norm_hit(kind: str) -> None:
         _TILELANG_CONV_NORM_STATS["fwd_hits"] += 1
     elif kind == "bwd":
         _TILELANG_CONV_NORM_STATS["bwd_hits"] += 1
+    elif kind == "bwd_fp8":
+        _TILELANG_CONV_NORM_STATS["bwd_fp8_hits"] += 1
     else:
         raise ValueError(f"Unknown tilelang conv_norm hit kind={kind!r}")
 
@@ -84,6 +90,8 @@ def record_tilelang_conv_norm_fallback(kind: str, reason: str) -> None:
         _TILELANG_CONV_NORM_STATS["fwd_fallbacks"] += 1
     elif kind == "bwd":
         _TILELANG_CONV_NORM_STATS["bwd_fallbacks"] += 1
+    elif kind == "bwd_fp8":
+        _TILELANG_CONV_NORM_STATS["bwd_fp8_fallbacks"] += 1
     else:
         raise ValueError(f"Unknown tilelang conv_norm fallback kind={kind!r}")
     _TILELANG_CONV_NORM_STATS["last_fallback_reason"] = str(reason)
@@ -350,6 +358,7 @@ def _get_compiled_fwd_kernel(
 
                 if i_sh < 2 * _H_BLK:
                     # Q and K blocks: 4 sub-tiles of 16 rows for exact per-head L2Norm
+                    # kernel-discipline: allow(E_TL_SIMT_MATMUL) elementwise conv+SiLU and per-row sum-of-squares reduction, not a matmul
                     for sub in T.serial(4):
                         r0 = sub * 16
                         for r, c in T.Parallel(16, _BD):
@@ -543,8 +552,18 @@ def _get_compiled_bwd_kernel(
     has_dx: bool,
     has_dw: bool,
     has_db: bool,
+    fp8_out: bool = False,
+    amax_mode: str = "i32",
 ):
-    """Build & cache the Wave 23 TileLang W=4 conv+SiLU+QK-L2Norm backward kernel."""
+    """Build & cache the Wave 23 TileLang W=4 conv+SiLU+QK-L2Norm backward kernel.
+
+    Wave 27 ``fp8_out=True``: instead of writing BF16 ``dx`` (160 MiB @ T=16K, C=5120) and
+    re-reading it in TE ``cast_transpose`` (BF16 -> E5M2 row + col + amax), the epilogue writes
+    Delayed-Scaling E5M2 rowwise ``dx_row[B, T, C]`` directly from registers, a transposed
+    colwise ``dx_col[C, B, T]`` through a bank-swizzled reuse of ``s_dy`` (0 extra SMEM), and one
+    ``atomicMax`` of the CTA amax.  Values are rounded through BF16 first, so bytes match TE's
+    ``cast_transpose`` of the BF16 ``dx`` exactly.
+    """
     tilelang = _get_tilelang()
     if tilelang is None or T is None:
         raise RuntimeError(f"tilelang is not installed: {get_tilelang_import_error()}")
@@ -577,10 +596,19 @@ def _get_compiled_bwd_kernel(
     _HAS_DB = bool(has_db)
     _HAS_PARTIAL = _HAS_DW or _HAS_DB
 
+    _FP8_OUT = bool(fp8_out)
+    _fp8_dtype = "float8_e5m2"
+    _FP8_MAX = 57344.0
+    if amax_mode not in ("i32", "f32"):
+        raise ValueError(f"amax_mode must be 'i32' or 'f32', got {amax_mode!r}")
+    _AMAX_I32 = amax_mode == "i32"
+
     if _HAS_DB and not _HAS_BIAS:
         raise ValueError("has_db=True requires has_bias=True")
     if not (_HAS_DX or _HAS_DW or _HAS_DB):
         raise ValueError("At least one of has_dx, has_dw, has_db must be True")
+    if _FP8_OUT and not (_HAS_DX and _HAS_DW):
+        raise ValueError("fp8_out=True requires has_dx=True and has_dw=True (training signature)")
 
     pass_cfg: Dict[Any, Any] = {
         tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
@@ -607,6 +635,7 @@ def _get_compiled_bwd_kernel(
         b_s = (_C,)
         qk_s = (B_d, T_d, _HK)
         v_s = (B_d, T_d, _HVV)
+        dxc_s = (_C, B_d, T_d)
 
         @T.macro
         def _bwd_body(
@@ -621,6 +650,9 @@ def _get_compiled_bwd_kernel(
             dw_partial,
             db_partial,
             eps,
+            dx_col,
+            fp8_scale,
+            amax_buf,
         ):
             with T.Kernel(grid_x, B_d * _GRID_HEADS, threads=_threads) as (i_g, i_bsh):
                 i_b = i_bsh // _GRID_HEADS
@@ -642,6 +674,9 @@ def _get_compiled_bwd_kernel(
                 f_dsilu = T.alloc_fragment((32, _BD), T.float32)
                 f_ss = T.alloc_fragment((32, 8), T.float32)
                 f_dot = T.alloc_fragment((32, 8), T.float32)
+                if _FP8_OUT:
+                    # 4 KiB transposed E5M2 staging buffer (40.7 + 4.0 = 44.7 KiB <= 48 KiB -> 2 CTAs/SM)
+                    s_e5 = T.alloc_shared((_BD, 32), _fp8_dtype)
                 if _HAS_DB:
                     f_db = T.alloc_fragment((2, _BD), T.float32)
                 if _HAS_DW:
@@ -649,6 +684,12 @@ def _get_compiled_bwd_kernel(
                     f_dw1 = T.alloc_fragment((2, _BD), T.float32)
                     f_dw2 = T.alloc_fragment((2, _BD), T.float32)
                     f_dw3 = T.alloc_fragment((2, _BD), T.float32)
+                if _FP8_OUT:
+                    # Per-thread amax only (1 reg/thread; zero f_dx fragment!)
+                    f_am = T.alloc_fragment((2, _BD), T.float32)
+                    for g2, c in T.Parallel(2, _BD):
+                        f_am[g2, c] = 0.0
+                    sc_v = fp8_scale[0]
 
                 if _HAS_DB:
                     for g2, c in T.Parallel(2, _BD):
@@ -738,6 +779,7 @@ def _get_compiled_bwd_kernel(
                             s_part_dot[tid // 8, tid % 8] = 0.0
                     T.sync_threads()
 
+                    # kernel-discipline: allow(E_TL_WARP_STARVE) one-time 3-row halo priming per CTA (24 lanes x 16), off the 8-step hot loop
                     for c_loc in T.serial(16):
                         for tid in T.Parallel(_threads):
                             if tid < 24:
@@ -941,20 +983,10 @@ def _get_compiled_bwd_kernel(
                                 s_dpre[3 + r, c] = T.if_then_else(valid_r, T.cast(s_dy[r, c], T.float32) * dsilu_v, 0.0)
                         T.sync_threads()
 
-                        # 3. Store dx for tokens t_step .. t_step + 31 (coalesced)
-                        if _HAS_DX:
-                            for r, c in T.Parallel(32, _BD):
-                                if (t_step + r) < T_d:
-                                    dx_v = (
-                                        s_dpre[r + 0, c] * s_w[3, c]
-                                        + s_dpre[r + 1, c] * s_w[2, c]
-                                        + s_dpre[r + 2, c] * s_w[1, c]
-                                        + s_dpre[r + 3, c] * s_w[0, c]
-                                    )
-                                    dx[i_b, t_step + r, ch_base + c] = T.cast(dx_v, _dtype)
-
-                        # 4. Accumulate db and dw0..dw3 over tokens t_step .. t_step + 31
-                        if _HAS_DB or _HAS_DW:
+                        # 3 & 4. Store dx (+ accumulate db/dw) for tokens t_step .. t_step + 31
+                        if _HAS_DX and _FP8_OUT:
+                            # Fused Step 3a + Step 4: single E5M2 quant, zero f_dx fragment,
+                            # in-register amax, and 0-way-bank-conflict XOR-swizzled s_e5 staging.
                             for r_loc in T.serial(16):
                                 for g2, c in T.Parallel(2, _BD):
                                     rr = g2 * 16 + r_loc
@@ -966,16 +998,118 @@ def _get_compiled_bwd_kernel(
                                         f_dw1[g2, c] = f_dw1[g2, c] + dp * T.cast(s_x[rr + 1, c], T.float32)
                                         f_dw2[g2, c] = f_dw2[g2, c] + dp * T.cast(s_x[rr + 2, c], T.float32)
                                         f_dw3[g2, c] = f_dw3[g2, c] + dp * T.cast(s_x[rr + 3, c], T.float32)
+                                    if (t_step + rr) < T_d:
+                                        dx_v = (
+                                            dp * s_w[3, c]
+                                            + s_dpre[rr + 1, c] * s_w[2, c]
+                                            + s_dpre[rr + 2, c] * s_w[1, c]
+                                            + s_dpre[rr + 3, c] * s_w[0, c]
+                                        )
+                                        dx_bf = T.cast(T.cast(dx_v, _dtype), T.float32)
+                                        f_am[g2, c] = T.max(f_am[g2, c], T.abs(dx_bf))
+                                        dx_q = T.cast(
+                                            T.max(T.min(dx_bf * sc_v, _FP8_MAX), -_FP8_MAX), _fp8_dtype
+                                        )
+                                        dx[i_b, t_step + rr, ch_base + c] = dx_q
+                                        s_e5[c, rr ^ (((c // 4) % 8) * 4)] = dx_q
+                            T.sync_threads()
+                            # 3c. Coalesced colwise E5M2 store (32 contiguous bytes/channel = 1 full sector)
+                            for c, r in T.Parallel(_BD, 32):
+                                if (t_step + r) < T_d:
+                                    dx_col[ch_base + c, i_b, t_step + r] = s_e5[c, r ^ (((c // 4) % 8) * 4)]
+                            # 5. Slide non-overlapping halo rows (disjoint from s_e5, zero extra barrier!)
+                            if step < (_N_STEPS - 1):
+                                for r, c in T.Parallel(8, _BD):
+                                    if r < 6:
+                                        s_x[r, c] = s_x[32 + r, c]
+                                    if r < 3:
+                                        s_dpre[r, c] = s_dpre[32 + r, c]
+                                T.sync_threads()
+                        else:
+                            if _HAS_DX:
+                                for r, c in T.Parallel(32, _BD):
+                                    if (t_step + r) < T_d:
+                                        dx_v = (
+                                            s_dpre[r + 0, c] * s_w[3, c]
+                                            + s_dpre[r + 1, c] * s_w[2, c]
+                                            + s_dpre[r + 2, c] * s_w[1, c]
+                                            + s_dpre[r + 3, c] * s_w[0, c]
+                                        )
+                                        dx[i_b, t_step + r, ch_base + c] = T.cast(dx_v, _dtype)
 
-                        # 5. Slide non-overlapping halo rows into [0..5] and [0..2] for next 32-token step
-                        if step < (_N_STEPS - 1):
-                            T.sync_threads()
-                            for r, c in T.Parallel(8, _BD):
-                                if r < 6:
-                                    s_x[r, c] = s_x[32 + r, c]
-                                if r < 3:
-                                    s_dpre[r, c] = s_dpre[32 + r, c]
-                            T.sync_threads()
+                            # 4. Accumulate db and dw0..dw3 over tokens t_step .. t_step + 31
+                            if _HAS_DB or _HAS_DW:
+                                for r_loc in T.serial(16):
+                                    for g2, c in T.Parallel(2, _BD):
+                                        rr = g2 * 16 + r_loc
+                                        dp = s_dpre[rr, c]
+                                        if _HAS_DB:
+                                            f_db[g2, c] = f_db[g2, c] + dp
+                                        if _HAS_DW:
+                                            f_dw0[g2, c] = f_dw0[g2, c] + dp * T.cast(s_x[rr + 0, c], T.float32)
+                                            f_dw1[g2, c] = f_dw1[g2, c] + dp * T.cast(s_x[rr + 1, c], T.float32)
+                                            f_dw2[g2, c] = f_dw2[g2, c] + dp * T.cast(s_x[rr + 2, c], T.float32)
+                                            f_dw3[g2, c] = f_dw3[g2, c] + dp * T.cast(s_x[rr + 3, c], T.float32)
+
+                            # 5. Slide non-overlapping halo rows into [0..5] and [0..2] for next 32-token step
+                            if step < (_N_STEPS - 1):
+                                T.sync_threads()
+                                for r, c in T.Parallel(8, _BD):
+                                    if r < 6:
+                                        s_x[r, c] = s_x[32 + r, c]
+                                    if r < 3:
+                                        s_dpre[r, c] = s_dpre[32 + r, c]
+                                T.sync_threads()
+
+                # ================================================================
+                # Wave 27 FP8 epilogue: CTA amax (256 -> 32 -> 4 -> 1) + ONE atomicMax.
+                # Reuses s_dpre[0..1, :] and s_part_ss (0 extra SMEM).
+                # ================================================================
+                if _FP8_OUT:
+                    T.sync_threads()
+                    for g2, c in T.Parallel(2, _BD):
+                        s_dpre[g2, c] = f_am[g2, c]
+                    T.sync_threads()
+                    for tid in T.Parallel(_threads):
+                        if tid < 32:
+                            g_r = tid // 16
+                            c0 = (tid % 16) * 8
+                            s_part_ss[tid, 0] = T.max(
+                                T.max(
+                                    T.max(s_dpre[g_r, c0 + 0], s_dpre[g_r, c0 + 1]),
+                                    T.max(s_dpre[g_r, c0 + 2], s_dpre[g_r, c0 + 3]),
+                                ),
+                                T.max(
+                                    T.max(s_dpre[g_r, c0 + 4], s_dpre[g_r, c0 + 5]),
+                                    T.max(s_dpre[g_r, c0 + 6], s_dpre[g_r, c0 + 7]),
+                                ),
+                            )
+                    T.sync_threads()
+                    for tid in T.Parallel(_threads):
+                        if tid < 4:
+                            r0 = tid * 8
+                            s_part_ss[tid, 1] = T.max(
+                                T.max(
+                                    T.max(s_part_ss[r0 + 0, 0], s_part_ss[r0 + 1, 0]),
+                                    T.max(s_part_ss[r0 + 2, 0], s_part_ss[r0 + 3, 0]),
+                                ),
+                                T.max(
+                                    T.max(s_part_ss[r0 + 4, 0], s_part_ss[r0 + 5, 0]),
+                                    T.max(s_part_ss[r0 + 6, 0], s_part_ss[r0 + 7, 0]),
+                                ),
+                            )
+                    T.sync_threads()
+                    for tid in T.Parallel(_threads):
+                        # kernel-discipline: allow(E_TL_WARP_STARVE) single global atomicMax per CTA (once, epilogue)
+                        if tid == 0:
+                            cta_amax = T.max(
+                                T.max(s_part_ss[0, 1], s_part_ss[1, 1]),
+                                T.max(s_part_ss[2, 1], s_part_ss[3, 1]),
+                            )
+                            if _AMAX_I32:
+                                T.atomic_max(amax_buf[0], T.reinterpret("int32", cta_amax))
+                            else:
+                                T.atomic_max(amax_buf[0], cta_amax)
 
                 # ================================================================
                 # Epilogue: reduce (2, 128) -> (128,) and store dw_partial / db_partial
@@ -1004,6 +1138,96 @@ def _get_compiled_bwd_kernel(
         # Distinct @T.prim_func signatures (zero aliased dummy arguments across all combinations)
         sig_key = (_HAS_PREFIX, _HAS_BIAS, _HAS_DX, _HAS_DW, _HAS_DB)
 
+        # ---- Wave 27 FP8 (E5M2 row + col + amax) training signatures: HAS_DX=True, HAS_DW=True ----
+        if _FP8_OUT:
+            _amax_dt = T.int32 if _AMAX_I32 else T.float32
+            fp8_key = (_HAS_PREFIX, _HAS_BIAS, _HAS_DB)
+            if fp8_key == (True, True, True):
+                @T.prim_func
+                def qkv_conv_silu_l2norm_w4_bwd_e5m2_tl(
+                    x: T.Tensor(x_s, _dtype), pre: T.Tensor(pre_s, _dtype),
+                    weight: T.Tensor(w_s, _w_dtype), bias: T.Tensor(b_s, _b_dtype),
+                    dq_flat: T.Tensor(qk_s, _dtype), dk_flat: T.Tensor(qk_s, _dtype), dv_flat: T.Tensor(v_s, _dtype),
+                    dx_row: T.Tensor(x_s, _fp8_dtype), dx_col: T.Tensor(dxc_s, _fp8_dtype),
+                    fp8_scale: T.Tensor((1,), T.float32), amax_buf: T.Tensor((1,), _amax_dt),
+                    dw_partial: T.Tensor(dw_s, T.float32), db_partial: T.Tensor(db_s, T.float32),
+                    eps: T.float32,
+                ):
+                    _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, dx_row, dw_partial, db_partial, eps,
+                              dx_col, fp8_scale, amax_buf)
+                return qkv_conv_silu_l2norm_w4_bwd_e5m2_tl
+            if fp8_key == (False, True, True):
+                @T.prim_func
+                def qkv_conv_silu_l2norm_w4_bwd_e5m2_tl(
+                    x: T.Tensor(x_s, _dtype),
+                    weight: T.Tensor(w_s, _w_dtype), bias: T.Tensor(b_s, _b_dtype),
+                    dq_flat: T.Tensor(qk_s, _dtype), dk_flat: T.Tensor(qk_s, _dtype), dv_flat: T.Tensor(v_s, _dtype),
+                    dx_row: T.Tensor(x_s, _fp8_dtype), dx_col: T.Tensor(dxc_s, _fp8_dtype),
+                    fp8_scale: T.Tensor((1,), T.float32), amax_buf: T.Tensor((1,), _amax_dt),
+                    dw_partial: T.Tensor(dw_s, T.float32), db_partial: T.Tensor(db_s, T.float32),
+                    eps: T.float32,
+                ):
+                    _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, dx_row, dw_partial, db_partial, eps,
+                              dx_col, fp8_scale, amax_buf)
+                return qkv_conv_silu_l2norm_w4_bwd_e5m2_tl
+            if fp8_key == (True, True, False):
+                @T.prim_func
+                def qkv_conv_silu_l2norm_w4_bwd_e5m2_tl(
+                    x: T.Tensor(x_s, _dtype), pre: T.Tensor(pre_s, _dtype),
+                    weight: T.Tensor(w_s, _w_dtype), bias: T.Tensor(b_s, _b_dtype),
+                    dq_flat: T.Tensor(qk_s, _dtype), dk_flat: T.Tensor(qk_s, _dtype), dv_flat: T.Tensor(v_s, _dtype),
+                    dx_row: T.Tensor(x_s, _fp8_dtype), dx_col: T.Tensor(dxc_s, _fp8_dtype),
+                    fp8_scale: T.Tensor((1,), T.float32), amax_buf: T.Tensor((1,), _amax_dt),
+                    dw_partial: T.Tensor(dw_s, T.float32),
+                    eps: T.float32,
+                ):
+                    _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, dx_row, dw_partial, dw_partial, eps,
+                              dx_col, fp8_scale, amax_buf)
+                return qkv_conv_silu_l2norm_w4_bwd_e5m2_tl
+            if fp8_key == (False, True, False):
+                @T.prim_func
+                def qkv_conv_silu_l2norm_w4_bwd_e5m2_tl(
+                    x: T.Tensor(x_s, _dtype),
+                    weight: T.Tensor(w_s, _w_dtype), bias: T.Tensor(b_s, _b_dtype),
+                    dq_flat: T.Tensor(qk_s, _dtype), dk_flat: T.Tensor(qk_s, _dtype), dv_flat: T.Tensor(v_s, _dtype),
+                    dx_row: T.Tensor(x_s, _fp8_dtype), dx_col: T.Tensor(dxc_s, _fp8_dtype),
+                    fp8_scale: T.Tensor((1,), T.float32), amax_buf: T.Tensor((1,), _amax_dt),
+                    dw_partial: T.Tensor(dw_s, T.float32),
+                    eps: T.float32,
+                ):
+                    _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, dx_row, dw_partial, dw_partial, eps,
+                              dx_col, fp8_scale, amax_buf)
+                return qkv_conv_silu_l2norm_w4_bwd_e5m2_tl
+            if fp8_key == (True, False, False):
+                @T.prim_func
+                def qkv_conv_silu_l2norm_w4_bwd_e5m2_tl(
+                    x: T.Tensor(x_s, _dtype), pre: T.Tensor(pre_s, _dtype),
+                    weight: T.Tensor(w_s, _w_dtype),
+                    dq_flat: T.Tensor(qk_s, _dtype), dk_flat: T.Tensor(qk_s, _dtype), dv_flat: T.Tensor(v_s, _dtype),
+                    dx_row: T.Tensor(x_s, _fp8_dtype), dx_col: T.Tensor(dxc_s, _fp8_dtype),
+                    fp8_scale: T.Tensor((1,), T.float32), amax_buf: T.Tensor((1,), _amax_dt),
+                    dw_partial: T.Tensor(dw_s, T.float32),
+                    eps: T.float32,
+                ):
+                    _bwd_body(x, pre, weight, weight, dq_flat, dk_flat, dv_flat, dx_row, dw_partial, dw_partial, eps,
+                              dx_col, fp8_scale, amax_buf)
+                return qkv_conv_silu_l2norm_w4_bwd_e5m2_tl
+            if fp8_key == (False, False, False):
+                @T.prim_func
+                def qkv_conv_silu_l2norm_w4_bwd_e5m2_tl(
+                    x: T.Tensor(x_s, _dtype),
+                    weight: T.Tensor(w_s, _w_dtype),
+                    dq_flat: T.Tensor(qk_s, _dtype), dk_flat: T.Tensor(qk_s, _dtype), dv_flat: T.Tensor(v_s, _dtype),
+                    dx_row: T.Tensor(x_s, _fp8_dtype), dx_col: T.Tensor(dxc_s, _fp8_dtype),
+                    fp8_scale: T.Tensor((1,), T.float32), amax_buf: T.Tensor((1,), _amax_dt),
+                    dw_partial: T.Tensor(dw_s, T.float32),
+                    eps: T.float32,
+                ):
+                    _bwd_body(x, x, weight, weight, dq_flat, dk_flat, dv_flat, dx_row, dw_partial, dw_partial, eps,
+                              dx_col, fp8_scale, amax_buf)
+                return qkv_conv_silu_l2norm_w4_bwd_e5m2_tl
+            raise RuntimeError(f"Unhandled TileLang conv_norm bwd FP8 signature key={fp8_key}")
+
         # ---- Common training signatures: HAS_DX=True, HAS_DW=True ----
         if sig_key == (True, True, True, True, True):
             @T.prim_func
@@ -1014,7 +1238,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype), dw_partial: T.Tensor(dw_s, T.float32), db_partial: T.Tensor(db_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, dx, dw_partial, db_partial, eps)
+                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, dx, dw_partial, db_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (False, True, True, True, True):
@@ -1026,7 +1250,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype), dw_partial: T.Tensor(dw_s, T.float32), db_partial: T.Tensor(db_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, dx, dw_partial, db_partial, eps)
+                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, dx, dw_partial, db_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (True, False, True, True, False):
@@ -1038,7 +1262,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype), dw_partial: T.Tensor(dw_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, pre, weight, weight, dq_flat, dk_flat, dv_flat, dx, dw_partial, dw_partial, eps)
+                _bwd_body(x, pre, weight, weight, dq_flat, dk_flat, dv_flat, dx, dw_partial, dw_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (False, False, True, True, False):
@@ -1050,7 +1274,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype), dw_partial: T.Tensor(dw_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, x, weight, weight, dq_flat, dk_flat, dv_flat, dx, dw_partial, dw_partial, eps)
+                _bwd_body(x, x, weight, weight, dq_flat, dk_flat, dv_flat, dx, dw_partial, dw_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         # ---- HAS_BIAS=True, HAS_DB=False, HAS_DX=True, HAS_DW=True ----
@@ -1063,7 +1287,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype), dw_partial: T.Tensor(dw_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, dx, dw_partial, dw_partial, eps)
+                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, dx, dw_partial, dw_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (False, True, True, True, False):
@@ -1075,7 +1299,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype), dw_partial: T.Tensor(dw_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, dx, dw_partial, dw_partial, eps)
+                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, dx, dw_partial, dw_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         # ---- dx-only signatures (HAS_DX=True, HAS_DW=False, HAS_DB=False) ----
@@ -1088,7 +1312,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype),
                 eps: T.float32,
             ):
-                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, dx, x, x, eps)
+                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, dx, x, x, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (False, True, True, False, False):
@@ -1100,7 +1324,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype),
                 eps: T.float32,
             ):
-                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, dx, x, x, eps)
+                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, dx, x, x, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (True, False, True, False, False):
@@ -1112,7 +1336,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype),
                 eps: T.float32,
             ):
-                _bwd_body(x, pre, weight, weight, dq_flat, dk_flat, dv_flat, dx, x, x, eps)
+                _bwd_body(x, pre, weight, weight, dq_flat, dk_flat, dv_flat, dx, x, x, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (False, False, True, False, False):
@@ -1124,7 +1348,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype),
                 eps: T.float32,
             ):
-                _bwd_body(x, x, weight, weight, dq_flat, dk_flat, dv_flat, dx, x, x, eps)
+                _bwd_body(x, x, weight, weight, dq_flat, dk_flat, dv_flat, dx, x, x, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         # ---- dx + db (no dw) ----
@@ -1137,7 +1361,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype), db_partial: T.Tensor(db_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, dx, db_partial, db_partial, eps)
+                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, dx, db_partial, db_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (False, True, True, False, True):
@@ -1149,7 +1373,7 @@ def _get_compiled_bwd_kernel(
                 dx: T.Tensor(x_s, _dtype), db_partial: T.Tensor(db_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, dx, db_partial, db_partial, eps)
+                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, dx, db_partial, db_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         # ---- HAS_DX=False signatures (dw+db, dw-only, db-only) ----
@@ -1162,7 +1386,7 @@ def _get_compiled_bwd_kernel(
                 dw_partial: T.Tensor(dw_s, T.float32), db_partial: T.Tensor(db_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, x, dw_partial, db_partial, eps)
+                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, x, dw_partial, db_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (False, True, False, True, True):
@@ -1174,7 +1398,7 @@ def _get_compiled_bwd_kernel(
                 dw_partial: T.Tensor(dw_s, T.float32), db_partial: T.Tensor(db_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, x, dw_partial, db_partial, eps)
+                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, x, dw_partial, db_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (True, True, False, True, False):
@@ -1186,7 +1410,7 @@ def _get_compiled_bwd_kernel(
                 dw_partial: T.Tensor(dw_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, x, dw_partial, dw_partial, eps)
+                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, x, dw_partial, dw_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (False, True, False, True, False):
@@ -1198,7 +1422,7 @@ def _get_compiled_bwd_kernel(
                 dw_partial: T.Tensor(dw_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, x, dw_partial, dw_partial, eps)
+                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, x, dw_partial, dw_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (True, False, False, True, False):
@@ -1210,7 +1434,7 @@ def _get_compiled_bwd_kernel(
                 dw_partial: T.Tensor(dw_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, pre, weight, weight, dq_flat, dk_flat, dv_flat, x, dw_partial, dw_partial, eps)
+                _bwd_body(x, pre, weight, weight, dq_flat, dk_flat, dv_flat, x, dw_partial, dw_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (False, False, False, True, False):
@@ -1222,7 +1446,7 @@ def _get_compiled_bwd_kernel(
                 dw_partial: T.Tensor(dw_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, x, weight, weight, dq_flat, dk_flat, dv_flat, x, dw_partial, dw_partial, eps)
+                _bwd_body(x, x, weight, weight, dq_flat, dk_flat, dv_flat, x, dw_partial, dw_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (True, True, False, False, True):
@@ -1234,7 +1458,7 @@ def _get_compiled_bwd_kernel(
                 db_partial: T.Tensor(db_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, x, db_partial, db_partial, eps)
+                _bwd_body(x, pre, weight, bias, dq_flat, dk_flat, dv_flat, x, db_partial, db_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         if sig_key == (False, True, False, False, True):
@@ -1246,7 +1470,7 @@ def _get_compiled_bwd_kernel(
                 db_partial: T.Tensor(db_s, T.float32),
                 eps: T.float32,
             ):
-                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, x, db_partial, db_partial, eps)
+                _bwd_body(x, x, weight, bias, dq_flat, dk_flat, dv_flat, x, db_partial, db_partial, eps, x, x, x)
             return qkv_conv_silu_l2norm_w4_bwd_tl
 
         raise RuntimeError(f"Unhandled TileLang conv_norm bwd signature key={sig_key}")
@@ -1290,6 +1514,8 @@ def get_compiled_tilelang_conv_norm_bwd_kernel(
     has_dx: bool = True,
     has_dw: bool = True,
     has_db: bool = True,
+    fp8_out: bool = False,
+    amax_mode: str = "i32",
 ):
     """Return compiled Wave 23 TileLang conv-norm backward kernel for execution or audit."""
     return _get_compiled_bwd_kernel(
@@ -1303,6 +1529,8 @@ def get_compiled_tilelang_conv_norm_bwd_kernel(
         has_dx=bool(has_dx),
         has_dw=bool(has_dw),
         has_db=bool(has_db),
+        fp8_out=bool(fp8_out),
+        amax_mode=str(amax_mode),
     )
 
 
@@ -1410,6 +1638,131 @@ def run_tilelang_conv_norm_bwd_into(
     kernel(*args)
 
 
+# Wave 27: amax atomic mode compiled into the E5M2 epilogue (int32 bit-pattern atomicMax is exact
+# for non-negative IEEE floats and native on sm_89; "f32" uses TileLang's float AtomicMax).
+_FP8_AMAX_MODE = "i32"
+
+
+def can_use_tilelang_conv_norm_bwd_fp8(
+    *,
+    x: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    need_dw: bool,
+    need_db: bool,
+    need_wgrad: bool,
+    quantizer: Any,
+) -> Tuple[bool, str]:
+    """Capability check for the fused E5M2 (row + col + amax) TileLang conv-norm backward.
+
+    Assumes ``can_use_tilelang_conv_norm(..., is_backward=True)`` already returned ``True``.
+    """
+    if not need_dw:
+        return False, "fp8_requires_dw"
+    if need_db and bias is None:
+        return False, "fp8_db_without_bias"
+    if not need_wgrad:
+        return False, "fp8_colwise_not_needed"
+    B_sz, T_len, C = x.shape
+    if ((B_sz * T_len) % 16) != 0 or (C % 16) != 0:
+        return False, f"fp8_unaligned(M={B_sz * T_len},C={C})"
+    scale = getattr(quantizer, "scale", None)
+    amax = getattr(quantizer, "amax", None)
+    if not isinstance(scale, torch.Tensor) or not isinstance(amax, torch.Tensor):
+        return False, "fp8_quantizer_missing_scale_amax"
+    if (
+        scale.dtype != torch.float32
+        or amax.dtype != torch.float32
+        or scale.numel() != 1
+        or amax.numel() != 1
+        or not scale.is_contiguous()
+        or not amax.is_contiguous()
+        or scale.device != x.device
+        or amax.device != x.device
+    ):
+        return False, (
+            f"fp8_scale_amax_layout(scale={scale.dtype}/{tuple(scale.shape)},"
+            f"amax={amax.dtype}/{tuple(amax.shape)})"
+        )
+    try:
+        import transformer_engine_torch as _tex  # type: ignore[import-not-found]
+
+        if getattr(quantizer, "dtype", None) != _tex.DType.kFloat8E5M2:
+            return False, f"fp8_quantizer_not_e5m2({getattr(quantizer, 'dtype', None)})"
+    except Exception as exc:  # pragma: no cover - TE missing
+        return False, f"fp8_te_unavailable({type(exc).__name__})"
+    return True, "ok"
+
+
+def run_tilelang_conv_norm_bwd_fp8_into(
+    *,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    prefix: Optional[torch.Tensor],
+    dq: torch.Tensor,
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+    dx_row: torch.Tensor,
+    dx_col: torch.Tensor,
+    scale: torch.Tensor,
+    amax: torch.Tensor,
+    dw_partial: torch.Tensor,
+    db_partial: Optional[torch.Tensor],
+    num_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    eps: float,
+) -> None:
+    """Launch ``qkv_conv_silu_l2norm_w4_bwd_e5m2_tl``: E5M2 ``dx_row[M, C]`` + ``dx_col[C, M]`` + amax."""
+    B_sz, T_len, C = x.shape
+    M = B_sz * T_len
+    if dx_row.dtype != torch.float8_e5m2 or tuple(dx_row.shape) != (M, C) or not dx_row.is_contiguous():
+        raise RuntimeError(f"dx_row must be contiguous float8_e5m2 [{M}, {C}], got {dx_row.dtype}/{tuple(dx_row.shape)}")
+    if dx_col.dtype != torch.float8_e5m2 or tuple(dx_col.shape) != (C, M) or not dx_col.is_contiguous():
+        raise RuntimeError(f"dx_col must be contiguous float8_e5m2 [{C}, {M}], got {dx_col.dtype}/{tuple(dx_col.shape)}")
+    has_prefix = prefix is not None
+    has_bias = bias is not None
+    has_db = db_partial is not None
+    n_groups = (T_len + _BWD_G_TOKENS - 1) // _BWD_G_TOKENS
+
+    kernel = get_compiled_tilelang_conv_norm_bwd_kernel(
+        H=num_heads,
+        K=head_k_dim,
+        V=head_v_dim,
+        w_dtype=weight.dtype,
+        b_dtype=(bias.dtype if bias is not None else weight.dtype),
+        has_prefix=has_prefix,
+        has_bias=has_bias,
+        has_dx=True,
+        has_dw=True,
+        has_db=has_db,
+        fp8_out=True,
+        amax_mode=_FP8_AMAX_MODE,
+    )
+
+    args = [x]
+    if has_prefix:
+        args.append(prefix)
+    args.append(weight)
+    if has_bias:
+        args.append(bias)
+    args.extend([
+        dq.view(B_sz, T_len, num_heads * head_k_dim),
+        dk.view(B_sz, T_len, num_heads * head_k_dim),
+        dv.view(B_sz, T_len, num_heads * head_v_dim),
+        dx_row.view(B_sz, T_len, C),
+        dx_col.view(C, B_sz, T_len),
+        scale.view(1),
+        amax.view(1).view(torch.int32) if _FP8_AMAX_MODE == "i32" else amax.view(1),
+        dw_partial.view(B_sz, n_groups, C, 4),
+    ])
+    if has_db:
+        assert db_partial is not None
+        args.append(db_partial.view(B_sz, n_groups, C))
+    args.append(float(eps))
+    kernel(*args)
+
+
 def inspect_tilelang_conv_norm_resources(
     k_obj: Any,
     target_sym: Optional[str] = None,
@@ -1417,6 +1770,7 @@ def inspect_tilelang_conv_norm_resources(
     """Fail-closed inspection of compiled TileLang conv-norm kernel REG / SHARED / LOCAL usage."""
     known_syms = (
         "qkv_conv_silu_l2norm_w4_fwd_tl",
+        "qkv_conv_silu_l2norm_w4_bwd_e5m2_tl",
         "qkv_conv_silu_l2norm_w4_bwd_tl",
     )
     candidates: list[str] = []

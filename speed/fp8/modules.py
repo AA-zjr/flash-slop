@@ -219,27 +219,90 @@ def _can_use_te_linear_inplace(mod: Any, inp: torch.Tensor) -> tuple[bool, str |
     return True, None
 
 
+def resolve_fused_o_proj_fp8_quantizer(
+    o_proj_mod: Any,
+    sample_v: torch.Tensor,
+    *,
+    is_outer_ckpt_orig_fwd: bool = False,
+    is_grad_enabled: bool | None = None,
+) -> tuple[Any | None, bool]:
+    """Return ``(inp_q, need_colwise)`` when GDN-2 rmsnorm_gate can write E4M3 directly for ``o_proj``."""
+    env_v = os.environ.get("GDN2_FUSED_O_PROJ_FP8_E4M3", "1").strip()
+    if env_v not in ("0", "1"):
+        raise ValueError(f"Invalid GDN2_FUSED_O_PROJ_FP8_E4M3={env_v!r}; expected '0' or '1'")
+    if env_v != "1":
+        return None, False
+    if not (USE_TE and _FUSED_FRONTEND_HELPERS_OK):
+        return None, False
+    if o_proj_mod is None or not isinstance(o_proj_mod, TEManagedLinear) or isinstance(o_proj_mod, PaddedTEManagedLinear):
+        return None, False
+    grad_on = torch.is_grad_enabled() if is_grad_enabled is None else bool(is_grad_enabled)
+    if not getattr(o_proj_mod, "training", False) or not grad_on:
+        return None, False
+    if not is_fp8_runtime_enabled() or not _te_FP8GlobalStateManager.is_fp8_enabled():
+        return None, False
+    if _te_FP8GlobalStateManager.is_fp8_calibration() or _te_is_cpu_offload_enabled():
+        return None, False
+    if _te_is_graph_capturing() or _te_FP8GlobalStateManager.fp8_graph_capturing():
+        return None, False
+    if not _fp8_te_linear_inplace_wgrad_enabled():
+        return None, False
+    recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
+    if recipe is None or not recipe.delayed():
+        return None, False
+    if not sample_v.is_cuda or sample_v.ndim != 4:
+        return None, False
+    cc = torch.cuda.get_device_capability(sample_v.device)
+    if cc < (8, 9) or cc[0] == 10:
+        return None, False
+    if not getattr(o_proj_mod, "fp8_initialized", False):
+        return None, False
+    try:
+        inp_q = o_proj_mod._get_quantizers(False, False, True)[0]
+    except Exception:
+        return None, False
+    if inp_q is None or _te_is_custom(inp_q):
+        return None, False
+    if getattr(inp_q, "scale", None) is None or getattr(inp_q, "amax", None) is None:
+        return None, False
+    M = int(sample_v.shape[0] * sample_v.shape[1])
+    C = int(sample_v.shape[2] * sample_v.shape[3])
+    if int(getattr(o_proj_mod, "in_features", 0)) != C or (M % 16) != 0 or (C % 16) != 0:
+        return None, False
+    weight = getattr(o_proj_mod, "weight", None)
+    if weight is None or isinstance(weight, _te_QuantizedTensor):
+        return None, False
+    skip_col_env = os.environ.get("FP8_SKIP_DEAD_CKPT_COLWISE", "1").strip() == "1"
+    skip_orig_col = bool(skip_col_env and is_outer_ckpt_orig_fwd)
+    need_colwise = bool(weight.requires_grad and not skip_orig_col)
+    return inp_q, need_colwise
+
+
 if USE_TE:
 
     class TEManagedLinear(te.Linear):
         """TE Linear with FP8 weight-cache reuse, decoupled in-place wgrad, and dead-colwise skip."""
 
         def forward(self, inp):
-            first_microbatch = get_te_first_microbatch() if self.training else None
-            use_inplace, reason = _can_use_te_linear_inplace(self, inp)
-            if use_inplace:
-                return _te_managed_linear_inplace_apply(self, inp, first_microbatch)
-            if (
-                reason is not None
-                and reason != "disabled_by_env"
-                and self.training
-                and torch.is_grad_enabled()
-                and is_fp8_runtime_enabled()
-                and _te_FP8GlobalStateManager is not None
-                and _te_FP8GlobalStateManager.is_fp8_enabled()
-            ):
-                record_wave23_fallback("te_linear_inplace_fallback_hits", reason)
-            return super().forward(inp, is_first_microbatch=first_microbatch)
+            try:
+                first_microbatch = get_te_first_microbatch() if self.training else None
+                use_inplace, reason = _can_use_te_linear_inplace(self, inp)
+                if use_inplace:
+                    return _te_managed_linear_inplace_apply(self, inp, first_microbatch)
+                if (
+                    reason is not None
+                    and reason != "disabled_by_env"
+                    and self.training
+                    and torch.is_grad_enabled()
+                    and is_fp8_runtime_enabled()
+                    and _te_FP8GlobalStateManager is not None
+                    and _te_FP8GlobalStateManager.is_fp8_enabled()
+                ):
+                    record_wave23_fallback("te_linear_inplace_fallback_hits", reason)
+                return super().forward(inp, is_first_microbatch=first_microbatch)
+            finally:
+                if getattr(self, "_pending_fused_fp8_inp", None) is not None:
+                    self._pending_fused_fp8_inp = None
 
 
     class PaddedTEManagedLinear(TEManagedLinear):
@@ -790,14 +853,14 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
             inp_dtype = inp.dtype
             inp_requires_grad = bool(inp.requires_grad)
             w_requires_grad = bool(weight.requires_grad)
-            inp_2d = _te_cast_if_needed(inp.reshape(-1, in_features), activation_dtype).contiguous()
+            M_inp = int(inp.numel() // in_features)
 
             _skip_ckpt_col_env = os.environ.get("FP8_SKIP_DEAD_CKPT_COLWISE", "1").strip()
             if _skip_ckpt_col_env not in ("0", "1"):
                 raise ValueError(
                     f"Invalid FP8_SKIP_DEAD_CKPT_COLWISE={_skip_ckpt_col_env!r}; expected '0' or '1'"
                 )
-            _dev_cc = torch.cuda.get_device_capability(inp_2d.device)
+            _dev_cc = torch.cuda.get_device_capability(inp.device)
             _supports_col_skip = bool(_dev_cc[0] != 10 and _dev_cc >= (8, 9))
             _skip_orig_col = (
                 _skip_ckpt_col_env == "1"
@@ -806,8 +869,38 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 and _is_outer_ckpt_orig_fwd()
             )
             need_inp_colwise = bool(is_grad_enabled and w_requires_grad and not _skip_orig_col)
-            inp_q.set_usage(rowwise=True, columnwise=need_inp_colwise)
-            inp_fp8 = inp_q(inp_2d)
+            pre_pkg = getattr(mod, "_pending_fused_fp8_inp", None)
+            if pre_pkg is not None:
+                mod._pending_fused_fp8_inp = None
+            inp_fp8 = None
+            pre_col_save = None
+            pre_sinv_save = None
+            if pre_pkg is not None:
+                pre_row, pre_col_t, pre_sinv, pre_s_ptr, pre_a_ptr, pre_m, pre_c, pre_col = pre_pkg
+                pre_pkg = None
+                if (
+                    pre_s_ptr == int(inp_q.scale.data_ptr())
+                    and pre_a_ptr == int(inp_q.amax.data_ptr())
+                    and pre_m == M_inp
+                    and pre_c == in_features
+                    and bool(pre_col) == need_inp_colwise
+                ):
+                    from .compressed_mlp import _wrap_fp8_storage
+
+                    inp_fp8 = _wrap_fp8_storage(pre_row, None, inp_q, pre_sinv, inp_q.dtype)
+                    pre_col_save = pre_col_t
+                    pre_sinv_save = pre_sinv
+                    record_wave23_hit("gdn2_o_proj_fp8_e4m3_hits")
+                else:
+                    record_wave23_fallback(
+                        "gdn2_o_proj_fp8_e4m3_fallback_hits",
+                        f"pre_fp8_mismatch:m={pre_m}/{M_inp},c={pre_c}/{in_features},col={pre_col}/{need_inp_colwise}",
+                    )
+                del pre_row, pre_col_t, pre_sinv
+            if inp_fp8 is None:
+                inp_2d = _te_cast_if_needed(inp.reshape(-1, in_features), activation_dtype).contiguous()
+                inp_q.set_usage(rowwise=True, columnwise=need_inp_colwise)
+                inp_fp8 = inp_q(inp_2d)
             if _skip_orig_col and w_requires_grad:
                 record_wave23_hit("te_linear_inplace_skip_col_hits")
 
@@ -837,7 +930,23 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
             )
 
             if is_grad_enabled and ctx is not None:
-                if w_requires_grad and isinstance(inp_fp8, _te_QuantizedTensorStorage):
+                if w_requires_grad and pre_sinv_save is not None:
+                    # Fused E4M3 handoff: immediately release rowwise buffer (40 MiB @ T=16K)
+                    # and wrap ONLY the pre-transposed columnwise tensor for backward wgrad.
+                    if pre_col_save is not None:
+                        _te_clear_tensor_data(inp_fp8)
+                        from .compressed_mlp import _wrap_fp8_storage
+
+                        inp_fp8 = _wrap_fp8_storage(None, pre_col_save, inp_q, pre_sinv_save, inp_q.dtype)
+                    else:
+                        raw_d = getattr(inp_fp8, "_data", None)
+                        if raw_d is not None and raw_d.is_contiguous() and raw_d.ndim >= 2:
+                            inp_fp8._transpose = raw_d.view(raw_d.shape[-1], -1)
+                            inp_fp8._transpose_invalid = False
+                            inp_fp8._data = None
+                    pre_col_save = None
+                    pre_sinv_save = None
+                elif w_requires_grad and isinstance(inp_fp8, _te_QuantizedTensorStorage):
                     if need_inp_colwise:
                         inp_fp8.update_usage(rowwise_usage=False, columnwise_usage=True)
                     else:
@@ -850,6 +959,8 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                     if isinstance(inp_fp8, _te_QuantizedTensorStorage):
                         _te_clear_tensor_data(inp_fp8)
                     inp_fp8 = None
+                    pre_col_save = None
+                    pre_sinv_save = None
 
                 saved_w = w_fp8 if inp_requires_grad else None
                 tensors_to_save, tensor_objects = _te_prepare_for_saving(
@@ -965,7 +1076,8 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
         is_first_microbatch: bool | None,
     ) -> torch.Tensor:
         is_grad_enabled = torch.is_grad_enabled()
-        with mod.prepare_forward(inp, allow_non_contiguous=False) as inp_in:
+        allow_nc = getattr(mod, "_pending_fused_fp8_inp", None) is not None
+        with mod.prepare_forward(inp, allow_non_contiguous=allow_nc) as inp_in:
             inp_q, w_q, _, _, _, go_q = mod._get_quantizers(False, False, is_grad_enabled)
             if (
                 inp_q is None
@@ -1023,6 +1135,8 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 b_quantizers,
                 w_quantizers,
                 on_bwd_cb,
+                dqkv_fp8_box,
+                residual_passthrough,
             ) = non_tensor_args
 
             if ctx is not None:
@@ -1342,6 +1456,8 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 ctx.b_go_q = b_go_q
                 ctx.w_go_q = w_go_q
                 ctx.on_bwd_cb = on_bwd_cb
+                ctx.dqkv_fp8_box = dqkv_fp8_box
+                ctx.residual_passthrough = bool(residual_passthrough)
 
                 ctx.reduce_and_update_bwd_fp8_tensors = False
                 if _te_requires_grad(*(t for t in (inp, ln_weight, w_qkv, w_b, w_w) if t is not None)):
@@ -1355,16 +1471,24 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
             out_prefix = inp_shape[:-1]
             b_out_dim = bw_rank if bw_rank > 0 else int(b_proj.out_features)
             w_out_dim = bw_rank if bw_rank > 0 else int(w_proj.out_features)
-            return (
+            out_tuple = (
                 qkv_raw_2d.view(*out_prefix, int(in_proj.out_features)),
                 b_flat_2d.view(*out_prefix, b_out_dim),
                 w_flat_2d.view(*out_prefix, w_out_dim),
                 f0_2d.view(*out_prefix, hv),
                 g0_2d.view(*out_prefix, hv),
             )
+            if residual_passthrough:
+                return (*out_tuple, inp.view_as(inp))
+            return out_tuple
 
         @staticmethod
-        def backward(ctx, dqkv, db, dw, df0, dg0):
+        def backward(ctx, *grad_outputs):
+            if ctx.residual_passthrough:
+                dqkv, db, dw, df0, dg0, dres = grad_outputs
+            else:
+                dqkv, db, dw, df0, dg0 = grad_outputs
+                dres = None
             if ctx.on_bwd_cb is not None:
                 ctx.on_bwd_cb()
 
@@ -1412,7 +1536,13 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                     continue
                 if not (ctx.needs_dx_norm or req_w):
                     continue
-                grad_fp8 = _quantize_te_grad(grad_out, grad_q, need_wgrad=req_w)
+                grad_fp8 = None
+                if idx == 0 and getattr(ctx, "dqkv_fp8_box", None) is not None:
+                    grad_fp8 = ctx.dqkv_fp8_box.pop("quantized_grad", None)
+                    if grad_fp8 is not None:
+                        record_wave23_hit("gdn2_dqkv_fp8_e5m2_hits")
+                if grad_fp8 is None:
+                    grad_fp8 = _quantize_te_grad(grad_out, grad_q, need_wgrad=req_w)
 
                 if ctx.needs_dx_norm:
                     if isinstance(grad_fp8, _te_QuantizedTensorStorage):
@@ -1612,6 +1742,7 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
 
             dx = None
             d_ln_w = None
+            dres_used = False
             if ctx.fuses_in_norm:
                 if (ctx.requires_dgrad or ctx.requires_ln_wgrad) and dx_norm_2d is not None:
                     if (
@@ -1621,6 +1752,11 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                         and dx_norm_2d.is_cuda
                         and int(dx_norm_2d.shape[-1]) <= 4096
                     ):
+                        dres_2d = (
+                            _te_cast_if_needed(dres.reshape(-1, int(ctx.inp_shape[-1])), act_dtype)
+                            if (dres is not None and ctx.requires_dgrad)
+                            else None
+                        )
                         dx_2d, d_ln_w = gdn2_frontend_rmsnorm_bwd(
                             dx_norm_2d,
                             inp_2d,
@@ -1630,7 +1766,13 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                             ln_w_dtype=ctx.ln_w_dtype,
                             requires_dgrad=ctx.requires_dgrad,
                             requires_ln_wgrad=ctx.requires_ln_wgrad,
+                            dx_residual=dres_2d,
                         )
+                        if dres_2d is not None:
+                            dres_used = True
+                            from speed.model.residual_passthrough import record_residual_bwd_fused
+
+                            record_residual_bwd_fused()
                         if ctx.requires_dgrad and dx_2d is not None:
                             dx = _te_cast_if_needed(dx_2d, ctx.inp_dtype).view(ctx.inp_shape)
                     else:
@@ -1650,6 +1792,10 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                     _te_clear_tensor_data(rsigma)
             elif ctx.requires_dgrad and dx_norm_2d is not None:
                 dx = _te_cast_if_needed(dx_norm_2d, ctx.inp_dtype).view(ctx.inp_shape)
+
+            if dres is not None and not dres_used and ctx.requires_dgrad:
+                dres_cast = _te_cast_if_needed(dres, ctx.inp_dtype).view(ctx.inp_shape)
+                dx = dres_cast if dx is None else (dx + dres_cast)
 
             if ctx.reduce_and_update_bwd_fp8_tensors and not _te_is_graph_capturing():
                 _te_FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
@@ -1671,6 +1817,7 @@ def te_fused_gdn2_frontend_apply(
     bw_rank: int = 0,
     fuses_in_norm: bool,
     on_bwd_cb: Callable[[], None] | None = None,
+    dqkv_fp8_box_out: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run GDN-2 split TE FP8 frontend with single x_norm quant & zero-add dx_norm accum."""
     if not (USE_TE and _FUSED_FRONTEND_HELPERS_OK):
@@ -1689,6 +1836,12 @@ def te_fused_gdn2_frontend_apply(
     is_grad_enabled = torch.is_grad_enabled()
     bw_rank_i = int(bw_rank)
     down_fg_weight = fgbw_down_weight if bw_rank_i > 0 else fg_down_weight
+
+    res_req = None
+    if fuses_in_norm and is_grad_enabled and x.requires_grad:
+        from speed.model.residual_passthrough import claim_residual_passthrough
+
+        res_req = claim_residual_passthrough(x, "gdn2_te_frontend")
 
     with (
         in_proj.prepare_forward(
@@ -1723,6 +1876,25 @@ def te_fused_gdn2_frontend_apply(
         ln_weight = in_proj._norm_weight_parameter() if fuses_in_norm else None
         w_b_tensor = b_proj.weight if (bw_rank_i == 0 and b_proj is not None) else None
         w_w_tensor = w_proj.weight if (bw_rank_i == 0 and w_proj is not None) else None
+        dqkv_fp8_box: dict[str, Any] | None = None
+        if (
+            dqkv_fp8_box_out is not None
+            and is_grad_enabled
+            and bw_rank_i > 0
+            and os.environ.get("GDN2_FUSED_DQKV_FP8_E5M2", "1").strip() == "1"
+            and in_quantizers[5] is not None
+            and not _te_is_custom(in_quantizers[5])
+            and not _is_outer_ckpt_orig_fwd()
+            and x_in.is_cuda
+        ):
+            _rcp = _te_FP8GlobalStateManager.get_fp8_recipe()
+            _cc = torch.cuda.get_device_capability(x_in.device)
+            if _rcp is not None and _rcp.delayed() and _cc >= (8, 9) and _cc[0] != 10:
+                dqkv_fp8_box = dqkv_fp8_box_out
+                dqkv_fp8_box["quantizer"] = in_quantizers[5]
+                dqkv_fp8_box["need_wgrad"] = bool(in_proj.weight.requires_grad)
+                dqkv_fp8_box["quantized_grad"] = None
+
         non_tensor_args = (
             in_proj,
             b_proj,
@@ -1738,9 +1910,11 @@ def te_fused_gdn2_frontend_apply(
             b_quantizers,
             w_quantizers,
             on_bwd_cb,
+            dqkv_fp8_box,
+            res_req is not None,
         )
         if is_grad_enabled:
-            return _FusedGDN2SplitTEFrontendFunc.apply(
+            res = _FusedGDN2SplitTEFrontendFunc.apply(
                 x_in,
                 ln_weight,
                 in_proj.weight,
@@ -1751,6 +1925,10 @@ def te_fused_gdn2_frontend_apply(
                 g_down_weight,
                 non_tensor_args,
             )
+            if res_req is not None:
+                res_req.publish(res[5])
+                return res[:5]
+            return res
         return _FusedGDN2SplitTEFrontendFunc.forward(
             None,
             x_in,

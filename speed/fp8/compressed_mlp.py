@@ -211,6 +211,10 @@ _WAVE23_FP8_STATS: dict[str, Any] = {
     "te_linear_inplace_wgrad_hits": 0,
     "te_linear_inplace_fallback_hits": 0,
     "mlp_k3_grouped_hits": 0,
+    "gdn2_o_proj_fp8_e4m3_hits": 0,
+    "gdn2_o_proj_fp8_e4m3_fallback_hits": 0,
+    "gdn2_dqkv_fp8_e5m2_hits": 0,
+    "gdn2_dqkv_fp8_e5m2_fallback_hits": 0,
     "last_fallback_reason": None,
 }
 
@@ -526,6 +530,7 @@ if TRITON_AVAILABLE:
         scale_ptr,
         amax_i32_ptr,
         x_sum_ptr,
+        y_out_ptr,
         y_e4m3_ptr,
         rstd_ptr,
         n_rows,
@@ -535,6 +540,7 @@ if TRITON_AVAILABLE:
         BLOCK_C: tl.constexpr,
         HAS_DELTA: tl.constexpr,
         SAVE_X_SUM: tl.constexpr,
+        SAVE_Y_OUT: tl.constexpr,
         USE_CG_AMAX: tl.constexpr,
     ):
         """Fused optional residual add + RMSNorm + E4M3 quantization with amax update."""
@@ -558,6 +564,8 @@ if TRITON_AVAILABLE:
                         tl.store(x_sum_ptr + base + offs, x_sum, mask=mask)
                 else:
                     x_sum = tl.load(res_ptr + base + offs, mask=mask, other=0.0)
+                if SAVE_Y_OUT:
+                    tl.store(y_out_ptr + base + offs, x_sum, mask=mask)
 
                 xf = x_sum.to(tl.float32)
                 rstd = tl.rsqrt(tl.sum(xf * xf, axis=0) / n_cols + eps)
@@ -978,12 +986,29 @@ def gdn2_frontend_rmsnorm_bwd(
     ln_w_dtype: torch.dtype | None,
     requires_dgrad: bool,
     requires_ln_wgrad: bool,
+    dx_residual: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Spill-free Triton RMSNorm backward with in-place ``ln_weight.grad`` accumulation."""
+    """Spill-free Triton RMSNorm backward with in-place ``ln_weight.grad`` accumulation.
+
+    ``dx_residual`` (same ``[M, C]`` shape) is the block residual-stream gradient delivered by
+    the residual pass-through (speed.model.residual_passthrough); it is added inside the kernel
+    (``HAS_DX_SUM``) so the autograd fan-out ``CUDAFunctor_add`` pass disappears.
+    """
     if not TRITON_AVAILABLE:
         raise RuntimeError("gdn2_frontend_rmsnorm_bwd requires Triton")
     dy_c = dx_norm_2d.contiguous()
     x_c = inp_2d.contiguous()
+    has_res = dx_residual is not None
+    if has_res:
+        if not requires_dgrad:
+            raise RuntimeError("gdn2_frontend_rmsnorm_bwd: dx_residual given but requires_dgrad=False")
+        if tuple(dx_residual.shape) != tuple(x_c.shape):
+            raise RuntimeError(
+                f"gdn2_frontend_rmsnorm_bwd: dx_residual shape {tuple(dx_residual.shape)} != {tuple(x_c.shape)}"
+            )
+        res_c = dx_residual.contiguous()
+    else:
+        res_c = dy_c
     w_c = ln_w_cast.contiguous()
     rstd_c = rstd.contiguous()
     M, C = int(x_c.shape[0]), int(x_c.shape[1])
@@ -995,7 +1020,7 @@ def gdn2_frontend_rmsnorm_bwd(
     dx_2d = torch.empty((M, C), device=x_c.device, dtype=x_c.dtype)
     dw_part = torch.empty((n_prog, C), device=x_c.device, dtype=torch.float32)
     _compressed_mlp_add_rmsnorm_bwd_kernel[(n_prog,)](
-        dy_c,
+        res_c,
         dy_c,
         x_c,
         w_c,
@@ -1006,10 +1031,14 @@ def gdn2_frontend_rmsnorm_bwd(
         n_cols=C,
         GROUP_M=group_m,
         BLOCK_C=block_c,
-        HAS_DX_SUM=False,
+        HAS_DX_SUM=has_res,
         num_warps=norm_warps,
     )
     _WAVE23_FP8_STATS["gdn2_frontend_fused_norm_bwd_hits"] += 1
+    if has_res:
+        _WAVE23_FP8_STATS["gdn2_frontend_fused_norm_bwd_residual_hits"] = (
+            int(_WAVE23_FP8_STATS.get("gdn2_frontend_fused_norm_bwd_residual_hits", 0)) + 1
+        )
     d_ln_w = None
     if requires_ln_wgrad and ln_w_dtype is not None:
         d_ln_w = rmsnorm_dw_inplace_or_return(
@@ -1245,10 +1274,16 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
 
             has_delta = delta is not None
             save_x_sum = bool(is_grad_enabled and needs_dgrad_input)
+            _fuse_res_out_env = os.environ.get("FP8_MLP_FUSE_RESIDUAL_OUT", "1").strip()
+            if _fuse_res_out_env not in ("0", "1"):
+                raise RuntimeError(
+                    f"FP8_MLP_FUSE_RESIDUAL_OUT must be 0|1, got {_fuse_res_out_env!r}"
+                )
+            fuse_res_out = bool(add_residual_out and _fuse_res_out_env == "1")
             if has_delta:
                 assert delta is not None
                 d2d = _te_cast_if_needed(delta.reshape(M, C), activation_dtype).contiguous()
-                need_x_sum_buf = bool(save_x_sum or add_residual_out)
+                need_x_sum_buf = bool(save_x_sum or (add_residual_out and not fuse_res_out))
                 x_sum = (
                     torch.empty((M, C), device=x.device, dtype=activation_dtype)
                     if need_x_sum_buf
@@ -1257,6 +1292,12 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
             else:
                 d2d = x2d
                 x_sum = x2d
+
+            y_out = (
+                torch.empty((M, C), device=x.device, dtype=activation_dtype)
+                if fuse_res_out
+                else x_sum
+            )
 
             v2_on = _fp8_mlp_bw_v2_enabled()
             k1_group_m = 8 if (v2_on and M >= 128) else 1
@@ -1268,6 +1309,7 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                 fc1_in_q.scale,
                 fc1_in_q.amax.view(torch.int32),
                 x_sum,
+                y_out,
                 ln_out_row,
                 rstd,
                 M,
@@ -1276,7 +1318,8 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                 GROUP_M=k1_group_m,
                 BLOCK_C=block_c,
                 HAS_DELTA=has_delta,
-                SAVE_X_SUM=bool(has_delta and (save_x_sum or add_residual_out)),
+                SAVE_X_SUM=bool(has_delta and (save_x_sum or (add_residual_out and not fuse_res_out))),
+                SAVE_Y_OUT=fuse_res_out,
                 USE_CG_AMAX=v2_on,
                 num_warps=k1_warps,
             )
@@ -1324,15 +1367,28 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
             del fc1_out
 
             act_fp8_wrap = _wrap_fp8_storage(act_fp8_row, None, fc2_in_q, fc2_in_scale_inv, fc2_in_q.dtype)
-            fc2_out, *_ = _te_general_gemm(
-                fc2_w_fp8,
-                act_fp8_wrap,
-                out_dtype=activation_dtype,
-                use_split_accumulator=fprop_split_acc,
-            )
-            del act_fp8_wrap, act_fp8_row
-
-            y_out = (x_sum + fc2_out) if add_residual_out else fc2_out
+            if fuse_res_out:
+                _te_general_gemm(
+                    fc2_w_fp8,
+                    act_fp8_wrap,
+                    out_dtype=activation_dtype,
+                    out=y_out,
+                    accumulate=True,
+                    use_split_accumulator=fprop_split_acc,
+                )
+                del act_fp8_wrap, act_fp8_row
+                _COMPRESSED_MLP_STATS["fwd_fc2_accum_res_hits"] = (
+                    int(_COMPRESSED_MLP_STATS.get("fwd_fc2_accum_res_hits", 0)) + 1
+                )
+            else:
+                fc2_out, *_ = _te_general_gemm(
+                    fc2_w_fp8,
+                    act_fp8_wrap,
+                    out_dtype=activation_dtype,
+                    use_split_accumulator=fprop_split_acc,
+                )
+                del act_fp8_wrap, act_fp8_row
+                y_out = (x_sum + fc2_out) if add_residual_out else fc2_out
 
             _COMPRESSED_MLP_STATS["fwd_hits"] += 1
             if has_delta and add_residual_out:

@@ -64,6 +64,11 @@ def chunk_gdn2_fwd(
     store_o_rstd: bool = True,
     store_y: bool = True,
     store_akk: bool = True,
+    out_fp8_quantizer: object | None = None,
+    out_fp8_need_colwise: bool = False,
+    out_fp8_slot: list | None = None,
+    save_h: bool | None = None,
+    save_v_new: bool | None = None,
 ):
     """Top-level GDN-2 forward pipeline.
 
@@ -226,9 +231,9 @@ def chunk_gdn2_fwd(
         )
 
     o, y_norm, rstd_norm = None, None, None
+    need_save_h = bool(disable_recompute or return_intermediate_states) if save_h is None else bool(save_h)
+    need_save_v_new = bool(disable_recompute) if save_v_new is None else bool(save_v_new)
     if _can_fuse_h_o_pre:
-        need_save_h = bool(disable_recompute or return_intermediate_states)
-        need_save_v_new = bool(disable_recompute)
         h, v_new, final_state, o, y_norm, rstd_norm = chunk_gated_delta_rule_fwd_h_o_pre_norm(
             q=qg,
             k=kg,
@@ -248,6 +253,9 @@ def chunk_gdn2_fwd(
             store_o_rstd=store_o_rstd,
             store_y=store_y,
             gk_is_last_only=g_is_last_only,
+            out_fp8_quantizer=out_fp8_quantizer,
+            out_fp8_need_colwise=out_fp8_need_colwise,
+            out_fp8_slot=out_fp8_slot,
         )
         if cp_context is not None:
             initial_state = compress_h0(initial_state, context=cp_context)
@@ -265,6 +273,7 @@ def chunk_gdn2_fwd(
             cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_indices=chunk_indices,
             chunk_size=chunk_size,
+            save_new_value=(need_save_v_new if skip_o else True),
             state_v_first=state_v_first,
             gk_is_last_only=g_is_last_only,
         )

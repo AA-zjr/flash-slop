@@ -588,6 +588,26 @@ def main() -> int:
                 tag = passed_line[-1] if passed_line else "PASS"
                 print(f"[6/6 PASS] local CPU Gate 0 ({torch_py}, torch={torch_ver}) | {tag}")
 
+    # 7. Zero-hardcode & anti-inefficiency kernel discipline check on changed files
+    audit_script = repo_root / ".agents/skills/no-hardcode-kernel-discipline/scripts/audit_hardcode_and_antipatterns.py"
+    if audit_script.is_file():
+        r_disc = subprocess.run(
+            [sys.executable, str(audit_script), "--changed", "--repo-root", str(repo_root)],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_disc.returncode != 0:
+            failures.append(
+                f"[7/7] kernel-discipline audit failed (rc={r_disc.returncode}):\n"
+                f"{(r_disc.stdout + r_disc.stderr).strip()}"
+            )
+            print("[7/7 FAIL] kernel-discipline audit (changed files)")
+        else:
+            last_line = [ln for ln in r_disc.stdout.splitlines() if ln.strip()][-1] if r_disc.stdout.strip() else "PASS"
+            print(f"[7/7 PASS] kernel-discipline audit | {last_line}")
+
     if failures:
         print("\n=== PREFLIGHT FAILURES ===", file=sys.stderr)
         for item in failures:

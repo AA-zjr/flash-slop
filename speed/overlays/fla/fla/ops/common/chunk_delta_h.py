@@ -964,6 +964,61 @@ def chunk_gdn2_fwd_kernel_rmsnorm_gate_tiled(
 
 
 @triton.jit
+def chunk_gdn2_fwd_kernel_rmsnorm_gate_fp8_tiled(
+    x_ptr,
+    gate_ptr,
+    weight_ptr,
+    scale_ptr,
+    amax_i32_ptr,
+    out_e4m3_row_ptr,
+    out_e4m3_col_ptr,
+    rstd_ptr,
+    M,
+    HV: tl.constexpr,
+    n_cols: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+    STORE_RSTD: tl.constexpr,
+    STORE_COLWISE: tl.constexpr,
+):
+    """Single-pass headwise RMSNorm + sigmoid-gate directly to Delayed-FP8 E4M3 row(+col) + amax."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    rows_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    cols = tl.arange(0, BLOCK_COLS).to(tl.int64)
+    mask_m = rows_m < M
+    mask_c = cols < n_cols
+    mask = mask_m[:, None] & mask_c[None, :]
+    row_idx = rows_m * HV + pid_h
+    offsets = row_idx[:, None] * n_cols + cols[None, :]
+
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(gate_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + cols, mask=mask_c, other=0.0).to(tl.float32)[None, :]
+    scale = tl.load(scale_ptr).to(tl.float32)
+
+    variance = tl.sum(x * x, axis=1) / n_cols
+    rstd = tl.rsqrt(variance + eps)
+    gate_sigmoid = 1.0 / (1.0 + tl.exp(-gate))
+    out_bf16 = (x * rstd[:, None] * weight * gate_sigmoid).to(x_ptr.dtype.element_ty)
+    out_f = out_bf16.to(tl.float32)
+
+    cta_amax = tl.max(tl.where(mask, tl.abs(out_f), 0.0))
+    amax_i32 = cta_amax.to(tl.int32, bitcast=True)
+    if amax_i32 > tl.load(amax_i32_ptr, cache_modifier=".cg"):
+        tl.atomic_max(amax_i32_ptr, amax_i32)
+
+    yq = tl.clamp(out_f * scale, -448.0, 448.0).to(out_e4m3_row_ptr.dtype.element_ty)
+    tl.store(out_e4m3_row_ptr + offsets, yq, mask=mask)
+    if STORE_COLWISE:
+        col_offsets = (pid_h * n_cols + cols[:, None]) * M + rows_m[None, :]
+        tl.store(out_e4m3_col_ptr + col_offsets, tl.trans(yq), mask=mask_c[:, None] & mask_m[None, :])
+    if STORE_RSTD:
+        tl.store(rstd_ptr + row_idx, rstd, mask=mask_m)
+
+
+@triton.jit
 def chunk_gdn2_fwd_kernel_o_sq_to_rstd(
     sq_ptr,
     rstd_ptr,
@@ -1201,6 +1256,9 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
     store_o_rstd: bool = True,
     store_y: bool = True,
     gk_is_last_only: bool | None = None,
+    out_fp8_quantizer: object | None = None,
+    out_fp8_need_colwise: bool = False,
+    out_fp8_slot: list | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Wave 17 Axis 2: Fused chunk_fwd_h + o_pre + optional tiled RMSNormGate or partial-sq rstd."""
     B, T, H, K, V, HV = *k.shape, u.shape[-1], u.shape[2]
@@ -1281,7 +1339,6 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
     if store_y:
         out_gate_c = out_gate if out_gate.is_contiguous() else out_gate.contiguous()
         out_norm_w_c = out_norm_weight if out_norm_weight.is_contiguous() else out_norm_weight.contiguous()
-        y_norm = torch.empty_like(o_pre)
         block_cols = triton.next_power_of_2(V)
         if store_o_rstd:
             rstd = torch.empty(n_rows, device=o_pre.device, dtype=torch.float32)
@@ -1290,20 +1347,63 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
         else:
             block_rows, norm_warps = (32 if n_rows >= 32 else (16 if n_rows >= 16 else 1)), 8
             dummy_rstd = o_pre
-        chunk_gdn2_fwd_kernel_rmsnorm_gate_tiled[(triton.cdiv(n_rows, block_rows),)](
-            x_ptr=o_pre,
-            gate_ptr=out_gate_c,
-            weight_ptr=out_norm_w_c,
-            out_ptr=y_norm,
-            rstd_ptr=dummy_rstd,
-            n_rows=n_rows,
-            n_cols=V,
-            eps=float(out_norm_eps),
-            BLOCK_ROWS=block_rows,
-            BLOCK_COLS=block_cols,
-            STORE_RSTD=store_o_rstd,
-            num_warps=norm_warps,
-        )
+        if out_fp8_quantizer is not None and out_fp8_slot is not None:
+            M_fp8 = B * T
+            C_fp8 = HV * V
+            y_e4m3 = torch.empty((M_fp8, C_fp8), device=o_pre.device, dtype=torch.float8_e4m3fn)
+            y_e4m3_col = (
+                torch.empty((C_fp8, M_fp8), device=o_pre.device, dtype=torch.float8_e4m3fn)
+                if out_fp8_need_colwise
+                else None
+            )
+            scale_inv = torch.reciprocal(out_fp8_quantizer.scale)
+            bm_fp8 = 64 if M_fp8 >= 64 else (32 if M_fp8 >= 32 else 16)
+            chunk_gdn2_fwd_kernel_rmsnorm_gate_fp8_tiled[(triton.cdiv(M_fp8, bm_fp8), HV)](
+                x_ptr=o_pre,
+                gate_ptr=out_gate_c,
+                weight_ptr=out_norm_w_c,
+                scale_ptr=out_fp8_quantizer.scale,
+                amax_i32_ptr=out_fp8_quantizer.amax.view(torch.int32),
+                out_e4m3_row_ptr=y_e4m3,
+                out_e4m3_col_ptr=(y_e4m3 if y_e4m3_col is None else y_e4m3_col),
+                rstd_ptr=dummy_rstd,
+                M=M_fp8,
+                HV=HV,
+                n_cols=V,
+                eps=float(out_norm_eps),
+                BLOCK_M=bm_fp8,
+                BLOCK_COLS=block_cols,
+                STORE_RSTD=store_o_rstd,
+                STORE_COLWISE=bool(out_fp8_need_colwise),
+                num_warps=4,
+            )
+            out_fp8_slot.append((
+                y_e4m3,
+                y_e4m3_col,
+                scale_inv,
+                int(out_fp8_quantizer.scale.data_ptr()),
+                int(out_fp8_quantizer.amax.data_ptr()),
+                M_fp8,
+                C_fp8,
+                bool(out_fp8_need_colwise),
+            ))
+            y_norm = o_pre.new_empty((1,), dtype=o_pre.dtype).expand_as(o_pre)
+        else:
+            y_norm = torch.empty_like(o_pre)
+            chunk_gdn2_fwd_kernel_rmsnorm_gate_tiled[(triton.cdiv(n_rows, block_rows),)](
+                x_ptr=o_pre,
+                gate_ptr=out_gate_c,
+                weight_ptr=out_norm_w_c,
+                out_ptr=y_norm,
+                rstd_ptr=dummy_rstd,
+                n_rows=n_rows,
+                n_cols=V,
+                eps=float(out_norm_eps),
+                BLOCK_ROWS=block_rows,
+                BLOCK_COLS=block_cols,
+                STORE_RSTD=store_o_rstd,
+                num_warps=norm_warps,
+            )
     elif store_o_rstd:
         rstd = torch.empty(n_rows, device=o_pre.device, dtype=torch.float32)
         block_rows = 128

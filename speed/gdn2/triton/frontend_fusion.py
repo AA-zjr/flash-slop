@@ -1282,6 +1282,18 @@ def _in_checkpoint_replay_scope() -> bool:
         return False
 
 
+def _in_checkpoint_recompute_replay() -> bool:
+    """Return True strictly during backward recompute replay (NOT original checkpoint forward)."""
+    try:
+        from fla.ops.kda import replay_cache
+
+        active = getattr(replay_cache, "_ACTIVE_REPLAY", None)
+        scope = None if active is None else active.get()
+        return bool(scope is not None and getattr(scope, "replay", False))
+    except Exception:
+        return False
+
+
 def _is_2d_mm_compatible(t: torch.Tensor) -> bool:
     """Return True iff ``t`` can be reshaped to 2D ``(B*T, C)`` without copying."""
     if t.stride(-1) != 1:
@@ -1545,6 +1557,7 @@ def fused_gdn2_project(
     output_final_state: bool = False,
     *,
     return_lowrank_gates: bool = False,
+    packed_conv_cache: bool = False,
 ):
     """Optimized fused GDN-2 frontend bound onto a native GDN2Attention instance."""
     B, T, _ = x.shape
@@ -1604,12 +1617,15 @@ def fused_gdn2_project(
                         f"GDN2_REQUIRE_FP8_FUSED_FRONTEND=1 failed: {reason}"
                     )
 
+        dqkv_fp8_box: dict[str, Any] | None = None
         if br > 0:
             if use_fused_te:
                 assert fgbw_down_mod is not None
                 _GDN2_FRONTEND_STATS["te_fused_frontend_hits"] += 1
                 _GDN2_FRONTEND_STATS["fg_down_split_hits"] += 1
                 _GDN2_FRONTEND_STATS["split_linear_hits"] += 1
+                if self.use_short_conv:
+                    dqkv_fp8_box = {}
                 qkv_raw, b0, w0, f0, g0 = te_fused_gdn2_frontend_apply(
                     x,
                     self.in_proj,
@@ -1620,6 +1636,7 @@ def fused_gdn2_project(
                     bw_rank=br,
                     fuses_in_norm=fuses_in_norm,
                     on_bwd_cb=_inc_te_fused_frontend_bwd,
+                    dqkv_fp8_box_out=dqkv_fp8_box,
                 )
             else:
                 if fuses_in_norm:
@@ -1805,7 +1822,15 @@ def fused_gdn2_project(
     else:
         prefix = gdn2_conv_prefix(conv_cache, qkv_raw, kd, vd, self.short_conv_kernel_size)
         if conv_cache is not None and output_final_state:
-            new_cache = gdn2_conv_tail_cache(qkv_raw, prefix, kd, vd, self.short_conv_kernel_size)
+            new_cache = gdn2_conv_tail_cache(
+                qkv_raw,
+                prefix,
+                kd,
+                vd,
+                self.short_conv_kernel_size,
+                packed=packed_conv_cache,
+                zero_copy_view=packed_conv_cache and _in_checkpoint_recompute_replay(),
+            )
         if (
             fused_qkv_conv_silu_l2norm is not None
             and can_fuse_qkv_conv_silu_l2norm is not None
@@ -1814,6 +1839,11 @@ def fused_gdn2_project(
             )
         ):
             weight, bias = self.qkv_conv1d.conv_weight_bias()
+            _armed_dx_box = (
+                dqkv_fp8_box
+                if (locals().get("dqkv_fp8_box") is not None and dqkv_fp8_box.get("quantizer") is not None)
+                else None
+            )
             q, k, v = fused_qkv_conv_silu_l2norm(
                 qkv_raw,
                 weight,
@@ -1823,6 +1853,7 @@ def fused_gdn2_project(
                 head_k_dim=self.head_k_dim,
                 head_v_dim=self.head_v_dim,
                 prefix=prefix,
+                dx_fp8_box=_armed_dx_box,
             )
             qk_l2normed = True
         else:

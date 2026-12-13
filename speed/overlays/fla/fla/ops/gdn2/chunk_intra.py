@@ -28,11 +28,6 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.gdn2.chunk_intra_token_parallel import chunk_gdn2_fwd_intra_token_parallel
-from fla.ops.gdn2.fwd_intra_wy_tilelang import (
-    can_use_tilelang_fwd_intra_wy,
-    run_tilelang_fwd_intra_wy_into,
-    validate_tilelang_fwd_intra_wy_env,
-)
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.cache import fla_cache_autotune
@@ -61,8 +56,6 @@ _GDN2_INTRA_STATS: dict[str, int] = {
     "fwd_intra_pers_bk64_hits": 0,
     "bwd_intra_pers_bk64_hits": 0,
     "bwd_fused_da_dbias_reduce_hits": 0,
-    "fwd_intra_wy_tilelang_hits": 0,
-    "fwd_intra_wy_tilelang_fallbacks": 0,
 }
 
 
@@ -995,6 +988,26 @@ def _invert_diag_block_16(b_Akk, m_valid, o_i, m_I, BC: tl.constexpr):
         b_a += tl.sum(b_a[:, None] * b_Ai, axis=0)
         b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
     return b_Ai + m_I
+
+
+@triton.jit
+def _invert_diag_block_neumann(b_Akk, m_valid, o_i, m_I, LOG2_BC: tl.constexpr):
+    """Barrier-free unit-lower-triangular [BC, BC] inversion via the Neumann product.
+
+    With ``N = -tril(b_Akk, -1)`` nilpotent (``N**BC == 0``),
+    ``(I - N)^-1 = (I + N)(I + N^2)(I + N^4)...(I + N^(BC/2))``: ``LOG2_BC - 1``
+    squarings + ``LOG2_BC - 1`` accumulating products, all exact-FP32 ``tl.dot``
+    (``ieee``) instead of ``BC - 2`` serially dependent row-reduction steps.
+    Structural zeros stay exact zeros, so the result matches forward substitution
+    up to FP32 summation order.
+    """
+    m_strict = (o_i[:, None] > o_i[None, :]) & m_valid[:, None] & m_valid[None, :]
+    b_N = tl.where(m_strict, -b_Akk, 0.0)
+    b_P = tl.where(m_I, 1.0, 0.0) + b_N
+    for _ in tl.static_range(LOG2_BC - 1):
+        b_N = tl.dot(b_N, b_N, input_precision="ieee")
+        b_P = tl.dot(b_P, b_N, b_P, input_precision="ieee")
+    return b_P
 
 
 @triton.heuristics({
@@ -2416,7 +2429,7 @@ def chunk_gdn2_bwd_kernel_intra_gate_fused(
         tl.store(dbias_partial + ((i_b * NT + i_t) * H + i_h) * K + o_k, b_dbias_acc, mask=m_k)
 
 
-@triton.jit(do_not_specialize=['B', 'T', 'NT', 'sb_b', 'sb_t', 'sw_b', 'sw_t'])
+@triton.jit(do_not_specialize=['B', 'T', 'NT', 'sb_b', 'sb_t', 'sw_b', 'sw_t'])  # kernel-discipline: allow(E_TRITON_GLOBAL_SCRATCH_BARRIER) non-TileLang fallback kernel (superseded by fwd_intra_wy_v2_tilelang)
 def chunk_gdn2_fwd_kernel_intra_wy_persistent(
     q_ptr,
     k_ptr,
@@ -2461,6 +2474,7 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
     SAFE_GATE_PREC: tl.constexpr,
     STORE_AKK: tl.constexpr,
     SINGLE_BATCH: tl.constexpr,
+    LOG2_BC: tl.constexpr,
 ):
     """Wave 17 Axis 3A (Cand4A v3): Persistent 2*SM CTA L1-scratchpad intra_wy kernel (0 spills).
 
@@ -2567,12 +2581,10 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
             b_Aqk00 = tl.dot(b_q0 * b_gq0, b_kgt0, b_Aqk00, input_precision=SAFE_GATE_PREC)
 
         tl.store(Aqk_p + (i_tc0 + o_i)[:, None] * (H * BT) + o_i[None, :], tl.where(m_tril, b_Aqk00 * scale, 0.0).to(Aqk_p.dtype.element_ty), mask=m_tc0[:, None] & (o_i[None, :] < BT))
-        b_Ai00 = tl.where(m_tril, _invert_diag_block_16(b_Akk00, m_tc0, o_i, m_I, BC), 0.0)
-        tl.store(akk_slot + (i_tc0 + o_i)[:, None] * BT + o_i[None, :], b_Ai00.to(akk_slot.dtype.element_ty), mask=m_tc0[:, None] & (o_i[None, :] < BT))
-        tl.store(akk_slot + (i_tc0 + o_i)[:, None] * BT + (BC + o_i)[None, :], tl.zeros([BC, BC], dtype=akk_slot.dtype.element_ty), mask=m_tc0[:, None] & ((BC + o_i)[None, :] < BT))
-        tl.store(akk_slot + (i_tc0 + o_i)[:, None] * BT + (2 * BC + o_i)[None, :], tl.zeros([BC, BC], dtype=akk_slot.dtype.element_ty), mask=m_tc0[:, None] & ((2 * BC + o_i)[None, :] < BT))
-        tl.store(akk_slot + (i_tc0 + o_i)[:, None] * BT + (3 * BC + o_i)[None, :], tl.zeros([BC, BC], dtype=akk_slot.dtype.element_ty), mask=m_tc0[:, None] & ((3 * BC + o_i)[None, :] < BT))
-        tl.debug_barrier()
+        b_Ai00_bf = tl.where(m_tril, _invert_diag_block_neumann(b_Akk00, m_tc0, o_i, m_I, LOG2_BC), 0.0).to(tl.bfloat16)
+        tl.store(akk_slot + (i_tc0 + o_i)[:, None] * BT + o_i[None, :], b_Ai00_bf.to(akk_slot.dtype.element_ty), mask=m_tc0[:, None] & (o_i[None, :] < BT))
+        b_Ai10_bf = tl.zeros([BC, BC], dtype=tl.bfloat16)
+        b_Ai11_bf = tl.zeros([BC, BC], dtype=tl.bfloat16)
 
         # Strip 1
         if i_tc1 < t_rem:
@@ -2611,15 +2623,14 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
             tl.store(Aqk_p + (i_tc1 + o_i)[:, None] * (H * BT) + o_i[None, :], (b_Aqk10 * scale).to(Aqk_p.dtype.element_ty), mask=m_tc1[:, None] & (o_i[None, :] < BT))
             tl.store(Aqk_p + (i_tc1 + o_i)[:, None] * (H * BT) + (BC + o_i)[None, :], tl.where(m_tril, b_Aqk11 * scale, 0.0).to(Aqk_p.dtype.element_ty), mask=m_tc1[:, None] & ((BC + o_i)[None, :] < BT))
 
-            b_Ai11 = tl.where(m_tril, _invert_diag_block_16(b_Akk11, m_tc1, o_i, m_I, BC), 0.0)
-            b_Ai00_r = tl.load(akk_slot + (i_tc0 + o_i)[:, None] * BT + o_i[None, :], mask=m_tc0[:, None] & (o_i[None, :] < BT), other=0.0)
-            b_Ai10 = -tl.dot(tl.dot(b_Ai11.to(tl.bfloat16), b_Akk10.to(tl.bfloat16)).to(tl.bfloat16), b_Ai00_r.to(tl.bfloat16))
-            tl.store(akk_slot + (i_tc1 + o_i)[:, None] * BT + o_i[None, :], b_Ai10.to(akk_slot.dtype.element_ty), mask=m_tc1[:, None] & (o_i[None, :] < BT))
-            tl.store(akk_slot + (i_tc1 + o_i)[:, None] * BT + (BC + o_i)[None, :], b_Ai11.to(akk_slot.dtype.element_ty), mask=m_tc1[:, None] & ((BC + o_i)[None, :] < BT))
-            tl.store(akk_slot + (i_tc1 + o_i)[:, None] * BT + (2 * BC + o_i)[None, :], tl.zeros([BC, BC], dtype=akk_slot.dtype.element_ty), mask=m_tc1[:, None] & ((2 * BC + o_i)[None, :] < BT))
-            tl.store(akk_slot + (i_tc1 + o_i)[:, None] * BT + (3 * BC + o_i)[None, :], tl.zeros([BC, BC], dtype=akk_slot.dtype.element_ty), mask=m_tc1[:, None] & ((3 * BC + o_i)[None, :] < BT))
-            tl.debug_barrier()
+            b_Ai11_bf = tl.where(m_tril, _invert_diag_block_neumann(b_Akk11, m_tc1, o_i, m_I, LOG2_BC), 0.0).to(tl.bfloat16)
+            b_Ai10_bf = (-tl.dot(tl.dot(b_Ai11_bf, b_Akk10.to(tl.bfloat16)).to(tl.bfloat16), b_Ai00_bf)).to(tl.bfloat16)
+            tl.store(akk_slot + (i_tc1 + o_i)[:, None] * BT + o_i[None, :], b_Ai10_bf.to(akk_slot.dtype.element_ty), mask=m_tc1[:, None] & (o_i[None, :] < BT))
+            tl.store(akk_slot + (i_tc1 + o_i)[:, None] * BT + (BC + o_i)[None, :], b_Ai11_bf.to(akk_slot.dtype.element_ty), mask=m_tc1[:, None] & ((BC + o_i)[None, :] < BT))
 
+        b_Ai20_bf = tl.zeros([BC, BC], dtype=tl.bfloat16)
+        b_Ai21_bf = tl.zeros([BC, BC], dtype=tl.bfloat16)
+        b_Ai22_bf = tl.zeros([BC, BC], dtype=tl.bfloat16)
         # Strip 2 (2-pass minimal reg peak)
         if i_tc2 < t_rem:
             m_tc1_l = (i_tc1 + o_i) < t_rem
@@ -2658,14 +2669,12 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
             tl.store(Aqk_p + (i_tc2 + o_i)[:, None] * (H * BT) + (BC + o_i)[None, :], (b_Aqk21 * scale).to(Aqk_p.dtype.element_ty), mask=m_tc2[:, None] & ((BC + o_i)[None, :] < BT))
             tl.store(Aqk_p + (i_tc2 + o_i)[:, None] * (H * BT) + (2 * BC + o_i)[None, :], tl.where(m_tril, b_Aqk22 * scale, 0.0).to(Aqk_p.dtype.element_ty), mask=m_tc2[:, None] & ((2 * BC + o_i)[None, :] < BT))
 
-            b_Ai22 = tl.where(m_tril, _invert_diag_block_16(b_Akk22, m_tc2, o_i, m_I, BC), 0.0)
-            tl.store(akk_slot + (i_tc2 + o_i)[:, None] * BT + (2 * BC + o_i)[None, :], b_Ai22.to(akk_slot.dtype.element_ty), mask=m_tc2[:, None] & ((2 * BC + o_i)[None, :] < BT))
-            tl.store(akk_slot + (i_tc2 + o_i)[:, None] * BT + (3 * BC + o_i)[None, :], tl.zeros([BC, BC], dtype=akk_slot.dtype.element_ty), mask=m_tc2[:, None] & ((3 * BC + o_i)[None, :] < BT))
+            b_Ai22_bf = tl.where(m_tril, _invert_diag_block_neumann(b_Akk22, m_tc2, o_i, m_I, LOG2_BC), 0.0).to(tl.bfloat16)
+            tl.store(akk_slot + (i_tc2 + o_i)[:, None] * BT + (2 * BC + o_i)[None, :], b_Ai22_bf.to(akk_slot.dtype.element_ty), mask=m_tc2[:, None] & ((2 * BC + o_i)[None, :] < BT))
 
-            b_Ai11_r = tl.load(akk_slot + (i_tc1 + o_i)[:, None] * BT + (BC + o_i)[None, :], mask=m_tc1_l[:, None] & ((BC + o_i)[None, :] < BT), other=0.0)
-            b_M21 = tl.dot(b_Ai22.to(tl.bfloat16), b_Akk21.to(tl.bfloat16)).to(tl.bfloat16)
-            b_Ai21 = -tl.dot(b_M21, b_Ai11_r.to(tl.bfloat16))
-            tl.store(akk_slot + (i_tc2 + o_i)[:, None] * BT + (BC + o_i)[None, :], b_Ai21.to(akk_slot.dtype.element_ty), mask=m_tc2[:, None] & ((BC + o_i)[None, :] < BT))
+            b_M21 = tl.dot(b_Ai22_bf, b_Akk21.to(tl.bfloat16)).to(tl.bfloat16)
+            b_Ai21_bf = (-tl.dot(b_M21, b_Ai11_bf)).to(tl.bfloat16)
+            tl.store(akk_slot + (i_tc2 + o_i)[:, None] * BT + (BC + o_i)[None, :], b_Ai21_bf.to(akk_slot.dtype.element_ty), mask=m_tc2[:, None] & ((BC + o_i)[None, :] < BT))
 
             b_Aqk20 = tl.zeros([BC, BC], dtype=tl.float32)
             b_Akk20 = tl.zeros([BC, BC], dtype=tl.float32)
@@ -2691,12 +2700,8 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
                 b_Akk20 = tl.dot(b_bkg2_bf, b_kgt0_bf, b_Akk20)
 
             tl.store(Aqk_p + (i_tc2 + o_i)[:, None] * (H * BT) + o_i[None, :], (b_Aqk20 * scale).to(Aqk_p.dtype.element_ty), mask=m_tc2[:, None] & (o_i[None, :] < BT))
-            b_Ai00_r = tl.load(akk_slot + (i_tc0 + o_i)[:, None] * BT + o_i[None, :], mask=m_tc0[:, None] & (o_i[None, :] < BT), other=0.0).to(tl.bfloat16)
-            b_Ai10_r = tl.load(akk_slot + (i_tc1 + o_i)[:, None] * BT + o_i[None, :], mask=m_tc1_l[:, None] & (o_i[None, :] < BT), other=0.0).to(tl.bfloat16)
-            b_Ai22_r = tl.load(akk_slot + (i_tc2 + o_i)[:, None] * BT + (2 * BC + o_i)[None, :], mask=m_tc2[:, None] & ((2 * BC + o_i)[None, :] < BT), other=0.0).to(tl.bfloat16)
-            b_Ai20 = -tl.dot(tl.dot(b_Ai22_r, b_Akk20.to(tl.bfloat16)).to(tl.bfloat16), b_Ai00_r) - tl.dot(b_M21, b_Ai10_r)
-            tl.store(akk_slot + (i_tc2 + o_i)[:, None] * BT + o_i[None, :], b_Ai20.to(akk_slot.dtype.element_ty), mask=m_tc2[:, None] & (o_i[None, :] < BT))
-            tl.debug_barrier()
+            b_Ai20_bf = (-tl.dot(tl.dot(b_Ai22_bf, b_Akk20.to(tl.bfloat16)).to(tl.bfloat16), b_Ai00_bf) - tl.dot(b_M21, b_Ai10_bf)).to(tl.bfloat16)
+            tl.store(akk_slot + (i_tc2 + o_i)[:, None] * BT + o_i[None, :], b_Ai20_bf.to(akk_slot.dtype.element_ty), mask=m_tc2[:, None] & (o_i[None, :] < BT))
 
         # Strip 3
         if i_tc3 < t_rem:
@@ -2737,12 +2742,11 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
             tl.store(Aqk_p + (i_tc3 + o_i)[:, None] * (H * BT) + (2 * BC + o_i)[None, :], (b_Aqk32 * scale).to(Aqk_p.dtype.element_ty), mask=m_tc3[:, None] & ((2 * BC + o_i)[None, :] < BT))
             tl.store(Aqk_p + (i_tc3 + o_i)[:, None] * (H * BT) + (3 * BC + o_i)[None, :], tl.where(m_tril, b_Aqk33 * scale, 0.0).to(Aqk_p.dtype.element_ty), mask=m_tc3[:, None] & ((3 * BC + o_i)[None, :] < BT))
 
-            b_Ai33 = tl.where(m_tril, _invert_diag_block_16(b_Akk33, m_tc3, o_i, m_I, BC), 0.0)
-            tl.store(akk_slot + (i_tc3 + o_i)[:, None] * BT + (3 * BC + o_i)[None, :], b_Ai33.to(akk_slot.dtype.element_ty), mask=m_tc3[:, None] & ((3 * BC + o_i)[None, :] < BT))
+            b_Ai33_bf = tl.where(m_tril, _invert_diag_block_neumann(b_Akk33, m_tc3, o_i, m_I, LOG2_BC), 0.0).to(tl.bfloat16)
+            tl.store(akk_slot + (i_tc3 + o_i)[:, None] * BT + (3 * BC + o_i)[None, :], b_Ai33_bf.to(akk_slot.dtype.element_ty), mask=m_tc3[:, None] & ((3 * BC + o_i)[None, :] < BT))
 
-            b_Ai22_r = tl.load(akk_slot + (i_tc2 + o_i)[:, None] * BT + (2 * BC + o_i)[None, :], mask=m_tc2_3[:, None] & ((2 * BC + o_i)[None, :] < BT), other=0.0)
-            b_M32 = tl.dot(b_Ai33.to(tl.bfloat16), b_Akk32.to(tl.bfloat16)).to(tl.bfloat16)
-            b_Ai32 = -tl.dot(b_M32, b_Ai22_r.to(tl.bfloat16))
+            b_M32 = tl.dot(b_Ai33_bf, b_Akk32.to(tl.bfloat16)).to(tl.bfloat16)
+            b_Ai32 = -tl.dot(b_M32, b_Ai22_bf)
             tl.store(akk_slot + (i_tc3 + o_i)[:, None] * BT + (2 * BC + o_i)[None, :], b_Ai32.to(akk_slot.dtype.element_ty), mask=m_tc3[:, None] & ((2 * BC + o_i)[None, :] < BT))
 
             b_Aqk30 = tl.zeros([BC, BC], dtype=tl.float32)
@@ -2781,20 +2785,15 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
             tl.store(Aqk_p + (i_tc3 + o_i)[:, None] * (H * BT) + o_i[None, :], (b_Aqk30 * scale).to(Aqk_p.dtype.element_ty), mask=m_tc3[:, None] & (o_i[None, :] < BT))
             tl.store(Aqk_p + (i_tc3 + o_i)[:, None] * (H * BT) + (BC + o_i)[None, :], (b_Aqk31 * scale).to(Aqk_p.dtype.element_ty), mask=m_tc3[:, None] & ((BC + o_i)[None, :] < BT))
 
-            b_Ai33_r = tl.load(akk_slot + (i_tc3 + o_i)[:, None] * BT + (3 * BC + o_i)[None, :], mask=m_tc3[:, None] & ((3 * BC + o_i)[None, :] < BT), other=0.0).to(tl.bfloat16)
-            b_M31 = tl.dot(b_Ai33_r, b_Akk31.to(tl.bfloat16)).to(tl.bfloat16)
-            b_Ai11_r = tl.load(akk_slot + (i_tc1 + o_i)[:, None] * BT + (BC + o_i)[None, :], mask=m_tc1_3[:, None] & ((BC + o_i)[None, :] < BT), other=0.0).to(tl.bfloat16)
-            b_Ai21_r = tl.load(akk_slot + (i_tc2 + o_i)[:, None] * BT + (BC + o_i)[None, :], mask=m_tc2_3[:, None] & ((BC + o_i)[None, :] < BT), other=0.0).to(tl.bfloat16)
-            b_Ai31 = -tl.dot(b_M31, b_Ai11_r) - tl.dot(b_M32, b_Ai21_r)
+            b_M31 = tl.dot(b_Ai33_bf, b_Akk31.to(tl.bfloat16)).to(tl.bfloat16)
+            b_Ai31 = -tl.dot(b_M31, b_Ai11_bf) - tl.dot(b_M32, b_Ai21_bf)
             tl.store(akk_slot + (i_tc3 + o_i)[:, None] * BT + (BC + o_i)[None, :], b_Ai31.to(akk_slot.dtype.element_ty), mask=m_tc3[:, None] & ((BC + o_i)[None, :] < BT))
 
-            b_Ai10_r = tl.load(akk_slot + (i_tc1 + o_i)[:, None] * BT + o_i[None, :], mask=m_tc1_3[:, None] & (o_i[None, :] < BT), other=0.0).to(tl.bfloat16)
-            b_Ai20_r = tl.load(akk_slot + (i_tc2 + o_i)[:, None] * BT + o_i[None, :], mask=m_tc2_3[:, None] & (o_i[None, :] < BT), other=0.0).to(tl.bfloat16)
-            b_M30 = tl.dot(b_Ai33_r, b_Akk30.to(tl.bfloat16)).to(tl.bfloat16)
-            b_Ai00_r = tl.load(akk_slot + (i_tc0 + o_i)[:, None] * BT + o_i[None, :], mask=m_tc0[:, None] & (o_i[None, :] < BT), other=0.0).to(tl.bfloat16)
-            b_Ai30 = -tl.dot(b_M31, b_Ai10_r) - tl.dot(b_M32, b_Ai20_r) - tl.dot(b_M30, b_Ai00_r)
+            b_M30 = tl.dot(b_Ai33_bf, b_Akk30.to(tl.bfloat16)).to(tl.bfloat16)
+            b_Ai30 = -tl.dot(b_M31, b_Ai10_bf) - tl.dot(b_M32, b_Ai20_bf) - tl.dot(b_M30, b_Ai00_bf)
             tl.store(akk_slot + (i_tc3 + o_i)[:, None] * BT + o_i[None, :], b_Ai30.to(akk_slot.dtype.element_ty), mask=m_tc3[:, None] & (o_i[None, :] < BT))
-            tl.debug_barrier()
+
+        tl.debug_barrier()
 
         # --- Phase 2: Fused WY recompute with decoupled BK_P2 + 4x smaller qg/kg tiles ---
         base_v = ((bos + t0).to(tl.int64) * H + i_h) * V
@@ -2811,6 +2810,7 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
         m_t_loc = o_t_loc < t_rem
         m_A_loc = m_t_loc[:, None] & (o_t_loc[None, :] < BT)
         b_A = tl.load(akk_slot + o_t_loc[:, None] * BT + o_t_loc[None, :], mask=m_A_loc, other=0.0)
+        b_A = tl.where(o_t_loc[:, None] >= o_t_loc[None, :], b_A, 0.0)
         if STORE_AKK:
             Akk_p = Akk_ptr + base_a
             tl.store(Akk_p + o_t_loc[:, None] * (H * BT) + o_t_loc[None, :], b_A.to(Akk_p.dtype.element_ty), mask=m_A_loc)
@@ -2863,7 +2863,7 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
         tl.debug_barrier()
 
 
-@triton.jit(do_not_specialize=['B', 'T', 'NT', 'sb_b', 'sb_t'])
+@triton.jit(do_not_specialize=['B', 'T', 'NT', 'sb_b', 'sb_t'])  # kernel-discipline: allow(E_TRITON_GLOBAL_SCRATCH_BARRIER) non-TileLang B>1 fallback kernel
 def chunk_gdn2_fwd_kernel_intra_qg_kg_kbg(
     q_ptr,
     k_ptr,
@@ -3387,14 +3387,6 @@ def chunk_gdn2_fwd_intra(
             f"K={K}, dtype={k.dtype}"
         )
 
-    _, _tl_fwd_require = validate_tilelang_fwd_intra_wy_env()
-    if _tl_fwd_require and not _can_pers_g:
-        raise RuntimeError(
-            "GDN2_REQUIRE_TILELANG_FWD_INTRA_WY=1 but fwd persistent-g preconditions are not met: "
-            f"want={_want_pers_g}, wy_fused={_use_fused_fwd_intra_wy}, fuse_gate={_fuse_gate_cumsum}, "
-            f"safe_gate={safe_gate}, BT={BT}, K={K}, dtype={k.dtype}"
-        )
-
     Aqk = torch.empty(B, T, H, BT, device=k.device, dtype=k.dtype)
 
     if _can_pers_g:
@@ -3405,64 +3397,6 @@ def chunk_gdn2_fwd_intra(
         kg = torch.empty_like(k)
         g_last = torch.empty((B, NT, H, K), device=k.device, dtype=torch.float32)
 
-        _use_tl_fwd, _tl_fwd_reason = can_use_tilelang_fwd_intra_wy(
-            q=q,
-            k=k,
-            v=v,
-            g_org=g_org,
-            b=b,
-            w_gate=w_gate,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            BT=BT,
-            BC=BC,
-            K=K,
-            V=V,
-            safe_gate=safe_gate,
-        )
-        if _use_tl_fwd:
-            Akk = torch.empty(B, T, H, BT, device=k.device, dtype=k.dtype) if store_akk else None
-            run_tilelang_fwd_intra_wy_into(
-                q=q,
-                k=k,
-                v=v,
-                g_org=g_org,
-                b=b,
-                w_gate=w_gate,
-                A_log=A_log,
-                dt_bias=dt_bias,
-                Aqk=Aqk,
-                Akk=Akk,
-                w_wy=w,
-                u_wy=u,
-                qg=qg,
-                kg=kg,
-                g_last=g_last,
-                scale=scale,
-                lower_bound=lower_bound,
-                b_scale=float(b_scale),
-                BT=BT,
-                fuse_bw_sigmoid=bool(use_bw_sigmoid_in_kernel),
-                store_akk=bool(store_akk),
-            )
-            _GDN2_INTRA_STATS["fwd_intra_wy_tilelang_hits"] += 1
-            _GDN2_INTRA_STATS["fwd_intra_persistent_g_hits"] += 1
-            if K == 64:
-                _GDN2_INTRA_STATS["fwd_intra_pers_bk64_hits"] += 1
-            if not store_akk:
-                _GDN2_INTRA_STATS["fwd_intra_persistent_g_skip_akk_hits"] += 1
-            _GDN2_INTRA_STATS["fwd_intra_fused_hits"] += 1
-            _GDN2_INTRA_STATS["fwd_intra_wy_fused_hits"] += 1
-            _GDN2_INTRA_STATS["fwd_bf16_dot_hits"] += 1
-            if use_bw_sigmoid_in_kernel:
-                _GDN2_INTRA_STATS["fwd_bw_sigmoid_fused_hits"] += 1
-            if return_g_cumsum:
-                return w, u, qg, kg, Aqk, Akk, g_last
-            return w, u, qg, kg, Aqk, Akk
-
-        _GDN2_INTRA_STATS["fwd_intra_wy_tilelang_fallbacks"] += 1
         sm_count = int(torch.cuda.get_device_properties(k.device).multi_processor_count)
         num_ctas = max(1, 2 * sm_count)
         has_bias = dt_bias is not None
@@ -3472,10 +3406,38 @@ def chunk_gdn2_fwd_intra(
         dummy_bias = A_log if dt_bias is None else dt_bias
 
         if B == 1 or (not store_akk):
+            _ctas_env = os.environ.get("GDN2_FWD_INTRA_PERS_CTAS_PER_SM", "auto").strip().lower()
+            if _ctas_env == "auto":
+                pers_ctas_per_sm = 2
+            elif _ctas_env in ("2", "3", "4"):
+                pers_ctas_per_sm = int(_ctas_env)
+            else:
+                raise RuntimeError(
+                    f"GDN2_FWD_INTRA_PERS_CTAS_PER_SM must be auto|2|3|4, got {_ctas_env!r}"
+                )
+            _warps_env = os.environ.get("GDN2_FWD_INTRA_PERS_WARPS", "auto").strip().lower()
+            if _warps_env == "auto":
+                pers_warps = 4
+            elif _warps_env in ("4", "8"):
+                pers_warps = int(_warps_env)
+            else:
+                raise RuntimeError(
+                    f"GDN2_FWD_INTRA_PERS_WARPS must be auto|4|8, got {_warps_env!r}"
+                )
+            _maxnreg_env = os.environ.get("GDN2_FWD_INTRA_PERS_MAXNREG", "auto").strip().lower()
+            if _maxnreg_env in ("auto", "0"):
+                pers_maxnreg = 0
+            elif _maxnreg_env in ("80", "128", "168", "255"):
+                pers_maxnreg = int(_maxnreg_env)
+            else:
+                raise RuntimeError(
+                    f"GDN2_FWD_INTRA_PERS_MAXNREG must be auto|0|80|128|168|255, got {_maxnreg_env!r}"
+                )
+            pers_num_ctas = max(1, pers_ctas_per_sm * sm_count)
             Akk = torch.empty(B, T, H, BT, device=k.device, dtype=k.dtype) if store_akk else None
             total_tasks = NT * H if B == 1 else NT * B * H
             g_scratch, akk_scratch = _get_wave17_persistent_scratch(
-                k.device, num_ctas, BT, K, need_akk=True
+                k.device, pers_num_ctas, BT, K, need_akk=True
             )
             assert akk_scratch is not None
             _bk64_fwd = _use_persistent_bk64(k.device)
@@ -3487,7 +3449,10 @@ def chunk_gdn2_fwd_intra(
                 BK_c = min(32, triton.next_power_of_2(max(16, K)))
                 BK_p2_c = BK_c
                 BV_c = min(32, triton.next_power_of_2(max(16, V)))
-            chunk_gdn2_fwd_kernel_intra_wy_persistent[(min(num_ctas, total_tasks),)](
+            pers_launch_kwargs: dict[str, int] = {"num_warps": pers_warps, "num_stages": 1}
+            if pers_maxnreg > 0:
+                pers_launch_kwargs["maxnreg"] = pers_maxnreg
+            chunk_gdn2_fwd_kernel_intra_wy_persistent[(min(pers_num_ctas, total_tasks),)](
                 q_ptr=q,
                 k_ptr=k,
                 v_ptr=v,
@@ -3522,17 +3487,17 @@ def chunk_gdn2_fwd_intra(
                 BK=BK_c,
                 BK_P2=BK_p2_c,
                 BV=BV_c,
-                NUM_CTAS=num_ctas,
+                NUM_CTAS=pers_num_ctas,
                 GATE_SHIFT=gate_shift,
                 HAS_BIAS=has_bias,
                 USE_LOWER_BOUND=use_lb,
                 FUSE_BW_SIGMOID=bool(use_bw_sigmoid_in_kernel),
                 B_SCALE=float(b_scale),
-                SAFE_GATE_PREC='ieee',
+                SAFE_GATE_PREC=FWD_SAFE_GATE_DOT_PRECISION,
                 STORE_AKK=bool(store_akk),
                 SINGLE_BATCH=(B == 1),
-                num_warps=4,
-                num_stages=1,
+                LOG2_BC=BC.bit_length() - 1,
+                **pers_launch_kwargs,
             )
             _GDN2_INTRA_STATS["fwd_intra_persistent_g_hits"] += 1
             if BK_c == 64:
@@ -3582,7 +3547,7 @@ def chunk_gdn2_fwd_intra(
                 USE_LOWER_BOUND=use_lb,
                 FUSE_BW_SIGMOID=bool(use_bw_sigmoid_in_kernel),
                 B_SCALE=float(b_scale),
-                SAFE_GATE_PREC='ieee',
+                SAFE_GATE_PREC=FWD_SAFE_GATE_DOT_PRECISION,
                 num_warps=4,
                 num_stages=1,
             )

@@ -262,6 +262,7 @@ class GPT(nn.Module):
             plan=plan,
             loops=loops,
             max_history_tokens=max_history_tokens,
+            output_final_state=not is_final_logical_chunk,
         )
 
         out_state = finalize_loop_logical_state(

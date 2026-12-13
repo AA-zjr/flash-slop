@@ -7418,6 +7418,7 @@ def test_gate1_gpu_wave22_tilelang_wy_intra_fused_parity_and_resources() -> None
         get_compiled_tilelang_wy_intra_kernel,
         inspect_tilelang_wy_intra_kernel_resources,
         is_tilelang_available,
+        resolve_tilelang_wy_intra_bv_warps,
     )
 
     if not is_tilelang_available():
@@ -7635,8 +7636,15 @@ def test_gate1_gpu_wave22_tilelang_wy_intra_fused_parity_and_resources() -> None
             f"SHARED_TOTAL={res['SHARED_TOTAL']}B, LOCAL={res['LOCAL']}B"
         )
         assert res["LOCAL"] == 0, f"Wave22 fused kernel spilled local memory: {res_summary}"
-        assert res["REG"] <= 128, f"Wave22 fused kernel exceeded 128-reg ceiling: {res_summary}"
-        assert 0 < res["SHARED_TOTAL"] <= 101376, f"Wave22 fused kernel SMEM out of (0, 99 KiB]: {res_summary}"
+        _bv_w22, _warps_w22 = resolve_tilelang_wy_intra_bv_warps(64, 128)
+        _regs_per_warp_w22 = ((res["REG"] * 32 + 255) // 256) * 256
+        _regs_per_cta_w22 = _regs_per_warp_w22 * _warps_w22
+        assert res["REG"] <= 128 and _regs_per_cta_w22 <= 65536, (
+            f"Wave22/26-v4 fused kernel exceeded 33.3%-occupancy register budget (REG<=128 @ W={_warps_w22}): {res_summary}"
+        )
+        assert 0 < res["SHARED_TOTAL"] <= 90112, (
+            f"Wave22/26-v4 fused kernel SMEM out of (0, 88 KiB]: {res_summary}"
+        )
 
         # Gate 3D: Fail-closed check on safe_gate=False
         os.environ["GDN2_TILELANG_WY_INTRA_FUSED"] = "1"

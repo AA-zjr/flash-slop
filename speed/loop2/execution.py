@@ -44,6 +44,7 @@ def run_loop_logical_blocks(
     plan: Sequence[tuple[int, int, int]],
     loops: int,
     max_history_tokens: int,
+    output_final_state: bool = True,
     set_te_first_microbatch_fn: Callable[..., None] | None = None,
     get_te_root_first_microbatch_fn: Callable[[], bool | None] | None = None,
 ) -> tuple[Any, list[Any]]:
@@ -52,7 +53,10 @@ def run_loop_logical_blocks(
     if loops == 1:
         for layer_idx, (block, memory) in enumerate(zip(blocks, layer_memories)):
             x, new_memory = block.forward_logical_chunk(
-                x, memory=memory, max_history_tokens=max_history_tokens
+                x,
+                memory=memory,
+                max_history_tokens=max_history_tokens,
+                output_final_state=output_final_state,
             )
             new_memories.append(detach_state_tree(new_memory))
             layer_memories[layer_idx] = None
@@ -87,7 +91,10 @@ def run_loop_logical_blocks(
                 ):
                     # Do not detach x here: both depth passes belong to one graph.
                     x, new_memory = block.forward_logical_chunk(
-                        x, memory=memory, max_history_tokens=max_history_tokens
+                        x,
+                        memory=memory,
+                        max_history_tokens=max_history_tokens,
+                        output_final_state=output_final_state,
                     )
             new_memories.append(detach_state_tree(new_memory))
             # Release each old MLA prefix immediately after its layer consumes it

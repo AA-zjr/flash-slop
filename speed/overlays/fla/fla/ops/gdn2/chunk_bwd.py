@@ -49,6 +49,7 @@ from fla.ops.gdn2.chunk_intra import (
 )
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
 from fla.ops.gdn2.wy_intra_gate_tilelang import (
+    can_skip_v_new_for_tilelang_wy_intra,
     can_use_tilelang_wy_intra_fused,
     run_tilelang_wy_intra_gate_bwd_into,
 )
@@ -969,10 +970,33 @@ def chunk_gdn2_bwd(
         g is not None and cu_seqlens is None and g.ndim == 4 and g.shape[1] == NT_seq and NT_seq < T_seq
     )
 
+    _tl_bwd_skips_v_new = bool(
+        chunk_indices is None
+        and can_skip_v_new_for_tilelang_wy_intra(
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            w_gate=w_gate,
+            g_org=g_org,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            cu_seqlens=cu_seqlens,
+            BT=chunk_size,
+            K=q.shape[-1],
+            V=v.shape[-1],
+            state_v_first=state_v_first,
+            safe_gate=safe_gate,
+            use_gate_in_kernel=use_gate_in_kernel,
+            cp_context=cp_context,
+        )
+    )
+
     if not disable_recompute:
         need_g = (g is None) and bool(use_gate_in_kernel)
         need_wu = (w_wy is None) or (u_wy is None) or (qg is None) or (kg is None)
-        need_h = (h is None) or (v_new is None)
+        need_v_new_recomp = not _tl_bwd_skips_v_new
+        need_h = (h is None) or (need_v_new_recomp and (v_new is None))
         if need_g or (need_wu and g_is_last_only):
             if g_is_last_only and need_wu:
                 _GDN2_BWD_STATS["bwd_g_last_materialized_fallbacks"] += 1
@@ -1014,6 +1038,7 @@ def chunk_gdn2_bwd(
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
                 chunk_size=chunk_size,
+                save_new_value=need_v_new_recomp,
                 state_v_first=state_v_first,
                 gk_is_last_only=g_is_last_only,
             )
@@ -1236,6 +1261,22 @@ def chunk_gdn2_bwd(
             return dq2, dk2, dv2, db2, dw, dg_out, dh0, dA_log, dt_bias_grad
 
         _GDN2_BWD_STATS["wy_intra_tilelang_fused_fallbacks"] += 1
+        if v_new is None:
+            # Fail-safe recovery if caller skipped v_new in forward but later disabled TileLang bwd.
+            _, v_new, _ = chunk_gated_delta_rule_fwd_h(
+                k=kg,
+                w=w_wy,
+                u=u_wy,
+                gk=g,
+                initial_state=initial_state,
+                output_final_state=False,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_size=chunk_size,
+                save_new_value=True,
+                state_v_first=state_v_first,
+                gk_is_last_only=g_is_last_only,
+            )
         dv, dw, dq_raw, dk_raw, dkgb, s_last, dAkk, dAqk = chunk_gdn2_bwd_wy_kv_dA(
             v=v,
             v_new=v_new,

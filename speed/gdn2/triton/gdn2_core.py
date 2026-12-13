@@ -132,6 +132,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
         lr_g_bias=None,
         lr_gate_recompute=False,
         lr_param_refs=None,
+        o_proj_fp8_mod=None,
     ):
         lr_gate_recompute = bool(lr_gate_recompute)
         outer_ckpt_exclude_o = bool(outer_ckpt_exclude_o)
@@ -202,6 +203,52 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
         is_orig_ckpt = (entry is not None) and (not retain)
         is_replay_ckpt = bool(retain)
         store_akk_fwd = not is_orig_ckpt
+        fwd_save_h = False if retain_h_only else None
+        fwd_save_v_new: bool | None = False if retain_h_only else None
+        if fwd_save_v_new is None and need_fwd_intermediates and (not lr_gate_recompute):
+            try:
+                from fla.ops.gdn2.wy_intra_gate_tilelang import can_skip_v_new_for_tilelang_wy_intra
+                if can_skip_v_new_for_tilelang_wy_intra(
+                    q=q,
+                    k=k,
+                    v=v,
+                    b=b,
+                    w_gate=w,
+                    g_org=g,
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    cu_seqlens=None,
+                    BT=GDN2_CHUNK_SIZE,
+                    K=q.shape[-1],
+                    V=v.shape[-1],
+                    state_v_first=False,
+                    safe_gate=bool(safe_gate),
+                    use_gate_in_kernel=bool(use_gate),
+                    cp_context=None,
+                ):
+                    fwd_save_v_new = False
+            except Exception:
+                pass
+
+        _o_fp8_q = None
+        _o_fp8_need_col = False
+        _o_fp8_slot: list | None = None
+        if (
+            o_proj_fp8_mod is not None
+            and fuse_o_norm
+            and (not is_replay_ckpt)
+            and q.is_cuda
+        ):
+            from speed.fp8.modules import resolve_fused_o_proj_fp8_quantizer
+
+            _o_fp8_q, _o_fp8_need_col = resolve_fused_o_proj_fp8_quantizer(
+                o_proj_fp8_mod,
+                v,
+                is_outer_ckpt_orig_fwd=bool(is_orig_ckpt and not outer_ckpt_exclude_o),
+                is_grad_enabled=needs_grad,
+            )
+            if _o_fp8_q is not None:
+                _o_fp8_slot = []
 
         if lr_gate_recompute:
             run_dtype = q.dtype
@@ -238,6 +285,11 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 skip_o=False,
                 store_o_rstd=True,
                 store_y=True,
+                out_fp8_quantizer=_o_fp8_q,
+                out_fp8_need_colwise=_o_fp8_need_col,
+                out_fp8_slot=_o_fp8_slot,
+                save_h=fwd_save_h,
+                save_v_new=fwd_save_v_new,
             )
             del g_fwd, b_fwd, w_fwd, out_gate_fwd, f0_2d, b0_2d, w0_2d, g0_2d, fw, bw_mat, ww, gw, gb
             _GDN2_CORE_STATS["lowrank_gate_recompute_hits"] += 1
@@ -266,6 +318,11 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                     store_o_rstd=orig_store_o_rstd,
                     store_y=True,
                     store_akk=store_akk_fwd,
+                    out_fp8_quantizer=_o_fp8_q,
+                    out_fp8_need_colwise=_o_fp8_need_col,
+                    out_fp8_slot=_o_fp8_slot,
+                    save_h=fwd_save_h,
+                    save_v_new=fwd_save_v_new,
                 )
                 ret_out = y_norm
                 if save_o_active:
@@ -292,6 +349,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                         skip_o=True,
                         store_o_rstd=True,
                         store_y=True,
+                        save_v_new=fwd_save_v_new,
                     )
                     _GDN2_CORE_STATS["replay_skip_o_hits"] += 1
                     ret_out = v.new_empty((1,), dtype=q.dtype).expand(v.shape)
@@ -318,6 +376,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                         skip_o=False,
                         store_o_rstd=True,
                         store_y=replay_store_y,
+                        save_v_new=fwd_save_v_new,
                     )
                     if not replay_store_y:
                         _GDN2_CORE_STATS["replay_skip_y_hits"] += 1
@@ -343,6 +402,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                         out_norm_weight=out_norm_weight,
                         out_norm_eps=float(out_norm_eps),
                         return_norm_out=True,
+                        save_v_new=fwd_save_v_new,
                     )
                     ret_out = y_norm
                     entry.payload = (g_cumsum, Akk, w_wy, u_wy, qg, kg, v_new, h, None, None)
@@ -362,6 +422,11 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                     out_norm_weight=out_norm_weight,
                     out_norm_eps=float(out_norm_eps),
                     return_norm_out=True,
+                    out_fp8_quantizer=_o_fp8_q,
+                    out_fp8_need_colwise=_o_fp8_need_col,
+                    out_fp8_slot=_o_fp8_slot,
+                    save_h=fwd_save_h,
+                    save_v_new=fwd_save_v_new,
                 )
                 ret_out = y_norm
         else:
@@ -374,6 +439,8 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
                 b_scale=float(b_scale),
                 store_akk=store_akk_fwd,
+                save_h=fwd_save_h,
+                save_v_new=fwd_save_v_new,
             )
             rstd_norm = None
             ret_out = o_pre
@@ -409,6 +476,8 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             float(b_scale), fuse_o_norm, lr_gate_recompute,
         )
         ctx.lr_param_refs = lr_param_refs
+        if _o_fp8_slot:
+            o_proj_fp8_mod._pending_fused_fp8_inp = _o_fp8_slot[0]
         return (ret_out if ret_out.dtype == q.dtype else ret_out.type_as(q)), final_state
 
     @staticmethod
@@ -688,7 +757,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 None, dh0, None, None, None, None, None, None,
                 None, None, d_out_gate_ret, d_out_norm_w, None, None,
                 None, None,
-                df_w, db_w, dw_w, dg_w, dg_b, None, None,
+                df_w, db_w, dw_w, dg_w, dg_b, None, None, None,
             )
 
         d_out_gate = None
@@ -732,7 +801,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             db.to(b.dtype), dw.to(w.dtype), dA, dbias,
             None, dh0, None, None, None, None, None, None,
             None, None, d_out_gate, d_out_norm_w, None, None,
-            None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None,
         )
 
 
@@ -787,6 +856,7 @@ def chunk_gdn2_core(
     outer_ckpt_exclude_o: bool = False,
     save_o_for_replay: bool = False,
     lowrank_gate_recompute: bool = False,
+    fuse_o_proj_fp8: bool = False,
 ):
     inference_only = bool(getattr(self, "_gdn2_core_inference_only", False))
     use_replay_cand = (
@@ -958,6 +1028,7 @@ def chunk_gdn2_core(
                 if lowrank_gate_recompute
                 else None
             ),
+            self.o_proj if (fuse_o_proj_fp8 and fuse_o_norm) else None,
         )
         if out_gate is not None and not fuse_o_norm:
             o_ret = self.o_norm(o_ret, out_gate)
