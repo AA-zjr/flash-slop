@@ -100,35 +100,6 @@ def headwise_rmsnorm_gated_fwd_direct(
 
 
 @triton.jit
-def _headwise_rmsnorm_gate_fwd_kernel(
-    x_ptr,
-    gate_ptr,
-    weight_ptr,
-    out_ptr,
-    rstd_ptr,
-    n_cols: tl.constexpr,
-    eps: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    row_idx = tl.program_id(0)
-    offsets = tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_cols
-    row_start = row_idx * n_cols
-
-    x = tl.load(x_ptr + row_start + offsets, mask=mask, other=0.0).to(tl.float32)
-    gate = tl.load(gate_ptr + row_start + offsets, mask=mask, other=0.0).to(tl.float32)
-    weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-
-    variance = tl.sum(x * x, axis=0) / n_cols
-    rstd = tl.rsqrt(variance + eps)
-    gate_sigmoid = 1.0 / (1.0 + tl.exp(-gate))
-    out = x * rstd * weight * gate_sigmoid
-
-    tl.store(out_ptr + row_start + offsets, out, mask=mask)
-    tl.store(rstd_ptr + row_idx, rstd)
-
-
-@triton.jit
 def _headwise_rmsnorm_gate_bwd_kernel(
     grad_out_ptr,
     x_ptr,
@@ -332,13 +303,7 @@ def headwise_rmsnorm_gated_bwd_direct(
     n_rows = x.numel() // n_cols
     if KDA_NORM_GATE_BWD_SPLIT_REDUCTION:
         if KDA_NORM_GATE_BWD_HIERARCHICAL:
-            subtile_env = os.environ.get("GDN2_NORM_GATE_BWD_SUBTILE", "0").strip()
-            if subtile_env not in ("0", "1"):
-                raise ValueError(
-                    f"Invalid GDN2_NORM_GATE_BWD_SUBTILE={subtile_env!r}; expected '0' or '1'"
-                )
             block_rows = 32
-            sub_rows = 4 if (subtile_env == "1" and block_rows >= 4) else block_rows
             n_partials = triton.cdiv(n_rows, block_rows)
             partial_weight = torch.empty(
                 (n_partials, n_cols),
@@ -357,14 +322,10 @@ def headwise_rmsnorm_gated_bwd_direct(
                 n_rows,
                 n_cols,
                 BLOCK_ROWS=block_rows,
-                SUB_ROWS=sub_rows,
+                SUB_ROWS=block_rows,
                 BLOCK_COLS=block_size,
                 num_warps=4,
             )
-            if sub_rows < block_rows:
-                from speed.fp8.compressed_mlp import record_wave20_hit
-
-                record_wave20_hit("norm_gate_bwd_subtile_hits")
             reduce_rows = 256
             reduce_cols = 32
             reduce_grid = (

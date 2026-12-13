@@ -78,15 +78,13 @@ def test_lowrank_env_validator_and_cpu_fallback_parity() -> None:
         {
             "GDN2_FUSED_LOWRANK_GEMM": None,
             "GDN2_REQUIRE_FUSED_LOWRANK_GEMM": None,
-            "GDN2_FUSED_LOWRANK_WGRAD": None,
         }
     ):
-        assert parse_lowrank_gemm_env() == ("auto", False, "0")
+        assert parse_lowrank_gemm_env() == ("auto", False)
 
     for bad_key, bad_val in (
         ("GDN2_FUSED_LOWRANK_GEMM", "yes"),
         ("GDN2_REQUIRE_FUSED_LOWRANK_GEMM", "auto"),
-        ("GDN2_FUSED_LOWRANK_WGRAD", "invalid"),
     ):
         with _temp_env({bad_key: bad_val}):
             with pytest.raises(ValueError):
@@ -103,15 +101,11 @@ def test_lowrank_env_validator_and_cpu_fallback_parity() -> None:
         {
             "GDN2_FUSED_LOWRANK_GEMM": "1",
             "GDN2_REQUIRE_FUSED_LOWRANK_GEMM": "1",
-            "GDN2_FUSED_LOWRANK_WGRAD": "1",
         }
     ):
         for fn in (
             lambda: lowrank_up_dual(x0, w0, x0, w0),
             lambda: lowrank_dgrad_dual(dy0, w0, dy0, w0),
-            lambda: lowrank_wgrad_dual(
-                dy0, x0, None, dy0, x0, None, out_dtype0=torch.bfloat16, out_dtype1=torch.bfloat16
-            ),
         ):
             get_wave23_lowrank_stats(reset=True)
             with pytest.raises(RuntimeError):
@@ -168,8 +162,6 @@ def test_lowrank_up_func_gpu_parity_and_ptx_audit(seq_len: int) -> None:
         _FusedGDN2LowRankUpFunc,
         _lowrank_dual_dgrad_bwd_kernel,
         _lowrank_dual_up_fwd_kernel,
-        _lowrank_dual_wgrad_splitk_kernel,
-        _lowrank_wgrad_reduce_kernel,
         get_wave23_lowrank_stats,
     )
 
@@ -203,7 +195,6 @@ def test_lowrank_up_func_gpu_parity_and_ptx_audit(seq_len: int) -> None:
         env = {
             "GDN2_FUSED_LOWRANK_GEMM": gemm_mode,
             "GDN2_REQUIRE_FUSED_LOWRANK_GEMM": "1" if gemm_mode == "1" else "0",
-            "GDN2_FUSED_LOWRANK_WGRAD": gemm_mode,
             "FP8_WGRAD_ACCUM_INPLACE": "1",
         }
         outs, dfgbws = [], []
@@ -236,8 +227,6 @@ def test_lowrank_up_func_gpu_parity_and_ptx_audit(seq_len: int) -> None:
     for kern, nm in (
         (_lowrank_dual_up_fwd_kernel, "_lowrank_dual_up_fwd_kernel"),
         (_lowrank_dual_dgrad_bwd_kernel, "_lowrank_dual_dgrad_bwd_kernel"),
-        (_lowrank_dual_wgrad_splitk_kernel, "_lowrank_dual_wgrad_splitk_kernel"),
-        (_lowrank_wgrad_reduce_kernel, "_lowrank_wgrad_reduce_kernel"),
     ):
         _audit_triton_ptx_zero_spill(kern, nm, max_regs=128)
 
@@ -299,7 +288,6 @@ def test_gdn2_core_lr_gate_recompute_parity() -> None:
         env = {
             "GDN2_FUSED_LOWRANK_GEMM": gemm_mode,
             "GDN2_REQUIRE_FUSED_LOWRANK_GEMM": "1" if gemm_mode == "1" else "0",
-            "GDN2_FUSED_LOWRANK_WGRAD": gemm_mode,
             "GDN2_TILELANG_WY_INTRA_FUSED": "0",
             "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED": "0",
             "FP8_WGRAD_ACCUM_INPLACE": "1",

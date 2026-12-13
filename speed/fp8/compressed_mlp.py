@@ -170,7 +170,6 @@ _WAVE20_BW_STATS: dict[str, int] = {
     "mlp_k4_w8_hits": 0,
     "conv_pack_qk2_fwd_hits": 0,
     "conv_pack_qk2_bwd_hits": 0,
-    "norm_gate_bwd_subtile_hits": 0,
     "gdn2_skip_ckpt_orig_colwise_hits": 0,
 }
 

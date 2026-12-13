@@ -53,7 +53,6 @@ from fla.ops.gdn2.wy_intra_gate_tilelang import (
     can_use_tilelang_wy_intra_fused,
     run_tilelang_wy_intra_gate_bwd_into,
 )
-from fla.ops.gdn2.wy_kv_dA_tilelang import can_use_tilelang_wy_kv_dA, run_tilelang_wy_kv_dA_into
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv
 from fla.ops.kda.gate import kda_gate_bwd, kda_gate_chunk_cumsum
 try:
@@ -84,8 +83,6 @@ _GDN2_BWD_STATS: dict[str, int] = {
     "bwd_fuse_dav_fallbacks": 0,
     "bwd_g_last_only_hits": 0,
     "bwd_g_last_materialized_fallbacks": 0,
-    "wy_tilelang_hits": 0,
-    "wy_tilelang_fallbacks": 0,
     "wy_intra_tilelang_fused_hits": 0,
     "wy_intra_tilelang_fused_fallbacks": 0,
 }
@@ -819,62 +816,6 @@ def chunk_gdn2_bwd_wy_kv_dA(
     resolved_dA_dtype = torch.float32 if dA_dtype is None else dA_dtype
     dA = torch.empty_like(A, dtype=resolved_dA_dtype)
     dAqk = torch.empty((B, T, H, BT), device=v.device, dtype=resolved_dA_dtype) if fuse_dAqk else None
-
-    use_tl, _tl_reason = can_use_tilelang_wy_kv_dA(
-        v=v,
-        v_new=v_new,
-        w_gate=w_gate,
-        u_wy=u_wy,
-        w_wy=w_wy,
-        kg=kg,
-        g=g,
-        A=A,
-        h=h,
-        do=do,
-        dh=dh,
-        dv=dv,
-        cu_seqlens=cu_seqlens,
-        BT=BT,
-        K=K,
-        V=V,
-        inter_dtype=inter_dtype,
-        dA_dtype=resolved_dA_dtype,
-    )
-    if use_tl:
-        run_tilelang_wy_kv_dA_into(
-            v=v,
-            v_new=v_new,
-            w_gate=w_gate,
-            u_wy=u_wy,
-            w_wy=w_wy,
-            kg=kg,
-            g=g,
-            A=A,
-            h=h,
-            do=do,
-            dh=dh,
-            dv=dv,
-            dv2=dv2,
-            dw=dw,
-            dq_raw=dq_raw,
-            dk_raw=dk_raw,
-            dkgb=dkgb,
-            s_last=s_last,
-            dA=dA,
-            dAqk=dAqk,
-            scale=scale,
-            BT=BT,
-            state_v_first=state_v_first,
-            fuse_w_sigmoid=bool(use_bw_sigmoid_in_kernel),
-            gk_is_last_only=gk_last_only,
-            fuse_dAqk=bool(fuse_dAqk),
-        )
-        _GDN2_BWD_STATS["wy_tilelang_hits"] += 1
-        if fuse_dAqk:
-            return dv2, dw, dq_raw, dk_raw, dkgb, s_last, dA, dAqk
-        return dv2, dw, dq_raw, dk_raw, dkgb, s_last, dA
-
-    _GDN2_BWD_STATS["wy_tilelang_fallbacks"] += 1
     BK, BV = resolve_wy_kv_dA_tile(inter_dtype, K, V)
 
     grid = (NT, B * H)

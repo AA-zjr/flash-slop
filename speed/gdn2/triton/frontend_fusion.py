@@ -80,9 +80,6 @@ _WAVE23_LOWRANK_STATS: dict[str, Any] = {
     "single_up_fwd_hits": 0,
     "dual_dgrad_bwd_hits": 0,
     "single_dgrad_bwd_hits": 0,
-    "dual_wgrad_bwd_hits": 0,
-    "single_wgrad_bwd_hits": 0,
-    "fused_bias_wgrad_hits": 0,
     "fallback_hits": 0,
     "last_fallback_reason": None,
 }
@@ -109,10 +106,10 @@ def _get_cuda_cc(device: torch.device) -> tuple[int, int]:
     return cc
 
 
-def parse_lowrank_gemm_env() -> tuple[str, bool, str]:
+def parse_lowrank_gemm_env() -> tuple[str, bool]:
     """Validate Wave 23 low-rank GEMM env flags fail-closed.
 
-    Returns ``(gemm_mode, require_gemm, wgrad_mode)``.
+    Returns ``(gemm_mode, require_gemm)``.
     """
     gemm_mode = os.environ.get("GDN2_FUSED_LOWRANK_GEMM", "auto").strip().lower()
     if gemm_mode not in ("auto", "0", "1"):
@@ -125,16 +122,11 @@ def parse_lowrank_gemm_env() -> tuple[str, bool, str]:
             f"Invalid GDN2_REQUIRE_FUSED_LOWRANK_GEMM={req_raw!r}; expected '0' or '1'"
         )
     require_gemm = req_raw == "1"
-    wgrad_mode = os.environ.get("GDN2_FUSED_LOWRANK_WGRAD", "0").strip().lower()
-    if wgrad_mode not in ("auto", "0", "1"):
-        raise ValueError(
-            f"Invalid GDN2_FUSED_LOWRANK_WGRAD={wgrad_mode!r}; expected 'auto', '0', or '1'"
-        )
     if require_gemm and gemm_mode == "0":
         raise RuntimeError(
             "GDN2_REQUIRE_FUSED_LOWRANK_GEMM=1 conflicts with GDN2_FUSED_LOWRANK_GEMM=0"
         )
-    return gemm_mode, require_gemm, wgrad_mode
+    return gemm_mode, require_gemm
 
 
 def _check_lowrank_gemm_capable(
@@ -403,227 +395,6 @@ if _TRITON_AVAILABLE:
         else:
             tl.store(dx_ptrs, dx_val, mask=m_mask[:, None] & r_mask[None, :])
 
-    @triton.jit(do_not_specialize=["M"])
-    def _lowrank_dual_wgrad_splitk_kernel(
-        dy0_ptr,
-        dy1_ptr,
-        x0_ptr,
-        x1_ptr,
-        partials_ptr,
-        bias_partials_ptr,
-        M,
-        N,
-        R,
-        stride_dy0m,
-        stride_dy1m,
-        stride_x0m,
-        stride_x1m,
-        BM_N: tl.constexpr,
-        BN_R: tl.constexpr,
-        BK: tl.constexpr,
-        SPLIT_K: tl.constexpr,
-        NUM_BATCHES: tl.constexpr,
-        BIAS_BATCH: tl.constexpr,
-        EVEN_SPLIT: tl.constexpr,
-        EVEN_N: tl.constexpr,
-        EVEN_R: tl.constexpr,
-    ):
-        """Split-K 1- or 2-batch low-rank BF16 wgrad + optional fused bias-grad partial."""
-        pid_nr = tl.program_id(0)
-        pid_sk = tl.program_id(1)
-        pid_b = tl.program_id(2)
-
-        num_pid_r = tl.cdiv(R, BN_R)
-        pid_n = pid_nr // num_pid_r
-        pid_r = pid_nr % num_pid_r
-
-        if NUM_BATCHES == 1:
-            dy_ptr = dy0_ptr
-            stride_dym = stride_dy0m
-            x_ptr = x0_ptr
-            stride_xm = stride_x0m
-        else:
-            if pid_b == 0:
-                dy_ptr = dy0_ptr
-                stride_dym = stride_dy0m
-                x_ptr = x0_ptr
-                stride_xm = stride_x0m
-            else:
-                dy_ptr = dy1_ptr
-                stride_dym = stride_dy1m
-                x_ptr = x1_ptr
-                stride_xm = stride_x1m
-
-        offs_n = (pid_n * BM_N + tl.arange(0, BM_N)).to(tl.int64)
-        offs_r = (pid_r * BN_R + tl.arange(0, BN_R)).to(tl.int64)
-        offs_k = tl.arange(0, BK)
-
-        if not EVEN_N:
-            n_mask = offs_n < N
-        if not EVEN_R:
-            r_mask = offs_r < R
-
-        rows_per_split = tl.cdiv(tl.cdiv(M, SPLIT_K), BK) * BK
-        m_start = pid_sk * rows_per_split
-        m_end = tl.minimum(m_start + rows_per_split, M)
-
-        init_k = (m_start + offs_k).to(tl.int64)
-        dy_ptrs = dy_ptr + init_k[:, None] * stride_dym + offs_n[None, :]
-        x_ptrs = x_ptr + init_k[:, None] * stride_xm + offs_r[None, :]
-
-        acc = tl.zeros((BM_N, BN_R), dtype=tl.float32)
-        if BIAS_BATCH != -1:
-            bias_acc = tl.zeros((BM_N,), dtype=tl.float32)
-
-        for k_start in range(m_start, m_end, BK):
-            if EVEN_SPLIT:
-                if EVEN_N:
-                    dy_tile = tl.load(dy_ptrs)
-                else:
-                    dy_tile = tl.load(dy_ptrs, mask=n_mask[None, :], other=0.0)
-                if EVEN_R:
-                    x_tile = tl.load(x_ptrs)
-                else:
-                    x_tile = tl.load(x_ptrs, mask=r_mask[None, :], other=0.0)
-            else:
-                k_mask = (k_start + offs_k) < m_end
-                if EVEN_N:
-                    dy_tile = tl.load(dy_ptrs, mask=k_mask[:, None], other=0.0)
-                else:
-                    dy_tile = tl.load(dy_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
-                if EVEN_R:
-                    x_tile = tl.load(x_ptrs, mask=k_mask[:, None], other=0.0)
-                else:
-                    x_tile = tl.load(x_ptrs, mask=k_mask[:, None] & r_mask[None, :], other=0.0)
-            acc = tl.dot(tl.trans(dy_tile), x_tile, acc)
-            if BIAS_BATCH != -1:
-                if (pid_b == BIAS_BATCH) & (pid_r == 0):
-                    bias_acc = bias_acc + tl.sum(dy_tile.to(tl.float32), axis=0)
-            dy_ptrs += BK * stride_dym
-            x_ptrs += BK * stride_xm
-
-        p_base = (pid_b * SPLIT_K + pid_sk).to(tl.int64) * N * R
-        p_ptrs = partials_ptr + p_base + offs_n[:, None] * R + offs_r[None, :]
-        if EVEN_N and EVEN_R:
-            tl.store(p_ptrs, acc)
-        elif EVEN_N:
-            tl.store(p_ptrs, acc, mask=r_mask[None, :])
-        elif EVEN_R:
-            tl.store(p_ptrs, acc, mask=n_mask[:, None])
-        else:
-            tl.store(p_ptrs, acc, mask=n_mask[:, None] & r_mask[None, :])
-
-        if BIAS_BATCH != -1:
-            if (pid_b == BIAS_BATCH) & (pid_r == 0):
-                bp_ptrs = bias_partials_ptr + pid_sk.to(tl.int64) * N + offs_n
-                if EVEN_N:
-                    tl.store(bp_ptrs, bias_acc)
-                else:
-                    tl.store(bp_ptrs, bias_acc, mask=n_mask)
-
-    @triton.jit
-    def _lowrank_wgrad_reduce_kernel(
-        partials_ptr,
-        bias_partials_ptr,
-        out0_ptr,
-        out1_ptr,
-        out_bias_ptr,
-        NR,
-        N,
-        n_w_blocks,
-        SPLIT_K: tl.constexpr,
-        NUM_BATCHES: tl.constexpr,
-        HAS_BIAS: tl.constexpr,
-        ACCUM0: tl.constexpr,
-        ACCUM1: tl.constexpr,
-        ACCUM_BIAS: tl.constexpr,
-        BLOCK_E: tl.constexpr,
-    ):
-        """Fused Split-K partial reduction directly into param.grad (+ optional bias param.grad)."""
-        pid = tl.program_id(0)
-        offs = tl.arange(0, BLOCK_E)
-
-        if pid < n_w_blocks:
-            idx = pid.to(tl.int64) * BLOCK_E + offs
-            mask = idx < NR
-            acc = tl.zeros((BLOCK_E,), dtype=tl.float32)
-            for s in tl.static_range(0, SPLIT_K):
-                acc += tl.load(partials_ptr + (idx + s * NR), mask=mask, other=0.0)
-            if ACCUM0:
-                acc += tl.load(out0_ptr + idx, mask=mask, other=0.0).to(tl.float32)
-            tl.store(out0_ptr + idx, acc.to(out0_ptr.dtype.element_ty), mask=mask)
-        else:
-            if NUM_BATCHES == 2:
-                if pid < 2 * n_w_blocks:
-                    idx = (pid - n_w_blocks).to(tl.int64) * BLOCK_E + offs
-                    mask = idx < NR
-                    acc = tl.zeros((BLOCK_E,), dtype=tl.float32)
-                    for s in tl.static_range(0, SPLIT_K):
-                        acc += tl.load(partials_ptr + (idx + (SPLIT_K + s) * NR), mask=mask, other=0.0)
-                    if ACCUM1:
-                        acc += tl.load(out1_ptr + idx, mask=mask, other=0.0).to(tl.float32)
-                    tl.store(out1_ptr + idx, acc.to(out1_ptr.dtype.element_ty), mask=mask)
-                else:
-                    if HAS_BIAS:
-                        b_pid = pid - 2 * n_w_blocks
-                        idx = b_pid.to(tl.int64) * BLOCK_E + offs
-                        mask = idx < N
-                        acc = tl.zeros((BLOCK_E,), dtype=tl.float32)
-                        for s in tl.static_range(0, SPLIT_K):
-                            acc += tl.load(bias_partials_ptr + (idx + s * N), mask=mask, other=0.0)
-                        if ACCUM_BIAS:
-                            acc += tl.load(out_bias_ptr + idx, mask=mask, other=0.0).to(tl.float32)
-                        tl.store(out_bias_ptr + idx, acc.to(out_bias_ptr.dtype.element_ty), mask=mask)
-            else:
-                if HAS_BIAS:
-                    b_pid = pid - n_w_blocks
-                    idx = b_pid.to(tl.int64) * BLOCK_E + offs
-                    mask = idx < N
-                    acc = tl.zeros((BLOCK_E,), dtype=tl.float32)
-                    for s in tl.static_range(0, SPLIT_K):
-                        acc += tl.load(bias_partials_ptr + (idx + s * N), mask=mask, other=0.0)
-                    if ACCUM_BIAS:
-                        acc += tl.load(out_bias_ptr + idx, mask=mask, other=0.0).to(tl.float32)
-                    tl.store(out_bias_ptr + idx, acc.to(out_bias_ptr.dtype.element_ty), mask=mask)
-
-
-def _choose_wgrad_split_k(m_dim: int, n_dim: int, num_batches: int, bm_n: int = 64, bk: int = 64) -> int:
-    base_tiles = ((n_dim + bm_n - 1) // bm_n) * num_batches
-    max_splits_by_m = max(1, m_dim // (4 * bk))
-    split_k = 1
-    while split_k < 16 and split_k * 2 <= max_splits_by_m and base_tiles * split_k < 256:
-        split_k *= 2
-    return split_k
-
-
-def _prepare_wgrad_target(
-    param: Any,
-    shape: tuple[int, ...],
-    device: torch.device,
-    fallback_dtype: torch.dtype,
-    can_accum_fn,
-) -> tuple[torch.Tensor, bool, bool]:
-    """Return ``(out_buf, accum, assign_inplace)`` for in-place or returned wgrad/bias-grad."""
-    target_dtype = param.dtype if isinstance(param, nn.Parameter) else fallback_dtype
-    if (
-        can_accum_fn(param, target_dtype)
-        and target_dtype in (torch.bfloat16, torch.float32, torch.float16)
-        and param.device == device
-        and tuple(param.shape) == shape
-    ):
-        existing = param.grad
-        if existing is None:
-            return torch.empty_like(param), False, True
-        if (
-            existing.dtype == target_dtype
-            and existing.device == param.device
-            and existing.shape == param.shape
-            and existing.is_contiguous()
-        ):
-            return existing, True, True
-    return torch.empty(shape, device=device, dtype=fallback_dtype), False, False
-
-
 def lowrank_up_single(
     x_2d: torch.Tensor,
     w: torch.Tensor,
@@ -631,7 +402,7 @@ def lowrank_up_single(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Single low-rank BF16 up-projection ``x_2d @ w.T (+ bias)`` via Triton or cuBLAS fallback."""
-    gemm_mode, require_gemm, _ = parse_lowrank_gemm_env()
+    gemm_mode, require_gemm = parse_lowrank_gemm_env()
     m_dim, r_dim = int(x_2d.shape[0]), int(x_2d.shape[1])
     n_dim = int(w.shape[0])
     if gemm_mode != "0":
@@ -693,7 +464,7 @@ def lowrank_up_dual(
     bias1: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dual low-rank BF16 up-projection ``(x0 @ w0.T, x1 @ w1.T + bias1)`` in 1 Triton launch."""
-    gemm_mode, require_gemm, _ = parse_lowrank_gemm_env()
+    gemm_mode, require_gemm = parse_lowrank_gemm_env()
     if gemm_mode != "0":
         if x0_2d.shape != x1_2d.shape or w0.shape != w1.shape:
             return (
@@ -759,7 +530,7 @@ def lowrank_dgrad_single(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Single low-rank BF16 dgrad ``dy_2d @ w`` directly into arbitrary row-strided ``out``."""
-    gemm_mode, require_gemm, _ = parse_lowrank_gemm_env()
+    gemm_mode, require_gemm = parse_lowrank_gemm_env()
     m_dim, n_dim = int(dy_2d.shape[0]), int(dy_2d.shape[1])
     r_dim = int(w.shape[1])
     if out is None:
@@ -818,7 +589,7 @@ def lowrank_dgrad_dual(
     out1: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dual low-rank BF16 dgrad ``(dy0 @ w0, dy1 @ w1)`` into strided slots in 1 Triton launch."""
-    gemm_mode, require_gemm, _ = parse_lowrank_gemm_env()
+    gemm_mode, require_gemm = parse_lowrank_gemm_env()
     m0, n0 = int(dy0_2d.shape[0]), int(dy0_2d.shape[1])
     r0 = int(w0.shape[1])
     m1, n1 = int(dy1_2d.shape[0]), int(dy1_2d.shape[1])
@@ -887,122 +658,11 @@ def lowrank_wgrad_single(
     bias_param: Any = None,
     bias_out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Single Split-K Triton wgrad (+ optional fused bias grad) accumulating in-place when safe."""
+    """Single low-rank wgrad (+ optional bias grad) via cuBLAS accumulating in-place when safe."""
     from speed.fp8.compressed_mlp import (
         bf16_bias_wgrad_inplace_or_return,
         bf16_mm_wgrad_inplace_or_return,
-        can_accum_wgrad_inplace,
-        record_wave19_hit,
     )
-
-    gemm_mode, require_gemm, wgrad_mode = parse_lowrank_gemm_env()
-    m_dim, n_dim = int(dy_2d.shape[0]), int(dy_2d.shape[1])
-    r_dim = int(x_2d.shape[1])
-    if gemm_mode != "0" and wgrad_mode != "0":
-        ok, _ = _check_lowrank_gemm_capable(
-            (dy_2d, x_2d),
-            m_dim=m_dim,
-            n_dim=n_dim,
-            r_dim=r_dim,
-            require_gemm=require_gemm,
-            op_name="wgrad_single",
-        )
-        if ok:
-            bm_n, bn_r, bk = 64, 128, 64
-            split_k = _choose_wgrad_split_k(m_dim, n_dim, 1, bm_n=bm_n, bk=bk)
-            partials = torch.empty((1, split_k, n_dim, r_dim), device=dy_2d.device, dtype=torch.float32)
-            bias_partials = (
-                torch.empty((split_k, n_dim), device=dy_2d.device, dtype=torch.float32)
-                if need_bias
-                else partials
-            )
-            grid_sk = (triton.cdiv(n_dim, bm_n) * triton.cdiv(r_dim, bn_r), split_k, 1)
-            _lowrank_dual_wgrad_splitk_kernel[grid_sk](
-                dy_2d,
-                dy_2d,
-                x_2d,
-                x_2d,
-                partials,
-                bias_partials,
-                m_dim,
-                n_dim,
-                r_dim,
-                int(dy_2d.stride(0)),
-                int(dy_2d.stride(0)),
-                int(x_2d.stride(0)),
-                int(x_2d.stride(0)),
-                BM_N=bm_n,
-                BN_R=bn_r,
-                BK=bk,
-                SPLIT_K=split_k,
-                NUM_BATCHES=1,
-                BIAS_BATCH=0 if need_bias else -1,
-                EVEN_SPLIT=(m_dim % (split_k * bk) == 0),
-                EVEN_N=(n_dim % bm_n == 0),
-                EVEN_R=(r_dim % bn_r == 0),
-                num_warps=8,
-                num_stages=2,
-            )
-
-            out0, accum0, inplace0 = _prepare_wgrad_target(
-                param, (n_dim, r_dim), dy_2d.device, out_dtype, can_accum_wgrad_inplace
-            )
-            if need_bias:
-                b_fb_dt = bias_out_dtype if bias_out_dtype is not None else dy_2d.dtype
-                out_b, accum_b, inplace_b = _prepare_wgrad_target(
-                    bias_param, (n_dim,), dy_2d.device, b_fb_dt, can_accum_wgrad_inplace
-                )
-            else:
-                out_b, accum_b, inplace_b = out0, False, False
-
-            block_e = 1024
-            nr = n_dim * r_dim
-            n_w_blocks = triton.cdiv(nr, block_e)
-            n_b_blocks = triton.cdiv(n_dim, block_e) if need_bias else 0
-            _lowrank_wgrad_reduce_kernel[(n_w_blocks + n_b_blocks,)](
-                partials,
-                bias_partials,
-                out0,
-                out0,
-                out_b,
-                nr,
-                n_dim,
-                n_w_blocks,
-                SPLIT_K=split_k,
-                NUM_BATCHES=1,
-                HAS_BIAS=need_bias,
-                ACCUM0=accum0,
-                ACCUM1=False,
-                ACCUM_BIAS=accum_b,
-                BLOCK_E=block_e,
-                num_warps=4,
-            )
-            del partials
-            if need_bias:
-                del bias_partials
-
-            if inplace0:
-                if param.grad is None:
-                    param.grad = out0
-                record_wave19_hit("bf16_mm_wgrad_inplace_hits")
-                ret_w = None
-            else:
-                ret_w = out0
-
-            if need_bias:
-                if inplace_b:
-                    if bias_param.grad is None:
-                        bias_param.grad = out_b
-                    record_wave19_hit("bf16_bias_wgrad_inplace_hits")
-                    ret_b = None
-                else:
-                    ret_b = out_b
-                _WAVE23_LOWRANK_STATS["fused_bias_wgrad_hits"] += 1
-            else:
-                ret_b = None
-
-            _WAVE23_LOWRANK_STATS["single_wgrad_bwd_hits"] += 1
-            return ret_w, ret_b
 
     ret_w = bf16_mm_wgrad_inplace_or_return(dy_2d.t(), x_2d, param, out_dtype=out_dtype)
     ret_b = (
@@ -1027,147 +687,11 @@ def lowrank_wgrad_dual(
     bias1_param: Any = None,
     bias1_out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Dual Split-K Triton wgrad (+ optional fused bias1 grad) accumulating in-place when safe."""
+    """Dual low-rank wgrad (+ optional bias1 grad) via cuBLAS accumulating in-place when safe."""
     from speed.fp8.compressed_mlp import (
         bf16_bias_wgrad_inplace_or_return,
         bf16_mm_wgrad_inplace_or_return,
-        can_accum_wgrad_inplace,
-        record_wave19_hit,
     )
-
-    gemm_mode, require_gemm, wgrad_mode = parse_lowrank_gemm_env()
-    m0, n0 = int(dy0_2d.shape[0]), int(dy0_2d.shape[1])
-    r0 = int(x0_2d.shape[1])
-    m1, n1 = int(dy1_2d.shape[0]), int(dy1_2d.shape[1])
-    r1 = int(x1_2d.shape[1])
-    if gemm_mode != "0" and wgrad_mode != "0":
-        if (m0, n0, r0) != (m1, n1, r1):
-            dw0, _ = lowrank_wgrad_single(dy0_2d, x0_2d, param0, out_dtype=out_dtype0)
-            dw1, db1 = lowrank_wgrad_single(
-                dy1_2d,
-                x1_2d,
-                param1,
-                out_dtype=out_dtype1,
-                need_bias=need_bias1,
-                bias_param=bias1_param,
-                bias_out_dtype=bias1_out_dtype,
-            )
-            return dw0, dw1, db1
-        ok, _ = _check_lowrank_gemm_capable(
-            (dy0_2d, dy1_2d, x0_2d, x1_2d),
-            m_dim=m0,
-            n_dim=n0,
-            r_dim=r0,
-            require_gemm=require_gemm,
-            op_name="wgrad_dual",
-        )
-        if ok:
-            bm_n, bn_r, bk = 64, 128, 64
-            split_k = _choose_wgrad_split_k(m0, n0, 2, bm_n=bm_n, bk=bk)
-            partials = torch.empty((2, split_k, n0, r0), device=dy0_2d.device, dtype=torch.float32)
-            bias_partials = (
-                torch.empty((split_k, n0), device=dy1_2d.device, dtype=torch.float32)
-                if need_bias1
-                else partials
-            )
-            grid_sk = (triton.cdiv(n0, bm_n) * triton.cdiv(r0, bn_r), split_k, 2)
-            _lowrank_dual_wgrad_splitk_kernel[grid_sk](
-                dy0_2d,
-                dy1_2d,
-                x0_2d,
-                x1_2d,
-                partials,
-                bias_partials,
-                m0,
-                n0,
-                r0,
-                int(dy0_2d.stride(0)),
-                int(dy1_2d.stride(0)),
-                int(x0_2d.stride(0)),
-                int(x1_2d.stride(0)),
-                BM_N=bm_n,
-                BN_R=bn_r,
-                BK=bk,
-                SPLIT_K=split_k,
-                NUM_BATCHES=2,
-                BIAS_BATCH=1 if need_bias1 else -1,
-                EVEN_SPLIT=(m0 % (split_k * bk) == 0),
-                EVEN_N=(n0 % bm_n == 0),
-                EVEN_R=(r0 % bn_r == 0),
-                num_warps=8,
-                num_stages=2,
-            )
-
-            out0, accum0, inplace0 = _prepare_wgrad_target(
-                param0, (n0, r0), dy0_2d.device, out_dtype0, can_accum_wgrad_inplace
-            )
-            out1, accum1, inplace1 = _prepare_wgrad_target(
-                param1, (n0, r0), dy1_2d.device, out_dtype1, can_accum_wgrad_inplace
-            )
-            if need_bias1:
-                b_fb_dt = bias1_out_dtype if bias1_out_dtype is not None else dy1_2d.dtype
-                out_b, accum_b, inplace_b = _prepare_wgrad_target(
-                    bias1_param, (n0,), dy1_2d.device, b_fb_dt, can_accum_wgrad_inplace
-                )
-            else:
-                out_b, accum_b, inplace_b = out0, False, False
-
-            block_e = 1024
-            nr = n0 * r0
-            n_w_blocks = triton.cdiv(nr, block_e)
-            n_b_blocks = triton.cdiv(n0, block_e) if need_bias1 else 0
-            _lowrank_wgrad_reduce_kernel[(2 * n_w_blocks + n_b_blocks,)](
-                partials,
-                bias_partials,
-                out0,
-                out1,
-                out_b,
-                nr,
-                n0,
-                n_w_blocks,
-                SPLIT_K=split_k,
-                NUM_BATCHES=2,
-                HAS_BIAS=need_bias1,
-                ACCUM0=accum0,
-                ACCUM1=accum1,
-                ACCUM_BIAS=accum_b,
-                BLOCK_E=block_e,
-                num_warps=4,
-            )
-            del partials
-            if need_bias1:
-                del bias_partials
-
-            if inplace0:
-                if param0.grad is None:
-                    param0.grad = out0
-                record_wave19_hit("bf16_mm_wgrad_inplace_hits")
-                ret_w0 = None
-            else:
-                ret_w0 = out0
-
-            if inplace1:
-                if param1.grad is None:
-                    param1.grad = out1
-                record_wave19_hit("bf16_mm_wgrad_inplace_hits")
-                ret_w1 = None
-            else:
-                ret_w1 = out1
-
-            if need_bias1:
-                if inplace_b:
-                    if bias1_param.grad is None:
-                        bias1_param.grad = out_b
-                    record_wave19_hit("bf16_bias_wgrad_inplace_hits")
-                    ret_b1 = None
-                else:
-                    ret_b1 = out_b
-                _WAVE23_LOWRANK_STATS["fused_bias_wgrad_hits"] += 1
-            else:
-                ret_b1 = None
-
-            _WAVE23_LOWRANK_STATS["dual_wgrad_bwd_hits"] += 1
-            return ret_w0, ret_w1, ret_b1
 
     ret_w0 = bf16_mm_wgrad_inplace_or_return(dy0_2d.t(), x0_2d, param0, out_dtype=out_dtype0)
     ret_w1 = bf16_mm_wgrad_inplace_or_return(dy1_2d.t(), x1_2d, param1, out_dtype=out_dtype1)
