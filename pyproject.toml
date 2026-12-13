@@ -1,5 +1,6 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = [".", "scripts"]
 addopts = "--strict-markers -ra"
 markers = [
     "cpu: pure CPU unit tests with zero GPU dependency",

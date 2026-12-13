@@ -1,0 +1,45 @@
+name: CPU CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-ci:
+    name: CPU Compile, Contract & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install CPU test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install pytest numpy triton
+
+      - name: Syntax check (compileall)
+        run: python -m compileall -q speed tests scripts train.py
+
+      - name: Verify full test collection & strict markers
+        run: python -m pytest --collect-only -q
+
+      - name: Run CPU and contract tests
+        run: python -m pytest -m "cpu or contract" -v
