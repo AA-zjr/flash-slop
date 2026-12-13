@@ -7,7 +7,15 @@ import types
 import torch
 import torch.nn.functional as F
 
-from ..native import GDN2Attention, gdn2_log_gate, gdn2_recurrent_reference
+from ..native import GDN2Attention, gdn2_apply_beta_guard, gdn2_log_gate, gdn2_recurrent_reference
+from .beta_guard import (
+    fused_beta_guard,
+    fused_w_sigmoid,
+    triton_beta_guard_bwd,
+    triton_beta_guard_fwd,
+    triton_w_sigmoid_bwd,
+    triton_w_sigmoid_fwd,
+)
 from .frontend_fusion import (
     lowrank_dgrad_dual,
     lowrank_dgrad_single,
@@ -133,10 +141,20 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
         lr_gate_recompute=False,
         lr_param_refs=None,
         o_proj_fp8_mod=None,
+        beta_guard=False,
+        beta_guard_margin=1.0,
+        use_w_sigmoid_in_kernel=None,
+        beta_guard_b_is_logits=False,
     ):
         lr_gate_recompute = bool(lr_gate_recompute)
         outer_ckpt_exclude_o = bool(outer_ckpt_exclude_o)
         save_o_for_replay = bool(save_o_for_replay)
+        use_w_in_kernel = (
+            bool(use_bw_sigmoid_in_kernel)
+            if use_w_sigmoid_in_kernel is None
+            else bool(use_w_sigmoid_in_kernel)
+        )
+        beta_guard_b_is_logits = bool(beta_guard_b_is_logits)
 
         dead_store_env = os.environ.get("GDN2_O_NORM_DEAD_STORE_ELIM", "1").strip().lower()
         if dead_store_env not in ("0", "1"):
@@ -158,12 +176,8 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             w = _ensure_2d_mm_compatible(w)
         else:
             g = _ensure_contiguous(g)
-            if use_bw_sigmoid_in_kernel:
-                b = _ensure_inner_contiguous(b)
-                w = _ensure_inner_contiguous(w)
-            else:
-                b = _ensure_contiguous(b)
-                w = _ensure_contiguous(w)
+            b = _ensure_inner_contiguous(b) if (use_bw_sigmoid_in_kernel or (beta_guard and beta_guard_b_is_logits)) else _ensure_contiguous(b)
+            w = _ensure_inner_contiguous(w) if use_w_in_kernel else _ensure_contiguous(w)
         fuse_o_norm = out_gate is not None and out_norm_weight is not None
         if fuse_o_norm:
             out_gate = _ensure_2d_mm_compatible(out_gate) if lr_gate_recompute else _ensure_contiguous(out_gate)
@@ -276,7 +290,8 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 chunk_size=GDN2_CHUNK_SIZE, safe_gate=safe_gate, lower_bound=lower_bound,
                 use_gate_in_kernel=use_gate, A_log=A_log, dt_bias=dt_bias,
                 disable_recompute=need_fwd_intermediates,
-                use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+                use_bw_sigmoid_in_kernel=(False if beta_guard else use_bw_sigmoid_in_kernel),
+                use_w_sigmoid_in_kernel=use_w_in_kernel,
                 b_scale=float(b_scale),
                 out_gate=out_gate_fwd,
                 out_norm_weight=out_norm_weight,
@@ -290,6 +305,9 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 out_fp8_slot=_o_fp8_slot,
                 save_h=fwd_save_h,
                 save_v_new=fwd_save_v_new,
+                beta_guard=bool(beta_guard),
+                beta_guard_margin=float(beta_guard_margin),
+                beta_guard_b_is_logits=True,
             )
             del g_fwd, b_fwd, w_fwd, out_gate_fwd, f0_2d, b0_2d, w0_2d, g0_2d, fw, bw_mat, ww, gw, gb
             _GDN2_CORE_STATS["lowrank_gate_recompute_hits"] += 1
@@ -309,6 +327,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                     use_gate_in_kernel=use_gate, A_log=A_log, dt_bias=dt_bias,
                     disable_recompute=need_fwd_intermediates,
                     use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+                    use_w_sigmoid_in_kernel=use_w_in_kernel,
                     b_scale=float(b_scale),
                     out_gate=out_gate,
                     out_norm_weight=out_norm_weight,
@@ -323,6 +342,9 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                     out_fp8_slot=_o_fp8_slot,
                     save_h=fwd_save_h,
                     save_v_new=fwd_save_v_new,
+                    beta_guard=bool(beta_guard),
+                    beta_guard_margin=float(beta_guard_margin),
+                    beta_guard_b_is_logits=beta_guard_b_is_logits,
                 )
                 ret_out = y_norm
                 if save_o_active:
@@ -341,6 +363,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                         use_gate_in_kernel=use_gate, A_log=A_log, dt_bias=dt_bias,
                         disable_recompute=need_fwd_intermediates,
                         use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+                        use_w_sigmoid_in_kernel=use_w_in_kernel,
                         b_scale=float(b_scale),
                         out_gate=out_gate,
                         out_norm_weight=out_norm_weight,
@@ -350,6 +373,9 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                         store_o_rstd=True,
                         store_y=True,
                         save_v_new=fwd_save_v_new,
+                        beta_guard=bool(beta_guard),
+                        beta_guard_margin=float(beta_guard_margin),
+                        beta_guard_b_is_logits=beta_guard_b_is_logits,
                     )
                     _GDN2_CORE_STATS["replay_skip_o_hits"] += 1
                     ret_out = v.new_empty((1,), dtype=q.dtype).expand(v.shape)
@@ -368,6 +394,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                         use_gate_in_kernel=use_gate, A_log=A_log, dt_bias=dt_bias,
                         disable_recompute=need_fwd_intermediates,
                         use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+                        use_w_sigmoid_in_kernel=use_w_in_kernel,
                         b_scale=float(b_scale),
                         out_gate=out_gate,
                         out_norm_weight=out_norm_weight,
@@ -377,6 +404,9 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                         store_o_rstd=True,
                         store_y=replay_store_y,
                         save_v_new=fwd_save_v_new,
+                        beta_guard=bool(beta_guard),
+                        beta_guard_margin=float(beta_guard_margin),
+                        beta_guard_b_is_logits=beta_guard_b_is_logits,
                     )
                     if not replay_store_y:
                         _GDN2_CORE_STATS["replay_skip_y_hits"] += 1
@@ -397,12 +427,16 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                         use_gate_in_kernel=use_gate, A_log=A_log, dt_bias=dt_bias,
                         disable_recompute=need_fwd_intermediates,
                         use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+                        use_w_sigmoid_in_kernel=use_w_in_kernel,
                         b_scale=float(b_scale),
                         out_gate=out_gate,
                         out_norm_weight=out_norm_weight,
                         out_norm_eps=float(out_norm_eps),
                         return_norm_out=True,
                         save_v_new=fwd_save_v_new,
+                        beta_guard=bool(beta_guard),
+                        beta_guard_margin=float(beta_guard_margin),
+                        beta_guard_b_is_logits=beta_guard_b_is_logits,
                     )
                     ret_out = y_norm
                     entry.payload = (g_cumsum, Akk, w_wy, u_wy, qg, kg, v_new, h, None, None)
@@ -417,6 +451,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                     use_gate_in_kernel=use_gate, A_log=A_log, dt_bias=dt_bias,
                     disable_recompute=need_fwd_intermediates,
                     use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+                    use_w_sigmoid_in_kernel=use_w_in_kernel,
                     b_scale=float(b_scale),
                     out_gate=out_gate,
                     out_norm_weight=out_norm_weight,
@@ -427,6 +462,9 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                     out_fp8_slot=_o_fp8_slot,
                     save_h=fwd_save_h,
                     save_v_new=fwd_save_v_new,
+                    beta_guard=bool(beta_guard),
+                    beta_guard_margin=float(beta_guard_margin),
+                    beta_guard_b_is_logits=beta_guard_b_is_logits,
                 )
                 ret_out = y_norm
         else:
@@ -437,10 +475,14 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 use_gate_in_kernel=use_gate, A_log=A_log, dt_bias=dt_bias,
                 disable_recompute=need_fwd_intermediates,
                 use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+                use_w_sigmoid_in_kernel=use_w_in_kernel,
                 b_scale=float(b_scale),
                 store_akk=store_akk_fwd,
                 save_h=fwd_save_h,
                 save_v_new=fwd_save_v_new,
+                beta_guard=bool(beta_guard),
+                beta_guard_margin=float(beta_guard_margin),
+                beta_guard_b_is_logits=beta_guard_b_is_logits,
             )
             rstd_norm = None
             ret_out = o_pre
@@ -474,6 +516,8 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             scale, use_qk_l2norm, use_gate, safe_gate, lower_bound,
             orig_init_dtype, retain_direct, retain_h_only, bool(use_bw_sigmoid_in_kernel),
             float(b_scale), fuse_o_norm, lr_gate_recompute,
+            bool(beta_guard), float(beta_guard_margin),
+            bool(use_w_in_kernel), bool(beta_guard_b_is_logits),
         )
         ctx.lr_param_refs = lr_param_refs
         if _o_fp8_slot:
@@ -501,6 +545,8 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             scale, use_qk_l2norm, use_gate, safe_gate, lower_bound,
             orig_init_dtype, retain_direct, retain_h_only, use_bw_sigmoid_in_kernel,
             b_scale, fuse_o_norm, lr_gate_recompute,
+            beta_guard, beta_guard_margin,
+            use_w_in_kernel, beta_guard_b_is_logits,
         ) = ctx.meta
 
         payload = entry.take() if entry is not None else None
@@ -533,7 +579,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 )
 
         if do is None and dht is None:
-            return (None,) * 31
+            return (None,) * 36
 
         dht = None if dht is None else _ensure_contiguous(dht)
 
@@ -646,8 +692,12 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 use_gate_in_kernel=use_gate, A_log=A_log, dt_bias=dt_bias,
                 w_wy=w_wy, u_wy=u_wy, qg=qg, kg=kg, v_new=v_new, h=h,
                 disable_recompute=(reuse or retain_direct),
-                use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+                use_bw_sigmoid_in_kernel=(False if beta_guard else use_bw_sigmoid_in_kernel),
+                use_w_sigmoid_in_kernel=use_w_in_kernel,
                 b_scale=b_scale,
+                beta_guard=bool(beta_guard),
+                beta_guard_margin=float(beta_guard_margin),
+                beta_guard_b_is_logits=True,
             )
             del g_full, b_full, w_full
 
@@ -758,6 +808,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                 None, None, d_out_gate_ret, d_out_norm_w, None, None,
                 None, None,
                 df_w, db_w, dw_w, dg_w, dg_b, None, None, None,
+                None, None, None, None,
             )
 
         d_out_gate = None
@@ -777,15 +828,19 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             do_core = torch.zeros(v.shape, device=v.device, dtype=q.dtype) if do is None else _ensure_contiguous(do)
 
         dq, dk, dv, db, dw, dg, dh0, dA, dbias = fla_chunk_gdn2_bwd(
-            q=q, k=k, v=v, b=b, w_gate=w, Aqk=Aqk, Akk=Akk,
+            q=q, k=k, v=v, b=(_ensure_contiguous(b) if beta_guard else b), w_gate=w, Aqk=Aqk, Akk=Akk,
             scale=scale, initial_state=init_s, do=do_core, dht=dht,
             g=g_cumsum, g_org=g_in if use_gate else None,
             chunk_size=GDN2_CHUNK_SIZE, safe_gate=safe_gate, lower_bound=lower_bound,
             use_gate_in_kernel=use_gate, A_log=A_log, dt_bias=dt_bias,
             w_wy=w_wy, u_wy=u_wy, qg=qg, kg=kg, v_new=v_new, h=h,
             disable_recompute=(reuse or retain_direct),
-            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            use_bw_sigmoid_in_kernel=(False if beta_guard else use_bw_sigmoid_in_kernel),
+            use_w_sigmoid_in_kernel=use_w_in_kernel,
             b_scale=b_scale,
+            beta_guard=bool(beta_guard),
+            beta_guard_margin=float(beta_guard_margin),
+            beta_guard_b_is_logits=bool(beta_guard_b_is_logits),
         )
         if use_qk_l2norm:
             dq = fla_l2norm_bwd(q, q_rstd, dq)
@@ -802,6 +857,7 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
             None, dh0, None, None, None, None, None, None,
             None, None, d_out_gate, d_out_norm_w, None, None,
             None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None,
         )
 
 
@@ -814,6 +870,14 @@ def _eager_core(
         b, w = b_in, w_in
     else:
         g, b, w = self._activate_gates(raw_g, b_in, w_in, q.dtype)
+    if bool(getattr(self, "beta_guard", False)):
+        b = gdn2_apply_beta_guard(
+            b,
+            k,
+            g,
+            qk_l2normed=qk_l2normed,
+            margin=float(getattr(self, "beta_guard_margin", 1.0)),
+        )
     if self.num_v_heads > self.num_heads:
         groups = self.num_v_heads // self.num_heads
         q, k, g, b = (x.repeat_interleave(groups, dim=2) for x in (q, k, g, b))
@@ -868,6 +932,8 @@ def chunk_gdn2_core(
     groups = self.num_v_heads // self.num_heads
     want_fuse_gate = bool(getattr(self, "fuse_gate", True)) and groups == 1
     fuse_gate_cand = want_fuse_gate and FLA_GDN2_SUPPORTS_GATE_FUSION
+    beta_guard = bool(getattr(self, "beta_guard", False))
+    beta_guard_margin = float(getattr(self, "beta_guard_margin", 1.0))
     can_lr_replay = (
         lowrank_gate_recompute
         and USE_FLA_GDN2
@@ -914,7 +980,6 @@ def chunk_gdn2_core(
     short_infer = q.size(1) <= GDN2_CHUNK_SIZE and not torch.is_grad_enabled()
 
     if short_infer:
-        b, w = (b_in, w_in) if bw_activated else _activate_bw(self, b_in, w_in, q.dtype)
         if qk_l2normed:
             l2_in_kernel = False
         elif FLA_GDN2_RECURRENT_SUPPORTS_QK_L2NORM_FUSION:
@@ -924,6 +989,17 @@ def chunk_gdn2_core(
             l2_in_kernel = False
 
         rec_fuse_gate = want_fuse_gate and FLA_GDN2_RECURRENT_SUPPORTS_GATE_FUSION
+        if beta_guard:
+            b = triton_beta_guard_fwd(
+                b_in, k, raw_g,
+                A_log=self.A_log, dt_bias=self.dt_bias,
+                safe_gate=self.safe_gate, lower_bound=self.lower_bound,
+                b_is_logits=(not bw_activated), g_is_raw=True,
+                qk_l2normed=not l2_in_kernel, margin=beta_guard_margin,
+            )
+            w = w_in if bw_activated else triton_w_sigmoid_fwd(w_in)
+        else:
+            b, w = (b_in, w_in) if bw_activated else _activate_bw(self, b_in, w_in, q.dtype)
         g = raw_g if rec_fuse_gate else gdn2_log_gate(raw_g, self.A_log, self.dt_bias, lower_bound=self.lower_bound)
         if groups > 1:
             g = g.repeat_interleave(groups, dim=2)
@@ -969,7 +1045,7 @@ def chunk_gdn2_core(
         and os.environ.get("KDA_REPLAY_REUSE", "1") == "1"
     )
     b_scale = 2.0 if self.allow_neg_eigval else 1.0
-    use_bw_in_kernel = (
+    use_w_in_kernel = (
         use_replay_path
         and os.environ.get("GDN2_FUSED_BW_IN_KERNEL", "1") == "1"
         and not bw_activated
@@ -978,12 +1054,30 @@ def chunk_gdn2_core(
         and os.environ.get("GDN2_BWD_FACTORED_WY", "1") == "1"
         and os.environ.get("GDN2_FUSED_BWD_INTRA_GATE", "1") == "1"
     )
-    if use_bw_in_kernel:
+    use_bw_in_kernel = use_w_in_kernel and (not beta_guard)
+    use_beta_guard_in_replay = (
+        beta_guard
+        and use_replay_path
+        and groups == 1
+        and fuse_gate
+    )
+    if use_bw_in_kernel or lowrank_gate_recompute or use_beta_guard_in_replay:
         b, w = b_in, w_in
-        _GDN2_CORE_STATS["bw_in_kernel_hits"] += 1
+        if use_bw_in_kernel:
+            _GDN2_CORE_STATS["bw_in_kernel_hits"] += 1
+        if use_beta_guard_in_replay and (not lowrank_gate_recompute) and (not bw_activated) and (not use_w_in_kernel):
+            w = fused_w_sigmoid(w_in)
+    elif beta_guard:
+        b = fused_beta_guard(
+            b_in, k, raw_g,
+            A_log=self.A_log, dt_bias=self.dt_bias,
+            safe_gate=self.safe_gate, lower_bound=self.lower_bound,
+            b_is_logits=(not bw_activated), g_is_raw=True,
+            qk_l2normed=not l2_in_kernel, margin=beta_guard_margin,
+        )
+        w = w_in if bw_activated else fused_w_sigmoid(w_in)
     else:
         b, w = (b_in, w_in) if bw_activated else _activate_bw(self, b_in, w_in, q.dtype)
-
     g = raw_g if (fuse_gate or lowrank_gate_recompute) else gdn2_log_gate(raw_g, self.A_log, self.dt_bias, lower_bound=self.lower_bound)
     if groups > 1:
         q, k, g, b = (t.repeat_interleave(groups, dim=2) for t in (q, k, g, b))
@@ -1029,6 +1123,10 @@ def chunk_gdn2_core(
                 else None
             ),
             self.o_proj if (fuse_o_proj_fp8 and fuse_o_norm) else None,
+            bool(use_beta_guard_in_replay or (beta_guard and lowrank_gate_recompute)),
+            float(beta_guard_margin),
+            bool(use_w_in_kernel),
+            bool(not bw_activated),
         )
         if out_gate is not None and not fuse_o_norm:
             o_ret = self.o_norm(o_ret, out_gate)

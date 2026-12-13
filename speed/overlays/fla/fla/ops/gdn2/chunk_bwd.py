@@ -770,6 +770,7 @@ def chunk_gdn2_bwd_wy_kv_dA(
     state_v_first: bool = False,
     dA_dtype: torch.dtype | None = None,
     use_bw_sigmoid_in_kernel: bool = False,
+    use_w_sigmoid_in_kernel: bool | None = None,
     fuse_dAqk: bool = False,
     scale: float = 1.0,
     g_is_last_only: bool | None = None,
@@ -803,7 +804,8 @@ def chunk_gdn2_bwd_wy_kv_dA(
     else:
         _GDN2_BWD_STATS["wy_fp32_intermediate_hits"] += 1
     _GDN2_BWD_STATS["wy_factored_hits"] += 1
-    if use_bw_sigmoid_in_kernel:
+    _fuse_w_sigmoid = bool(use_bw_sigmoid_in_kernel) if use_w_sigmoid_in_kernel is None else bool(use_w_sigmoid_in_kernel)
+    if _fuse_w_sigmoid:
         _GDN2_BWD_STATS["wy_bw_sigmoid_fused_hits"] += 1
 
     dv2 = torch.empty_like(v)
@@ -853,7 +855,7 @@ def chunk_gdn2_bwd_wy_kv_dA(
         BK=BK,
         BV=BV,
         STATE_V_FIRST=state_v_first,
-        FUSE_W_SIGMOID=bool(use_bw_sigmoid_in_kernel),
+        FUSE_W_SIGMOID=_fuse_w_sigmoid,
         GK_IS_LAST_ONLY=gk_last_only,
         FUSE_DAQK=bool(fuse_dAqk),
     )
@@ -894,7 +896,11 @@ def chunk_gdn2_bwd(
     disable_recompute: bool = False,
     cp_context: FLACPContext | None = None,
     use_bw_sigmoid_in_kernel: bool = False,
+    use_w_sigmoid_in_kernel: bool | None = None,
     b_scale: float = 1.0,
+    beta_guard: bool = False,
+    beta_guard_margin: float = 1.0,
+    beta_guard_b_is_logits: bool = False,
 ):
     """End-to-end GDN-2 backward.
 
@@ -902,6 +908,39 @@ def chunk_gdn2_bwd(
     shape [B, T, H, K] (channel-wise erase gate); ``dw`` has shape [B, T, H, V]
     (channel-wise write gate).
     """
+    _beta_guard = bool(beta_guard)
+    _fuse_b_sigmoid = bool(use_bw_sigmoid_in_kernel) and (not _beta_guard)
+    _fuse_w_sigmoid = bool(use_bw_sigmoid_in_kernel) if use_w_sigmoid_in_kernel is None else bool(use_w_sigmoid_in_kernel)
+    _b_guarded_cache: torch.Tensor | None = None
+
+    def _get_b_guarded() -> torch.Tensor:
+        nonlocal _b_guarded_cache
+        if _b_guarded_cache is None:
+            from speed.gdn2.triton.beta_guard import triton_beta_guard_fwd
+            _b_guarded_cache = triton_beta_guard_fwd(
+                b, k, g_org if use_gate_in_kernel else g,
+                A_log=A_log, dt_bias=dt_bias,
+                safe_gate=safe_gate, lower_bound=lower_bound,
+                b_is_logits=bool(beta_guard_b_is_logits), g_is_raw=bool(use_gate_in_kernel),
+                qk_l2normed=True, margin=float(beta_guard_margin),
+            )
+        return _b_guarded_cache
+
+    def _finish_beta_guard_fallback(dq_r, dk_r, dv_r, db_g, dw_r, dg_r, dh0_r, dA_r, dbias_r):
+        if not _beta_guard:
+            return dq_r, dk_r, dv_r, db_g, dw_r, dg_r, dh0_r, dA_r, dbias_r
+        from speed.gdn2.triton.beta_guard import triton_beta_guard_bwd
+        db_r, dk_r, dg_r, dA_r, dbias_r = triton_beta_guard_bwd(
+            db_g, b, k, g_org if use_gate_in_kernel else g,
+            A_log=A_log, dt_bias=dt_bias,
+            safe_gate=safe_gate, lower_bound=lower_bound,
+            b_is_logits=bool(beta_guard_b_is_logits), g_is_raw=bool(use_gate_in_kernel),
+            qk_l2normed=True, margin=float(beta_guard_margin),
+            need_dA=(A_log is not None and use_gate_in_kernel),
+            need_dbias=(dt_bias is not None and use_gate_in_kernel),
+            dk_accum=dk_r, dg_accum=dg_r, dA_accum=dA_r, dbias_accum=dbias_r,
+        )
+        return dq_r, dk_r, dv_r, db_r, dw_r, dg_r, dh0_r, dA_r, dbias_r
     if cp_context is not None:
         initial_state = expand_h0(initial_state, context=cp_context)
 
@@ -958,14 +997,15 @@ def chunk_gdn2_bwd(
             w_wy, u_wy, qg, kg = recompute_w_u_fwd_gdn2(
                 k=k,
                 v=v,
-                b=b,
+                b=(_get_b_guarded() if _beta_guard else b),
                 w_gate=w_gate,
                 A=Akk,
                 q=q,
                 gk=g,
                 cu_seqlens=cu_seqlens,
                 chunk_indices=chunk_indices,
-                use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+                use_bw_sigmoid_in_kernel=_fuse_b_sigmoid,
+                use_w_sigmoid_in_kernel=_fuse_w_sigmoid,
                 b_scale=b_scale,
             )
         if need_h:
@@ -1022,9 +1062,9 @@ def chunk_gdn2_bwd(
             f"kg={kg is not None}, g={g is not None}, "
             f"g_org={None if g_org is None else (tuple(g_org.shape), g_org.dtype, g_org.is_cuda)}"
         )
-    if use_bw_sigmoid_in_kernel and not _can_factored_wy:
+    if (_fuse_b_sigmoid or _fuse_w_sigmoid) and not _can_factored_wy:
         raise RuntimeError(
-            "use_bw_sigmoid_in_kernel=True requires the factored WY + fused intra gate backward path "
+            "use_bw_sigmoid_in_kernel/use_w_sigmoid_in_kernel=True requires the factored WY + fused intra gate backward path "
             f"(GDN2_BWD_FACTORED_WY=1, GDN2_FUSED_BWD_INTRA_GATE=1, use_gate_in_kernel=True, chunk_size=64, cu_seqlens=None); "
             f"got factored={_can_factored_wy}, fused_intra_gate={_can_fused_bwd_intra_gate}."
         )
@@ -1162,7 +1202,7 @@ def chunk_gdn2_bwd(
                 k=k,
                 v=v,
                 v_new=v_new,
-                b=b,
+                b=(_get_b_guarded() if _beta_guard else b),
                 w_gate=w_gate,
                 u_wy=u_wy,
                 w_wy=w_wy,
@@ -1186,20 +1226,21 @@ def chunk_gdn2_bwd(
                 lower_bound=lower_bound,
                 b_scale=b_scale,
                 BT=chunk_size,
-                fuse_bw_sigmoid=bool(use_bw_sigmoid_in_kernel),
+                fuse_bw_sigmoid=_fuse_b_sigmoid,
+                fuse_w_sigmoid=_fuse_w_sigmoid,
             )
             dA_log, dt_bias_grad = _reduce_da_dbias(dA_partial, dbias_partial, A_log, dt_bias)
             _GDN2_BWD_STATS["wy_intra_tilelang_fused_hits"] += 1
             _GDN2_BWD_STATS["wy_bf16_intermediate_hits"] += 1
             _GDN2_BWD_STATS["wy_factored_hits"] += 1
             _GDN2_BWD_STATS["bwd_fuse_dav_hits"] += 1
-            if use_bw_sigmoid_in_kernel:
+            if _fuse_b_sigmoid or _fuse_w_sigmoid:
                 _GDN2_BWD_STATS["wy_bw_sigmoid_fused_hits"] += 1
                 _GDN2_INTRA_STATS["bwd_bw_sigmoid_fused_hits"] += 1
             _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
             _GDN2_INTRA_STATS["bwd_intra_gate_dqkg_hits"] += 1
             _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
-            return dq2, dk2, dv2, db2, dw, dg_out, dh0, dA_log, dt_bias_grad
+            return _finish_beta_guard_fallback(dq2, dk2, dv2, db2, dw, dg_out, dh0, dA_log, dt_bias_grad)
 
         _GDN2_BWD_STATS["wy_intra_tilelang_fused_fallbacks"] += 1
         if v_new is None:
@@ -1236,7 +1277,8 @@ def chunk_gdn2_bwd(
             chunk_indices=chunk_indices,
             state_v_first=state_v_first,
             dA_dtype=dA_dtype,
-            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            use_bw_sigmoid_in_kernel=_fuse_b_sigmoid,
+            use_w_sigmoid_in_kernel=_fuse_w_sigmoid,
             fuse_dAqk=True,
             scale=scale,
             g_is_last_only=g_is_last_only,
@@ -1246,7 +1288,7 @@ def chunk_gdn2_bwd(
             q=q,
             k=k,
             g=(None if g_is_last_only else g),
-            b=b,
+            b=(_get_b_guarded() if _beta_guard else b),
             dAqk=dAqk,
             dAkk=dAkk,
             dq_raw=dq_raw,
@@ -1260,10 +1302,10 @@ def chunk_gdn2_bwd(
             chunk_size=chunk_size,
             safe_gate=safe_gate,
             lower_bound=lower_bound,
-            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            use_bw_sigmoid_in_kernel=_fuse_b_sigmoid,
             b_scale=b_scale,
         )
-        return dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad
+        return _finish_beta_guard_fallback(dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad)
 
     if _want_fuse_dav and q.shape[-1] <= 64:
         _GDN2_BWD_STATS["bwd_fuse_dav_fallbacks"] += 1
@@ -1335,14 +1377,15 @@ def chunk_gdn2_bwd(
             chunk_indices=chunk_indices,
             state_v_first=state_v_first,
             dA_dtype=dA_dtype,
-            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            use_bw_sigmoid_in_kernel=_fuse_b_sigmoid,
+            use_w_sigmoid_in_kernel=_fuse_w_sigmoid,
             g_is_last_only=g_is_last_only,
         )
         dq, dk, db, dg, dA_log, dt_bias_grad = chunk_gdn2_bwd_intra_gate_dqkg_fused(
             q=q,
             k=k,
             g=(None if g_is_last_only else g),
-            b=b,
+            b=(_get_b_guarded() if _beta_guard else b),
             dAqk=dAqk,
             dAkk=dAkk,
             dq_raw=dq_raw,
@@ -1356,18 +1399,19 @@ def chunk_gdn2_bwd(
             chunk_size=chunk_size,
             safe_gate=safe_gate,
             lower_bound=lower_bound,
-            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            use_bw_sigmoid_in_kernel=_fuse_b_sigmoid,
             b_scale=b_scale,
         )
-        return dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad
+        return _finish_beta_guard_fallback(dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad)
 
+    _b_legacy = _get_b_guarded() if _beta_guard else b
     dq, dk, dv, db, dw, dg, dAkk = chunk_gdn2_bwd_wy_dqkg_fused(
         q=q,
         k=k,
         v=v,
         v_new=v_new,
         g=g,
-        b=b,
+        b=_b_legacy,
         w_gate=w_gate,
         A=Akk,
         h=h,
@@ -1386,7 +1430,7 @@ def chunk_gdn2_bwd(
             q=q,
             k=k,
             g=g,
-            b=b,
+            b=_b_legacy,
             dAqk=dAqk,
             dAkk=dAkk,
             dq=dq,
@@ -1405,7 +1449,7 @@ def chunk_gdn2_bwd(
             q=q,
             k=k,
             g=g,
-            b=b,
+            b=_b_legacy,
             dAqk=dAqk,
             dAkk=dAkk,
             dq=dq,
@@ -1459,4 +1503,4 @@ def chunk_gdn2_bwd(
                     lower_bound=lower_bound,
                 )
 
-    return dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad
+    return _finish_beta_guard_fallback(dq, dk, dv, db, dw, dg, dh0, dA_log, dt_bias_grad)

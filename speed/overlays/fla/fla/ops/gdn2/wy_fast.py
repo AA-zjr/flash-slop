@@ -56,7 +56,7 @@ from fla.utils import IS_NVIDIA_HOPPER, autotune_cache_kwargs, check_shared_mem
             else [triton.Config({}, num_warps=num_warps, num_stages=1) for num_warps in [4, 8]]
         )
     ),
-    key=['H', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN', 'FUSE_BW_SIGMOID'],
+    key=['H', 'K', 'V', 'BT', 'BK', 'BV', 'IS_VARLEN', 'FUSE_B_SIGMOID', 'FUSE_W_SIGMOID'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T', 'sb_b', 'sb_t', 'sw_b', 'sw_t'])
@@ -66,8 +66,8 @@ def recompute_w_u_fwd_gdn2_kernel(
     qg,
     kg,
     v,
-    b,           # channel-wise erase gate (or raw logits if FUSE_BW_SIGMOID), [B, T, H, K]
-    w_gate,      # channel-wise write gate (or raw logits if FUSE_BW_SIGMOID), [B, T, H, V]
+    b,           # channel-wise erase gate (or raw logits if FUSE_B_SIGMOID), [B, T, H, K]
+    w_gate,      # channel-wise write gate (or raw logits if FUSE_W_SIGMOID), [B, T, H, V]
     w,           # output: A @ (b * exp(gk) * k), [B, T, H, K]
     u,           # output: A @ (w_gate * v), [B, T, H, V]
     A,
@@ -88,7 +88,8 @@ def recompute_w_u_fwd_gdn2_kernel(
     STORE_QG: tl.constexpr,
     STORE_KG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
-    FUSE_BW_SIGMOID: tl.constexpr,
+    FUSE_B_SIGMOID: tl.constexpr,
+    FUSE_W_SIGMOID: tl.constexpr,
     B_SCALE: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
@@ -119,7 +120,7 @@ def recompute_w_u_fwd_gdn2_kernel(
         p_wg = w_gate + base_w + o_t[:, None] * sw_t + o_v[None, :]
         b_v = tl.load(p_v, mask=m_v, other=0.0)
         b_wg = tl.load(p_wg, mask=m_v, other=0.0)
-        if FUSE_BW_SIGMOID:
+        if FUSE_W_SIGMOID:
             b_wg = tl.sigmoid(b_wg.to(tl.float32))
             b_vb = (b_v.to(tl.float32) * b_wg).to(b_v.dtype)
         else:
@@ -135,7 +136,7 @@ def recompute_w_u_fwd_gdn2_kernel(
         p_b = b + base_b + o_t[:, None] * sb_t + o_k[None, :]
         b_k = tl.load(p_k, mask=m_kk, other=0.0)
         b_b = tl.load(p_b, mask=m_kk, other=0.0)
-        if FUSE_BW_SIGMOID:
+        if FUSE_B_SIGMOID:
             b_b = B_SCALE * tl.sigmoid(b_b.to(tl.float32))
             b_kb = b_k.to(tl.float32) * b_b
         else:
@@ -184,6 +185,7 @@ def recompute_w_u_fwd_gdn2(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_indices: torch.LongTensor | None = None,
     use_bw_sigmoid_in_kernel: bool = False,
+    use_w_sigmoid_in_kernel: bool | None = None,
     b_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Produce GDN-2 WY auxiliaries from the solved chunk inverse ``A``.
@@ -212,6 +214,9 @@ def recompute_w_u_fwd_gdn2(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+
+    fuse_b_sig = bool(use_bw_sigmoid_in_kernel)
+    fuse_w_sig = fuse_b_sig if use_w_sigmoid_in_kernel is None else bool(use_w_sigmoid_in_kernel)
 
     w = torch.empty_like(k)
     u = torch.empty_like(v)
@@ -242,7 +247,8 @@ def recompute_w_u_fwd_gdn2(
         BT=BT,
         BK=BK,
         BV=BV,
-        FUSE_BW_SIGMOID=bool(use_bw_sigmoid_in_kernel),
+        FUSE_B_SIGMOID=fuse_b_sig,
+        FUSE_W_SIGMOID=fuse_w_sig,
         B_SCALE=float(b_scale),
     )
     return w, u, qg, kg

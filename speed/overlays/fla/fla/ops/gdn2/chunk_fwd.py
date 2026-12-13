@@ -55,6 +55,7 @@ def chunk_gdn2_fwd(
     state_v_first: bool = False,
     cp_context: FLACPContext | None = None,
     use_bw_sigmoid_in_kernel: bool = False,
+    use_w_sigmoid_in_kernel: bool | None = None,
     b_scale: float = 1.0,
     out_gate: torch.Tensor | None = None,
     out_norm_weight: torch.Tensor | None = None,
@@ -69,6 +70,9 @@ def chunk_gdn2_fwd(
     out_fp8_slot: list | None = None,
     save_h: bool | None = None,
     save_v_new: bool | None = None,
+    beta_guard: bool = False,
+    beta_guard_margin: float = 1.0,
+    beta_guard_b_is_logits: bool = False,
 ):
     """Top-level GDN-2 forward pipeline.
 
@@ -121,6 +125,7 @@ def chunk_gdn2_fwd(
             f"K={k.shape[-1]}, V={v.shape[-1]}, dtype={k.dtype}"
         )
 
+    _fuse_w_sigmoid = bool(use_bw_sigmoid_in_kernel) if use_w_sigmoid_in_kernel is None else bool(use_w_sigmoid_in_kernel)
     g_is_last_only = False
     if _can_fuse_gate_in_intra_wy:
         w_wy, u_wy, qg, kg, Aqk, Akk, g = chunk_gdn2_fwd_intra(
@@ -142,14 +147,30 @@ def chunk_gdn2_fwd(
             dt_bias=dt_bias,
             use_gate_in_kernel=True,
             use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            use_w_sigmoid_in_kernel=_fuse_w_sigmoid,
             b_scale=b_scale,
             return_g_cumsum=True,
             store_akk=store_akk,
             return_g_last_only=_use_pers_g,
+            beta_guard=beta_guard,
+            beta_guard_margin=beta_guard_margin,
+            beta_guard_b_is_logits=beta_guard_b_is_logits,
         )
         NT_seq = triton.cdiv(q.shape[1], chunk_size)
         g_is_last_only = bool(_use_pers_g and g is not None and g.ndim == 4 and g.shape[1] == NT_seq and NT_seq < q.shape[1])
     else:
+        _b_fwd = b
+        _fuse_b_else = bool(use_bw_sigmoid_in_kernel)
+        if beta_guard:
+            from speed.gdn2.triton.beta_guard import triton_beta_guard_fwd
+            _b_fwd = triton_beta_guard_fwd(
+                b, k, g,
+                A_log=A_log, dt_bias=dt_bias,
+                safe_gate=safe_gate, lower_bound=lower_bound,
+                b_is_logits=bool(beta_guard_b_is_logits), g_is_raw=bool(use_gate_in_kernel),
+                qk_l2normed=True, margin=float(beta_guard_margin),
+            )
+            _fuse_b_else = False
         if use_gate_in_kernel:
             g = kda_gate_chunk_cumsum(
                 g=g,
@@ -175,7 +196,7 @@ def chunk_gdn2_fwd(
             k=k,
             v=v,
             gk=g,
-            b=b,
+            b=_b_fwd,
             w_gate=w_gate,
             scale=scale,
             cu_seqlens=cu_seqlens,
@@ -184,7 +205,8 @@ def chunk_gdn2_fwd(
             safe_gate=safe_gate,
             lower_bound=lower_bound,
             disable_recompute=disable_recompute,
-            use_bw_sigmoid_in_kernel=use_bw_sigmoid_in_kernel,
+            use_bw_sigmoid_in_kernel=_fuse_b_else,
+            use_w_sigmoid_in_kernel=_fuse_w_sigmoid,
             b_scale=b_scale,
         )
 

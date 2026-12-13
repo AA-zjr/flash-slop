@@ -281,6 +281,7 @@ def _get_compiled_wy_intra_kernel(
     is_even_t: bool = True,
     max_regs: int = 0,
     reg_level: int = -1,
+    fuse_w_sigmoid: Optional[bool] = None,
 ):
     """Build & cache the SMEM-resident Macro-GEMM WY + Intra-Gate backward TileLang JIT kernel."""
     tilelang = _get_tilelang()
@@ -306,6 +307,7 @@ def _get_compiled_wy_intra_kernel(
     _HAS_BIAS = bool(has_bias)
     _USE_LOWER_BOUND = bool(use_lower_bound)
     _FUSE_BW_SIGMOID = bool(fuse_bw_sigmoid)
+    _FUSE_W_SIGMOID = bool(fuse_bw_sigmoid if fuse_w_sigmoid is None else fuse_w_sigmoid)
     _IS_EVEN_T = bool(is_even_t)
 
     pass_cfg: Dict[Any, Any] = {
@@ -521,14 +523,14 @@ def _get_compiled_wy_intra_kernel(
                     for r, c in T.Parallel(_BT, _BV):
                         valid_r = True if _IS_EVEN_T else ((t_s + r) < T_d)
                         wg_f = T.cast(s_v0[r, c], T.float32)
-                        if _FUSE_BW_SIGMOID:
+                        if _FUSE_W_SIGMOID:
                             wg_f = T.sigmoid(wg_f)
                         v_f = T.cast(s_v1[r, c], T.float32)
                         dvb_f = f_work[r, c]
                         if _IS_EVEN_T or valid_r:
                             dv2[i_b, t_s + r, i_h, v_off + c] = T.cast(dvb_f * wg_f, _dtype)
                             dw_f = dvb_f * v_f
-                            if _FUSE_BW_SIGMOID:
+                            if _FUSE_W_SIGMOID:
                                 dw_f = dw_f * wg_f * (1.0 - wg_f)
                             dw[i_b, t_s + r, i_h, v_off + c] = T.cast(dw_f, _dtype)
                         s_v1[r, c] = T.cast(T.if_then_else(valid_r, v_f * wg_f, 0.0), _dtype)
@@ -1051,9 +1053,11 @@ def get_compiled_tilelang_wy_intra_kernel(
     use_lower_bound: bool = True,
     fuse_bw_sigmoid: bool = True,
     is_even_t: bool = True,
+    fuse_w_sigmoid: Optional[bool] = None,
 ):
     """Return compiled Wave 26-v4 SMEM-resident Macro-GEMM WY+Intra TileLang kernel."""
     bv, num_warps = resolve_tilelang_wy_intra_bv_warps(K, V)
+    _fw = bool(fuse_bw_sigmoid if fuse_w_sigmoid is None else fuse_w_sigmoid)
     return _get_compiled_wy_intra_kernel(
         H=int(H),
         K=int(K),
@@ -1067,6 +1071,7 @@ def get_compiled_tilelang_wy_intra_kernel(
         use_lower_bound=bool(use_lower_bound),
         fuse_bw_sigmoid=bool(fuse_bw_sigmoid),
         is_even_t=bool(is_even_t),
+        fuse_w_sigmoid=_fw,
     )
 
 
@@ -1320,6 +1325,7 @@ def run_tilelang_wy_intra_gate_bwd_into(
     b_scale: float,
     BT: int,
     fuse_bw_sigmoid: bool,
+    fuse_w_sigmoid: Optional[bool] = None,
     v_new: Optional[torch.Tensor] = None,
     u_wy: Optional[torch.Tensor] = None,
     w_wy: Optional[torch.Tensor] = None,
@@ -1346,6 +1352,7 @@ def run_tilelang_wy_intra_gate_bwd_into(
         has_bias=has_bias,
         use_lower_bound=use_lb,
         fuse_bw_sigmoid=bool(fuse_bw_sigmoid),
+        fuse_w_sigmoid=(bool(fuse_bw_sigmoid) if fuse_w_sigmoid is None else bool(fuse_w_sigmoid)),
         is_even_t=((T_len % BT) == 0),
     )
 

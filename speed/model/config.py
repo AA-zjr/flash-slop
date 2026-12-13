@@ -934,6 +934,16 @@ class GPTConfig:
     gdn2_allow_neg_eigval = os.environ.get("GDN2_ALLOW_NEG_EIGVAL", "0") == "1"
     gdn2_safe_gate = os.environ.get("GDN2_SAFE_GATE", "1") == "1"
     gdn2_gate_lower_bound = float(os.environ.get("GDN2_GATE_LOWER_BOUND", "-5"))
+    gdn2_beta_guard = os.environ.get("GDN2_BETA_GUARD", "0") == "1"
+    gdn2_beta_guard_margin = float(os.environ.get("GDN2_BETA_GUARD_MARGIN", "1.0"))
+    if not (0.0 < gdn2_beta_guard_margin <= 1.0):
+        raise RuntimeError(
+            f"GDN2_BETA_GUARD_MARGIN must be in (0, 1], got {gdn2_beta_guard_margin}"
+        )
+    if gdn2_beta_guard and gdn2_allow_neg_eigval:
+        raise RuntimeError(
+            "GDN2_BETA_GUARD=1 is incompatible with GDN2_ALLOW_NEG_EIGVAL=1"
+        )
     gdn2_fused = os.environ.get("GDN2_FUSED", "1") == "1"
     gdn2_fuse_in_norm = os.environ.get("GDN2_FUSE_IN_NORM", "1") == "1"
     gdn2_decay_precision = os.environ.get("GDN2_DECAY_PRECISION", "bf16").strip().lower()

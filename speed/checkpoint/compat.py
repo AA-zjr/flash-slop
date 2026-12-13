@@ -181,6 +181,11 @@ def build_checkpoint_config(
         cfg["gdn2_allow_neg_eigval"] = bool(getattr(config, "gdn2_allow_neg_eigval", False))
         cfg["gdn2_safe_gate"] = bool(getattr(config, "gdn2_safe_gate", False))
         cfg["gdn2_gate_lower_bound"] = float(getattr(config, "gdn2_gate_lower_bound", -5.0))
+        if bool(getattr(config, "gdn2_beta_guard", False)):
+            cfg["gdn2_beta_guard"] = True
+            cfg["gdn2_beta_guard_margin"] = float(
+                getattr(config, "gdn2_beta_guard_margin", 1.0)
+            )
         cfg["gdn2_fused"] = bool(getattr(config, "gdn2_fused", True))
         cfg["gdn2_fuse_in_norm"] = bool(getattr(config, "gdn2_fuse_in_norm", True))
         if bool(getattr(config, "fp8_enabled", False)):

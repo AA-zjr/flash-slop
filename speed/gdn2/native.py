@@ -48,6 +48,59 @@ def gdn2_activate_gates(
     return g, (b * 2.0 if allow_neg_eigval else b), w
 
 
+def gdn2_apply_beta_guard(
+    b: torch.Tensor,
+    k: torch.Tensor,
+    g: torch.Tensor,
+    *,
+    qk_l2normed: bool = False,
+    margin: float = 1.0,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Apply β-Guard shrinkage to erase gate ``b`` for non-expansive GDN-2 transitions.
+
+    Enforces ``||A_t(b_tilde) D_t||_2 <= ||A_t(b_tilde)||_2 * max_i exp(g_{t,i}) <= 1``
+    by shrinking channel-wise deviations ``b - mu`` around the key-weighted mean
+    ``mu = sum_i b_i k_i^2`` while preserving ``mu``, decay ``D_t``, and write gate ``w_t``.
+    """
+    margin_f = float(margin)
+    if not (0.0 < margin_f <= 1.0):
+        raise ValueError(f"gdn2_beta_guard margin must be in (0, 1], got {margin_f}")
+    eps_f = float(eps)
+    if eps_f <= 0.0:
+        raise ValueError(f"gdn2_beta_guard eps must be positive, got {eps_f}")
+
+    work_dtype = torch.float64 if b.dtype == torch.float64 else torch.float32
+    b_w = b.to(work_dtype)
+    k_w = k.to(work_dtype)
+    g_w = g.to(work_dtype)
+
+    if not qk_l2normed:
+        k_w = k_w * torch.rsqrt((k_w * k_w).sum(dim=-1, keepdim=True) + 1e-6)
+    k2 = k_w * k_w
+
+    mu = (b_w * k2).sum(dim=-1, keepdim=True)
+    diff = b_w - mu
+    gamma_sq = (diff * diff * k2).sum(dim=-1, keepdim=True)
+    gamma = torch.sqrt(gamma_sq + (eps_f * eps_f))
+
+    # Exact closed-form inversion of Theorem 3.1 for ||A_t||_2 <= 1 / d_max:
+    # gamma_max^2 = (1 - d_max^2) * (d_max^-2 - (1 - mu)^2), computed via expm1
+    # to avoid cancellation as g_max -> 0-.
+    g_max = g_w.amax(dim=-1, keepdim=True).clamp(min=-20.0, max=0.0)
+    one_minus_d2 = -torch.expm1(2.0 * g_max)
+    r2_minus_1 = torch.expm1(-2.0 * g_max)
+    gamma_max_sq = one_minus_d2 * (r2_minus_1 + mu * (2.0 - mu))
+
+    pos_mask = gamma_max_sq > 0.0
+    safe_sq = torch.where(pos_mask, gamma_max_sq, torch.ones_like(gamma_max_sq))
+    gamma_max = torch.where(pos_mask, torch.sqrt(safe_sq), torch.zeros_like(gamma_max_sq))
+
+    alpha = torch.clamp((margin_f * gamma_max) / gamma, max=1.0)
+    b_guarded = mu + alpha * diff
+    return b_guarded.to(dtype=b.dtype)
+
+
 def gdn2_conv_prefix(
     conv_cache: dict | None,
     x_qkv: torch.Tensor,
@@ -201,6 +254,16 @@ class GDN2Attention(nn.Module):
         self.allow_neg_eigval = bool(getattr(config, "gdn2_allow_neg_eigval", False))
         self.safe_gate = bool(getattr(config, "gdn2_safe_gate", False))
         self.lower_bound = float(getattr(config, "gdn2_gate_lower_bound", -5.0)) if self.safe_gate else None
+        self.beta_guard = bool(getattr(config, "gdn2_beta_guard", False))
+        self.beta_guard_margin = float(getattr(config, "gdn2_beta_guard_margin", 1.0))
+        if self.beta_guard and not (0.0 < self.beta_guard_margin <= 1.0):
+            raise RuntimeError(
+                f"GDN2_BETA_GUARD_MARGIN must be in (0, 1], got {self.beta_guard_margin}"
+            )
+        if self.beta_guard and self.allow_neg_eigval:
+            raise RuntimeError(
+                "GDN2_BETA_GUARD=1 is incompatible with GDN2_ALLOW_NEG_EIGVAL=1"
+            )
 
         # Optimization state flags (populated only by external installers).
         self.fused = False
@@ -400,6 +463,10 @@ class GDN2Attention(nn.Module):
             b, w = b_in, w_in
         else:
             g, b, w = self._activate_gates(raw_g, b_in, w_in, q.dtype)
+        if self.beta_guard:
+            b = gdn2_apply_beta_guard(
+                b, k, g, qk_l2normed=qk_l2normed, margin=self.beta_guard_margin
+            )
         if self.num_v_heads > self.num_heads:
             groups = self.num_v_heads // self.num_heads
             q, k, g, b = (t.repeat_interleave(groups, dim=2) for t in (q, k, g, b))
