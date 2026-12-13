@@ -1,0 +1,11 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers -ra"
+markers = [
+    "cpu: pure CPU unit tests with zero GPU dependency",
+    "gpu: tests requiring a CUDA GPU",
+    "tilelang: tests requiring TileLang JIT compilation on GPU",
+    "fp8: tests requiring FP8 / TransformerEngine support on GPU",
+    "integration: multi-module Block/GPT/Loop2 integration tests",
+    "contract: static architecture and kernel-discipline contract checks",
+]
