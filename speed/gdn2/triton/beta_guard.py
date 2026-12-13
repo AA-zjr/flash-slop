@@ -310,8 +310,9 @@ if TRITON_AVAILABLE:
 
                     tl.store(DB_in_ptr + db_off, g_b, mask=mask)
                     if ACCUM_DK:
-                        dk_prev = tl.load(DK_in_ptr + dk_off, mask=mask, other=0.0).to(tl.float32)
-                        tl.store(DK_in_ptr + dk_off, dk_prev + g_k, mask=mask)
+                        mask_dk = mask & shrunk[:, None]
+                        dk_prev = tl.load(DK_in_ptr + dk_off, mask=mask_dk, other=0.0).to(tl.float32)
+                        tl.store(DK_in_ptr + dk_off, dk_prev + g_k, mask=mask_dk)
                     else:
                         tl.store(DK_in_ptr + dk_off, g_k, mask=mask)
 
@@ -338,8 +339,9 @@ if TRITON_AVAILABLE:
                         else:
                             g_gin = g_g
                         if ACCUM_DG:
-                            dg_prev = tl.load(DG_in_ptr + dg_off, mask=mask, other=0.0).to(tl.float32)
-                            tl.store(DG_in_ptr + dg_off, dg_prev + g_gin, mask=mask)
+                            mask_dg = is_max & gmax_active[:, None]
+                            dg_prev = tl.load(DG_in_ptr + dg_off, mask=mask_dg, other=0.0).to(tl.float32)
+                            tl.store(DG_in_ptr + dg_off, dg_prev + g_gin, mask=mask_dg)
                         else:
                             tl.store(DG_in_ptr + dg_off, g_gin, mask=mask)
                     else:
@@ -561,9 +563,10 @@ def triton_beta_guard_bwd(
     ddt_fp32 = dbias_accum.view(H * K) if direct_dbias else (torch.zeros((H * K,), device=b_3d.device, dtype=torch.float32) if do_dbias else b_3d)
 
     BLOCK_K = triton.next_power_of_2(K)
-    BLOCK_T = 32 if BLOCK_K <= 64 else 16
+    BLOCK_T = 8 if BLOCK_K <= 64 else 16
     n_tiles = triton.cdiv(N, BLOCK_T)
-    TILES_PER_CTA = 16 if n_tiles >= 128 else (4 if n_tiles >= 32 else 1)
+    TILES_PER_CTA = 64 if n_tiles >= 512 else (16 if n_tiles >= 128 else (4 if n_tiles >= 32 else 1))
+    num_warps_bwd = 2 if BLOCK_K <= 64 else 4
     grid = (triton.cdiv(n_tiles, TILES_PER_CTA), H)
 
     a_ptr = A_log.contiguous() if (g_is_raw and A_log is not None) else b_3d
@@ -613,7 +616,7 @@ def triton_beta_guard_bwd(
         LOWER_BOUND=lb,
         MARGIN=float(margin),
         EPS=float(eps),
-        num_warps=4,
+        num_warps=num_warps_bwd,
     )
     dk_out = dk_accum if accum_dk else (dk_accum.add_(dk_3d.view(orig_shape)) if dk_accum is not None else dk_3d.view(orig_shape))
     dg_out = dg_accum if accum_dg else (dg_accum.add_(dg_3d.view(orig_shape)) if dg_accum is not None else dg_3d.view(orig_shape))
