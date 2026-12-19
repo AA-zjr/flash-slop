@@ -28,7 +28,6 @@ GDN2_SOURCE_FILES: tuple[str, ...] = (
     "speed/gdn2/triton/chunk_gdn2.py",
     "speed/gdn2/triton/frontend_fusion.py",
     "speed/gdn2/triton/fused_conv_norm.py",
-    "speed/gdn2/triton/fused_gates.py",
     "speed/gdn2/triton/gdn2_core.py",
     "speed/gdn2/triton/headwise_rmsnorm_gated.py",
     "speed/gdn2/triton/output_fusion.py",

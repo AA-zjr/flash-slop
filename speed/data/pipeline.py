@@ -12,7 +12,6 @@ import weakref
 
 import torch
 
-from .raw import LegacyMultiSourceDataset
 from .sbstruct import StructuredOnlinePacker
 
 
@@ -20,7 +19,7 @@ from .sbstruct import StructuredOnlinePacker
 class TrainStream:
     """Opened training dataset + iterable dataloader handle."""
 
-    dataset: StructuredOnlinePacker | LegacyMultiSourceDataset
+    dataset: StructuredOnlinePacker
     dataloader: Any
     pipeline_id: str
     raw_mode: bool
@@ -63,66 +62,34 @@ def open_train_stream(
     require_resume_state: bool = False,
     register_atexit: bool = True,
 ) -> TrainStream:
-    """Open either the SBSTRUCT1 packer (default) or legacy raw multi-source DataLoader."""
+    """Open the SBSTRUCT1 online-FIM training stream."""
+    _ = raw_weights
     if raw_mode:
-        sources = [str(p) for p in data_path]
-        if raw_weights is None or len(raw_weights) != len(sources):
-            raise ValueError(
-                f"raw_weights must be provided with length matching sources ({len(sources)})"
-            )
-        dataset: StructuredOnlinePacker | LegacyMultiSourceDataset = LegacyMultiSourceDataset(
-            tokenizer,
-            block_size,
-            sources,
-            raw_weights,
-            start_step=start_step,
-            fim_enabled=True,
-            fim_ratios=curriculum_fim_ratios[0],
-            fim_token_ids=fim_token_ids,
-            fim_debug_samples=fim_debug_samples,
-            fim_loss_mode=fim_loss_mode,
-            fim_score_eos=fim_score_eos,
-            curriculum_enabled=True,
-            curriculum_max_steps=curriculum_max_steps,
-            curriculum_boundary_fracs=curriculum_boundary_fracs,
-            curriculum_weights=[list(raw_weights) for _ in range(3)],
-            curriculum_fim_ratios=curriculum_fim_ratios,
+        raise RuntimeError(
+            "RAW_DATA_SOURCES=1 legacy raw multi-source dataset is archived under "
+            "archive/data_legacy/raw.py; use SBSTRUCT1 (RAW_DATA_SOURCES=0)."
         )
-        # Main-process counters must stay exact for long-train logging; multi-worker
-        # DataLoader would move them into worker processes.
-        dataloader: Any = torch.utils.data.DataLoader(
-            dataset,
-            batch_size=int(micro_batch_size),
-            num_workers=0,
-            pin_memory=bool(pin_memory),
-        )
-        print(
-            f"🧱 Raw-source dataset: block={int(block_size)} | micro_batch={int(micro_batch_size)} | "
-            f"workers=0 (exact counters) | logical_continuation unsupported in raw mode"
-        )
-        manifest_sha256: str | None = None
-    else:
-        dataset = StructuredOnlinePacker(
-            tokenizer,
-            block_size,
-            data_path,
-            micro_batch_size=micro_batch_size,
-            num_workers=num_workers,
-            prefetch_factor=prefetch_factor,
-            pin_memory=pin_memory,
-            start_step=start_step,
-            data_seed=data_seed,
-            tokenizer_sha256=tokenizer_sha256,
-            fim_loss_mode=fim_loss_mode,
-            fim_score_eos=fim_score_eos,
-            curriculum_max_steps=curriculum_max_steps,
-            curriculum_boundary_fracs=curriculum_boundary_fracs,
-            curriculum_fim_ratios=curriculum_fim_ratios,
-            fim_debug_samples=fim_debug_samples,
-            logical_continuation=logical_continuation,
-        )
-        dataloader = dataset
-        manifest_sha256 = dataset.index.manifest_sha256
+    dataset = StructuredOnlinePacker(
+        tokenizer,
+        block_size,
+        data_path,
+        micro_batch_size=micro_batch_size,
+        num_workers=num_workers,
+        prefetch_factor=prefetch_factor,
+        pin_memory=pin_memory,
+        start_step=start_step,
+        data_seed=data_seed,
+        tokenizer_sha256=tokenizer_sha256,
+        fim_loss_mode=fim_loss_mode,
+        fim_score_eos=fim_score_eos,
+        curriculum_max_steps=curriculum_max_steps,
+        curriculum_boundary_fracs=curriculum_boundary_fracs,
+        curriculum_fim_ratios=curriculum_fim_ratios,
+        fim_debug_samples=fim_debug_samples,
+        logical_continuation=logical_continuation,
+    )
+    dataloader: Any = dataset
+    manifest_sha256: str | None = dataset.index.manifest_sha256
 
     try:
         if resume_state is not None:

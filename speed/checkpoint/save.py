@@ -46,10 +46,6 @@ def save_checkpoint(
             from speed.fp8 import require_te_fp8_state_export
 
             check_fp8_export = lambda m: require_te_fp8_state_export(m, enabled=True)
-        if capture_fp4_state is None:
-            from speed.nvfp4 import capture_sm120_fp4_training_state
-
-            capture_fp4_state = capture_sm120_fp4_training_state
         check_fp8_export(raw)
         fp4_runtime = capture_fp4_state(raw) if capture_fp4_state is not None else None
         runtime_state = (

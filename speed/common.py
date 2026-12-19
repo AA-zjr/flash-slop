@@ -122,9 +122,21 @@ def validate_cache_capacity(max_cache_len, prompt_len, hard_limit, name):
     return max_cache_len
 
 
+def is_kimi_kda_layer(config, layer_idx) -> bool:
+    """Layerwise Kimi Linear schedule: ratio linear-attn (GDN-2) layers followed by 1 MLA layer."""
+    if not bool(getattr(config, "kimi_linear_enabled", False)):
+        return False
+    ratio = max(1, int(getattr(config, "kda_to_mla_ratio", 3)))
+    layer_no = int(layer_idx) + 1
+    if layer_no == int(getattr(config, "n_layer", layer_no)):
+        return False
+    return (layer_no % (ratio + 1)) != 0
+
+
 __all__ = [
     "NSYS_NVTX",
     "LogicalContextGeometry",
+    "is_kimi_kda_layer",
     "next_power_of_2",
     "nvtx_range",
     "detach_state_tree",

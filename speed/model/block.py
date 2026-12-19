@@ -5,10 +5,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from speed.common import nvtx_range
+from speed.common import is_kimi_kda_layer, nvtx_range
 from speed.gdn2.native import GDN2Attention
-from speed.kda.memo import logical_kda_activation_checkpoint, r20_exact_attention_checkpoint
-from speed.kda.native import KimiDeltaAttention, is_kimi_kda_layer
 from speed.loop2 import activation_checkpoint
 from speed.mla.native import NativeMLASelfAttention
 from speed.model.residual_passthrough import (
@@ -74,8 +72,9 @@ class Block(nn.Module):
             self.mixer_kind = "GDN2"
             self.attn = GDN2Attention(config, layer_idx)
         elif self.is_kda_layer:
-            self.mixer_kind = "KDA"
-            self.attn = KimiDeltaAttention(config, layer_idx)
+            raise RuntimeError(
+                "Legacy KDA mixer is archived under archive/kda/speed_kda/; set KDA_MIXER=gdn2."
+            )
         else:
             self.attn = NativeMLASelfAttention(config, layer_idx=layer_idx)
 
@@ -206,12 +205,7 @@ class Block(nn.Module):
 
     def forward(self, x, checkpoint_attention=False, checkpoint_mlp=False):
         if checkpoint_attention and self.training:
-            if self.mixer_kind == "KDA" and not self.is_mtp_block and self._uses_sm120_fp4:
-                x = r20_exact_attention_checkpoint(
-                    self._attn_residual, x, layer_idx=self.layer_idx
-                )
-            else:
-                x = activation_checkpoint(self._attn_residual, x)
+            x = activation_checkpoint(self._attn_residual, x)
             attn_out = None
         else:
             with nvtx_range(self._profile_prefix() + "/ATTN"):
@@ -242,28 +236,7 @@ class Block(nn.Module):
         x_for_mlp = x
         with nvtx_range(self._profile_prefix() + "/ATTN_LOGICAL"):
             ckpt_linear = self._should_checkpoint_linear_attn()
-            if self.mixer_kind == "KDA" and ckpt_linear:
-                def _logical_kda_checkpoint(inp):
-                    attn_out, checkpoint_memory = self.attn.forward_logical_chunk(
-                        self.ln_1(inp), memory=memory
-                    )
-                    conv_qkv = checkpoint_memory.get("conv", {}).get("qkv")
-                    if conv_qkv is None:
-                        raise RuntimeError("logical KDA checkpoint did not return qkv conv state")
-                    return (
-                        attn_out,
-                        checkpoint_memory["recurrent_state"],
-                        conv_qkv,
-                    )
-
-                attn_out, recurrent_state, conv_qkv = logical_kda_activation_checkpoint(
-                    _logical_kda_checkpoint, x
-                )
-                new_memory = {
-                    "conv": {"qkv": conv_qkv.detach()},
-                    "recurrent_state": recurrent_state.detach(),
-                }
-            elif self.mixer_kind == "GDN2" and ckpt_linear:
+            if self.mixer_kind == "GDN2" and ckpt_linear:
                 use_conv = bool(getattr(self.attn, "use_short_conv", True))
                 exclude_o = self._should_exclude_gdn2_o_proj_from_ckpt(x)
                 save_o = exclude_o and self._should_save_o_for_gdn2_replay(x)

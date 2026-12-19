@@ -295,7 +295,7 @@ def test_mla_dkdv_qt64_default_on_pinned_triton_360_and_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify dKdV selects QT=64 on SM120 + pinned Triton 3.6.0 and fails closed under REQUIRE."""
-    from speed.landmark.triton_split import _resolve_dkdv_default_cfg, _resolve_dkdv_hoist_dp
+    from speed.mla.config import _resolve_dkdv_default_cfg, _resolve_dkdv_hoist_dp
 
     monkeypatch.delenv("MLA_DKDV_CONFIG", raising=False)
     monkeypatch.delenv("MLA_DKDV_HOIST_DP", raising=False)

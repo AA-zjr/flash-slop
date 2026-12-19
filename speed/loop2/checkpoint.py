@@ -130,7 +130,7 @@ def loop_validate_config(
     if not bool(config.landmark_enabled) or not bool(config.mla_use_nope):
         raise RuntimeError("Loop2 Score requires the NoPE Landmark backend")
     if bool(config.hisa_enabled):
-        from speed.landmark.hisa_training import validate_hisa_config
+        from speed.mla.config import validate_hisa_config
 
         validate_hisa_config(config)
     if (
@@ -192,29 +192,24 @@ def _checkpoint_env_flags() -> tuple[bool, bool, str]:
     return use_reentrant, preserve_rng, determinism
 
 
-def _default_loop_context_fn_factory():
-    from speed.kda.memo import _r26_native_checkpoint_context_fn
+def _default_replay_context_fn() -> tuple[Any, Any]:
+    import contextlib
 
-    return make_loop_checkpoint_context_fn(_r26_native_checkpoint_context_fn)
+    try:
+        from fla.ops.kda.replay_cache import checkpoint_replay_contexts
+
+        return checkpoint_replay_contexts()
+    except Exception:
+        return contextlib.nullcontext(), contextlib.nullcontext()
+
+
+def _default_loop_context_fn_factory():
+    return make_loop_checkpoint_context_fn(_default_replay_context_fn)
 
 
 def ensure_logical_kda_checkpoint_hooks() -> None:
-    """Bind speed.kda logical checkpoint hooks directly to speed.loop2 + speed.fp8."""
+    """No-op hook retained for API compatibility after archiving speed/kda."""
     global _LOGICAL_KDA_HOOKS_CONFIGURED
-    if _LOGICAL_KDA_HOOKS_CONFIGURED:
-        return
-    from speed.fp8 import is_fp8_runtime_enabled
-    from speed.kda.memo import configure_logical_kda_checkpoint_hooks
-
-    use_reentrant, preserve_rng, determinism = _checkpoint_env_flags()
-    configure_logical_kda_checkpoint_hooks(
-        fallback_checkpoint_fn=activation_checkpoint,
-        base_context_fn_factory=_default_loop_context_fn_factory(),
-        use_reentrant=use_reentrant,
-        preserve_rng_state=preserve_rng,
-        determinism_check=determinism,
-        te_fp8_active_fn=is_fp8_runtime_enabled,
-    )
     _LOGICAL_KDA_HOOKS_CONFIGURED = True
 
 

@@ -35,11 +35,14 @@ import torch
 import torch.nn as nn
 
 from speed.landmark.mla_prefix import expand_mla_k_only, expand_mla_prefix
-from speed.landmark.triton_split import (
+
+from .config import (
+    _effective_remote_top_m,
+    _hisa_token_prune_active,
     _resolve_dkdv_default_cfg,
     _resolve_dkdv_hoist_dp,
+    _retain_detached_compressed_mla_tail,
 )
-
 from .gating import (
     _gate_kind,
     _resolve_gate_o_mode,
@@ -49,11 +52,6 @@ from .gating import (
     launch_strided_gate_fwd,
 )
 from .native import NativeMLASelfAttention
-from .sparse_landmark import (
-    _effective_remote_top_m,
-    _hisa_token_prune_active,
-    _retain_detached_compressed_mla_tail,
-)
 
 _HAS_TRITON = True
 try:

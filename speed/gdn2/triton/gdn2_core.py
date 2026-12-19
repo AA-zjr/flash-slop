@@ -44,12 +44,6 @@ from .chunk_gdn2 import (
 )
 
 try:
-    from .fused_gates import can_fuse_bw_sigmoid, fused_bw_sigmoid
-except Exception:
-    can_fuse_bw_sigmoid = None
-    fused_bw_sigmoid = None
-
-try:
     from .headwise_rmsnorm_gated import (
         headwise_rmsnorm_gated_bwd_direct,
         headwise_rmsnorm_gated_lowrank_bwd_direct,
@@ -274,30 +268,6 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                     return True
             except Exception:
                 pass
-            try:
-                from fla.ops.gdn2.wy_intra_gate_tilelang import can_skip_v_new_for_tilelang_wy_intra
-
-                if can_skip_v_new_for_tilelang_wy_intra(
-                    q=q,
-                    k=k,
-                    v=v,
-                    b=b_t,
-                    w_gate=w_t,
-                    g_org=g_t,
-                    A_log=A_log,
-                    dt_bias=dt_bias,
-                    cu_seqlens=None,
-                    BT=GDN2_CHUNK_SIZE,
-                    K=q.shape[-1],
-                    V=v.shape[-1],
-                    state_v_first=False,
-                    safe_gate=bool(safe_gate),
-                    use_gate_in_kernel=bool(use_gate),
-                    cp_context=None,
-                ):
-                    return True
-            except Exception:
-                pass
             return False
 
         if fwd_save_v_new is None and need_fwd_intermediates and (not lr_gate_recompute) and (not m3a_active):
@@ -439,32 +409,6 @@ class _ChunkGDN2ReplayFunc(torch.autograd.Function):
                     )
                 except Exception:
                     _ok_skip_vn = False
-                if not _ok_skip_vn:
-                    try:
-                        from fla.ops.gdn2.wy_intra_gate_tilelang import can_skip_v_new_for_tilelang_wy_intra
-
-                        _ok_skip_vn = bool(
-                            can_skip_v_new_for_tilelang_wy_intra(
-                                q=q_m3a,
-                                k=k_m3a,
-                                v=v_m3a,
-                                b=q_m3a,
-                                w_gate=v_m3a,
-                                g_org=q_m3a,
-                                A_log=A_log,
-                                dt_bias=dt_bias,
-                                cu_seqlens=None,
-                                BT=GDN2_CHUNK_SIZE,
-                                K=K_m3a,
-                                V=V_m3a,
-                                state_v_first=False,
-                                safe_gate=bool(safe_gate),
-                                use_gate_in_kernel=bool(use_gate),
-                                cp_context=None,
-                            )
-                        )
-                    except Exception:
-                        _ok_skip_vn = False
                 if _ok_skip_vn:
                     fwd_save_v_new = False
 
@@ -1408,14 +1352,6 @@ def _eager_core(
 
 
 def _activate_bw(self, b_logits, w_logits, out_dtype):
-    if fused_bw_sigmoid is not None and b_logits.is_cuda and b_logits.ndim >= 3 and w_logits.ndim >= 3:
-        B, T = b_logits.shape[:2]
-        b_flat = b_logits.flatten(2) if b_logits.ndim == 4 else b_logits
-        w_flat = w_logits.flatten(2) if w_logits.ndim == 4 else w_logits
-        if can_fuse_bw_sigmoid(b_flat, w_flat):
-            b_scale = 2.0 if self.allow_neg_eigval else 1.0
-            b, w = fused_bw_sigmoid(b_flat, w_flat, b_scale=b_scale, out_dtype=out_dtype)
-            return b.view_as(b_logits), w.view_as(w_logits)
     b = torch.sigmoid(b_logits.float()).to(dtype=out_dtype)
     w = torch.sigmoid(w_logits.float()).to(dtype=out_dtype)
     return (b * 2.0 if self.allow_neg_eigval else b), w
