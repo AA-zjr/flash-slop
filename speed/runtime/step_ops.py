@@ -30,8 +30,12 @@ def clip_and_scale_gradients(
     grad_denom: int,
     device: str,
     will_log_this_step: bool,
+    max_grad_norm: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compute global/attention L2 grad norms and apply fused clip+scale in-place."""
+    clip_norm = float(max_grad_norm)
+    if not (clip_norm == clip_norm and clip_norm >= 0.0 and clip_norm != float("inf")):
+        raise ValueError(f"max_grad_norm must be finite and >= 0, got {max_grad_norm!r}")
     inv_grad_denom = 1.0 / float(grad_denom)
     grad_groups: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
     grad_group_names: dict[tuple[torch.device, torch.dtype], list[str]] = {}
@@ -75,8 +79,11 @@ def clip_and_scale_gradients(
             if (will_log_this_step and attn_norm_slices)
             else None
         )
-        clip_coef = torch.clamp(1.0 / (grad_norm + 1e-6), max=1.0)
-        combined_scale = clip_coef * inv_grad_denom
+        if clip_norm > 0.0:
+            clip_coef = torch.clamp(clip_norm / (grad_norm + 1e-6), max=1.0)
+            combined_scale = clip_coef * inv_grad_denom
+        else:
+            combined_scale = torch.tensor(inv_grad_denom, device=grad_norm.device, dtype=torch.float32)
         for key, grads_for_foreach in grad_groups.items():
             scale_for_group = combined_scale.to(device=key[0], dtype=key[1])
             if hasattr(torch, "_foreach_mul_"):

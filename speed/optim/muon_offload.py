@@ -108,33 +108,28 @@ class R17PinnedHostMuon(Optimizer):
         allow_dynamic_inventory: bool = True,
     ) -> None:
         _ = allow_dynamic_inventory
-        observed_recipe = (
-            float(lr),
-            float(momentum),
-            float(weight_decay),
-            int(ns_steps),
-            bool(nesterov),
-        )
-        expected_recipe = (
-            PRODUCTION_MUON_LR,
-            PRODUCTION_MUON_MOMENTUM,
-            PRODUCTION_MUON_WEIGHT_DECAY,
-            PRODUCTION_MUON_NS_STEPS,
-            PRODUCTION_MUON_NESTEROV,
-        )
-        if observed_recipe != expected_recipe:
-            raise RuntimeError(
-                "R17 Muon recipe drifted at construction: "
-                f"observed={observed_recipe} expected={expected_recipe}"
-            )
+        lr_f = float(lr)
+        mom_f = float(momentum)
+        wd_f = float(weight_decay)
+        ns_i = int(ns_steps)
+        nes_b = bool(nesterov)
+        if not (math.isfinite(lr_f) and lr_f > 0.0):
+            raise RuntimeError(f"R17 Muon requires finite lr > 0, got {lr!r}")
+        if not (math.isfinite(mom_f) and 0.0 <= mom_f < 1.0):
+            raise RuntimeError(f"R17 Muon requires finite momentum in [0, 1), got {momentum!r}")
+        if not (math.isfinite(wd_f) and wd_f >= 0.0):
+            raise RuntimeError(f"R17 Muon requires finite weight_decay >= 0, got {weight_decay!r}")
+        if ns_i < 1:
+            raise RuntimeError(f"R17 Muon requires ns_steps >= 1, got {ns_steps!r}")
+        self._initial_recipe = (mom_f, wd_f, ns_i, nes_b, lr_f)
         parameters = list(params)
         names = tuple(str(name) for name in param_names)
         defaults = dict(
-            lr=float(lr),
-            momentum=float(momentum),
-            weight_decay=float(weight_decay),
-            ns_steps=int(ns_steps),
-            nesterov=bool(nesterov),
+            lr=lr_f,
+            momentum=mom_f,
+            weight_decay=wd_f,
+            ns_steps=ns_i,
+            nesterov=nes_b,
         )
         super().__init__(parameters, defaults)
         if len(self.param_groups) != 1:
@@ -318,25 +313,20 @@ class R17PinnedHostMuon(Optimizer):
         if len(self.param_groups) != 1:
             raise RuntimeError("R17 Muon runtime recipe requires one parameter group")
         group = self.param_groups[0]
+        base_lr = float(group.get("base_lr", float("nan")))
         observed_fixed = (
             float(group.get("momentum", float("nan"))),
             float(group.get("weight_decay", float("nan"))),
             int(group.get("ns_steps", -1)),
             bool(group.get("nesterov", False)),
-            float(group.get("base_lr", float("nan"))),
+            base_lr,
             group.get("role"),
         )
-        expected_fixed = (
-            PRODUCTION_MUON_MOMENTUM,
-            PRODUCTION_MUON_WEIGHT_DECAY,
-            PRODUCTION_MUON_NS_STEPS,
-            PRODUCTION_MUON_NESTEROV,
-            PRODUCTION_MUON_LR,
-            "muon",
-        )
+        expected_fixed = (*self._initial_recipe, "muon")
         lr = float(group.get("lr", float("nan")))
+        max_allowed_lr = max(base_lr, 0.0) * (1.0 + 1e-6)
         if observed_fixed != expected_fixed or not (
-            math.isfinite(lr) and 0.0 < lr <= PRODUCTION_MUON_LR
+            math.isfinite(lr) and 0.0 <= lr <= max_allowed_lr
         ):
             raise RuntimeError(
                 "R17 Muon runtime recipe drifted: "
@@ -819,35 +809,42 @@ def _named_optimizer_map(composite_optimizer: Any) -> dict[str, Any]:
 def verify_r17_optimizer_topology(composite_optimizer: Any) -> dict[str, Any]:
     mapping = _named_optimizer_map(composite_optimizer)
     aux_args = getattr(mapping["aux_lion8bit"], "args", None)
-    if int(getattr(aux_args, "min_8bit_size", -1)) != PRODUCTION_BNB_MIN_8BIT_SIZE:
-        raise RuntimeError("R17 Lion8bit min_8bit_size must remain 4096")
+    min_8bit = int(getattr(aux_args, "min_8bit_size", -1))
+    if min_8bit <= 0:
+        raise RuntimeError(f"R17 Lion8bit min_8bit_size must be > 0, got {min_8bit}")
     aux_groups = getattr(mapping["aux_lion8bit"], "param_groups", None)
-    if not isinstance(aux_groups, list) or len(aux_groups) != 1:
-        raise RuntimeError("R17 Lion8bit auxiliary recipe requires one parameter group")
-    aux_group = aux_groups[0]
-    aux_fixed = (
-        tuple(float(value) for value in aux_group.get("betas", ())),
-        float(aux_group.get("weight_decay", float("nan"))),
-        float(aux_group.get("base_lr", float("nan"))),
-        aux_group.get("role"),
-    )
-    expected_aux_fixed = (
-        (0.9, 0.99),
-        PRODUCTION_AUX_WEIGHT_DECAY,
-        PRODUCTION_AUX_LR,
-        "aux_lion8bit",
-    )
-    aux_lr = float(aux_group.get("lr", float("nan")))
-    if aux_fixed != expected_aux_fixed or not (
-        math.isfinite(aux_lr) and 0.0 < aux_lr <= PRODUCTION_AUX_LR
-    ):
+    if not isinstance(aux_groups, list) or len(aux_groups) not in (1, 2):
         raise RuntimeError(
-            "R17 Lion8bit auxiliary recipe drifted: "
-            f"fixed={aux_fixed} expected={expected_aux_fixed} lr={aux_lr}"
+            "R17 Lion8bit auxiliary recipe requires 1 or 2 parameter groups "
+            f"(decay / no_decay), got {0 if not isinstance(aux_groups, list) else len(aux_groups)}"
         )
+    valid_roles = {"aux_lion8bit", "aux_lion8bit_decay", "aux_lion8bit_no_decay"}
+    for aux_group in aux_groups:
+        betas = tuple(float(value) for value in aux_group.get("betas", ()))
+        wd = float(aux_group.get("weight_decay", float("nan")))
+        base_lr = float(aux_group.get("base_lr", float("nan")))
+        aux_lr = float(aux_group.get("lr", float("nan")))
+        role = aux_group.get("role")
+        if (
+            len(betas) != 2
+            or not (0.0 < betas[0] < 1.0 and 0.0 < betas[1] < 1.0)
+            or not (math.isfinite(wd) and wd >= 0.0)
+            or not (math.isfinite(base_lr) and base_lr > 0.0)
+            or not (math.isfinite(aux_lr) and 0.0 <= aux_lr <= base_lr * (1.0 + 1e-6))
+            or role not in valid_roles
+        ):
+            raise RuntimeError(
+                "R17 Lion8bit auxiliary recipe invalid: "
+                f"role={role!r} betas={betas} wd={wd} base_lr={base_lr} lr={aux_lr}"
+            )
+        if role == "aux_lion8bit_no_decay" and wd != 0.0:
+            raise RuntimeError(
+                f"R17 Lion8bit aux_lion8bit_no_decay must have weight_decay=0.0, got {wd}"
+            )
     diagnostics = mapping["muon"].diagnostics()
     print(
         "R17 optimizer verified | keys=muon,aux_lion8bit | "
+        f"aux_groups={len(aux_groups)} | "
         f"raw_host_fp32={diagnostics['host_pinned_gib']:.3f}GiB | "
         f"slabs={diagnostics['slab_count']}x{diagnostics['slab_mib_each']:.3f}MiB | "
         f"ns_group={diagnostics['group_size']} max_min_dim={diagnostics['group_max_min_dim']} "

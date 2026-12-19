@@ -30,6 +30,7 @@ RUNTIME_SOURCE_FILES: tuple[str, ...] = (
     "speed/runtime/longtrain.py",
     "speed/runtime/profiling.py",
     "speed/runtime/step_ops.py",
+    "speed/runtime/tracking.py",
     "speed/runtime/validation.py",
 )
 

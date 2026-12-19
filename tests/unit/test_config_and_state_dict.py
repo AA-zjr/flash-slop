@@ -368,3 +368,609 @@ def test_mla_dkdv_qt64_default_on_pinned_triton_360_and_fail_closed(
     monkeypatch.setenv("MLA_DKDV_HOIST_DP", "bogus")
     with pytest.raises(ValueError, match="MLA_DKDV_HOIST_DP"):
         _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 6))
+
+
+@pytest.mark.cpu
+def test_lr_schedules_cosine_wsd_constant_and_fail_closed() -> None:
+    """Verify cosine, WSD (cosine/linear/rsqrt + explicit decay_steps), constant, and fail-closed errors."""
+    import math
+    from speed.optim import get_lr
+
+    # Cosine backward-compat
+    assert math.isclose(get_lr(0, 100, 1e-4, 1e-5, 10), 1e-5, rel_tol=1e-6)
+    assert math.isclose(get_lr(9, 100, 1e-4, 1e-5, 10), 1e-4, rel_tol=1e-6)
+    assert math.isclose(get_lr(100, 100, 1e-4, 1e-5, 10), 1e-5, rel_tol=1e-6)
+
+    # Constant schedule
+    assert math.isclose(get_lr(4, 100, 2e-4, 0.0, 10, schedule="constant"), 1e-4, rel_tol=1e-6)
+    assert math.isclose(get_lr(50, 100, 2e-4, 0.0, 10, schedule="constant"), 2e-4, rel_tol=1e-6)
+    assert math.isclose(get_lr(99, 100, 2e-4, 0.0, 10, schedule="constant"), 2e-4, rel_tol=1e-6)
+
+    # WSD: warmup [0..9], stable [10..79], decay [80..100] (20 steps)
+    assert math.isclose(get_lr(0, 100, 1e-3, 1e-4, 10, schedule="wsd", decay_steps=20), 1e-4, rel_tol=1e-6)
+    assert math.isclose(get_lr(10, 100, 1e-3, 1e-4, 10, schedule="wsd", decay_steps=20), 1e-3, rel_tol=1e-6)
+    assert math.isclose(get_lr(79, 100, 1e-3, 1e-4, 10, schedule="wsd", decay_steps=20), 1e-3, rel_tol=1e-6)
+    assert math.isclose(get_lr(80, 100, 1e-3, 1e-4, 10, schedule="wsd", decay_steps=20), 1e-3, rel_tol=1e-6)
+    # Midpoint of 20-step decay (step 90 -> progress=0.5)
+    assert math.isclose(
+        get_lr(90, 100, 1e-3, 1e-4, 10, schedule="wsd", decay_steps=20, decay_shape="linear"),
+        5.5e-4,
+        rel_tol=1e-6,
+    )
+    assert math.isclose(
+        get_lr(90, 100, 1e-3, 1e-4, 10, schedule="wsd", decay_steps=20, decay_shape="cosine"),
+        5.5e-4,
+        rel_tol=1e-6,
+    )
+    rsqrt_mid = get_lr(90, 100, 1e-3, 1e-4, 10, schedule="wsd", decay_steps=20, decay_shape="rsqrt")
+    assert math.isclose(rsqrt_mid, 1e-4 + (1.0 - math.sqrt(0.5)) * 9e-4, rel_tol=1e-6)
+    # decay_frac=0.0 stays stable through end
+    assert math.isclose(get_lr(99, 100, 1e-3, 1e-4, 10, schedule="wsd", decay_frac=0.0), 1e-3, rel_tol=1e-6)
+
+    with pytest.raises(ValueError, match="Unsupported LR schedule"):
+        get_lr(0, 100, schedule="bogus")
+    with pytest.raises(ValueError, match="Unsupported LR decay_shape"):
+        get_lr(0, 100, schedule="wsd", decay_shape="bogus")
+
+
+@pytest.mark.cpu
+def test_r17_muon_unlocked_custom_recipe_and_aux_1d_no_decay_split(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify R17 Muon accepts custom LR/WD/momentum, fails closed on invalid values, and splits aux 2D vs 1D/conv."""
+    from types import SimpleNamespace
+    import torch.nn as nn
+    from speed.optim import (
+        CompositeOptimizer,
+        R17PinnedHostMuon,
+        split_aux_decay_params,
+        split_muon_aux_params,
+        verify_r17_optimizer_topology,
+        zeropower_via_newtonschulz5,
+    )
+
+    class _MiniModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transformer = nn.ModuleDict(
+                {
+                    "wte": nn.Embedding(32, 16),
+                    "ln_f": nn.LayerNorm(16),
+                }
+            )
+            self.proj = nn.Linear(16, 16, bias=False)
+            self.conv = nn.Conv1d(16, 16, kernel_size=4, groups=16, bias=False)
+            self.A_log = nn.Parameter(torch.zeros(4))
+            self.dt_bias = nn.Parameter(torch.zeros(4))
+
+    m = _MiniModel()
+    muon_p, aux_p, muon_n, aux_n = split_muon_aux_params(m)
+    assert muon_n == ["proj.weight"]
+    aux_decay_p, aux_no_decay_p, aux_decay_n, aux_no_decay_n = split_aux_decay_params(aux_p, aux_n)
+    assert aux_decay_n == ["transformer.wte.weight"]
+    assert set(aux_no_decay_n) == {
+        "transformer.ln_f.weight",
+        "transformer.ln_f.bias",
+        "conv.weight",
+        "A_log",
+        "dt_bias",
+    }
+
+    # Invalid construction parameters fail closed before inventory validation
+    with pytest.raises(RuntimeError, match="lr > 0"):
+        R17PinnedHostMuon(muon_p, param_names=muon_n, ns_callable=zeropower_via_newtonschulz5, lr=0.0)
+    with pytest.raises(RuntimeError, match="weight_decay >= 0"):
+        R17PinnedHostMuon(muon_p, param_names=muon_n, ns_callable=zeropower_via_newtonschulz5, weight_decay=-0.01)
+    with pytest.raises(RuntimeError, match="momentum"):
+        R17PinnedHostMuon(muon_p, param_names=muon_n, ns_callable=zeropower_via_newtonschulz5, momentum=1.0)
+    # Real inventory guard still fails closed on non-CUDA / non-BF16 parameters
+    with pytest.raises(RuntimeError, match="requires CUDA BF16 parameter"):
+        R17PinnedHostMuon(muon_p, param_names=muon_n, ns_callable=zeropower_via_newtonschulz5, lr=0.02)
+
+    # Stub CUDA-only inventory & storage diagnostics to exercise unlocked recipe + topology logic on CPU
+    monkeypatch.setattr(R17PinnedHostMuon, "_validate_parameter_inventory", lambda self: None)
+    monkeypatch.setattr(
+        R17PinnedHostMuon,
+        "diagnostics",
+        lambda self: (
+            self._require_runtime_recipe(),
+            {
+                "host_pinned_gib": 0.0,
+                "slab_count": 3,
+                "slab_mib_each": 0.0,
+                "group_size": 1,
+                "group_max_min_dim": 640,
+                "group_count": 1,
+            },
+        )[1],
+    )
+
+    # Custom Muon recipe (lr=0.02, wd=0.03, momentum=0.92) MUST construct and pass runtime recipe check
+    muon_opt = R17PinnedHostMuon(
+        muon_p,
+        param_names=muon_n,
+        ns_callable=zeropower_via_newtonschulz5,
+        lr=0.02,
+        momentum=0.92,
+        weight_decay=0.03,
+        ns_steps=5,
+        nesterov=True,
+    )
+    muon_opt.param_groups[0]["base_lr"] = 0.02
+    muon_opt.param_groups[0]["role"] = "muon"
+    assert muon_opt._require_runtime_recipe()["weight_decay"] == 0.03
+    # Scheduled decay down to 0.0 is valid; drifting above base_lr fails closed
+    muon_opt.param_groups[0]["lr"] = 0.0
+    assert muon_opt._require_runtime_recipe()["lr"] == 0.0
+    muon_opt.param_groups[0]["lr"] = 0.03
+    with pytest.raises(RuntimeError, match="runtime recipe drifted"):
+        muon_opt._require_runtime_recipe()
+    muon_opt.param_groups[0]["lr"] = 0.015
+
+    # Verify topology check accepts 2-group aux (decay + no_decay) and rejects WD on no_decay
+    fake_aux = SimpleNamespace(
+        args=SimpleNamespace(min_8bit_size=4096),
+        param_groups=[
+            {"params": aux_decay_p, "lr": 2e-4, "base_lr": 2e-4, "betas": (0.9, 0.99), "weight_decay": 0.02, "role": "aux_lion8bit_decay"},
+            {"params": aux_no_decay_p, "lr": 2e-4, "base_lr": 2e-4, "betas": (0.9, 0.99), "weight_decay": 0.0, "role": "aux_lion8bit_no_decay"},
+        ],
+    )
+    comp = CompositeOptimizer([("muon", muon_opt), ("aux_lion8bit", fake_aux)])
+    verify_r17_optimizer_topology(comp)
+    fake_aux.param_groups[1]["weight_decay"] = 0.01
+    with pytest.raises(RuntimeError, match="aux_lion8bit_no_decay must have weight_decay=0.0"):
+        verify_r17_optimizer_topology(comp)
+
+
+@pytest.mark.cpu
+def test_clip_and_scale_gradients_configurable_max_norm() -> None:
+    """Verify configurable max_grad_norm (custom, 0=disabled, negative=fail-closed)."""
+    import torch.nn as nn
+    from speed.runtime.step_ops import clip_and_scale_gradients
+
+    def _run(max_norm: float) -> float:
+        lin = nn.Linear(4, 4, bias=False)
+        lin.weight.grad = torch.full_like(lin.weight, 3.0)  # L2 norm = 12.0, after /2 = 6.0
+        clip_and_scale_gradients(lin, grad_denom=2, device="cpu", will_log_this_step=False, max_grad_norm=max_norm)
+        return float(lin.weight.grad.norm().item())
+
+    assert abs(_run(1.0) - 1.0) < 1e-4
+    assert abs(_run(0.5) - 0.5) < 1e-4
+    assert abs(_run(2.5) - 2.5) < 1e-4
+    assert abs(_run(0.0) - 6.0) < 1e-4
+    with pytest.raises(ValueError, match="max_grad_norm"):
+        _run(-1.0)
+
+
+@pytest.mark.cpu
+def test_bootstrap_allows_hp_tuning_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify apply_production_defaults honors caller overrides for LR/WD/WSD/clip/GA env vars."""
+    from speed.runtime.bootstrap import apply_production_defaults
+
+    snapshot = dict(os.environ)
+    overrides = {
+        "MUON_LR": "0.02",
+        "LEARNING_RATE": "2e-4",
+        "MIN_LR": "0.0",
+        "WARMUP_STEPS": "100",
+        "MUON_WEIGHT_DECAY": "0.02",
+        "MUON_AUX_WEIGHT_DECAY": "0.01",
+        "LR_SCHEDULE": "wsd",
+        "LR_DECAY_FRAC": "0.15",
+        "LR_DECAY_SHAPE": "rsqrt",
+        "GRAD_CLIP_NORM": "0.5",
+        "GRAD_ACCUM_STEPS": "32",
+        "N_LAYER": "8",
+        "LOG_INTERVAL": "5",
+        "INIT_STD": "0.015",
+        "BNB_MIN_8BIT_SIZE": "2048",
+    }
+    try:
+        for k, v in overrides.items():
+            monkeypatch.setenv(k, v)
+        apply_production_defaults()
+        for k, v in overrides.items():
+            assert os.environ.get(k) == v, f"Expected bootstrap to preserve {k}={v!r}, got {os.environ.get(k)!r}"
+    finally:
+        for k in list(os.environ.keys()):
+            if k not in snapshot:
+                os.environ.pop(k, None)
+        for k, v in snapshot.items():
+            os.environ[k] = v
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_swanlab_tracker_disabled_enabled_metrics_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SwanLab env registry, fail-closed checks, zero-overhead off mode, and structured logging."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+    from speed.runtime.tracking import (
+        create_experiment_tracker,
+        resolve_swanlab_settings,
+        validate_swanlab_prerequisites,
+    )
+
+    bootstrap_src = Path("speed/runtime/bootstrap.py").read_text(encoding="utf-8")
+    for flag in (
+        "SWANLAB_ENABLED",
+        "SWANLAB_PROJECT",
+        "SWANLAB_EXPERIMENT_NAME",
+        "SWANLAB_MODE",
+        "SWANLAB_LOGDIR",
+        "SWANLAB_GROUP",
+        "SWANLAB_TAGS",
+        "SWANLAB_WORKSPACE",
+        "SWANLAB_LOG_INTERVAL",
+        "LONG_TRAIN_SAVE_FINAL_CHECKPOINT",
+        "LONG_TRAIN_SAVE_ON_STOP",
+    ):
+        assert bootstrap_src.count(f'"{flag}"') >= 2, f"{flag} must appear in both fixed and caller_overrides"
+
+    cfg = SimpleNamespace(
+        n_layer=32,
+        loop_steps=2,
+        n_embd=1280,
+        n_head=20,
+        vocab_size=65536,
+        kda_mixer="gdn2",
+        fp8_enabled=True,
+        fp8_scope="mlp_mla_kda_qkv_o",
+        init_std=0.02,
+        mtp_loss_weight=0.1,
+        muon_lr=0.015,
+        muon_momentum=0.95,
+        muon_weight_decay=0.02,
+        muon_ns_steps=5,
+        muon_nesterov=True,
+        muon_aux_weight_decay=0.02,
+        lion_beta1=0.9,
+        lion_beta2=0.99,
+        bnb_min_8bit_size=4096,
+        block_size=16384,
+        logical_context_size=32768,
+    )
+    opts = SimpleNamespace(
+        learning_rate=1.5e-4,
+        min_lr=0.0,
+        lr_schedule="wsd",
+        warmup_steps=100,
+        max_steps=5000,
+        lr_decay_frac=0.15,
+        lr_decay_steps=0,
+        lr_decay_shape="rsqrt",
+        grad_clip_norm=1.0,
+        micro_batch_size=1,
+        gradient_accumulation_steps=128,
+        tokens_per_step=128 * 16128,
+    )
+
+    # Default disabled mode never imports swanlab
+    monkeypatch.setenv("SWANLAB_ENABLED", "0")
+    monkeypatch.setenv("SWANLAB_MODE", "cloud")
+    monkeypatch.setenv("SWANLAB_LOG_INTERVAL", "1")
+    noop = create_experiment_tracker(cfg, opts)
+    assert noop.enabled is False
+    noop.log_step(step=1, train_loss=5.0, train_main_loss=4.9, train_mtp_loss=1.0, ema_loss=5.0, lr=1e-4)
+    noop.finish()
+
+    # Fail-closed on invalid mode or log interval
+    monkeypatch.setenv("SWANLAB_MODE", "bogus_mode")
+    with pytest.raises(RuntimeError, match="SWANLAB_MODE"):
+        resolve_swanlab_settings(cfg, opts)
+    monkeypatch.setenv("SWANLAB_MODE", "cloud")
+    monkeypatch.setenv("SWANLAB_LOG_INTERVAL", "0")
+    with pytest.raises(RuntimeError, match="SWANLAB_LOG_INTERVAL"):
+        resolve_swanlab_settings(cfg, opts)
+
+    # Fail-closed when enabled but package missing
+    monkeypatch.setenv("SWANLAB_ENABLED", "1")
+    monkeypatch.setenv("SWANLAB_LOG_INTERVAL", "2")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "swanlab" else object())
+    with pytest.raises(RuntimeError, match="SWANLAB_ENABLED=1"):
+        validate_swanlab_prerequisites(cfg, opts)
+
+    # Full enabled flow with injected fake SDK
+    recorded_init: dict[str, object] = {}
+    recorded_logs: list[tuple[int, dict[str, float]]] = []
+    finish_calls = [0]
+
+    class _FakeSwanLab:
+        @staticmethod
+        def init(project=None, name=None, config=None, mode=None, log_dir=None, group=None, tags=None):
+            # Assert wrapper SWANLAB_PROJECT is scrubbed during SDK init (prevents SwanLab>=0.10 SettingsError)
+            assert "SWANLAB_PROJECT" not in os.environ
+            recorded_init.update(
+                project=project,
+                experiment_name=name,
+                config=config,
+                mode=mode,
+                logdir=log_dir,
+                group=group,
+                tags=tags,
+            )
+            return SimpleNamespace(id="fake-run")
+
+        @staticmethod
+        def log(data, step=None):
+            recorded_logs.append((int(step), dict(data)))
+
+        @staticmethod
+        def finish():
+            finish_calls[0] += 1
+
+    monkeypatch.setenv("SWANLAB_PROJECT", "gdn2-sweep")
+    monkeypatch.setenv("SWANLAB_EXPERIMENT_NAME", "")
+    monkeypatch.setenv("SWANLAB_GROUP", "stage1_study")
+    monkeypatch.setenv("SWANLAB_TAGS", "optuna, 32Lx2, ")
+    monkeypatch.setenv("SWANLAB_LOGDIR", "/tmp/swanlog_test")
+    monkeypatch.setenv("SWANLAB_WORKSPACE", "ignored_when_unsupported_by_sig")
+
+    tracker = create_experiment_tracker(
+        cfg,
+        opts,
+        extra_config={"SWANLAB_API_KEY": "secret_should_not_leak", "long_train": True},
+        swanlab_module=_FakeSwanLab,
+    )
+    assert tracker.enabled is True
+    assert recorded_init["project"] == "gdn2-sweep"
+    assert recorded_init["group"] == "stage1_study"
+    assert recorded_init["tags"] == ["optuna", "32Lx2"]
+    assert "L32x2_muon0.015_" in str(recorded_init["experiment_name"])
+    assert "meta/SWANLAB_API_KEY" not in recorded_init["config"]
+    assert recorded_init["config"]["optim/muon_lr"] == 0.015
+
+    fake_opt = SimpleNamespace(
+        named_optimizers=[
+            ("muon", SimpleNamespace(param_groups=[{"lr": 0.012}])),
+            ("aux_lion8bit", SimpleNamespace(param_groups=[{"lr": 1.2e-4}])),
+        ]
+    )
+    # Step 1 skipped by log_interval=2; step 2 logged; step 3 forced
+    tracker.log_step(step=1, train_loss=6.0, train_main_loss=5.9, train_mtp_loss=1.0, ema_loss=6.0, lr=1.2e-4)
+    assert len(recorded_logs) == 0
+    tracker.log_step(
+        step=2,
+        train_loss=5.5,
+        train_main_loss=5.4,
+        train_mtp_loss=1.0,
+        ema_loss=5.7,
+        lr=1.2e-4,
+        optimizer=fake_opt,
+        step_grad_norm=0.85,
+        step_attn_grad=float("nan"),
+        step_chunks=[{"index": 0, "main_loss": 5.5, "mtp_loss": 1.0}, {"index": 1, "main_loss": 5.3, "mtp_loss": 0.9}],
+        interval_metrics={"tokens_per_sec": 120000.0},
+        memory_report={"peak_allocated_gib": 21.5, "peak_reserved_gib": 24.0},
+    )
+    assert len(recorded_logs) == 1
+    logged_step, logged_data = recorded_logs[0]
+    assert logged_step == 2
+    assert logged_data["train/main_loss"] == 5.4
+    assert logged_data["optim/muon_lr"] == 0.012
+    assert logged_data["chunk/chunk1_main_loss"] == 5.3
+    assert logged_data["perf/tokens_per_sec"] == 120000.0
+    assert logged_data["mem/peak_allocated_gib"] == 21.5
+    assert "train/attn_grad" not in logged_data  # NaN filtered
+
+    tracker.log_validation(step=2, result={"val_main_loss": 5.12, "valid_loss_tokens": 64512})
+    assert recorded_logs[-1] == (2, {"val/val_main_loss": 5.12, "val/valid_loss_tokens": 64512.0})
+    tracker.finish()
+    tracker.finish()
+    assert finish_calls[0] == 1
+
+
+@pytest.mark.cpu
+def test_optuna_sweep_presets_env_divergence_pruning_and_supervision(tmp_path: os.PathLike[str]) -> None:
+    """Verify sweep_optuna presets, env plumbing, JSONL tailing, divergence/pruner termination, and summary."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    from scripts import sweep_optuna as sw
+
+    root_tmp = Path(tmp_path)
+
+    # 1. Presets + baseline anchor consistency
+    class _FakeTrial:
+        def __init__(self, number: int = 0, prune_at: int | None = None) -> None:
+            self.number = number
+            self.prune_at = prune_at
+            self.params: dict[str, object] = {}
+            self.user_attrs: dict[str, object] = {}
+            self.reports: list[tuple[int, float]] = []
+
+        def suggest_float(self, name: str, low: float, high: float, *, log: bool = False) -> float:
+            val = (low * high) ** 0.5 if log else 0.5 * (low + high)
+            self.params[name] = val
+            return float(val)
+
+        def suggest_categorical(self, name: str, choices: list[object]) -> object:
+            val = choices[0]
+            self.params[name] = val
+            return val
+
+        def report(self, value: float, step: int) -> None:
+            self.reports.append((int(step), float(value)))
+
+        def should_prune(self) -> bool:
+            return self.prune_at is not None and bool(self.reports) and self.reports[-1][0] >= self.prune_at
+
+        def set_user_attr(self, key: str, value: object) -> None:
+            self.user_attrs[key] = value
+
+    for preset in sw.VALID_PRESETS:
+        anchor = sw.baseline_trial_params(
+            preset=preset, base_muon_lr=0.015, base_aux_lr=1.5e-4, base_muon_wd=0.02, base_aux_wd=0.02
+        )
+        assert anchor
+        sampled = sw.suggest_trial_params(
+            _FakeTrial(),
+            preset=preset,
+            base_muon_lr=0.015,
+            base_aux_lr=1.5e-4,
+            base_muon_wd=0.02,
+            base_aux_wd=0.02,
+        )
+        assert sampled["muon_lr"] > 0 and sampled["learning_rate"] > 0
+        assert sampled["lr_schedule"] == "wsd"
+
+    # 2. Env builder & partial-line JSONL tailer
+    args = sw.build_arg_parser().parse_args([
+        "--study-name", "unit_study",
+        "--work-dir", str(root_tmp / "sweeps"),
+        "--max-steps", "10",
+        "--warmup-steps", "3",
+        "--grad-accum-steps", "16",
+        "--swanlab",
+        "--swanlab-mode", "local",
+        "--extra-env", "FP8_ENABLED=1",
+    ])
+    args.extra_env_dict = sw.parse_extra_env(args.extra_env)
+    env = sw.build_trial_env(
+        trial_number=2,
+        params=sw.suggest_trial_params(
+            _FakeTrial(), preset="stage1_lr", base_muon_lr=0.015, base_aux_lr=1.5e-4, base_muon_wd=0.02, base_aux_wd=0.02
+        ),
+        args=args,
+        trial_dir=root_tmp / "t2",
+        base_env={},
+    )
+    assert env["LONG_TRAIN"] == "1"
+    assert env["LONG_TRAIN_SAVE_FINAL_CHECKPOINT"] == "0"
+    assert env["LONG_TRAIN_SAVE_ON_STOP"] == "0"
+    assert env["SWANLAB_ENABLED"] == "1"
+    assert env["SWANLAB_GROUP"] == "unit_study"
+    assert env["SWANLAB_MODE"] == "local"
+    assert env["FP8_ENABLED"] == "1"
+
+    partial_file = root_tmp / "partial.jsonl"
+    partial_file.write_text('{"event":"optimizer_step","step":1,"main_loss":5.0}\n{"event":"optim', encoding="utf-8")
+    recs, off = sw.tail_jsonl_records(partial_file, 0)
+    assert len(recs) == 1 and recs[0]["step"] == 1
+    with partial_file.open("a", encoding="utf-8") as fh:
+        fh.write('izer_step","step":2,"main_loss":4.5}\n')
+    recs2, _ = sw.tail_jsonl_records(partial_file, off)
+    assert len(recs2) == 1 and recs2[0]["step"] == 2
+
+    # 3. End-to-end subprocess supervision: COMPLETE, PRUNED by Optuna, PRUNED by Divergence
+    class _FakePruned(Exception):
+        pass
+
+    worker_script = root_tmp / "fake_train.py"
+    worker_script.write_text(
+        "import json, os, sys, time\n"
+        "mode = sys.argv[1]\n"
+        "path = os.environ['LONG_TRAIN_METRICS_PATH']\n"
+        "os.makedirs(os.path.dirname(path), exist_ok=True)\n"
+        "def emit(obj):\n"
+        "    with open(path, 'a', encoding='utf-8') as f:\n"
+        "        f.write(json.dumps(obj) + '\\n')\n"
+        "        f.flush()\n"
+        "if mode == 'complete':\n"
+        "    for s in range(1, 6):\n"
+        "        emit({'event': 'optimizer_step', 'step': s, 'main_loss': 6.0 - 0.2 * s, 'ema_loss': 6.0 - 0.15 * s, 'grad_norm': 0.9})\n"
+        "    emit({'event': 'validation', 'step': 5, 'val_main_loss': 4.75})\n"
+        "    emit({'event': 'run_end', 'step': 5})\n"
+        "elif mode == 'slow_prune':\n"
+        "    for s in range(1, 50):\n"
+        "        emit({'event': 'optimizer_step', 'step': s, 'main_loss': 5.5, 'ema_loss': 5.5, 'grad_norm': 0.8})\n"
+        "        time.sleep(0.15)\n"
+        "elif mode == 'diverge':\n"
+        "    emit({'event': 'optimizer_step', 'step': 1, 'main_loss': 5.5, 'ema_loss': 5.5, 'grad_norm': 1.0})\n"
+        "    emit({'event': 'optimizer_step', 'step': 2, 'main_loss': 25.0, 'ema_loss': 10.0, 'grad_norm': 50.0})\n"
+        "    time.sleep(5.0)\n",
+        encoding="utf-8",
+    )
+
+    # Case A: Complete with validation
+    t_ok = _FakeTrial(number=0)
+    t_ok_dir = root_tmp / "trial_ok"
+    env_ok = dict(os.environ, LONG_TRAIN_METRICS_PATH=str(t_ok_dir / "metrics.jsonl"))
+    val, metric_name, stats = sw.supervise_trial_process(
+        cmd=[sys.executable, str(worker_script), "complete"],
+        env=env_ok,
+        trial=t_ok,
+        trial_dir=t_ok_dir,
+        monitor=sw.DivergenceMonitor(warmup_steps=2),
+        objective_metric="auto",
+        tail_window=3,
+        prune_warmup_steps=2,
+        poll_interval=0.05,
+        timeout_seconds=10.0,
+        prune_exc_cls=_FakePruned,
+    )
+    assert metric_name == "val_main_loss" and abs(val - 4.75) < 1e-6
+    assert stats["last_step"] == 5 and len(t_ok.reports) == 5
+
+    # Case B: Pruned by Optuna pruner
+    t_pr = _FakeTrial(number=1, prune_at=3)
+    t_pr_dir = root_tmp / "trial_prune"
+    env_pr = dict(os.environ, LONG_TRAIN_METRICS_PATH=str(t_pr_dir / "metrics.jsonl"))
+    with pytest.raises(_FakePruned, match="optuna_pruner at step=3"):
+        sw.supervise_trial_process(
+            cmd=[sys.executable, str(worker_script), "slow_prune"],
+            env=env_pr,
+            trial=t_pr,
+            trial_dir=t_pr_dir,
+            monitor=sw.DivergenceMonitor(warmup_steps=2),
+            objective_metric="main_loss",
+            tail_window=3,
+            prune_warmup_steps=2,
+            poll_interval=0.05,
+            timeout_seconds=10.0,
+            prune_exc_cls=_FakePruned,
+        )
+
+    # Case C: Pruned immediately by divergence guard
+    t_div = _FakeTrial(number=2)
+    t_div_dir = root_tmp / "trial_div"
+    env_div = dict(os.environ, LONG_TRAIN_METRICS_PATH=str(t_div_dir / "metrics.jsonl"))
+    with pytest.raises(_FakePruned, match="divergence:"):
+        sw.supervise_trial_process(
+            cmd=[sys.executable, str(worker_script), "diverge"],
+            env=env_div,
+            trial=t_div,
+            trial_dir=t_div_dir,
+            monitor=sw.DivergenceMonitor(warmup_steps=2, diverge_loss=15.0),
+            objective_metric="main_loss",
+            tail_window=3,
+            prune_warmup_steps=10,
+            poll_interval=0.05,
+            timeout_seconds=10.0,
+            prune_exc_cls=_FakePruned,
+        )
+
+    # 4. Summary export + CLI --print-plan smoke
+    fake_study = SimpleNamespace(
+        trials=[
+            SimpleNamespace(
+                number=0,
+                state=SimpleNamespace(name="COMPLETE"),
+                value=4.75,
+                params={"muon_lr": 0.015},
+                user_attrs={"resolved_params": {"muon_lr": 0.015, "learning_rate": 1.5e-4, "muon_weight_decay": 0.02, "muon_aux_weight_decay": 0.02}, "last_step": 5, "peak_grad_norm": 0.9, "wall_seconds": 1.2, "objective_metric": "val_main_loss"},
+            ),
+            SimpleNamespace(
+                number=1,
+                state=SimpleNamespace(name="PRUNED"),
+                value=None,
+                params={"muon_lr": 0.03},
+                user_attrs={"resolved_params": {"muon_lr": 0.03, "learning_rate": 3e-4, "muon_weight_decay": 0.02, "muon_aux_weight_decay": 0.02}, "last_step": 2, "peak_grad_norm": 50.0, "wall_seconds": 0.4, "prune_reason": "divergence"},
+            ),
+        ]
+    )
+    md_path, json_path = sw.write_study_summary(fake_study, root_tmp / "summary", "demo")
+    assert "4.75000" in md_path.read_text(encoding="utf-8")
+    assert len(json.loads(json_path.read_text(encoding="utf-8"))) == 2
+
+    plan_out = subprocess.check_output(
+        [sys.executable, "scripts/sweep_optuna.py", "--print-plan", "--work-dir", str(root_tmp / "plan_wd")],
+        text=True,
+    )
+    plan_json = json.loads(plan_out)
+    assert plan_json["preset"] == "stage1_lr" and plan_json["swanlab_enabled"] is True

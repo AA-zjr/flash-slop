@@ -66,6 +66,10 @@ from speed.runtime.step_ops import (
     sample_memory_budget_light,
     sync_step_metric_packet,
 )
+from speed.runtime.tracking import (
+    create_experiment_tracker,
+    validate_swanlab_prerequisites,
+)
 from speed.runtime.validation import (
     log_post_optimization_summary,
     print_startup_summary,
@@ -109,6 +113,7 @@ def main():
     # 1. Config validation & startup summary
     config = GPTConfig()
     opts = validate_training_config(config, long_train=long_train)
+    validate_swanlab_prerequisites(config, opts)
     print_startup_summary(config, opts)
 
     if int(config.loop_steps) > 1:
@@ -255,6 +260,11 @@ def main():
     timing = StepTimingTracker(enabled=(os.environ.get("STEP_TIMING", "0") == "1"), device=opts.device)
     profiler = StepProfiler(opts.gradient_accumulation_steps)
     print_training_start_banner(config, opts, use_mtp_compile=False)
+    tracker = create_experiment_tracker(
+        config,
+        opts,
+        extra_config={"data_pipeline_seed": data_pipeline_seed, "long_train": long_train},
+    )
 
     # 6. Main training loop
     for batch in dataloader:
@@ -438,6 +448,7 @@ def main():
                 grad_denom=grad_denom,
                 device=opts.device,
                 will_log_this_step=will_log_this_step,
+                max_grad_norm=opts.grad_clip_norm,
             )
             step_metrics = sync_step_metric_packet(
                 train_loss_accum=train_loss_accum,
@@ -463,6 +474,10 @@ def main():
                 learning_rate=opts.learning_rate,
                 min_lr=opts.min_lr,
                 warmup_steps=opts.warmup_steps,
+                schedule=opts.lr_schedule,
+                decay_steps=(opts.lr_decay_steps if opts.lr_decay_steps > 0 else None),
+                decay_frac=opts.lr_decay_frac,
+                decay_shape=opts.lr_decay_shape,
             )
             optimizer.set_lr_from_schedule(lr, opts.learning_rate)
 
@@ -582,6 +597,24 @@ def main():
                     interval_metrics=interval_metrics,
                 )
 
+            tracker.log_step(
+                step=step,
+                train_loss=train_loss,
+                train_main_loss=train_main_loss,
+                train_mtp_loss=train_mtp_loss,
+                ema_loss=ema_loss,
+                lr=lr,
+                optimizer=optimizer,
+                step_grad_norm=step_grad_norm,
+                step_attn_grad=(step_attn_grad if just_logged else None),
+                loss_token_ratio=loss_token_ratio,
+                tokens_per_step=opts.tokens_per_step,
+                step_chunks=step_chunks,
+                interval_metrics=interval_metrics,
+                memory_report=memory_report,
+                force=(step == opts.max_steps),
+            )
+
             checkpointed_this_step = False
             if step > 0 and step % opts.checkpoint_interval == 0:
                 save_checkpoint(
@@ -595,7 +628,8 @@ def main():
                     torch.cuda.reset_peak_memory_stats()
 
             if long_train and is_stop_requested():
-                if not checkpointed_this_step:
+                save_on_stop = os.environ.get("LONG_TRAIN_SAVE_ON_STOP", "1") == "1"
+                if save_on_stop and not checkpointed_this_step:
                     save_checkpoint(
                         model, optimizer, step, opts.checkpoint_path,
                         dataset=dataset, checkpoint_config=checkpoint_config,
@@ -604,8 +638,9 @@ def main():
                 append_longtrain_metric({"event": "graceful_stop", "step": int(step), "signal": stop_sig})
                 print(
                     f"long-train graceful stop committed at optimizer step {step}; "
-                    f"signal={stop_sig}"
+                    f"signal={stop_sig} | saved_checkpoint={bool(save_on_stop)}"
                 )
+                tracker.finish()
                 if use_stateless_data_pipeline:
                     dataset.close()
                 return
@@ -637,7 +672,7 @@ def main():
     if use_stateless_data_pipeline:
         dataset.close()
 
-    run_holdout_validation(
+    val_result = run_holdout_validation(
         model,
         config,
         opts,
@@ -647,12 +682,14 @@ def main():
         step=step,
         loss_fn=compute_lm_loss_eager,
     )
+    tracker.log_validation(step=step, result=val_result)
     append_longtrain_metric({
         "event": "run_end",
         "step": int(step),
         "max_steps": int(opts.max_steps),
         "checkpoint": os.path.abspath(opts.final_checkpoint_path) if opts.save_final_checkpoint else None,
     })
+    tracker.finish()
 
 
 if __name__ == "__main__":

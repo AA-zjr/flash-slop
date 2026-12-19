@@ -84,6 +84,8 @@ class GPTConfig:
     muon_nesterov = os.environ.get("MUON_NESTEROV", "1") == "1"
     muon_weight_decay = float(os.environ.get("MUON_WEIGHT_DECAY", "0.0"))
     muon_aux_weight_decay = float(os.environ.get("MUON_AUX_WEIGHT_DECAY", "0.0"))
+    lion_beta1 = float(os.environ.get("LION_BETA1", "0.9"))
+    lion_beta2 = float(os.environ.get("LION_BETA2", "0.99"))
     fp8_mlp_checkpoint = os.environ.get("FP8_MLP_CHECKPOINT", "auto").lower()
     if fp8_mlp_checkpoint not in ("0", "1", "auto"):
         raise RuntimeError(

@@ -190,6 +190,13 @@ LOCKED_OPTIMIZER_ENV: dict[str, str] = {
     "LEARNING_RATE": "1e-4",
     "MIN_LR": "1e-5",
     "WARMUP_STEPS": "10",
+    "LR_SCHEDULE": "cosine",
+    "LR_DECAY_FRAC": "0.20",
+    "LR_DECAY_STEPS": "0",
+    "LR_DECAY_SHAPE": "cosine",
+    "GRAD_CLIP_NORM": "1.0",
+    "LION_BETA1": "0.9",
+    "LION_BETA2": "0.99",
     "BNB_MIN_8BIT_SIZE": "4096",
 }
 
@@ -274,6 +281,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "CUDA_GRAPH_MODEL": "0",
         "MICRO_BATCH_SIZE": "1",
         "GRAD_ACCUM_STEPS": "64",
+        "LOG_INTERVAL": "10",
         "BLOCK_SIZE": "16384",
         "LOGICAL_CONTEXT_SIZE": "65536",
         "N_LAYER": "32",
@@ -568,6 +576,17 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "MTP_DEBUG_VALIDATE_IDX": "0",
         "MODEL_DTYPE": "bf16",
         "SEED": "1234",
+        "SWANLAB_ENABLED": "0",
+        "SWANLAB_PROJECT": "llm-pretrain-gdn2",
+        "SWANLAB_EXPERIMENT_NAME": "",
+        "SWANLAB_MODE": "cloud",
+        "SWANLAB_LOGDIR": "",
+        "SWANLAB_GROUP": "",
+        "SWANLAB_TAGS": "",
+        "SWANLAB_WORKSPACE": "",
+        "SWANLAB_LOG_INTERVAL": "1",
+        "LONG_TRAIN_SAVE_FINAL_CHECKPOINT": "1",
+        "LONG_TRAIN_SAVE_ON_STOP": "1",
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
@@ -579,7 +598,17 @@ def apply_production_defaults(root: Path | None = None) -> None:
     caller_overrides = {
         "STRUCTURED_DATA_PATH", "TOKENIZER",
         "RAW_DATA_SOURCES", "DATALOADER_NUM_WORKERS", "DATALOADER_PREFETCH_FACTOR",
-        "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY", "LOOP_STEPS",
+        "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY", "N_LAYER", "LOOP_STEPS", "LOG_INTERVAL",
+        "MUON_LR", "MUON_MOMENTUM", "MUON_NS_STEPS", "MUON_NESTEROV",
+        "MUON_WEIGHT_DECAY", "MUON_AUX_WEIGHT_DECAY",
+        "LEARNING_RATE", "MIN_LR", "WARMUP_STEPS",
+        "LR_SCHEDULE", "LR_DECAY_FRAC", "LR_DECAY_STEPS", "LR_DECAY_SHAPE",
+        "GRAD_CLIP_NORM", "LION_BETA1", "LION_BETA2", "BNB_MIN_8BIT_SIZE",
+        "GRAD_ACCUM_STEPS", "MTP_LOSS_WEIGHT", "INIT_STD", "SEED",
+        "SWANLAB_ENABLED", "SWANLAB_PROJECT", "SWANLAB_EXPERIMENT_NAME",
+        "SWANLAB_MODE", "SWANLAB_LOGDIR", "SWANLAB_GROUP",
+        "SWANLAB_TAGS", "SWANLAB_WORKSPACE", "SWANLAB_LOG_INTERVAL",
+        "LONG_TRAIN_SAVE_FINAL_CHECKPOINT", "LONG_TRAIN_SAVE_ON_STOP",
         "NSYS_CAPTURE", "NSYS_NVTX", "TORCH_PROFILE",
         "TRAIN_NCU_MLA_DEBUG", "TRAIN_NCU_MLA_LAYER", "TRAIN_NCU_MLA_WARMUP", "TRAIN_NCU_MLA_CAPTURE_ITERS",
         "TRAIN_NCU_MLA_TORCH_PROFILE",
@@ -787,7 +816,8 @@ def prepare_run_controls() -> None:
 
         os.environ["MAX_STEPS"] = str(total_steps)
         os.environ["CHECKPOINT_INTERVAL"] = str(checkpoint_interval)
-        os.environ["SAVE_FINAL_CHECKPOINT"] = "1"
+        save_final = os.environ.get("LONG_TRAIN_SAVE_FINAL_CHECKPOINT", "1") == "1"
+        os.environ["SAVE_FINAL_CHECKPOINT"] = "1" if save_final else "0"
         os.environ["CHECKPOINT_PATH"] = checkpoint_path
         os.environ["FINAL_CHECKPOINT_PATH"] = os.environ.get(
             "LONG_TRAIN_FINAL_CHECKPOINT_PATH", checkpoint_path + ".final"

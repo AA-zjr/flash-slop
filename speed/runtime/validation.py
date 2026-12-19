@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -87,6 +88,11 @@ class TrainOptions:
     log_interval: int
     learning_rate: float
     min_lr: float
+    lr_schedule: str
+    lr_decay_frac: float
+    lr_decay_steps: int
+    lr_decay_shape: str
+    grad_clip_norm: float
     tokens_per_step: int
     use_torch_compile: bool
     use_cuda_graph_model: bool
@@ -150,7 +156,6 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
     _loop_validate_config(config, uses_sm120_fp4=False)
 
     production_locked_config = (
-        int(config.bnb_min_8bit_size), float(config.init_std),
         int(config.vocab_size_multiple), int(config.vocab_size_requested),
         int(config.vocab_size), bool(config.mtp_chain_mask),
         bool(config.mtp_boundary_mask), bool(config.mla_use_nope),
@@ -169,7 +174,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         int(config.mtp_pad_to_multiple),
     )
     if production_locked_config != (
-        4096, 0.02, 128, 65536, 65536, True, True, True,
+        128, 65536, 65536, True, True, True,
         512, 0.10, 0.40, "<|fim_prefix|>",
         "<|fim_suffix|>", "<|fim_middle|>",
         50.0, 4, True, True, "dao", 256, 256, 48, 16, 64,
@@ -177,6 +182,10 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         True, "triton", 64, 16128, 16384,
     ):
         raise RuntimeError(f"Production config drifted: {production_locked_config}")
+    if int(config.bnb_min_8bit_size) < 1:
+        raise RuntimeError(f"BNB_MIN_8BIT_SIZE must be >= 1, got {config.bnb_min_8bit_size!r}")
+    if not (math.isfinite(float(config.init_std)) and float(config.init_std) > 0.0):
+        raise RuntimeError(f"INIT_STD must be finite and > 0, got {config.init_std!r}")
     if str(config.loss_backend).lower() not in ("fused_chunked", "cut"):
         raise RuntimeError(
             f"Production loss_backend must be 'fused_chunked' or 'cut', got {config.loss_backend!r}"
@@ -312,6 +321,44 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
     log_interval = int(os.environ.get("LOG_INTERVAL", "10"))
     learning_rate = float(os.environ.get("LEARNING_RATE", "1e-4"))
     min_lr = float(os.environ.get("MIN_LR", "1e-5"))
+    lr_schedule = os.environ.get("LR_SCHEDULE", "cosine").strip().lower()
+    lr_decay_frac = float(os.environ.get("LR_DECAY_FRAC", "0.20"))
+    lr_decay_steps = int(os.environ.get("LR_DECAY_STEPS", "0"))
+    lr_decay_shape = os.environ.get("LR_DECAY_SHAPE", "cosine").strip().lower()
+    grad_clip_norm = float(os.environ.get("GRAD_CLIP_NORM", "1.0"))
+    if gradient_accumulation_steps < 1:
+        raise RuntimeError(f"GRAD_ACCUM_STEPS must be >= 1, got {gradient_accumulation_steps!r}")
+    if warmup_steps < 0:
+        raise RuntimeError(f"WARMUP_STEPS must be >= 0, got {warmup_steps!r}")
+    if lr_schedule not in ("cosine", "wsd", "constant"):
+        raise RuntimeError(f"LR_SCHEDULE must be one of cosine|wsd|constant, got {lr_schedule!r}")
+    if lr_decay_shape not in ("cosine", "linear", "rsqrt"):
+        raise RuntimeError(f"LR_DECAY_SHAPE must be one of cosine|linear|rsqrt, got {lr_decay_shape!r}")
+    if not (0.0 <= lr_decay_frac <= 1.0):
+        raise RuntimeError(f"LR_DECAY_FRAC must be in [0, 1], got {lr_decay_frac!r}")
+    if lr_decay_steps < 0:
+        raise RuntimeError(f"LR_DECAY_STEPS must be >= 0, got {lr_decay_steps!r}")
+    if not (grad_clip_norm == grad_clip_norm and grad_clip_norm >= 0.0 and grad_clip_norm != float("inf")):
+        raise RuntimeError(f"GRAD_CLIP_NORM must be finite and >= 0, got {grad_clip_norm!r}")
+    if not (learning_rate > 0.0 and 0.0 <= min_lr <= learning_rate):
+        raise RuntimeError(
+            f"Require LEARNING_RATE > 0 and 0 <= MIN_LR <= LEARNING_RATE; "
+            f"got LEARNING_RATE={learning_rate!r}, MIN_LR={min_lr!r}"
+        )
+    if not (0.0 < float(getattr(config, "lion_beta1", 0.9)) < 1.0 and 0.0 < float(getattr(config, "lion_beta2", 0.99)) < 1.0):
+        raise RuntimeError(
+            f"LION_BETA1/LION_BETA2 must be in (0, 1), got "
+            f"({getattr(config, 'lion_beta1', None)!r}, {getattr(config, 'lion_beta2', None)!r})"
+        )
+    if float(getattr(config, "muon_lr", 0.0)) <= 0.0:
+        raise RuntimeError(f"MUON_LR must be > 0, got {getattr(config, 'muon_lr', None)!r}")
+    if not (0.0 <= float(getattr(config, "muon_momentum", 0.95)) < 1.0):
+        raise RuntimeError(f"MUON_MOMENTUM must be in [0, 1), got {getattr(config, 'muon_momentum', None)!r}")
+    if float(getattr(config, "muon_weight_decay", 0.0)) < 0.0 or float(getattr(config, "muon_aux_weight_decay", 0.0)) < 0.0:
+        raise RuntimeError(
+            f"MUON_WEIGHT_DECAY and MUON_AUX_WEIGHT_DECAY must be >= 0, got "
+            f"({getattr(config, 'muon_weight_decay', None)!r}, {getattr(config, 'muon_aux_weight_decay', None)!r})"
+        )
     use_torch_compile = os.environ.get("USE_TORCH_COMPILE", "1") == "1"
     use_cuda_graph_model = os.environ.get("CUDA_GRAPH_MODEL", "0") == "1"
     kda_slot_graph = os.environ.get("KDA_SLOT_GRAPH", "0") == "1"
@@ -572,6 +619,11 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         log_interval=log_interval,
         learning_rate=learning_rate,
         min_lr=min_lr,
+        lr_schedule=lr_schedule,
+        lr_decay_frac=lr_decay_frac,
+        lr_decay_steps=lr_decay_steps,
+        lr_decay_shape=lr_decay_shape,
+        grad_clip_norm=grad_clip_norm,
         tokens_per_step=tokens_per_step,
         use_torch_compile=use_torch_compile,
         use_cuda_graph_model=use_cuda_graph_model,
@@ -623,7 +675,15 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
     logical_geometry = opts.logical_geometry
     print(
         f"🔧 Config: MicroBatch={opts.micro_batch_size}, "
-        f"GradAccum={opts.gradient_accumulation_steps}, LR={opts.learning_rate}, MinLR={opts.min_lr}"
+        f"GradAccum={opts.gradient_accumulation_steps}, "
+        f"LR={opts.learning_rate}, MinLR={opts.min_lr}, "
+        f"Schedule={opts.lr_schedule}"
+        + (
+            f"(decay_steps={opts.lr_decay_steps},decay_frac={opts.lr_decay_frac},shape={opts.lr_decay_shape})"
+            if opts.lr_schedule == "wsd"
+            else ""
+        )
+        + f", Warmup={opts.warmup_steps}, GradClip={opts.grad_clip_norm}"
     )
     print(
         "🧠 Logical context: "

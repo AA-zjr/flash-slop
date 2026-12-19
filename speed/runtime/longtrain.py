@@ -404,12 +404,19 @@ def build_full_checkpoint_config(
         "learning_rate": float(opts.learning_rate),
         "min_lr": float(opts.min_lr),
         "warmup_steps": int(opts.warmup_steps),
+        "lr_schedule": str(opts.lr_schedule),
+        "lr_decay_frac": float(opts.lr_decay_frac),
+        "lr_decay_steps": int(opts.lr_decay_steps),
+        "lr_decay_shape": str(opts.lr_decay_shape),
+        "grad_clip_norm": float(opts.grad_clip_norm),
         "muon_lr": float(config.muon_lr),
         "muon_momentum": float(config.muon_momentum),
         "muon_ns_steps": int(config.muon_ns_steps),
         "muon_nesterov": bool(config.muon_nesterov),
         "muon_weight_decay": float(config.muon_weight_decay),
         "muon_aux_weight_decay": float(config.muon_aux_weight_decay),
+        "lion_beta1": float(getattr(config, "lion_beta1", 0.9)),
+        "lion_beta2": float(getattr(config, "lion_beta2", 0.99)),
         "bnb_min_8bit_size": int(config.bnb_min_8bit_size),
         "r22_muon_group_size": int(R22_MUON_GROUP_SIZE),
         "r22_muon_group_max_min_dim": int(R22_MUON_GROUP_MAX_MIN_DIM),
@@ -514,10 +521,10 @@ def run_holdout_validation(
     tokenizer_sha256: str,
     step: int,
     loss_fn: Any,
-) -> None:
+) -> dict[str, Any] | None:
     """Verify holdout split integrity and run final logical-context holdout evaluation."""
     if data_spec.validation_info is None:
-        return
+        return None
     from speed.training_metrics import paired_web_holdout
 
     if paired_web_holdout(data_spec.structured_data_path, data_spec.validation_path) != {
@@ -551,3 +558,4 @@ def run_holdout_validation(
         f"valid_tokens={result['valid_loss_tokens']:,} | "
         f"logical_groups={data_spec.validation_groups}"
     )
+    return result

@@ -125,8 +125,15 @@ def loop_validate_config(
     _loop_slot_plan(int(config.n_layer), loops)
     if loops == 1:
         return
-    if (int(config.n_layer), int(config.n_head), int(config.n_embd)) != (32, 20, 1280):
-        raise RuntimeError("Loop2 Score requires 32 stored layers / H20 / D1280")
+    if (
+        int(config.n_layer) < LOOP_SUPERBLOCK_SIZE
+        or int(config.n_layer) % LOOP_SUPERBLOCK_SIZE != 0
+        or (int(config.n_head), int(config.n_embd)) != (20, 1280)
+    ):
+        raise RuntimeError(
+            f"Loop2 Score requires n_layer divisible by {LOOP_SUPERBLOCK_SIZE} (>= {LOOP_SUPERBLOCK_SIZE}) "
+            f"and H20/D1280, got L={config.n_layer} H={config.n_head} D={config.n_embd}"
+        )
     if not bool(config.landmark_enabled) or not bool(config.mla_use_nope):
         raise RuntimeError("Loop2 Score requires the NoPE Landmark backend")
     if bool(config.hisa_enabled):

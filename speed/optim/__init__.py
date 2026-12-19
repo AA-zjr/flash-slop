@@ -6,6 +6,7 @@ from .composite import (
     CompositeOptimizer,
     build_optimizer,
     get_lr,
+    split_aux_decay_params,
     split_muon_aux_params,
 )
 from .muon_offload import (
@@ -51,6 +52,7 @@ __all__ = [
     "prefetch_r17_muon_h2d",
     "prepare_r17_muon_checkpoint",
     "r17_muon_diagnostics",
+    "split_aux_decay_params",
     "split_muon_aux_params",
     "verify_r17_optimizer_topology",
     "zeropower_via_newtonschulz5",

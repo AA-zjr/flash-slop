@@ -98,23 +98,92 @@ def split_muon_aux_params(model):
     return muon_params, aux_params, muon_names, aux_names
 
 
-def get_lr(it, max_steps, learning_rate=1e-4, min_lr=1e-5, warmup_steps=50):
-    """Simple warmup + cosine decay schedule for the fixed MLA recipe."""
+def split_aux_decay_params(aux_params, aux_names):
+    """Split auxiliary params into 2D decay-eligible (embeddings/lm_head) and no-decay (1D norms/gates/conv1d).
+
+    Protects 1D RMSNorm weights, GDN-2 A_log / dt_bias decay gates, biases, landmark
+    embeddings, and depthwise 3D Conv1d kernels from weight decay under Lion8bit.
+    """
+    decay_params = []
+    decay_names = []
+    no_decay_params = []
+    no_decay_names = []
+    for p, name in zip(aux_params, aux_names):
+        if p.ndim == 2:
+            decay_params.append(p)
+            decay_names.append(name)
+        else:
+            no_decay_params.append(p)
+            no_decay_names.append(name)
+    return decay_params, no_decay_params, decay_names, no_decay_names
+
+
+def get_lr(
+    it,
+    max_steps,
+    learning_rate=1e-4,
+    min_lr=1e-5,
+    warmup_steps=50,
+    *,
+    schedule: str = "cosine",
+    decay_steps: int | None = None,
+    decay_frac: float = 0.20,
+    decay_shape: str = "cosine",
+):
+    """Learning rate schedule supporting ``cosine``, ``wsd`` (Warmup-Stable-Decay), and ``constant``."""
+    sched = str(schedule or "cosine").strip().lower()
+    if sched not in ("cosine", "wsd", "constant"):
+        raise ValueError(f"Unsupported LR schedule {schedule!r}; expected 'cosine', 'wsd', or 'constant'")
+    shape = str(decay_shape or "cosine").strip().lower()
+    if shape not in ("cosine", "linear", "rsqrt"):
+        raise ValueError(f"Unsupported LR decay_shape {decay_shape!r}; expected 'cosine', 'linear', or 'rsqrt'")
+
+    lr_max = float(learning_rate)
+    lr_min = float(min_lr)
     if max_steps <= 0:
-        return learning_rate
+        return lr_max
 
-    warmup_steps = max(1, min(warmup_steps, max_steps))
+    eff_warmup = max(0, min(int(warmup_steps), int(max_steps)))
+    if eff_warmup > 0 and it < eff_warmup:
+        return lr_max * (it + 1) / eff_warmup
 
-    if it < warmup_steps:
-        return learning_rate * (it + 1) / warmup_steps
+    if sched == "constant":
+        return lr_max
 
     if it >= max_steps:
-        return min_lr
+        return lr_min
 
-    decay_steps = max(1, max_steps - warmup_steps)
-    decay_ratio = min(1.0, (it - warmup_steps) / decay_steps)
-    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
-    return min_lr + coeff * (learning_rate - min_lr)
+    if sched == "cosine":
+        eff_decay = max(1, int(max_steps) - eff_warmup)
+        decay_ratio = min(1.0, max(0.0, (it - eff_warmup) / eff_decay))
+        coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+        return lr_min + coeff * (lr_max - lr_min)
+
+    # WSD: Warmup -> Stable plateau -> Tail decay (cosine / linear / 1 - sqrt(progress))
+    post_warmup = max(0, int(max_steps) - eff_warmup)
+    if decay_steps is not None and int(decay_steps) > 0:
+        eff_decay = min(post_warmup, int(decay_steps))
+    else:
+        frac = float(decay_frac)
+        if not (0.0 <= frac <= 1.0):
+            raise ValueError(f"decay_frac must be in [0, 1], got {decay_frac!r}")
+        eff_decay = int(round(post_warmup * frac))
+
+    if eff_decay <= 0:
+        return lr_max
+
+    stable_end = int(max_steps) - eff_decay
+    if it < stable_end:
+        return lr_max
+
+    progress = min(1.0, max(0.0, (it - stable_end) / max(1, eff_decay)))
+    if shape == "cosine":
+        coeff = 0.5 * (1.0 + math.cos(math.pi * progress))
+    elif shape == "linear":
+        coeff = 1.0 - progress
+    else:
+        coeff = max(0.0, 1.0 - math.sqrt(progress))
+    return lr_min + coeff * (lr_max - lr_min)
 
 
 def build_optimizer(
@@ -127,7 +196,9 @@ def build_optimizer(
 ):
     """Fixed optimizer: Muon for hidden 2D matrices + Lion8bit for aux params."""
     _ = weight_decay
-    betas = (0.9, 0.99)
+    beta1 = float(getattr(config, "lion_beta1", 0.9))
+    beta2 = float(getattr(config, "lion_beta2", 0.99))
+    betas = (beta1, beta2)
     muon_params, aux_params, muon_names, aux_names = split_muon_aux_params(model)
     if not muon_params:
         raise RuntimeError(
@@ -153,6 +224,9 @@ def build_optimizer(
         group["base_lr"] = config.muon_lr
         group["role"] = "muon"
 
+    aux_decay_params, aux_no_decay_params, aux_decay_names, aux_no_decay_names = (
+        split_aux_decay_params(aux_params, aux_names)
+    )
     if not aux_params:
         named_opts = [("muon", muon_opt)]
     else:
@@ -163,23 +237,44 @@ def build_optimizer(
             )
         if not hasattr(bnb.optim, "Lion8bit"):
             raise RuntimeError("bitsandbytes is installed, but bnb.optim.Lion8bit is unavailable.")
+        aux_param_groups = []
+        if aux_decay_params:
+            aux_param_groups.append(
+                {
+                    "params": aux_decay_params,
+                    "lr": learning_rate,
+                    "base_lr": learning_rate,
+                    "betas": betas,
+                    "weight_decay": float(config.muon_aux_weight_decay),
+                    "role": "aux_lion8bit_decay",
+                }
+            )
+        if aux_no_decay_params:
+            aux_param_groups.append(
+                {
+                    "params": aux_no_decay_params,
+                    "lr": learning_rate,
+                    "base_lr": learning_rate,
+                    "betas": betas,
+                    "weight_decay": 0.0,
+                    "role": "aux_lion8bit_no_decay",
+                }
+            )
         aux_opt = bnb.optim.Lion8bit(
-            aux_params,
+            aux_param_groups,
             lr=learning_rate,
             betas=betas,
-            weight_decay=config.muon_aux_weight_decay,
+            weight_decay=0.0,
             min_8bit_size=config.bnb_min_8bit_size,
         )
-        for group in aux_opt.param_groups:
-            group["base_lr"] = learning_rate
-            group["role"] = "aux_lion8bit"
         named_opts = [("muon", muon_opt), ("aux_lion8bit", aux_opt)]
 
     print(
-        f"🧲 Optimizer fixed: Muon + Lion8bit aux | "
-        f"muon_lr={config.muon_lr} | momentum={config.muon_momentum} | ns_steps={config.muon_ns_steps} | "
-        f"muon_wd={config.muon_weight_decay} | aux_wd={config.muon_aux_weight_decay} | "
-        f"bnb_min_8bit_size={config.bnb_min_8bit_size} | "
+        f"🧲 Optimizer: Muon + Lion8bit aux | "
+        f"muon_lr={config.muon_lr} | aux_lr={learning_rate} | "
+        f"momentum={config.muon_momentum} | ns_steps={config.muon_ns_steps} | "
+        f"muon_wd={config.muon_weight_decay} | aux_wd={config.muon_aux_weight_decay} (2D only, 1D/conv=0) | "
+        f"lion_betas={betas} | bnb_min_8bit_size={config.bnb_min_8bit_size} | "
         f"muon_compile={_zeropower_via_newtonschulz5_compiled is not None} | "
         f"muon_ns_dtype={MUON_NS_DTYPE} | "
         f"fullgraph={MUON_COMPILE_FULLGRAPH} | max_autotune={MUON_COMPILE_MAX_AUTOTUNE} | "
@@ -187,7 +282,8 @@ def build_optimizer(
     )
     print(
         f"   Muon params: {_param_count(muon_params)/1e6:.2f}M across {len(muon_params)} tensors | "
-        f"Aux params: {_param_count(aux_params)/1e6:.2f}M across {len(aux_params)} tensors"
+        f"Aux decay (2D): {_param_count(aux_decay_params)/1e6:.2f}M ({len(aux_decay_params)}) | "
+        f"Aux no-decay (1D/conv): {_param_count(aux_no_decay_params)/1e6:.2f}M ({len(aux_no_decay_params)})"
     )
     print(
         "   Muon sample params: "
