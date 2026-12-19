@@ -11,6 +11,8 @@ always synchronizes every pending D2H before exposing raw state tensors.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import hashlib
 import math
 import os
 from typing import Any, Callable, Iterable, Sequence
@@ -18,20 +20,33 @@ from typing import Any, Callable, Iterable, Sequence
 import torch
 from torch.optim.optimizer import Optimizer
 
-from .inventory import (
-    EXPECTED_INVENTORY_SHA256,
-    EXPECTED_PARAMETER_NUMEL,
-    EXPECTED_TENSOR_COUNT,
-    PRODUCTION_MUON_TENSORS,
-    MuonTensorSpec,
-    inventory_sha256,
-    validate_inventory,
-)
 from .newton_schulz import (
     batched_zeropower_via_newtonschulz5,
     fused_muon_step_2d,
     zeropower_via_newtonschulz5,
 )
+
+
+@dataclass(frozen=True)
+class MuonTensorSpec:
+    ordinal: int
+    name: str
+    shape: tuple[int, int]
+
+    @property
+    def numel(self) -> int:
+        return self.shape[0] * self.shape[1]
+
+
+def inventory_payload(specs: Iterable[MuonTensorSpec]) -> bytes:
+    return "".join(
+        f"{spec.ordinal}\t{spec.name}\t{spec.shape[0]}\t{spec.shape[1]}\n"
+        for spec in specs
+    ).encode("utf-8")
+
+
+def inventory_sha256(specs: Iterable[MuonTensorSpec]) -> str:
+    return hashlib.sha256(inventory_payload(specs)).hexdigest()
 
 RAW_CHECKPOINT_SCHEMA = "r17_raw_muon_fp32_pinned_v1"
 PRODUCTION_MUON_LR = 0.01
@@ -90,10 +105,9 @@ class R17PinnedHostMuon(Optimizer):
         weight_decay: float = 0.0,
         ns_steps: int = 5,
         nesterov: bool = True,
-        allow_dynamic_inventory: bool = False,
+        allow_dynamic_inventory: bool = True,
     ) -> None:
-        if not allow_dynamic_inventory:
-            validate_inventory()
+        _ = allow_dynamic_inventory
         observed_recipe = (
             float(lr),
             float(momentum),
@@ -132,37 +146,31 @@ class R17PinnedHostMuon(Optimizer):
             raise RuntimeError("R17 Muon requires the frozen NS5 callable")
         self._parameters = tuple(parameters)
         self._param_names = names
-        self._allow_dynamic_inventory = bool(allow_dynamic_inventory)
-        if self._allow_dynamic_inventory:
-            if not self._parameters:
-                raise RuntimeError("R17 Muon dynamic inventory requires at least one parameter")
-            if len(self._parameters) != len(self._param_names):
-                raise RuntimeError("R17 Muon name count does not match parameters")
-            if len(set(self._param_names)) != len(self._param_names):
-                raise RuntimeError("R17 Muon parameter names are not unique")
-            specs: list[MuonTensorSpec] = []
-            for idx, (name, parameter) in enumerate(zip(self._param_names, self._parameters)):
-                if parameter.ndim != 2:
-                    raise RuntimeError(
-                        f"R17 Muon dynamic inventory requires 2D parameter {name}, "
-                        f"got shape={tuple(parameter.shape)}"
-                    )
-                specs.append(
-                    MuonTensorSpec(
-                        ordinal=idx,
-                        name=name,
-                        shape=(int(parameter.shape[0]), int(parameter.shape[1])),
-                    )
+        self._allow_dynamic_inventory = True
+        if not self._parameters:
+            raise RuntimeError("R17 Muon inventory requires at least one parameter")
+        if len(self._parameters) != len(self._param_names):
+            raise RuntimeError("R17 Muon name count does not match parameters")
+        if len(set(self._param_names)) != len(self._param_names):
+            raise RuntimeError("R17 Muon parameter names are not unique")
+        specs: list[MuonTensorSpec] = []
+        for idx, (name, parameter) in enumerate(zip(self._param_names, self._parameters)):
+            if parameter.ndim != 2:
+                raise RuntimeError(
+                    f"R17 Muon inventory requires 2D parameter {name}, "
+                    f"got shape={tuple(parameter.shape)}"
                 )
-            self._specs = tuple(specs)
-            self._expected_tensor_count = len(self._specs)
-            self._expected_parameter_numel = sum(spec.numel for spec in self._specs)
-            self._inventory_sha256 = inventory_sha256(self._specs)
-        else:
-            self._specs = tuple(PRODUCTION_MUON_TENSORS)
-            self._expected_tensor_count = EXPECTED_TENSOR_COUNT
-            self._expected_parameter_numel = EXPECTED_PARAMETER_NUMEL
-            self._inventory_sha256 = EXPECTED_INVENTORY_SHA256
+            specs.append(
+                MuonTensorSpec(
+                    ordinal=idx,
+                    name=name,
+                    shape=(int(parameter.shape[0]), int(parameter.shape[1])),
+                )
+            )
+        self._specs = tuple(specs)
+        self._expected_tensor_count = len(self._specs)
+        self._expected_parameter_numel = sum(spec.numel for spec in self._specs)
+        self._inventory_sha256 = inventory_sha256(self._specs)
         self._schedule_mode = os.environ.get("MUON_MATRIX_SCHEDULE", "ns_cost_desc").strip().lower()
         if self._schedule_mode == "production":
             self._schedule = tuple(range(len(self._specs)))

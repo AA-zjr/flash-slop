@@ -59,12 +59,6 @@ from speed.nvfp4 import (
 )
 from speed.optim import build_optimizer, get_lr, verify_r17_optimizer_topology
 from speed.optimize import install_model_optimizations
-from speed.runtime.compile_graph import (
-    capture_slot_graphs_if_enabled,
-    capture_te_cuda_graph,
-    replay_slot_graph,
-    setup_compilation_and_graphs,
-)
 from speed.runtime.longtrain import (
     append_longtrain_metric,
     build_full_checkpoint_config,
@@ -79,14 +73,11 @@ from speed.runtime.longtrain import (
     validate_resume_if_needed,
 )
 from speed.runtime.profiling import StepProfiler, StepTimingTracker
-from speed.runtime.r20_audit import (
-    configure_r20_exact_mla8_model,
-    sample_r20_memory_budget_light,
-)
 from speed.runtime.step_ops import (
     clip_and_scale_gradients,
     log_longtrain_optimizer_step,
     log_step_interval,
+    sample_memory_budget_light,
     sync_step_metric_packet,
 )
 from speed.runtime.validation import (
@@ -146,7 +137,6 @@ def main():
     opt_summary = install_model_optimizations(
         model,
         config,
-        post_kda_hook=configure_r20_exact_mla8_model,
     )
     log_post_optimization_summary(model, config, opts, opt_summary)
     if os.environ.get("SM120_FP4_MODEL_CONSTRUCTION_ONLY", "0") == "1":
@@ -167,7 +157,6 @@ def main():
 
     start_step, resume_ckpt = resume_or_warmstart(model, optimizer, config, opts.checkpoint_path)
     verify_post_load_embedding_stats(model)
-    compiled = setup_compilation_and_graphs(model, config, opts)
 
     # 4. Tokenizer, data sources, checkpoint metadata & streaming dataloader
     tok_info = load_tokenizer(
@@ -285,8 +274,7 @@ def main():
     prefetch_sm120_fp4_weight_caches(model)
     timing = StepTimingTracker(enabled=(os.environ.get("STEP_TIMING", "0") == "1"), device=opts.device)
     profiler = StepProfiler(opts.gradient_accumulation_steps)
-    print_training_start_banner(config, opts, use_mtp_compile=compiled.use_mtp_compile)
-    capture_slot_graphs_if_enabled(compiled, model, optimizer, config, opts)
+    print_training_start_banner(config, opts, use_mtp_compile=False)
 
     # 6. Main training loop
     for batch in dataloader:
@@ -320,27 +308,6 @@ def main():
         timing_t1 = timing.now()
         timing.add("transfer", timing_t1 - timing_t0)
 
-        if (
-            opts.use_cuda_graph_model
-            and (not compiled.cuda_graph_captured)
-            and step >= 1
-            and accum_slot == 0
-        ):
-            # Clear graph-bearing locals in main()'s frame before TE captures on its private stream.
-            hidden = main_loss = mtp_loss = mtp_loss_sum = None
-            mtp_hidden = loss = None
-            loss_detached = main_loss_detached = mtp_loss_detached = None
-            last_log_time += capture_te_cuda_graph(
-                compiled, model, optimizer, config, opts, x=X, y=Y, tokenizer=tokenizer
-            )
-
-        if (
-            opts.use_torch_compile
-            and opts.use_compile_cudagraphs
-            and hasattr(torch.compiler, "cudagraph_mark_step_begin")
-        ):
-            torch.compiler.cudagraph_mark_step_begin()
-
         set_te_first_microbatch(accum_slot == 0)
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=(opts.device == "cuda")):
             with te_fp8_autocast_context():
@@ -353,26 +320,13 @@ def main():
                         with nvtx_range(
                             f"LOGICAL/CHUNK_{logical_chunk_slot + 1:02d}_OF_{logical_geometry.chunks:02d}"
                         ):
-                            if opts.kda_slot_graph and compiled.slot_captured and accum_slot != 0:
-                                hidden, logical_train_state = replay_slot_graph(
-                                    compiled, logical_chunk_slot, X, logical_train_state
-                                )
-                            else:
-                                hidden, logical_train_state = model.forward_logical_chunk(
-                                    X,
-                                    state=logical_train_state,
-                                    is_first_microbatch=(accum_slot == 0),
-                                )
-                    elif (
-                        opts.use_cuda_graph_model
-                        and compiled.cuda_graph_captured
-                        and opts.cuda_graph_cache_quantized_params
-                    ):
-                        hidden = compiled.model_compiled(X, is_first_microbatch=(accum_slot == 0))
-                    elif opts.use_cuda_graph_model and compiled.cuda_graph_captured and accum_slot == 0:
-                        hidden = compiled.model_eager_forward(X, is_first_microbatch=True)
+                            hidden, logical_train_state = model.forward_logical_chunk(
+                                X,
+                                state=logical_train_state,
+                                is_first_microbatch=(accum_slot == 0),
+                            )
                     else:
-                        hidden = compiled.model_compiled(X)
+                        hidden = model(X)
                 timing_t3 = timing.now()
                 timing.add("forward", timing_t3 - timing_t2)
 
@@ -385,81 +339,68 @@ def main():
                 if not mtp_active:
                     model._mtp_cached_tok_emb = None
 
-                replay_mtp_cutce_graph = (
-                    opts.use_cuda_graph_mtp_cutce
-                    and compiled.cuda_graph_captured
-                    and accum_slot != 0
-                )
-                if replay_mtp_cutce_graph:
-                    if compiled.mtp_cutce_graphed is None:
-                        raise RuntimeError("MTP/CutCE CUDA graph was enabled but not captured")
-                    with nvtx_range("MTP_CUTCE_GRAPH/FORWARD"):
-                        loss, main_loss, mtp_loss, mtp_valid_tokens = compiled.mtp_cutce_graphed(X, hidden, Y)
+                if CUTCE_FUSE_MAIN_MTP:
+                    if not mtp_active:
+                        raise RuntimeError(
+                            "CUTCE_FUSE_MAIN_MTP=1 requires enabled MTP with positive loss weight"
+                        )
+                    with nvtx_range("MTP/FORWARD"):
+                        mtp_hidden, mtp_targets, mtp_valid_tokens = model.compute_mtp_dense_targets(
+                            X, hidden, Y, ignore_index=-1, bos_token_id=tokenizer.bos_token_id
+                        )
+                    timing_mtp_done = timing.now()
+                    if mtp_targets.numel() == 0:
+                        raise RuntimeError("CUTCE_FUSE_MAIN_MTP=1 produced empty MTP targets")
+                    with nvtx_range("LOSS/MAIN_MTP_CUTCE"):
+                        loss, main_loss, mtp_loss = compute_main_mtp_cutce_eager(
+                            model,
+                            hidden,
+                            Y,
+                            mtp_hidden,
+                            mtp_targets,
+                            loss_backend=config.loss_backend,
+                            liger_flce_loss=liger_flce_loss,
+                            ignore_index=-1,
+                            sanity_max=config.loss_sanity_max,
+                            mtp_loss_weight=float(getattr(config, "mtp_loss_weight", 0.0)),
+                        )
                     timing_t5 = timing.now()
-                    timing.add("main_loss", timing_t5 - timing_t3)
+                    timing.add("mtp", timing_mtp_done - timing_t3)
+                    timing.add("main_loss", timing_t5 - timing_mtp_done)
                 else:
-                    if CUTCE_FUSE_MAIN_MTP:
-                        if not mtp_active:
-                            raise RuntimeError(
-                                "CUTCE_FUSE_MAIN_MTP=1 requires enabled MTP with positive loss weight"
-                            )
+                    with nvtx_range("LOSS/MAIN_CUTCE"):
+                        main_loss = compute_lm_loss_eager(
+                            model,
+                            hidden,
+                            Y,
+                            loss_backend=config.loss_backend,
+                            liger_flce_loss=liger_flce_loss,
+                            ignore_index=-1,
+                            sanity_max=config.loss_sanity_max,
+                        )
+                    timing_t4 = timing.now()
+                    timing.add("main_loss", timing_t4 - timing_t3)
+                    if mtp_active:
                         with nvtx_range("MTP/FORWARD"):
-                            mtp_hidden, mtp_targets, mtp_valid_tokens = compiled.mtp_forward(
+                            mtp_hidden, mtp_targets, mtp_valid_tokens = model.compute_mtp_dense_targets(
                                 X, hidden, Y, ignore_index=-1, bos_token_id=tokenizer.bos_token_id
                             )
-                        timing_mtp_done = timing.now()
-                        if mtp_targets.numel() == 0:
-                            raise RuntimeError("CUTCE_FUSE_MAIN_MTP=1 produced empty MTP targets")
-                        with nvtx_range("LOSS/MAIN_MTP_CUTCE"):
-                            loss, main_loss, mtp_loss = compute_main_mtp_cutce_eager(
-                                model,
-                                hidden,
-                                Y,
-                                mtp_hidden,
-                                mtp_targets,
-                                loss_backend=config.loss_backend,
-                                liger_flce_loss=liger_flce_loss,
-                                ignore_index=-1,
-                                sanity_max=config.loss_sanity_max,
-                                mtp_loss_weight=float(getattr(config, "mtp_loss_weight", 0.0)),
-                            )
-                        timing_t5 = timing.now()
-                        timing.add("mtp", timing_mtp_done - timing_t3)
-                        timing.add("main_loss", timing_t5 - timing_mtp_done)
-                    else:
-                        with nvtx_range("LOSS/MAIN_CUTCE"):
-                            main_loss = compute_lm_loss_eager(
-                                model,
-                                hidden,
-                                Y,
-                                loss_backend=config.loss_backend,
-                                liger_flce_loss=liger_flce_loss,
-                                ignore_index=-1,
-                                sanity_max=config.loss_sanity_max,
-                            )
-                        timing_t4 = timing.now()
-                        timing.add("main_loss", timing_t4 - timing_t3)
-                        if mtp_active:
-                            with nvtx_range("MTP/FORWARD"):
-                                mtp_hidden, mtp_targets, mtp_valid_tokens = compiled.mtp_forward(
-                                    X, hidden, Y, ignore_index=-1, bos_token_id=tokenizer.bos_token_id
+                        if mtp_targets.numel() > 0:
+                            with nvtx_range("MTP/CUTCE"):
+                                mtp_loss_sum = compute_lm_loss_eager(
+                                    model,
+                                    mtp_hidden,
+                                    mtp_targets,
+                                    loss_backend=config.loss_backend,
+                                    liger_flce_loss=liger_flce_loss,
+                                    ignore_index=-1,
+                                    sanity_max=config.loss_sanity_max,
+                                    reduction="sum",
                                 )
-                            if mtp_targets.numel() > 0:
-                                with nvtx_range("MTP/CUTCE"):
-                                    mtp_loss_sum = compute_lm_loss_eager(
-                                        model,
-                                        mtp_hidden,
-                                        mtp_targets,
-                                        loss_backend=config.loss_backend,
-                                        liger_flce_loss=liger_flce_loss,
-                                        ignore_index=-1,
-                                        sanity_max=config.loss_sanity_max,
-                                        reduction="sum",
-                                    )
-                                mtp_loss = mtp_loss_sum / mtp_valid_tokens.clamp_min(1).to(mtp_loss_sum.dtype)
-                        timing_t5 = timing.now()
-                        timing.add("mtp", timing_t5 - timing_t4)
-                        loss = main_loss + float(getattr(config, "mtp_loss_weight", 0.0)) * mtp_loss
+                            mtp_loss = mtp_loss_sum / mtp_valid_tokens.clamp_min(1).to(mtp_loss_sum.dtype)
+                    timing_t5 = timing.now()
+                    timing.add("mtp", timing_t5 - timing_t4)
+                    loss = main_loss + float(getattr(config, "mtp_loss_weight", 0.0)) * mtp_loss
 
         loss_weight = float(batch_valid_tokens)
         loss_detached = loss.detach().float() * loss_weight
@@ -559,7 +500,7 @@ def main():
                 reset_sm120_fp4_accumulated_grads(model)
                 prefetch_sm120_fp4_weight_caches(model)
                 record_loop_graph_probe_step(model)
-                memory_report = sample_r20_memory_budget_light()
+                memory_report = sample_memory_budget_light()
             timing_t10 = timing.now()
             timing.add("optim", timing_t10 - timing_t9)
 

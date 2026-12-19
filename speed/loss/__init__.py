@@ -60,6 +60,7 @@ from .linear_ce import (
 LOSS_SOURCE_FILES: tuple[str, ...] = (
     "speed/loss/__init__.py",
     "speed/loss/backends.py",
+    "speed/loss/dense_mask.py",
     "speed/loss/fused_chunked_ce.py",
     "speed/loss/linear_ce.py",
 )

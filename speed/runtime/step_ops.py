@@ -368,3 +368,23 @@ def log_longtrain_optimizer_step(
         "interval": interval_metrics,
     })
     return current_data_counters
+
+
+def sample_memory_budget_light() -> dict[str, Any]:
+    """Allocator-only CUDA memory sample without a driver mem_get_info call."""
+    if not torch.cuda.is_available():
+        return {
+            "current_allocated_gib": 0.0,
+            "current_reserved_gib": 0.0,
+            "peak_allocated_gib": 0.0,
+            "peak_reserved_gib": 0.0,
+            "light_sample": True,
+        }
+    device = torch.device("cuda:0")
+    return {
+        "current_allocated_gib": torch.cuda.memory_allocated(device) / 1024**3,
+        "current_reserved_gib": torch.cuda.memory_reserved(device) / 1024**3,
+        "peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 1024**3,
+        "peak_reserved_gib": torch.cuda.max_memory_reserved(device) / 1024**3,
+        "light_sample": True,
+    }

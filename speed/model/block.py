@@ -222,18 +222,7 @@ class Block(nn.Module):
                 x = resolve_residual(res_req, x, where=f"{self._profile_prefix()}/forward")
 
         if checkpoint_mlp and self.training:
-            if attn_out is not None:
-                x = x + attn_out
-            if self.is_kda_layer or self.is_mtp_block:
-                raise RuntimeError("R20 MLP checkpoint scope escaped trunk MLA")
-            from speed.runtime.r20_audit import r20_mla_mlp_checkpoint
-
-            x = r20_mla_mlp_checkpoint(
-                activation_checkpoint,
-                self._mlp_residual,
-                x,
-                layer_idx=self.layer_idx,
-            )
+            raise RuntimeError("Whole-MLA-MLP outer checkpointing is disabled in production")
         elif self._should_checkpoint_fp8_mlp(x):
             if attn_out is not None:
                 x = x + attn_out

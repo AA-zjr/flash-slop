@@ -111,6 +111,7 @@ def test_mla_landmark_bshd_fwd_dq_dkdv_parity(seq_len: int, monkeypatch: pytest.
     )
 
     monkeypatch.delenv("MLA_DKDV_CONFIG", raising=False)
+    monkeypatch.delenv("MLA_DKDV_HOIST_DP", raising=False)
     monkeypatch.setenv("MLA_REQUIRE_DKDV_QT64", "1")
     get_mla_pipeline_stats(reset=True)
 
@@ -148,6 +149,7 @@ def test_mla_landmark_bshd_fwd_dq_dkdv_parity(seq_len: int, monkeypatch: pytest.
 
     stats = get_mla_pipeline_stats()
     assert stats["dkdv_qt64_hits"] >= 1, f"Expected QT=64 fast path hit on pinned Triton 3.6.0, got {stats}"
+    assert stats["dkdv_hoist_dp_hits"] >= 1, f"Expected HOIST_DP=True fast path hit on pinned Triton 3.6.0, got {stats}"
     assert stats["fallback_hits"] == 0, f"Unexpected MLA fallback: {stats}"
 
     # Independent FP32 PyTorch reference autograd

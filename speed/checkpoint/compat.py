@@ -241,19 +241,12 @@ def _r29_gpu_qualification_stamp_matches_current(
     if not isinstance(sig, dict):
         return False, "qualification stamp has no signature"
 
-    split_bins = sorted(
-        list((root / "speed" / "lib").glob("sm120_kda_split_conv_bwd_ext*.so"))
-        + list((root / "speed" / "build" / "split_conv").glob("sm120_kda_split_conv_bwd_ext*.so"))
-    )
-    split_bin = split_bins[0] if len(split_bins) == 1 else None
-    cpp = root / "speed" / "src" / "split_conv" / "sm120_kda_split_conv_bwd.cpp"
-    cu = root / "speed" / "src" / "split_conv" / "sm120_kda_split_conv_bwd.cu"
     expected = {
         "train_sha256": str(code_sha256),
-        "split_cpp_sha256": sha256_file(cpp) if cpp.is_file() else "unavailable",
-        "split_cu_sha256": sha256_file(cu) if cu.is_file() else "unavailable",
-        "split_binary_name": split_bin.name if split_bin is not None else None,
-        "split_binary_sha256": sha256_file(split_bin) if split_bin is not None else None,
+        "split_cpp_sha256": "unavailable",
+        "split_cu_sha256": "unavailable",
+        "split_binary_name": None,
+        "split_binary_sha256": None,
         "torch": str(torch.__version__),
         "torch_cuda": str(torch.version.cuda),
         "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,

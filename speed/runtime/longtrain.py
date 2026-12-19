@@ -90,7 +90,6 @@ from speed.optimize import OPTIMIZE_SOURCE_FILES
 from speed.rmsnorm import RMSNORM_SOURCE_FILES, TE_RMSNORM_BACKEND
 from speed.runtime import RUNTIME_SOURCE_FILES
 from speed.runtime.bootstrap import REPO_ROOT, is_long_train
-from speed.runtime.r20_audit import reset_r20_runtime_audit
 from speed.runtime.validation import TrainOptions, parse_csv_floats
 
 _LONGTRAIN_STOP_REQUESTED = False
@@ -150,7 +149,6 @@ def restore_longtrain_runtime_step(step: int, state: dict[str, Any] | None = Non
     step = int(step)
     reset_exact_kda_tracker(step)
     reset_nvfp4_audit_state(step)
-    reset_r20_runtime_audit(step)
     if state is not None:
         for key in ("step", "exact_kda_optimizer_step", "mlp_audit_step", "muon_steps"):
             if int(state.get(key, step)) != step:

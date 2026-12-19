@@ -849,8 +849,6 @@ def setup_repo_paths(repo_root: Path) -> dict[str, Any]:
     }
 
     overlay_fla = repo_root / "speed" / "overlays" / "fla"
-    overlay_cutce = repo_root / "speed" / "overlays" / "cutce"
-    overlay_flash = repo_root / "speed" / "overlays" / "flash"
     local_fla_dir = repo_root / "fla"
 
     overlay_init = overlay_fla / "fla" / "__init__.py"
@@ -873,22 +871,9 @@ def setup_repo_paths(repo_root: Path) -> dict[str, Any]:
             )
 
     ordered_paths = [str(repo_root)]
-    prefer_cutce_overlay = (
-        os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1"
-        and (
-            os.environ.get("CUTCE_USE_OVERLAY", "auto").strip().lower() == "1"
-            or os.environ.get("CUTCE_REQUIRE_SM120_STATIC", "0") == "1"
-        )
-    )
-    for d in (overlay_fla, overlay_flash, local_fla_dir):
+    for d in (overlay_fla, local_fla_dir):
         if d.is_dir():
             ordered_paths.append(str(d))
-    if overlay_cutce.is_dir() and os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1":
-        if prefer_cutce_overlay:
-            ordered_paths.insert(2, str(overlay_cutce))
-        elif str(overlay_cutce) not in sys.path:
-            # Prefer official PyPI cut-cross-entropy on ALL GPUs (incl. SM120); keep overlay as tail fallback
-            sys.path.append(str(overlay_cutce))
     for p in reversed(ordered_paths):
         if p in sys.path:
             sys.path.remove(p)

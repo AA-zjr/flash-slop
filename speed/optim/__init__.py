@@ -8,16 +8,13 @@ from .composite import (
     get_lr,
     split_muon_aux_params,
 )
-from .inventory import (
-    PRODUCTION_MUON_TENSORS,
-    inventory_sha256,
-    validate_inventory,
-)
 from .muon_offload import (
+    MuonTensorSpec,
     R17PinnedHostMuon,
     R22_MUON_GROUP_MAX_MIN_DIM,
     R22_MUON_GROUP_SIZE,
     RAW_CHECKPOINT_SCHEMA,
+    inventory_sha256,
     muon_group_size_for_shape,
     prefetch_r17_muon_h2d,
     prepare_r17_muon_checkpoint,
@@ -33,7 +30,6 @@ from .newton_schulz import (
 OPTIM_SOURCE_FILES = (
     "speed/optim/__init__.py",
     "speed/optim/composite.py",
-    "speed/optim/inventory.py",
     "speed/optim/muon_offload.py",
     "speed/optim/newton_schulz.py",
 )
@@ -41,7 +37,7 @@ OPTIM_SOURCE_FILES = (
 __all__ = [
     "OPTIM_SOURCE_FILES",
     "CompositeOptimizer",
-    "PRODUCTION_MUON_TENSORS",
+    "MuonTensorSpec",
     "R17PinnedHostMuon",
     "R22_MUON_GROUP_MAX_MIN_DIM",
     "R22_MUON_GROUP_SIZE",
@@ -56,7 +52,6 @@ __all__ = [
     "prepare_r17_muon_checkpoint",
     "r17_muon_diagnostics",
     "split_muon_aux_params",
-    "validate_inventory",
     "verify_r17_optimizer_topology",
     "zeropower_via_newtonschulz5",
 ]

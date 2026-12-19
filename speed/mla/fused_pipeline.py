@@ -927,10 +927,10 @@ if _HAS_TRITON:
         SCALE: tl.constexpr,
         HOIST_DP: tl.constexpr = False,
     ):
-        """Zero-spill QT=64/32 W=4 dK/dV kernel (HOIST_DP=True @ QT=64 Triton <3.6: 221 regs, 0 spills):
+        """Zero-spill QT=64/32 W=4 dK/dV kernel (HOIST_DP=True @ QT=64 Triton <=3.6: 220 regs, 0 spills on sm_120a):
         - Reads contiguous DO_BHTD (free from _fused_gate_bwd_kernel) + pre-transposed kt/vt
-        - Single LSE_log2 + FFMA logit scaling; HOIST_DP=True hoists dp=do@vt & reuses pdp=p*dp,
-          while HOIST_DP=False serializes lifetimes for 0 spills on Triton >=3.6
+        - Single LSE_log2 + FFMA logit scaling; HOIST_DP=True hoists dp=do@vt & reuses pdp=p*dp
+          (0 spills on Triton <=3.6), while HOIST_DP=False serializes lifetimes as fallback for Triton >=3.7
         - Writes dK_nope & dV directly into dKV [B, T, H, 112] (zero pack_bwd!) and
           dK_rope into [B, H, T, 16] partial (zero atomics; reduced inside dual-RMSNorm bwd).
         """

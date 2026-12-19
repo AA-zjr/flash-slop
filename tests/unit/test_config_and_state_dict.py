@@ -317,14 +317,19 @@ def test_mla_dkdv_qt64_default_on_pinned_triton_360_and_fail_closed(
         _resolve_dkdv_default_cfg(None, cc_major=12, triton_version=(3, 6))
 
     # HOIST_DP auto / 0 / 1 / invalid
+    # On pinned Triton 3.6.0 (and <=3.6) + SM80+, QT=64 MUST enable HOIST_DP=True (REG=220, 0 spills)
     monkeypatch.delenv("MLA_DKDV_CONFIG", raising=False)
     monkeypatch.delenv("MLA_REQUIRE_DKDV_QT64", raising=False)
-    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 6)) is False
-    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 5)) is True
-    monkeypatch.setenv("MLA_DKDV_HOIST_DP", "1")
     assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 6)) is True
+    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=8, triton_version=(3, 5)) is True
+    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 7)) is False
+    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 9)) is False
+    assert _resolve_dkdv_hoist_dp(None, 32, cc_major=12, triton_version=(3, 6)) is False
+    monkeypatch.setenv("MLA_DKDV_HOIST_DP", "1")
+    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 9)) is True
     assert _resolve_dkdv_hoist_dp(None, 32, cc_major=12, triton_version=(3, 6)) is False
     monkeypatch.setenv("MLA_DKDV_HOIST_DP", "0")
+    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 6)) is False
     assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 5)) is False
     monkeypatch.setenv("MLA_DKDV_HOIST_DP", "bogus")
     with pytest.raises(ValueError, match="MLA_DKDV_HOIST_DP"):

@@ -19,7 +19,6 @@ from .chunk_gdn2 import (
     fla_chunk_gdn2,
     fla_fused_recurrent_gdn2,
 )
-from .decode_graph import GraphedGDN2Decode, graph_gdn2_decode
 from .frontend_fusion import (
     export_unfused_frontend,
     fuse_gdn2_frontend,
@@ -65,8 +64,6 @@ __all__ = [
     "fuse_gdn2_frontend",
     "install_fused_gdn2_frontends",
     "export_unfused_frontend",
-    "GraphedGDN2Decode",
-    "graph_gdn2_decode",
     *_LAZY.keys(),
 ]
 

@@ -214,8 +214,8 @@ if triton is not None:
                 ds=p*(dp-delta[:,None])
                 dk+=tl.dot(tl.trans(ds.to(q.dtype)),q,allow_tf32=False)
         # Every strictly later query block treats this block as historical.
-        # HOIST_DP=True overlaps do/dp with exp2 and reuses pdp on Triton <3.6;
-        # HOIST_DP=False serializes lifetimes (s -> p -> do -> dv -> dp -> delta -> ds -> dk) for 0 spills on Triton >=3.6.
+        # HOIST_DP=True overlaps do/dp with exp2 and reuses pdp on Triton <=3.6 (REG=220, 0 spills on SM120 / Triton 3.6.0);
+        # HOIST_DP=False serializes lifetimes (s -> p -> do -> dv -> dp -> delta -> ds -> dk) as fallback for Triton >=3.7.
         start = tl.maximum(0, (kb - PREFIX + 1) * BLK) if HAS_PREFIX else (kb + 1) * BLK
         for row_start in range(start,NQ,QT):
             rows=row_start+qr
@@ -324,9 +324,9 @@ def _resolve_dkdv_default_cfg(
         tver = _triton_version_tuple() if triton_version is None else (int(triton_version[0]), int(triton_version[1]))
         # On pinned Triton 3.6.0 (and <=3.6), QT=64 W=4 S=2 eliminates the 2x
         # warp-replicated HMMA bug on QT=32 (warpsPerCTA=[4,1], M=32 < 4*16=64:
-        # 96 vs 64 HMMA/iter -> 1.48x faster dKdV, ~96 ms/step E2E gain on RTX 5090,
-        # STACK=16B / 0 inner-loop spills). Only Triton >= 3.7 (e.g. 3.9 nightly)
-        # regresses to 42-56 spills at QT=64.
+        # 96 vs 64 HMMA/iter -> 1.48x faster dKdV, ~96 ms/step E2E gain on RTX 5090;
+        # paired with HOIST_DP=True -> REG=220 / STACK=0B / 0 spills). Only Triton >= 3.7
+        # (e.g. 3.9 nightly) regresses to 42-56 spills at QT=64.
         if major >= 8 and tver <= (3, 6):
             cfg = (64, 4, 2)
         else:
@@ -358,7 +358,10 @@ def _resolve_dkdv_hoist_dp(
         raise ValueError(f"MLA_DKDV_HOIST_DP must be auto|0|1, got {raw!r}")
     major = _cuda_major(device) if cc_major is None else int(cc_major)
     tver = _triton_version_tuple() if triton_version is None else (int(triton_version[0]), int(triton_version[1]))
-    return int(qt) == 64 and major >= 8 and tver < (3, 6)
+    # Empirical RTX 5090 (sm_120a, pinned Triton 3.6.0) cuobjdump + isolated probe:
+    # HOIST_DP=True gives REG=220, STACK=0B, 0 spills (~4.7% faster dKdV, ~9.7 ms/step E2E),
+    # whereas HOIST_DP=False hits REG=255, STACK=16B, 4 spills.
+    return int(qt) == 64 and major >= 8 and tver <= (3, 6)
 
 
 def _split_launch_configs(q,k,v,out,do,block_size):

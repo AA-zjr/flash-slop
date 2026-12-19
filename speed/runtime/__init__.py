@@ -27,10 +27,8 @@ from .bootstrap import (
 RUNTIME_SOURCE_FILES: tuple[str, ...] = (
     "speed/runtime/__init__.py",
     "speed/runtime/bootstrap.py",
-    "speed/runtime/compile_graph.py",
     "speed/runtime/longtrain.py",
     "speed/runtime/profiling.py",
-    "speed/runtime/r20_audit.py",
     "speed/runtime/step_ops.py",
     "speed/runtime/validation.py",
 )

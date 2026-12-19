@@ -154,19 +154,7 @@ def _should_prefer_cutce_overlay() -> bool:
 
 
 _bundled_cutce_overlay = Path(__file__).resolve().parents[1] / "overlays" / "cutce"
-_has_bundled_cutce_overlay = (
-    _bundled_cutce_overlay / "cut_cross_entropy" / "__init__.py"
-).is_file()
-_overlay_str = str(_bundled_cutce_overlay)
-
-if _has_bundled_cutce_overlay and _should_prefer_cutce_overlay():
-    if _overlay_str not in sys.path:
-        sys.path.insert(0, _overlay_str)
-elif _has_bundled_cutce_overlay and os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1":
-    # Prefer official PyPI cut-cross-entropy (faster tile-lock BF16 bwd on non-SM120),
-    # keeping bundled overlay at the tail as an automatic zero-dep fallback.
-    if _overlay_str not in sys.path:
-        sys.path.append(_overlay_str)
+_has_bundled_cutce_overlay = False
 
 CUTCE_ZERO_SPILL_PATCHED: bool = False
 CUTCE_ZERO_SPILL_CONFIG: str | None = None
@@ -342,7 +330,7 @@ if USE_CUT_CE:
         # masks ignored labels + zeroes ignored hidden rows (prevents NaN*0 poisoning)
         # without host scalar reads or dynamic compaction.
         try:
-            from speed.losses.dense_mask import prepare_dense_inputs, reduce_dense_losses
+            from .dense_mask import prepare_dense_inputs, reduce_dense_losses
 
             def _dense_ignore_pypi_adapter(
                 e: Any,

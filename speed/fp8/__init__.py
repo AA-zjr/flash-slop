@@ -1,10 +1,5 @@
 from __future__ import annotations
 
-from .compile_islands import (
-    compile_dense_mlp_inplace,
-    compile_fp8_attention_linears_inplace,
-    module_contains_te_linear,
-)
 from .compressed_mlp import (
     bf16_bias_wgrad_inplace_or_return,
     bf16_mm_wgrad_inplace_or_return,
@@ -73,7 +68,6 @@ FP8_SOURCE_FILES: tuple[str, ...] = (
     "speed/fp8/compressed_mlp.py",
     "speed/fp8/modules.py",
     "speed/fp8/converter.py",
-    "speed/fp8/compile_islands.py",
 )
 
 __all__ = [
@@ -98,8 +92,6 @@ __all__ = [
     "can_use_compressed_fp8_mlp",
     "can_use_fused_gdn2_te_frontend",
     "build_te_fp8_recipe",
-    "compile_dense_mlp_inplace",
-    "compile_fp8_attention_linears_inplace",
     "compressed_fp8_mlp_apply",
     "configure_fp8_runtime",
     "gdn2_rmsnorm_bf16_fp8_nograd_fwd",
@@ -123,7 +115,6 @@ __all__ = [
     "is_te_fused_norm_linear",
     "is_te_linear",
     "is_te_padded_linear",
-    "module_contains_te_linear",
     "parent_module_for_fqn",
     "register_first_microbatch_listener",
     "require_te_fp8_state_export",

@@ -676,36 +676,12 @@ def install_fp8_optimizations(
     compile_options: dict[str, Any] | None = None,
     compile_dynamic: bool = False,
 ) -> dict[str, Any]:
-    """End-to-end TE FP8 installation: conversion, precision contract, optional compile islands."""
+    """End-to-end TE FP8 installation: conversion and precision contract verification."""
+    _ = (compile_options, compile_dynamic)
     apply_fp8_training_if_enabled(model, config)
     coverage = verify_fp8_precision_contract(model, config)
-    compiled_attn = None
-    compiled_mlp = None
-    if compile_options is not None:
-        from .compile_islands import (
-            compile_dense_mlp_inplace,
-            compile_fp8_attention_linears_inplace,
-        )
-
-        if bool(getattr(config, "compile_fp8_attention_linears", False)):
-            compiled_attn = compile_fp8_attention_linears_inplace(
-                model,
-                compile_options,
-                compile_dynamic=compile_dynamic,
-                scope=str(getattr(config, "compile_fp8_attention_scope", "mla")).lower(),
-            )
-        if bool(getattr(config, "compile_dense_mlp", False)):
-            compiled_mlp = compile_dense_mlp_inplace(
-                model,
-                compile_options,
-                compile_dynamic=compile_dynamic,
-                include_mtp=bool(getattr(config, "compile_dense_mlp_include_mtp", False)),
-                fullgraph=bool(getattr(config, "compile_dense_mlp_fullgraph", True)),
-                fp8_policy=str(getattr(config, "compile_dense_mlp_fp8_policy", "skip")).lower(),
-                static_tokens=int(getattr(config, "compile_dense_mlp_static_tokens", 0)),
-            )
     return {
         "coverage": coverage,
-        "compiled_attn": compiled_attn,
-        "compiled_mlp": compiled_mlp,
+        "compiled_attn": None,
+        "compiled_mlp": None,
     }

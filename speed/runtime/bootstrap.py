@@ -142,7 +142,6 @@ LOCKED_OPTIMIZER_ENV: dict[str, str] = {
 }
 
 LOCKED_MTP_ENV: dict[str, str] = {
-    "MTP_FP8_AB_MODE": "0",
     "FP8_INCLUDE_MTP": "1",
     "MTP_PAD_TO_MULTIPLE": "16384",
 }
@@ -334,7 +333,6 @@ def apply_production_defaults(root: Path | None = None) -> None:
     is_gdn2_mixer = os.environ.get("KDA_MIXER", "gdn2").strip().lower() == "gdn2"
 
     fixed: dict[str, str] = {
-        "KDA_GPU_IS_EXCLUSIVE": "1",
         "CUDA_VISIBLE_DEVICES": "0",
         "CUDA_GRAPH_MODEL": "0",
         "MICRO_BATCH_SIZE": "1",
@@ -360,25 +358,20 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "R28_MLA_MLP_OUTER_CHECKPOINT": "0",
         "R29_SPLIT_CONV_BWD": "0",
         "R29_FUSED_FC1_SILU_FP4": "0",
-        "SM120_SPLIT_CONV_EXTENSION_DIR": str(speed / "lib"),
         "R26_KDA_MEMO_RECOMPUTE_LAYERS": "",
         "R27_PACK_KDA_TRI_MEMO": "1",
         "CHECKPOINT_USE_REENTRANT": "0",
         "CHECKPOINT_PRESERVE_RNG_STATE": "0",
         "CHECKPOINT_DETERMINISM_CHECK": "none",
-        "KDA_CHECKPOINT_SCOPE_EXPERIMENT": "attention",
         "KDA_CHECKPOINT_SCOPE": "attention",
         "KDA_BLOCK_CHECKPOINT": "auto" if fp8_default_on else "1",
         "KDA_BLOCK_CHECKPOINT_STRIDE": "auto" if fp8_default_on else "1",
         "KDA_BLOCK_CHECKPOINT_OFFSET": "0",
         "KDA_STRIDED_UNCHECKPOINTED": "1",
-        "SM120_FP4_MTP_CHECKPOINT_SCOPE": "off",
-        "MTP_CHECKPOINT_SCOPE_EXPERIMENT": "off",
         "MTP_CHECKPOINT_BLOCK": "0",
         "MTP_ENABLED": "1",
         "MTP_DEPTH": "1",
         "MTP_LOSS_WEIGHT": "0.1",
-        "MTP_FP8_AB_MODE": "0",
         "FP8_INCLUDE_MTP": "1",
         "MTP_PAD_TO_MULTIPLE": "16384",
         "MTP_COMPILE": "0",
@@ -569,8 +562,6 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "KDA_REQUIRE_DELTA_BV16": "0" if is_gdn2_mixer else "1",
         "KDA_RTX5090_STATIC": "0" if is_gdn2_mixer else "1",
         "KDA_REQUIRE_RTX5090_POLICY": "0" if is_gdn2_mixer else "1",
-        "KDA_REQUIRE_RTX5090_STATIC": "0",
-        "KDA_D128_OPERATOR_AB_MODE": "0" if is_gdn2_mixer else "1",
         "KDA_DELTA_BWD_D128_STAGES": "0" if is_gdn2_mixer else "2",
         "KDA_GLA_FWD_D128_EMPTY_OUTPUT": "0" if is_gdn2_mixer else "1",
         "KDA_FUSED_GATE_CUMSUM_BWD_D128": "0" if is_gdn2_mixer else "1",
@@ -585,12 +576,10 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "KDA_REQUIRE_FUSED_CONV_L2NORM_D128": "1",
         "KDA_LOGICAL_FUSED_CONV": "1",
         "KDA_LOGICAL_A_MEMO": "0",
-        "KDA_D128_HISTORICAL_SOURCE_AB_MODE": "0",
         "FLA_TILELANG": "1",
         "FLA_REQUIRE_TILELANG": "1",
         "FLA_USE_TMA": "0",
         "FLA_DISABLE_BACKEND_DISPATCH": "0",
-        "FLA_BACKEND_AB_MODE": "0",
         "FLA_BACKEND_LOG": "1",
         "KDA_REQUIRE_FLA": "1",
         "KDA_REQUIRE_GATE_BETA_FUSION": "1",
@@ -598,7 +587,6 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "TRITON_REQUIRE_VERSION": PINNED_TRITON_VERSION,
         "CUTCE_BLOCKMAX_AB_MODE": "1",
         "CUTCE_SM120_BLOCKMAX_PREFILTER": "1",
-        "CUTCE_FUSION_AB_MODE": "0",
         "CUTCE_REQUIRE_SM120_STATIC": "0",
         "CUTCE_ALLOW_LEGACY_OVERLAY": "0",
         "CUTCE_REQUIRED_SM120_TUNING_ID": "rtx5090-b16384-v128256-d1280-bf16-v2",
@@ -617,8 +605,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "LOSS_VALIDATION_ATOL": "0.05",
         "LOSS_VALIDATION_RTOL": "0.01",
         "LOSS_SANITY_MAX": "50.0",
-        "FLASH_ATTN_SM120_AB_MODE": "1",
-        "FLASH_ATTN_REQUIRE_SM120_TUNE": "1",
+        "FLASH_ATTN_REQUIRE_SM120_TUNE": "0",
         "FP8_ENABLED": "1" if fp8_default_on else "0",
         "SM120_FP4_ENABLED": "0" if fp8_default_on else "1",
         "FP8_MLP_CHECKPOINT": "auto",
@@ -689,22 +676,16 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "SEED": "1234",
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "SM120_NVFP4_EXTENSION_DIR": str(speed / "lib"),
         "KDA_D128_OVERLAY": str(speed / "overlays" / "fla"),
-        "CUTCE_BLOCKMAX_OVERLAY": str(speed / "overlays" / "cutce"),
-        "FLASH_ATTN_SM120_OVERLAY": str(speed / "overlays" / "flash"),
     }
     fixed.update(LOCKED_OPTIMIZER_ENV)
     fixed.update(LOCKED_MTP_ENV)
     fixed.update(mode_profiles[mode])
 
-    fixed.setdefault("CODE_DATA_PATH", str((Path.cwd() / "data" / "code").resolve()))
-    fixed.setdefault("WEB_DATA_PATH", str((Path.cwd() / "data" / "web").resolve()))
-    fixed.setdefault("MATH_DATA_PATH", str((Path.cwd() / "data" / "math").resolve()))
     fixed.setdefault("STRUCTURED_DATA_PATH", resolve_default_structured_data_path(resolved_root))
 
     caller_overrides = {
-        "CODE_DATA_PATH", "WEB_DATA_PATH", "MATH_DATA_PATH", "STRUCTURED_DATA_PATH", "TOKENIZER",
+        "STRUCTURED_DATA_PATH", "TOKENIZER",
         "RAW_DATA_SOURCES", "DATALOADER_NUM_WORKERS", "DATALOADER_PREFETCH_FACTOR",
         "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY", "LOOP_STEPS",
         "NSYS_CAPTURE", "NSYS_NVTX", "TORCH_PROFILE",
@@ -724,7 +705,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "MUON_TRITON_FUSED", "MUON_REQUIRE_TRITON_FUSED",
         "MUON_NS_ALGO", "MUON_TURBO_STEPS", "MUON_MATRIX_SCHEDULE",
         "GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE", "MTP_CHECKPOINT_BLOCK",
-        "FLA_TILELANG", "FLA_REQUIRE_TILELANG", "FLA_REQUIRE_VERSION", "TRITON_REQUIRE_VERSION", "FLA_DISABLE_BACKEND_DISPATCH", "FLA_BACKEND_AB_MODE",
+        "FLA_TILELANG", "FLA_REQUIRE_TILELANG", "FLA_REQUIRE_VERSION", "TRITON_REQUIRE_VERSION", "FLA_DISABLE_BACKEND_DISPATCH",
         "FUSED_MLP",
         "SM120_FP4_PARALLEL_WGRAD", "CUDA_GRAPH_MODEL",
         "FP8_ENABLED", "FP8_SCOPE", "FP8_INCLUDE_MTP", "FP8_MLP_CHECKPOINT",
@@ -808,10 +789,8 @@ def apply_production_defaults(root: Path | None = None) -> None:
                 pass
 
     if LONG_TRAIN:
-        os.environ.setdefault("FRESH_RUN", "0")
         os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "1")
     else:
-        os.environ.setdefault("FRESH_RUN", "1")
         os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "0")
 
 
@@ -850,36 +829,15 @@ def bootstrap_package_paths(root: Path | None = None) -> None:
         except Exception:
             source_site = ""
 
-    prefer_cutce_overlay = (
-        os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1"
-        and (
-            os.environ.get("CUTCE_USE_OVERLAY", "auto").strip().lower() == "1"
-            or os.environ.get("CUTCE_REQUIRE_SM120_STATIC", "0") == "1"
-        )
-    )
     desired = [
         speed / "overlays" / "fla",
-        speed / "overlays" / "flash",
-        speed / "lib",
     ]
-    if prefer_cutce_overlay:
-        desired.insert(1, speed / "overlays" / "cutce")
     if source_site:
         desired.append(Path(source_site))
     for path in reversed(desired):
         raw = str(path)
         if raw not in sys.path:
             sys.path.insert(0, raw)
-    if (not prefer_cutce_overlay) and os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1":
-        raw_cutce = str(speed / "overlays" / "cutce")
-        if raw_cutce not in sys.path:
-            sys.path.append(raw_cutce)
-
-    os.environ.setdefault(
-        "FLASH_ATTN_SM120_REQUIRED_MARKER", str(speed / "overlays" / "flash")
-    )
-    os.environ.setdefault("FLASH_ATTN_SM120_FWD64_CONFIG", "m64n64")
-    os.environ.setdefault("FLASH_ATTN_SM120_BWD64_CONFIG", "m128n64_qreg")
 
 
 def acquire_gpu_lock() -> None:
@@ -918,11 +876,6 @@ def acquire_gpu_lock() -> None:
 
 def prepare_run_controls() -> None:
     """Resolve current run controls without any legacy launcher contract."""
-    for name in ("CODE_DATA_PATH", "WEB_DATA_PATH", "MATH_DATA_PATH"):
-        value = os.environ.get(name, "").strip()
-        if not value:
-            raise RuntimeError(f"Training requires {name}")
-
     removed = []
     for name in FORBIDDEN_RUNTIME_ENV:
         if name in os.environ:
@@ -951,7 +904,6 @@ def prepare_run_controls() -> None:
         os.environ["MAX_STEPS"] = str(total_steps)
         os.environ["CHECKPOINT_INTERVAL"] = str(checkpoint_interval)
         os.environ["SAVE_FINAL_CHECKPOINT"] = "1"
-        os.environ["FRESH_RUN"] = "0"
         os.environ["CHECKPOINT_PATH"] = checkpoint_path
         os.environ["FINAL_CHECKPOINT_PATH"] = os.environ.get(
             "LONG_TRAIN_FINAL_CHECKPOINT_PATH", checkpoint_path + ".final"
@@ -970,7 +922,6 @@ def prepare_run_controls() -> None:
             raise RuntimeError("MAX_STEPS must be > 0")
         os.environ["MAX_STEPS"] = str(max_steps)
         os.environ.setdefault("CHECKPOINT_INTERVAL", "1000000")
-        os.environ.setdefault("FRESH_RUN", "1")
         os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "0")
         print(f"R28 short run | steps={max_steps}")
 

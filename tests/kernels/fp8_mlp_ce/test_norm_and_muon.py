@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 
 from speed.optim import (
-    PRODUCTION_MUON_TENSORS,
+    MuonTensorSpec,
     R22_MUON_GROUP_MAX_MIN_DIM,
     muon_group_size_for_shape,
 )
@@ -35,15 +35,26 @@ def test_muon_group_threshold_and_cpu_ns5_parity() -> None:
     for large in ((1280, 1280), (5120, 1280), (1280, 5120), (7680, 1280)):
         assert muon_group_size_for_shape(large, group_size=4) == 1
 
+    sample_shapes = [
+        (548, 1280), (548, 1280), (548, 1280), (548, 1280),
+        (1280, 256), (1280, 256), (2240, 256), (2240, 256),
+        (2560, 128), (2560, 128), (2560, 128), (2560, 128),
+        (1280, 1280), (1280, 1280), (5120, 1280), (1280, 5120),
+        (1280, 2560), (7680, 1280),
+    ]
+    specs = tuple(
+        MuonTensorSpec(ordinal=i, name=f"layer.{i}.weight", shape=shp)
+        for i, shp in enumerate(sample_shapes)
+    )
     dummy = object.__new__(R17PinnedHostMuon)
-    dummy._specs = tuple(PRODUCTION_MUON_TENSORS)
-    dummy._schedule = tuple(range(len(PRODUCTION_MUON_TENSORS)))
+    dummy._specs = specs
+    dummy._schedule = tuple(range(len(specs)))
     dummy._group_size = 4
     groups = dummy._build_group_schedule()
-    batched_dims = [min(PRODUCTION_MUON_TENSORS[g[0]].shape) for g in groups if len(g) > 1]
+    batched_dims = [min(specs[g[0]].shape) for g in groups if len(g) > 1]
     assert batched_dims and max(batched_dims) <= 640
     for grp in groups:
-        shp = PRODUCTION_MUON_TENSORS[grp[0]].shape
+        shp = specs[grp[0]].shape
         if min(shp) > 640:
             assert len(grp) == 1
 
