@@ -4,8 +4,11 @@ pythonpath = [".", "scripts"]
 addopts = "--strict-markers -ra"
 markers = [
     "cpu: pure CPU unit tests with zero GPU dependency",
+    "unit: fast pure-Python or CPU unit tests",
     "gpu: tests requiring a CUDA GPU",
+    "triton: tests requiring Triton JIT compilation on GPU",
     "tilelang: tests requiring TileLang JIT compilation on GPU",
+    "te: tests requiring NVIDIA TransformerEngine on GPU",
     "fp8: tests requiring FP8 / TransformerEngine support on GPU",
     "integration: multi-module Block/GPT/Loop2 integration tests",
     "contract: static architecture and kernel-discipline contract checks",

@@ -23,8 +23,13 @@ build.ninja
 .ninja_deps
 .ninja_log
 
-# Local tool scratch/memory (keep .agents/skills/ tracked)
+# Local tool scratch/memory & cloud CLI instance state (keep .agents/skills/ tracked)
 /.workbuddy/
+.openbayesgear
+.openbayesignore
+
+# Local build/transfer tarballs
+/dist/
 
 # Training runs, local streamed datasets, checkpoints, logs, and profiler captures
 /data/

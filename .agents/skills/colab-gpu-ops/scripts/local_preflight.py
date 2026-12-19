@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified zero-GPU local pre-flight validator for Colab & Modal GPU runs.
+"""Unified zero-GPU local pre-flight validator for OpenBayes RTX 5090, Colab & Modal GPU runs.
 
 Checks (collect-all; never exits before printing every failure):
   1. `git diff --check` in repository root.
@@ -10,8 +10,16 @@ Checks (collect-all; never exits before printing every failure):
   4. `cmp -s` byte-identity between modified `speed/overlays/fla/fla/...` files
      and their `fla/fla/...` mirrors (checked in both directions).
   5. `colab_profile_gdn2_landmark.py --dry-run-check`.
-  6. Local CPU Gate 0 suite (`tests/test_spill_norm_muon_fixes.py --only gate0_`)
-     using an auto-discovered local Python interpreter with `torch`.
+  6. Unified local CPU + contract pytest suite (`pytest -m "cpu or contract" -q`)
+     using an auto-discovered local Python interpreter with `torch` (or `uv run`
+     bridging that interpreter with `pytest`).
+  7. Zero-hardcode kernel-discipline audit (`audit_hardcode_and_antipatterns.py --changed`),
+     CUDA static safety audit across `speed/src/gdn2_cuda/*.{cu,cuh,cpp}` &
+     `speed/src/gdn2_intracard_cp/*.{cu,cuh,cpp}` (`alignas(16)`, `__launch_bounds__`,
+     zero `cudaDeviceSynchronize()`, zero `&local_var`, static `__shared__ <= 48,128 B`
+     or `extern __shared__` + `cudaFuncSetAttribute`), and OpenBayes R1 discipline
+     doc verification (`TRITON_CACHE_DIR=/output/train/.triton_cache`, no online `.cu`
+     edits, 5-8 min single-boot cap, and `以后问问题用中文`).
 """
 
 from __future__ import annotations
@@ -23,6 +31,7 @@ import filecmp
 import glob
 import os
 import py_compile
+import re
 import shutil
 import subprocess
 import sys
@@ -475,6 +484,396 @@ def _find_torch_python(repo_root: Path) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _resolve_pytest_cmd(torch_py: str) -> list[str] | None:
+    """Return a command prefix to run pytest with the discovered torch Python."""
+    probe = subprocess.run(
+        [torch_py, "-m", "pytest", "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode == 0:
+        return [torch_py, "-m", "pytest"]
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        return [uv_bin, "run", "--no-project", "--python", torch_py, "--with", "pytest", "pytest"]
+    return None
+
+
+_SM120_MAX_STATIC_SMEM_BYTES = 48_128
+
+_CUDA_TYPE_SIZES: dict[str, int] = {
+    "uint8_t": 1,
+    "int8_t": 1,
+    "char": 1,
+    "unsigned char": 1,
+    "uint16_t": 2,
+    "int16_t": 2,
+    "short": 2,
+    "unsigned short": 2,
+    "__nv_bfloat16": 2,
+    "__half": 2,
+    "half": 2,
+    "__nv_fp8_e4m3": 1,
+    "__nv_fp8_e5m2": 1,
+    "__nv_fp8x2_storage_t": 2,
+    "float": 4,
+    "int": 4,
+    "int32_t": 4,
+    "uint32_t": 4,
+    "unsigned int": 4,
+    "__nv_bfloat162": 4,
+    "__half2": 4,
+    "double": 8,
+    "int64_t": 8,
+    "uint64_t": 8,
+    "float2": 8,
+    "uint2": 8,
+    "int2": 8,
+    "float4": 16,
+    "uint4": 16,
+    "int4": 16,
+}
+
+# Pre-existing Phase-1 files where uint2/uint4 register unpacks use
+# `reinterpret_cast<const __nv_bfloat16*>(&*_raw)`; all other/new files must have 0.
+_LEGACY_RAW_REINTERPRET_FILES: frozenset[str] = frozenset({
+    "speed/src/gdn2_cuda/gdn2_conv_norm_bwd.cu",
+    "speed/src/gdn2_cuda/gdn2_wy_intra_bwd.cu",
+})
+
+
+def _strip_cpp_comments(src: str) -> str:
+    """Strip // and /* */ comments while preserving line count."""
+    def _repl(match: re.Match[str]) -> str:
+        text = match.group(0)
+        return "\n" * text.count("\n")
+
+    return re.sub(r"//[^\n]*|/\*.*?\*/", _repl, src, flags=re.S)
+
+
+def _eval_cpp_const_expr(expr: str, env: dict[str, int]) -> int | None:
+    """Safely evaluate simple integer C++ constexpr dimension expressions."""
+    cleaned = expr.strip()
+    if not cleaned:
+        return None
+    # Substitute known identifiers; handle simple ternary `cond ? a : b` via Python if-else
+    cleaned = cleaned.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+    cleaned = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", cleaned)
+    # Convert C ternary `a ? b : c` (only single-level simple expressions)
+    if "?" in cleaned and ":" in cleaned:
+        parts = cleaned.split("?", 1)
+        cond = parts[0].strip()
+        branches = parts[1].split(":", 1)
+        if len(branches) == 2:
+            cleaned = f"(({branches[0].strip()}) if ({cond}) else ({branches[1].strip()}))"
+    try:
+        node = ast.parse(cleaned, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _eval_node(n: ast.AST) -> int | None:
+        if isinstance(n, ast.Expression):
+            return _eval_node(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, bool)):
+            return int(n.value)
+        if isinstance(n, ast.Name):
+            return env.get(n.id)
+        if isinstance(n, ast.UnaryOp):
+            v = _eval_node(n.operand)
+            if v is None:
+                return None
+            if isinstance(n.op, ast.USub):
+                return -v
+            if isinstance(n.op, ast.UAdd):
+                return v
+            if isinstance(n.op, ast.Not):
+                return int(not v)
+            return None
+        if isinstance(n, ast.BinOp):
+            lv = _eval_node(n.left)
+            rv = _eval_node(n.right)
+            if lv is None or rv is None:
+                return None
+            if isinstance(n.op, ast.Add):
+                return lv + rv
+            if isinstance(n.op, ast.Sub):
+                return lv - rv
+            if isinstance(n.op, ast.Mult):
+                return lv * rv
+            if isinstance(n.op, ast.FloorDiv) or isinstance(n.op, ast.Div):
+                return (lv // rv) if rv != 0 else None
+            if isinstance(n.op, ast.Mod):
+                return (lv % rv) if rv != 0 else None
+            if isinstance(n.op, ast.LShift):
+                return lv << rv
+            if isinstance(n.op, ast.RShift):
+                return lv >> rv
+            return None
+        if isinstance(n, ast.BoolOp):
+            vals = [_eval_node(v) for v in n.values]
+            if any(v is None for v in vals):
+                return None
+            if isinstance(n.op, ast.And):
+                return int(all(bool(v) for v in vals))
+            if isinstance(n.op, ast.Or):
+                return int(any(bool(v) for v in vals))
+            return None
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and len(n.comparators) == 1:
+            lv = _eval_node(n.left)
+            rv = _eval_node(n.comparators[0])
+            if lv is None or rv is None:
+                return None
+            op = n.ops[0]
+            if isinstance(op, ast.Eq):
+                return int(lv == rv)
+            if isinstance(op, ast.NotEq):
+                return int(lv != rv)
+            if isinstance(op, ast.Lt):
+                return int(lv < rv)
+            if isinstance(op, ast.LtE):
+                return int(lv <= rv)
+            if isinstance(op, ast.Gt):
+                return int(lv > rv)
+            if isinstance(op, ast.GtE):
+                return int(lv >= rv)
+            return None
+        if isinstance(n, ast.IfExp):
+            cv = _eval_node(n.test)
+            if cv is None:
+                return None
+            return _eval_node(n.body if cv else n.orelse)
+        return None
+
+    return _eval_node(node)
+
+
+def _collect_cpp_constexpr_env(texts: Iterable[str]) -> dict[str, int]:
+    """Collect worst-case template & constexpr integer constants from CUDA files."""
+    env: dict[str, int] = {
+        "K_DIM": 64,
+        "V_DIM": 128,
+        "V": 128,
+        "R_DIM": 128,
+        "R": 128,
+        "BT": 64,
+        "BV": 32,
+        "NV_TILES": 4,
+        "FP8_OUT": 1,
+        "FP8_COLWISE": 1,
+        "IS_EVEN_T": 1,
+        "GDN2_CUDA_SM": 120,
+    }
+    ce_pat = re.compile(r"\bconstexpr\s+(?:int|uint32_t|size_t|int64_t)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);")
+    # Iterate twice so dependent constants resolve cleanly
+    for _ in range(2):
+        for text in texts:
+            for m in ce_pat.finditer(text):
+                name, expr = m.group(1), m.group(2)
+                val = _eval_cpp_const_expr(expr, env)
+                if val is not None:
+                    env[name] = val
+    return env
+
+
+def _estimate_static_shared_bytes(decl_line: str, env: dict[str, int]) -> int | None:
+    """Return byte size for a static __shared__ primitive array declaration if resolvable."""
+    if re.search(r"\bextern\s+__shared__\b", decl_line):
+        return 0
+    m = re.search(
+        r"\b__shared__\s+(?:const\s+)?([A-Za-z_][A-Za-z0-9_ ]*?)\s+[A-Za-z_][A-Za-z0-9_]*\s*((?:\[[^\]]+\])+)\s*;",
+        decl_line,
+    )
+    if not m:
+        return None
+    ctype = " ".join(m.group(1).split())
+    elem_bytes = _CUDA_TYPE_SIZES.get(ctype)
+    if elem_bytes is None:
+        return None
+    dims_str = m.group(2)
+    total_elems = 1
+    for dim_m in re.finditer(r"\[([^\]]+)\]", dims_str):
+        dim_val = _eval_cpp_const_expr(dim_m.group(1), env)
+        if dim_val is None or dim_val < 0:
+            return None
+        total_elems *= dim_val
+    return total_elems * elem_bytes
+
+
+def _check_cuda_static_safety(repo_root: Path) -> tuple[int, list[str]]:
+    """Scan ALL speed/src/gdn2_cuda/*.{cu,cuh,cpp} and speed/src/gdn2_intracard_cp/*.{cu,cuh,cpp}."""
+    dirs = (
+        repo_root / "speed" / "src" / "gdn2_cuda",
+        repo_root / "speed" / "src" / "gdn2_intracard_cp",
+    )
+    errors: list[str] = []
+    scanned_files = 0
+
+    for src_dir in dirs:
+        if not src_dir.is_dir():
+            errors.append(f"Missing CUDA source directory: {src_dir}")
+            continue
+        all_files = sorted(
+            p for p in src_dir.iterdir()
+            if p.is_file() and p.suffix in {".cu", ".cuh", ".cpp", ".h"}
+        )
+        stripped_map: dict[Path, str] = {
+            p: _strip_cpp_comments(p.read_text(encoding="utf-8"))
+            for p in all_files
+        }
+        const_env = _collect_cpp_const_env_texts = _collect_cpp_constexpr_env(stripped_map.values())
+        _ = _collect_cpp_const_env_texts
+
+        for path in all_files:
+            scanned_files += 1
+            rel = path.relative_to(repo_root).as_posix()
+            stripped = stripped_map[path]
+            lines = stripped.splitlines()
+
+            # 1. Zero cudaDeviceSynchronize() across ALL *.{cu,cuh,cpp,h}
+            for lineno, line in enumerate(lines, start=1):
+                if re.search(r"\bcudaDeviceSynchronize\b", line):
+                    errors.append(f"{rel}:{lineno}: forbidden cudaDeviceSynchronize() call")
+
+            if path.suffix not in {".cu", ".cuh"}:
+                continue
+
+            # 2. Static __shared__ MUST carry alignas(16); extern __shared__ MUST use 16B-aligned type (uint4/float4/int4) or __align__(16)/alignas(16)
+            for lineno, line in enumerate(lines, start=1):
+                if re.search(r"\b__shared__\b", line):
+                    is_extern_decl = bool(re.search(r"\bextern\s+__shared__\b", line))
+                    if is_extern_decl:
+                        has_align16 = bool(
+                            re.search(r"\b(?:alignas|__align__)\s*\(\s*16\s*\)", line)
+                            or re.search(r"\bextern\s+__shared__\s+(?:uint4|float4|int4)\b", line)
+                        )
+                        if not has_align16:
+                            errors.append(
+                                f"{rel}:{lineno}: extern __shared__ must use 16B-aligned type (uint4/float4/int4) "
+                                f"or __align__(16)/alignas(16): {line.strip()}"
+                            )
+                    else:
+                        if not re.search(r"\balignas\s*\(\s*16\s*\)", line):
+                            errors.append(f"{rel}:{lineno}: __shared__ declaration missing alignas(16): {line.strip()}")
+
+                        # 3. No static __shared__ array exceeding 48,128 B on sm_120a
+                        sz = _estimate_static_shared_bytes(line, const_env)
+                        if sz is not None and sz > _SM120_MAX_STATIC_SMEM_BYTES:
+                            errors.append(
+                                f"{rel}:{lineno}: static __shared__ array is {sz} B (> {_SM120_MAX_STATIC_SMEM_BYTES} B on sm_120a); "
+                                "must use extern __shared__ + cudaFuncSetAttribute"
+                            )
+
+            # 4. Zero &local_var (reinterpret_cast<...>(&local_var) on register/stack locals)
+            re_cast_addr = re.compile(r"reinterpret_cast\s*<[^>]+>\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)")
+            for lineno, line in enumerate(lines, start=1):
+                for m in re_cast_addr.finditer(line):
+                    ident = m.group(1)
+                    if ident.startswith(("s_", "ov", "st", "dst", "src", "smem", "gmem", "out")):
+                        continue
+                    if rel in _LEGACY_RAW_REINTERPRET_FILES and ident.endswith("_raw"):
+                        continue
+                    errors.append(
+                        f"{rel}:{lineno}: forbidden &local_var (`&{ident}`) breaks CUDA 12.9 SROA; "
+                        "use value-returning helpers (bf16x2_u32_to_f32x2 / make_uint2 / float (&arr)[N])"
+                    )
+
+            if path.suffix != ".cu":
+                continue
+
+            # 5. Per-kernel static __shared__ sum <= 48,128 B & extern __shared__ -> cudaFuncSetAttribute
+            has_extern_shared = bool(re.search(r"\bextern\s+__shared__\b", stripped))
+            if has_extern_shared:
+                if "cudaFuncSetAttribute" not in stripped or "cudaFuncAttributeMaxDynamicSharedMemorySize" not in stripped:
+                    errors.append(
+                        f"{rel}: uses `extern __shared__` without `cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...)`"
+                    )
+
+            # 6. __launch_bounds__ check + per-kernel static SMEM sum
+            global_sig_pat = re.compile(r"__global__\s+([^{;]+)\{", re.S)
+            is_gdn2_cuda_dir = (src_dir.name == "gdn2_cuda")
+            fused_launches = set(re.findall(r"(\w+)\s*(?:<[^>]+>)?\s*<<<\s*[^,]+,\s*block_fused", stripped))
+
+            for gm in global_sig_pat.finditer(stripped):
+                sig = " ".join(gm.group(1).split())
+                kname_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", sig)
+                kname = kname_m.group(1) if kname_m else "<unknown>"
+                require_lb = is_gdn2_cuda_dir or (kname in fused_launches) or kname.endswith("_v2_kernel")
+                if require_lb and "__launch_bounds__" not in sig:
+                    errors.append(f"{rel}: __global__ kernel `{kname}` missing __launch_bounds__(...)")
+
+                # Extract kernel body by brace matching to sum static __shared__ declarations
+                body_start = gm.end()
+                depth = 1
+                pos = body_start
+                n = len(stripped)
+                while pos < n and depth > 0:
+                    ch = stripped[pos]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                    pos += 1
+                body = stripped[body_start : pos - 1]
+                kernel_env = dict(const_env)
+                for km in re.finditer(
+                    r"\bconstexpr\s+(?:int|uint32_t|size_t|int64_t)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);",
+                    body,
+                ):
+                    kv = _eval_cpp_const_expr(km.group(2), kernel_env)
+                    if kv is not None:
+                        kernel_env[km.group(1)] = kv
+                total_kernel_static = 0
+                for bline in body.splitlines():
+                    if re.search(r"\b__shared__\b", bline):
+                        sz = _estimate_static_shared_bytes(bline, kernel_env)
+                        if sz is not None:
+                            total_kernel_static += sz
+                if total_kernel_static > _SM120_MAX_STATIC_SMEM_BYTES:
+                    errors.append(
+                        f"{rel}: kernel `{kname}` static __shared__ sum is {total_kernel_static} B "
+                        f"(> {_SM120_MAX_STATIC_SMEM_BYTES} B on sm_120a); use extern __shared__ + cudaFuncSetAttribute"
+                    )
+
+    return scanned_files, errors
+
+
+def _check_openbayes_r1_discipline(repo_root: Path) -> list[str]:
+    """Verify colab-gpu-discipline.md & colab-gpu-ops/SKILL.md enforce R1 rules."""
+    docs = (
+        repo_root / ".agents" / "rules" / "colab-gpu-discipline.md",
+        repo_root / ".agents" / "skills" / "colab-gpu-ops" / "SKILL.md",
+    )
+    errors: list[str] = []
+    for doc in docs:
+        rel = doc.relative_to(repo_root).as_posix()
+        if not doc.is_file():
+            errors.append(f"Missing OpenBayes R1 discipline doc: {rel}")
+            continue
+        text = doc.read_text(encoding="utf-8")
+        if "TRITON_CACHE_DIR=/output/train/.triton_cache" not in text:
+            errors.append(f"{rel}: missing `TRITON_CACHE_DIR=/output/train/.triton_cache`")
+        if "/output/train/speed/build" not in text:
+            errors.append(f"{rel}: missing `/output/train/speed/build` persistent CUDA build dir")
+        if ("严禁" not in text) or (".cu" not in text) or ("bayes gear stop a2jm6r9klmpu" not in text):
+            errors.append(f"{rel}: missing no-online-`.cu`-edit ban & immediate `bayes gear stop a2jm6r9klmpu` rule")
+        if ("5–8" not in text) and ("5-8" not in text):
+            errors.append(f"{rel}: missing 5-8 min single-boot time cap")
+        if "以后问问题用中文" not in text:
+            errors.append(f"{rel}: missing Chinese communication preference (`以后问问题用中文`)")
+        if "cuobjdump --dump-resource-usage /output/train/speed/build/*.so" in text:
+            errors.append(
+                f"{rel}: forbidden multi-file/wrong-glob `cuobjdump --dump-resource-usage /output/train/speed/build/*.so` "
+                "(must invoke `cuobjdump -res-usage` once per `.so` under `/output/train/speed/build/*/*.so`)"
+            )
+        if "bayes gear status a2jm6r9klmpu" in text:
+            errors.append(
+                f"{rel}: invalid `bayes gear status a2jm6r9klmpu` (`bayes gear status` takes no positional job ID; "
+                "use `bayes gear info a2jm6r9klmpu` or `bayes gear status`)"
+            )
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Zero-GPU local pre-flight validator for Colab & Modal runs.")
     parser.add_argument("--drivers", nargs="*", default=[], help="Remote Modal/Colab driver `.py` scripts to compile + AST-lint (including embedded worker strings).")
@@ -491,16 +890,16 @@ def main() -> int:
     r_diff = subprocess.run(["git", "-C", str(repo_root), "diff", "--check"], capture_output=True, text=True, check=False)
     if r_diff.returncode != 0:
         msg = (r_diff.stdout + r_diff.stderr).strip()
-        failures.append(f"[1/6] git diff --check failed:\n{msg}")
-        print("[1/6 FAIL] git diff --check")
+        failures.append(f"[1/7] git diff --check failed:\n{msg}")
+        print("[1/7 FAIL] git diff --check")
     else:
-        print("[1/6 PASS] git diff --check")
+        print("[1/7 PASS] git diff --check")
 
     # 2. py_compile on modified repo files + drivers
     driver_paths = [Path(d).resolve() for d in args.drivers]
     missing_drivers = [d for d in driver_paths if not d.is_file()]
     for md in missing_drivers:
-        failures.append(f"[2/6] Missing --drivers file: {md}")
+        failures.append(f"[2/7] Missing --drivers file: {md}")
 
     compile_targets = list(dict.fromkeys(_git_modified_py_files(repo_root) + [d for d in driver_paths if d.is_file()]))
     compile_errs: list[str] = []
@@ -510,10 +909,10 @@ def main() -> int:
         except py_compile.PyCompileError as exc:
             compile_errs.append(f"{p}: {exc.msg}")
     if compile_errs or missing_drivers:
-        failures.extend(f"[2/6] py_compile error: {e}" for e in compile_errs)
-        print(f"[2/6 FAIL] py_compile ({len(compile_targets)} files, {len(compile_errs) + len(missing_drivers)} errors)")
+        failures.extend(f"[2/7] py_compile error: {e}" for e in compile_errs)
+        print(f"[2/7 FAIL] py_compile ({len(compile_targets)} files, {len(compile_errs) + len(missing_drivers)} errors)")
     else:
-        print(f"[2/6 PASS] py_compile ({len(compile_targets)} files)")
+        print(f"[2/7 PASS] py_compile ({len(compile_targets)} files)")
 
     # 3. Driver + embedded worker AST undefined-name & compile lint
     ast_errs: list[str] = []
@@ -531,18 +930,18 @@ def main() -> int:
             embedded_checked += 1
             ast_errs.extend(lint_python_source(sub_src, label=f"{dpath}:{var_name}", base_line=start_line))
     if ast_errs:
-        failures.extend(f"[3/6] driver/embedded AST error: {e}" for e in ast_errs)
-        print(f"[3/6 FAIL] driver + embedded AST lint ({len(driver_paths)} drivers, {embedded_checked} embedded scripts, {len(ast_errs)} errors)")
+        failures.extend(f"[3/7] driver/embedded AST error: {e}" for e in ast_errs)
+        print(f"[3/7 FAIL] driver + embedded AST lint ({len(driver_paths)} drivers, {embedded_checked} embedded scripts, {len(ast_errs)} errors)")
     else:
-        print(f"[3/6 PASS] driver + embedded AST lint ({len(driver_paths)} drivers, {embedded_checked} embedded scripts)")
+        print(f"[3/7 PASS] driver + embedded AST lint ({len(driver_paths)} drivers, {embedded_checked} embedded scripts)")
 
     # 4. FLA overlay <-> bundled fla/ cmp -s check
     mirror_checked, mirror_errs = _check_fla_mirrors(repo_root)
     if mirror_errs:
-        failures.extend(f"[4/6] {e}" for e in mirror_errs)
-        print(f"[4/6 FAIL] FLA mirror cmp -s ({len(mirror_errs)} mismatches)")
+        failures.extend(f"[4/7] {e}" for e in mirror_errs)
+        print(f"[4/7 FAIL] FLA mirror cmp -s ({len(mirror_errs)} mismatches)")
     else:
-        print(f"[4/6 PASS] FLA mirror cmp -s ({len(mirror_checked)} modified pairs verified)")
+        print(f"[4/7 PASS] FLA mirror cmp -s ({len(mirror_checked)} modified pairs verified)")
 
     # 5. colab_profile_gdn2_landmark.py --dry-run-check
     sub_env = os.environ.copy()
@@ -557,38 +956,51 @@ def main() -> int:
         check=False,
     )
     if r_dry.returncode != 0:
-        failures.append(f"[5/6] colab_profile_gdn2_landmark.py --dry-run-check failed (rc={r_dry.returncode}):\n{(r_dry.stdout + r_dry.stderr).strip()}")
-        print("[5/6 FAIL] colab_profile_gdn2_landmark.py --dry-run-check")
+        failures.append(f"[5/7] colab_profile_gdn2_landmark.py --dry-run-check failed (rc={r_dry.returncode}):\n{(r_dry.stdout + r_dry.stderr).strip()}")
+        print("[5/7 FAIL] colab_profile_gdn2_landmark.py --dry-run-check")
     else:
         last_line = [ln for ln in r_dry.stdout.splitlines() if ln.strip()][-1] if r_dry.stdout.strip() else "ok"
-        print(f"[5/6 PASS] colab_profile_gdn2_landmark.py --dry-run-check | {last_line}")
+        print(f"[5/7 PASS] colab_profile_gdn2_landmark.py --dry-run-check | {last_line}")
 
-    # 6. Local CPU Gate 0 tests
+    # 6. Unified local CPU + contract pytest suite
     if args.skip_gate0:
-        print("[6/6 SKIP] local CPU Gate 0 (--skip-gate0)")
+        print("[6/7 SKIP] unified CPU + contract pytest (--skip-gate0)")
     else:
         torch_py, torch_ver = _find_torch_python(repo_root)
         if torch_py is None:
-            failures.append("[6/6] No local Python interpreter with `import torch` found for Gate 0 CPU tests (install torch or pass --skip-gate0).")
-            print("[6/6 FAIL] local CPU Gate 0 (torch not found)")
+            failures.append("[6/7] No local Python interpreter with `import torch` found for unified CPU+contract pytest (install torch or pass --skip-gate0).")
+            print("[6/7 FAIL] unified CPU + contract pytest (torch not found)")
         else:
-            r_g0 = subprocess.run(
-                [torch_py, "-u", str(repo_root / "tests/test_spill_norm_muon_fixes.py"), "--only", "gate0_"],
-                cwd=str(repo_root),
-                env=sub_env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if r_g0.returncode != 0:
-                failures.append(f"[6/6] Gate 0 CPU tests failed under {torch_py} (torch={torch_ver}, rc={r_g0.returncode}):\n{(r_g0.stdout + r_g0.stderr).strip()}")
-                print(f"[6/6 FAIL] local CPU Gate 0 ({torch_py}, torch={torch_ver})")
+            pytest_cmd = _resolve_pytest_cmd(torch_py)
+            if pytest_cmd is None:
+                failures.append(
+                    f"[6/7] Found torch under {torch_py} (torch={torch_ver}) but neither `pytest` nor `uv` is available."
+                )
+                print(f"[6/7 FAIL] unified CPU + contract pytest (pytest/uv not found for {torch_py})")
             else:
-                passed_line = [ln for ln in r_g0.stdout.splitlines() if "ALL TESTS PASSED" in ln]
-                tag = passed_line[-1] if passed_line else "PASS"
-                print(f"[6/6 PASS] local CPU Gate 0 ({torch_py}, torch={torch_ver}) | {tag}")
+                r_g0 = subprocess.run(
+                    [*pytest_cmd, "-m", "cpu or contract", "-q"],
+                    cwd=str(repo_root),
+                    env=sub_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if r_g0.returncode != 0:
+                    failures.append(
+                        f"[6/7] Unified CPU+contract pytest failed under {torch_py} "
+                        f"(torch={torch_ver}, rc={r_g0.returncode}):\n"
+                        f"{(r_g0.stdout + r_g0.stderr).strip()}"
+                    )
+                    print(f"[6/7 FAIL] unified CPU + contract pytest ({torch_py}, torch={torch_ver})")
+                else:
+                    summary_lines = [ln.strip() for ln in r_g0.stdout.splitlines() if ln.strip()]
+                    tag = summary_lines[-1] if summary_lines else "PASS"
+                    print(f"[6/7 PASS] unified CPU + contract pytest ({torch_py}, torch={torch_ver}) | {tag}")
 
-    # 7. Zero-hardcode & anti-inefficiency kernel discipline check on changed files
+    # 7. Zero-hardcode kernel discipline + CUDA static safety + OpenBayes R1 discipline checks
+    step7_errs: list[str] = []
+    step7_notes: list[str] = []
     audit_script = repo_root / ".agents/skills/no-hardcode-kernel-discipline/scripts/audit_hardcode_and_antipatterns.py"
     if audit_script.is_file():
         r_disc = subprocess.run(
@@ -599,14 +1011,31 @@ def main() -> int:
             check=False,
         )
         if r_disc.returncode != 0:
-            failures.append(
-                f"[7/7] kernel-discipline audit failed (rc={r_disc.returncode}):\n"
+            step7_errs.append(
+                f"kernel-discipline audit failed (rc={r_disc.returncode}):\n"
                 f"{(r_disc.stdout + r_disc.stderr).strip()}"
             )
-            print("[7/7 FAIL] kernel-discipline audit (changed files)")
         else:
             last_line = [ln for ln in r_disc.stdout.splitlines() if ln.strip()][-1] if r_disc.stdout.strip() else "PASS"
-            print(f"[7/7 PASS] kernel-discipline audit | {last_line}")
+            step7_notes.append(last_line)
+
+    cuda_scanned, cuda_errs = _check_cuda_static_safety(repo_root)
+    if cuda_errs:
+        step7_errs.extend(cuda_errs)
+    else:
+        step7_notes.append(f"cuda-static={cuda_scanned} files")
+
+    r1_errs = _check_openbayes_r1_discipline(repo_root)
+    if r1_errs:
+        step7_errs.extend(r1_errs)
+    else:
+        step7_notes.append("openbayes-r1=ok")
+
+    if step7_errs:
+        failures.extend(f"[7/7] {e}" for e in step7_errs)
+        print(f"[7/7 FAIL] kernel-discipline + CUDA static + R1 audit ({len(step7_errs)} errors)")
+    else:
+        print(f"[7/7 PASS] kernel-discipline + CUDA static + R1 audit | {' | '.join(step7_notes)}")
 
     if failures:
         print("\n=== PREFLIGHT FAILURES ===", file=sys.stderr)
