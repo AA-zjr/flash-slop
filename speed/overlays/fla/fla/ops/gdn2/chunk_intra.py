@@ -2287,6 +2287,7 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
     g_scratch_ptr,
     Akk_scratch_ptr,
     b_scratch_ptr,
+    b_guarded_ptr,
     scale,
     lower_bound,
     sb_b,
@@ -2318,6 +2319,7 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
     BETA_GUARD: tl.constexpr = False,
     BETA_GUARD_B_IS_LOGITS: tl.constexpr = False,
     BETA_GUARD_MARGIN: tl.constexpr = 1.0,
+    STORE_B_GUARDED: tl.constexpr = False,
 ):
     """Wave 17 Axis 3A (Cand4A v3): Persistent 2*SM CTA L1-scratchpad intra_wy kernel (0 spills).
 
@@ -2400,6 +2402,8 @@ def chunk_gdn2_fwd_kernel_intra_wy_persistent(
                     alpha = tl.minimum((BETA_GUARD_MARGIN * gamma_max) / gamma, 1.0)
                     b_guarded = mu[:, None] + alpha[:, None] * diff
                     tl.store(b_slot + o_r[:, None] * K + o_k[None, :], b_guarded.to(b_slot.dtype.element_ty), mask=m_rk)
+                    if STORE_B_GUARDED:
+                        tl.store(b_guarded_ptr + base_k + o_r[:, None] * (H * K) + o_k[None, :], b_guarded.to(b_guarded_ptr.dtype.element_ty), mask=m_rk)
                 b_gate = tl.where(m_rk, b_gate, 0.0)
                 b_cs = tl.cumsum(b_gate, axis=0) + b_carry[None, :]
                 b_carry = b_carry + tl.sum(b_gate, axis=0)
@@ -3197,6 +3201,7 @@ def chunk_gdn2_fwd_intra(
     beta_guard: bool = False,
     beta_guard_margin: float = 1.0,
     beta_guard_b_is_logits: bool = False,
+    b_guarded_slot: list | None = None,
 ):
     """Build Aqk, Akk_inv, and WY auxiliaries with causal safe-gate anchors.
 
@@ -3343,10 +3348,18 @@ def chunk_gdn2_fwd_intra(
                     g_is_raw=True, qk_l2normed=True, margin=float(beta_guard_margin),
                 )
                 sb_b, sb_t = int(b.stride(0)), int(b.stride(1))
+                if b_guarded_slot is not None:
+                    b_guarded_slot.append(b)
             b_scratch = (
                 _get_wave17_persistent_b_scratch(k.device, pers_num_ctas, BT, K)
                 if _bg_in_pers
                 else akk_scratch
+            )
+            _store_bg = bool(b_guarded_slot is not None and _bg_in_pers)
+            b_guarded_out = (
+                torch.empty((B, T, H, K), device=k.device, dtype=k.dtype)
+                if _store_bg
+                else None
             )
             pers_launch_kwargs: dict[str, int] = {"num_warps": pers_warps, "num_stages": 1}
             if pers_maxnreg > 0:
@@ -3370,6 +3383,7 @@ def chunk_gdn2_fwd_intra(
                 g_scratch_ptr=g_scratch,
                 Akk_scratch_ptr=akk_scratch,
                 b_scratch_ptr=b_scratch,
+                b_guarded_ptr=(b_scratch if b_guarded_out is None else b_guarded_out),
                 scale=scale,
                 lower_bound=lb_val,
                 sb_b=sb_b,
@@ -3401,8 +3415,11 @@ def chunk_gdn2_fwd_intra(
                 BETA_GUARD=_bg_in_pers,
                 BETA_GUARD_B_IS_LOGITS=bool(beta_guard_b_is_logits or use_bw_sigmoid_in_kernel),
                 BETA_GUARD_MARGIN=float(beta_guard_margin),
+                STORE_B_GUARDED=_store_bg,
                 **pers_launch_kwargs,
             )
+            if b_guarded_out is not None:
+                b_guarded_slot.append(b_guarded_out)
             _GDN2_INTRA_STATS["fwd_intra_persistent_g_hits"] += 1
             if BK_c == 64:
                 _GDN2_INTRA_STATS["fwd_intra_pers_bk64_hits"] += 1
@@ -3420,6 +3437,8 @@ def chunk_gdn2_fwd_intra(
                     g_is_raw=True, qk_l2normed=True, margin=float(beta_guard_margin),
                 )
                 sb_b, sb_t = int(b.stride(0)), int(b.stride(1))
+                if b_guarded_slot is not None:
+                    b_guarded_slot.append(b)
             Akk = torch.empty(B, T, H, BT, device=k.device, dtype=k.dtype)
             kbg = torch.empty_like(k)
             g_scratch, _ = _get_wave17_persistent_scratch(

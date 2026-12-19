@@ -12,7 +12,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from tests.helpers import assert_parity, require_cuda, require_triton
+from tests.helpers import (
+    assert_grad_parity,
+    assert_parity,
+    compute_parity_metrics,
+    poison_cuda_allocator,
+    require_cuda,
+    require_triton,
+)
 
 
 @contextmanager
@@ -238,6 +245,7 @@ def test_gdn2_core_lr_gate_recompute_parity() -> None:
     require_triton()
 
     from speed.gdn2 import GDN2Attention, install_gdn2_optimizations
+    from speed.gdn2.cuda_kernels import get_gdn2_cuda_stats
     from speed.gdn2.triton.chunk_gdn2 import USE_FLA_GDN2
     from speed.gdn2.triton.frontend_fusion import get_wave23_lowrank_stats
     from speed.gdn2.triton.gdn2_core import get_gdn2_core_stats
@@ -290,6 +298,16 @@ def test_gdn2_core_lr_gate_recompute_parity() -> None:
             "GDN2_REQUIRE_FUSED_LOWRANK_GEMM": "1" if gemm_mode == "1" else "0",
             "GDN2_TILELANG_WY_INTRA_FUSED": "0",
             "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED": "0",
+            "GDN2_CUDA_CONV_LOWRANK_INTRA_WY": "0",
+            "GDN2_REQUIRE_CUDA_CONV_LOWRANK_INTRA_WY": "0",
+            "GDN2_CUDA_RECOMPUTE_GATE_WY": "0",
+            "GDN2_REQUIRE_CUDA_RECOMPUTE_GATE_WY": "0",
+            "GDN2_CUDA_RMSNORM_GATE_BWD": "0",
+            "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": "0",
+            "GDN2_CUDA_FWD_H_O_RMSNORM": "0",
+            "GDN2_REQUIRE_CUDA_FWD_H_O_RMSNORM": "0",
+            "GDN2_CUDA_BWD_CP_FUSED": "0",
+            "GDN2_REQUIRE_CUDA_BWD_CP_FUSED": "0",
             "FP8_WGRAD_ACCUM_INPLACE": "1",
         }
         with _temp_env(env):
@@ -303,6 +321,7 @@ def test_gdn2_core_lr_gate_recompute_parity() -> None:
             m.zero_grad(set_to_none=True)
             get_gdn2_core_stats(reset=True)
             get_wave23_lowrank_stats(reset=True)
+            get_gdn2_cuda_stats(reset=True)
             ys, dxs = [], []
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 for s in range(2):
@@ -312,15 +331,228 @@ def test_gdn2_core_lr_gate_recompute_parity() -> None:
                     ys.append(yi.detach().clone())
                     dxs.append(xi.grad.detach().clone())
             grads = {n: p.grad.detach().clone() for n, p in m.named_parameters() if p.grad is not None}
-            return ys, dxs, grads, get_gdn2_core_stats(), get_wave23_lowrank_stats()
+            return ys, dxs, grads, get_gdn2_core_stats(), get_wave23_lowrank_stats(), get_gdn2_cuda_stats()
 
-    ys_ref, dxs_ref, grads_ref, cs_ref, _ = _run_core("0")
-    ys_tst, dxs_tst, grads_tst, cs_tst, w23 = _run_core("1")
+    ys_ref, dxs_ref, grads_ref, cs_ref, _, cuda_ref = _run_core("0")
+    ys_tst, dxs_tst, grads_tst, cs_tst, w23, cuda_tst = _run_core("1")
+    print(f"[lr_gate_recompute] cs_tst={cs_tst} w23_stats={w23}", flush=True)
+    phase3_cuda_hit_keys = (
+        "conv_lowrank_intra_wy_orig_hits",
+        "conv_lowrank_intra_wy_retain_hits",
+        "recompute_gate_wy_hits",
+        "rmsnorm_gate_bwd_hits",
+        "fwd_h_o_rmsnorm_bf16_hits",
+        "fwd_h_o_rmsnorm_fp8_hits",
+        "fwd_h_o_rmsnorm_cp_hits",
+        "bwd_cp_fused_hits",
+    )
+    for label, st in (("ref", cuda_ref), ("tst", cuda_tst)):
+        active_p3 = {k: st[k] for k in phase3_cuda_hit_keys if st.get(k, 0) != 0}
+        assert not active_p3, f"Phase 3 CUDA overlays must be isolated off in {label}: {active_p3}"
     assert cs_ref["lowrank_gate_recompute_hits"] == 2 and cs_tst["lowrank_gate_recompute_hits"] == 2
-    assert w23["fallback_hits"] == 0 and w23["dual_up_fwd_hits"] == 6
+    # Across 2 microbatches with fused low-rank out_gate (no separate gate_4d up-proj):
+    #   dual_up_fwd: 2x fwd (f, b) + 2x bwd recompute (f, b) = 4
+    #   single_up_fwd: 2x fwd (w) + 2x bwd recompute (w) = 4
+    #   dual_dgrad_bwd: 2x bwd (df, db) = 2; single_dgrad_bwd: 2x bwd (dg, dw) = 4
+    assert w23["fallback_hits"] == 0, f"Unexpected low-rank GEMM fallback: {w23}"
+    assert w23["dual_up_fwd_hits"] == 4, f"Expected 4 dual_up_fwd_hits, got {w23}"
+    assert w23["single_up_fwd_hits"] == 4, f"Expected 4 single_up_fwd_hits, got {w23}"
+    assert w23["dual_dgrad_bwd_hits"] == 2, f"Expected 2 dual_dgrad_bwd_hits, got {w23}"
+    assert w23["single_dgrad_bwd_hits"] == 4, f"Expected 4 single_dgrad_bwd_hits, got {w23}"
 
     for s in range(2):
         assert_parity(ys_tst[s], ys_ref[s], atol=3e-2, rtol=3e-2, min_cos=0.999, name=f"lr_recomp.s{s}.y")
         assert_parity(dxs_tst[s], dxs_ref[s], atol=3e-2, rtol=3e-2, min_cos=0.999, name=f"lr_recomp.s{s}.dx")
     for k in grads_ref:
         assert_parity(grads_tst[k], grads_ref[k], atol=5e-2, rtol=5e-2, min_cos=0.998, name=f"lr_recomp.{k}")
+
+
+def _audit_triton_zero_spill_and_smem(
+    kernel_obj: Any,
+    name: str,
+    *,
+    max_shared_bytes: int = 32768,
+    compiled_override: Any | None = None,
+) -> list[dict[str, int]]:
+    """Audit Triton compiled metadata: n_spills == 0, 0 <= shared <= max_shared_bytes, zero PTX local ops."""
+    if compiled_override is not None:
+        entries = [compiled_override]
+    else:
+        entries = list(_iter_triton_compiled(getattr(kernel_obj, "device_caches", None)))
+        if not entries:
+            entries = list(_iter_triton_compiled(getattr(kernel_obj, "cache", None)))
+    assert len(entries) > 0, f"No compiled Triton entries found for {name} (possible silent fallback!)"
+    reports: list[dict[str, int]] = []
+    for compiled in entries:
+        meta = getattr(compiled, "metadata", None)
+        n_spills_raw = getattr(compiled, "n_spills", None)
+        if n_spills_raw is None and meta is not None:
+            n_spills_raw = getattr(meta, "n_spills", None)
+        shared_raw = getattr(meta, "shared", None) if meta is not None else getattr(compiled, "shared", None)
+        n_regs_raw = getattr(compiled, "n_regs", None)
+        if n_regs_raw is None and meta is not None:
+            n_regs_raw = getattr(meta, "n_regs", None)
+        n_spills = -1 if n_spills_raw is None else int(n_spills_raw)
+        shared = -1 if shared_raw is None else int(shared_raw)
+        n_regs = -1 if n_regs_raw is None else int(n_regs_raw)
+
+        local_ops = 0
+        asm = getattr(compiled, "asm", None) or {}
+        if isinstance(asm, dict) and "ptx" in asm:
+            ptx = asm["ptx"].decode("utf-8", errors="ignore") if isinstance(asm["ptx"], bytes) else asm["ptx"]
+            local_ops = len(re.findall(r"\b(?:ld|st)\.local\b", ptx))
+
+        rep = {"n_regs": n_regs, "n_spills": n_spills, "shared": shared, "ptx_local_ops": local_ops}
+        reports.append(rep)
+        assert n_spills == 0, f"{name}: Triton register spill detected: {rep}"
+        assert 0 <= shared <= max_shared_bytes, (
+            f"{name}: shared memory {shared} bytes exceeds {max_shared_bytes} bytes: {rep}"
+        )
+        assert local_ops == 0, f"{name}: PTX contains {local_ops} ld/st.local spill ops: {rep}"
+    return reports
+
+
+@pytest.mark.gpu
+@pytest.mark.triton
+@pytest.mark.parametrize(
+    "tag,B,T,HV,V,R,has_bias",
+    [
+        ("aligned_M1024_optC", 1, 1024, 20, 128, 128, True),
+        ("nondiv_M113", 1, 113, 8, 128, 128, True),
+        ("nondiv_M226_R48", 2, 113, 4, 128, 48, True),
+        ("aligned_M1024_nobias", 1, 1024, 8, 128, 128, False),
+    ],
+)
+def test_headwise_rmsnorm_gated_lowrank_fwd_bwd_parity_and_zero_spill_gpu(
+    tag: str,
+    B: int,
+    T: int,
+    HV: int,
+    V: int,
+    R: int,
+    has_bias: bool,
+) -> None:
+    """P1-1 L1 GPU: fused low-rank rmsnorm_gate fwd & direct bwd parity vs FP32 + 0-spill / <=32KiB SMEM."""
+    device = require_cuda()
+    require_triton()
+
+    import triton
+
+    from fla.ops.common.chunk_delta_h import chunk_gdn2_fwd_kernel_rmsnorm_gate_lowrank_tiled
+    from speed.gdn2.triton.headwise_rmsnorm_gated import (
+        _headwise_rmsnorm_gate_lowrank_bwd_hierarchical_kernel,
+        headwise_rmsnorm_gated_lowrank_bwd_direct,
+    )
+
+    M = B * T
+    eps = 1e-5
+    torch.manual_seed(2810 + M + HV * 13 + R + int(has_bias))
+
+    # Realistic activation scales: per-head variance skew + mild outlier channels + spanning gate pre-activations
+    head_scales = torch.linspace(0.4, 1.8, HV, device=device, dtype=torch.float32).view(1, 1, HV, 1)
+    x_f32 = torch.randn(B, T, HV, V, device=device, dtype=torch.float32) * head_scales
+    x_f32[..., ::31] *= 2.5  # realistic RMSNorm channel outliers
+    x = x_f32.to(torch.bfloat16).contiguous()
+
+    g0_2d = (torch.randn(M, R, device=device, dtype=torch.float32) * 0.5).to(torch.bfloat16).contiguous()
+    gw = (torch.randn(HV * V, R, device=device, dtype=torch.float32) * (1.2 / (R**0.5))).to(torch.bfloat16).contiguous()
+    gb = (
+        (torch.randn(HV * V, device=device, dtype=torch.float32) * 0.8 + 0.25).to(torch.bfloat16).contiguous()
+        if has_bias
+        else None
+    )
+    weight = (torch.randn(V, device=device, dtype=torch.float32) * 0.25 + 1.0).to(torch.bfloat16).contiguous()
+    grad_out = (torch.randn(B, T, HV, V, device=device, dtype=torch.float32) * 0.5).to(torch.bfloat16).contiguous()
+
+    # Independent pure-FP32 PyTorch autograd reference (strict Role Isolation)
+    x_ref = x.detach().float().requires_grad_(True)
+    gate_ref = (
+        F.linear(
+            g0_2d.detach().float(),
+            gw.detach().float(),
+            None if gb is None else gb.detach().float(),
+        )
+        .view(B, T, HV, V)
+        .detach()
+        .requires_grad_(True)
+    )
+    w_ref = weight.detach().float().requires_grad_(True)
+    rstd_ref = torch.rsqrt(x_ref.pow(2).mean(dim=-1, keepdim=True) + eps)
+    out_ref = x_ref * rstd_ref * w_ref.view(1, 1, 1, V) * torch.sigmoid(gate_ref)
+    out_ref.backward(grad_out.detach().float())
+
+    # 1. Fused forward: chunk_gdn2_fwd_kernel_rmsnorm_gate_lowrank_tiled
+    poison_cuda_allocator(device, num_chunks=2, chunk_mb=8)
+    out_triton = torch.empty_like(x)
+    rstd_triton = torch.empty(M * HV, device=device, dtype=torch.float32)
+    bm = 32 if M >= 32 else 16
+    bk = 32 if R >= 32 else 16
+    block_cols = triton.next_power_of_2(V)
+    comp_fwd = chunk_gdn2_fwd_kernel_rmsnorm_gate_lowrank_tiled[(triton.cdiv(M, bm), HV)](
+        x_ptr=x,
+        g0_ptr=g0_2d,
+        gw_ptr=gw,
+        gb_ptr=(weight if gb is None else gb),
+        weight_ptr=weight,
+        out_ptr=out_triton,
+        rstd_ptr=rstd_triton,
+        M=M,
+        R=R,
+        stride_g0m=int(g0_2d.stride(0)),
+        stride_gwn=int(gw.stride(0)),
+        HV=HV,
+        n_cols=V,
+        eps=eps,
+        BLOCK_M=bm,
+        BLOCK_COLS=block_cols,
+        BK=bk,
+        HAS_BIAS=(gb is not None),
+        STORE_RSTD=True,
+        EVEN_R=(R % bk == 0),
+        num_warps=4,
+        num_stages=2,
+    )
+
+    # 2. Fused backward: headwise_rmsnorm_gated_lowrank_bwd_direct
+    poison_cuda_allocator(device, num_chunks=2, chunk_mb=8)
+    grad_x, grad_gate, grad_weight = headwise_rmsnorm_gated_lowrank_bwd_direct(
+        grad_out, x, g0_2d, gw, gb, weight, rstd_triton
+    )
+
+    fwd_audit = _audit_triton_zero_spill_and_smem(
+        chunk_gdn2_fwd_kernel_rmsnorm_gate_lowrank_tiled,
+        f"lowrank_fwd.{tag}",
+        max_shared_bytes=32768,
+        compiled_override=comp_fwd if hasattr(comp_fwd, "metadata") else None,
+    )
+    bwd_audit = _audit_triton_zero_spill_and_smem(
+        _headwise_rmsnorm_gate_lowrank_bwd_hierarchical_kernel,
+        f"lowrank_bwd.{tag}",
+        max_shared_bytes=32768,
+    )
+    print(
+        f"[lowrank_rmsnorm_gate.{tag}] fwd_meta={fwd_audit[0]} bwd_meta={bwd_audit[-1]} "
+        f"out={compute_parity_metrics(out_triton, out_ref)} "
+        f"dx={compute_parity_metrics(grad_x, x_ref.grad)} "
+        f"dg={compute_parity_metrics(grad_gate, gate_ref.grad)} "
+        f"dw={compute_parity_metrics(grad_weight, w_ref.grad)}",
+        flush=True,
+    )
+
+    assert_parity(out_triton, out_ref, atol=3e-2, rtol=3e-2, min_cos=0.9999, name=f"{tag}.out")
+    assert_parity(
+        rstd_triton, rstd_ref.reshape(-1), atol=1e-3, rtol=1e-3, min_cos=0.99999, dtype="fp32", name=f"{tag}.rstd"
+    )
+    assert_parity(grad_x, x_ref.grad, atol=3e-2, rtol=3e-2, min_cos=0.9999, name=f"{tag}.grad_x")
+    assert_parity(grad_gate, gate_ref.grad, atol=3e-2, rtol=3e-2, min_cos=0.9999, name=f"{tag}.grad_gate")
+    assert_grad_parity(
+        grad_weight,
+        w_ref.grad,
+        atol=5e-2,
+        rtol=5e-2,
+        min_cos=0.9999,
+        max_rel_l2=2e-2,
+        ulp_mult=4.0,
+        dtype="bf16",
+        name=f"{tag}.grad_weight",
+    )

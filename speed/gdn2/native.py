@@ -414,6 +414,8 @@ class GDN2Attention(nn.Module):
         output_final_state=False,
         *,
         packed_conv_cache: bool = False,
+        skip_g_up: bool = False,
+        allow_raw_conv_bundle: bool = False,
     ):
         return self._project_unfused(
             x,
@@ -503,15 +505,71 @@ class GDN2Attention(nn.Module):
         return gate
 
     def _can_fuse_o_norm_in_core(self, q) -> bool:
+        q_t = q["qkv_raw"] if isinstance(q, dict) else q
         return (
             os.environ.get("GDN2_FUSED_FWD_O_NORM", "1") == "1"
             and bool(getattr(self, "_gdn2_core_supports_o_norm_fusion", False))
             and not bool(getattr(self, "_force_eager_out_norm", False))
             and bool(getattr(self.o_norm, "_gdn2_fused", False))
             and torch.is_grad_enabled()
-            and q.is_cuda
+            and q_t.is_cuda
             and self.head_v_dim <= 256
         )
+
+    def _can_defer_conv_lowrank_to_core(self, x) -> bool:
+        br = int(getattr(self, "bw_rank", 0) or 0)
+        if (
+            not bool(getattr(self, "fused", False))
+            or not bool(getattr(self, "use_short_conv", True))
+            or int(getattr(self, "short_conv_kernel_size", 4)) != 4
+            or br <= 0
+            or br > 256
+        ):
+            return False
+        if not torch.is_grad_enabled() or not x.is_cuda or x.dtype != torch.bfloat16:
+            return False
+        if (
+            self.num_v_heads != self.num_heads
+            or self.head_k_dim > 64
+            or (self.head_k_dim % 8) != 0
+            or (self.head_v_dim % 8) != 0
+            or not bool(getattr(self, "fuse_gate", True))
+        ):
+            return False
+        if bool(getattr(self, "_force_eager_core", False)) or (
+            bool(getattr(self, "_gdn2_core_inference_only", False)) and self.training
+        ):
+            return False
+        if not self._can_fuse_o_norm_in_core(x):
+            return False
+        if (
+            os.environ.get("GDN2_FUSED_BW_IN_KERNEL", "1") != "1"
+            or os.environ.get("GDN2_BWD_FACTORED_WY", "1") != "1"
+            or os.environ.get("GDN2_FUSED_BWD_INTRA_GATE", "1") != "1"
+            or os.environ.get("KDA_REPLAY_REUSE", "1") != "1"
+        ):
+            return False
+        f_up = getattr(self, "f_up", None)
+        b_up = getattr(self, "b_up", None)
+        w_up = getattr(self, "w_up", None)
+        return (
+            type(f_up) is nn.Linear
+            and f_up.bias is None
+            and type(b_up) is nn.Linear
+            and b_up.bias is None
+            and type(w_up) is nn.Linear
+            and w_up.bias is None
+        )
+
+    def _can_fuse_lowrank_out_gate_in_core(self, x) -> bool:
+        if os.environ.get("GDN2_FUSED_LOWRANK_OUT_GATE", "1") != "1":
+            return False
+        if not bool(getattr(self, "fused", False)):
+            return False
+        if not self._can_fuse_o_norm_in_core(x):
+            return False
+        g_up = getattr(self, "g_up", None)
+        return type(g_up) is nn.Linear
 
     def _can_recompute_lowrank_gates(self, x) -> bool:
         if not bool(getattr(self, "recompute_lowrank_gates", False)):
@@ -572,9 +630,11 @@ class GDN2Attention(nn.Module):
                 self.o_proj._pending_fused_fp8_inp = None
 
     def forward(self, x):
+        _defer_m3a = self._can_defer_conv_lowrank_to_core(x)
+        _m3a_kw = {"allow_raw_conv_bundle": True} if _defer_m3a else {}
         if self._can_recompute_lowrank_gates(x):
             q, k, v, f0, b0, w0, g0, _, qk_normed, bw_act = self._project_qkv_gates(
-                x, return_lowrank_gates=True
+                x, return_lowrank_gates=True, **_m3a_kw
             )
             o, _ = self._gdn2_core(
                 q, k, v, f0, b0, w0,
@@ -582,15 +642,18 @@ class GDN2Attention(nn.Module):
                 out_gate=g0, lowrank_gate_recompute=True, fuse_o_proj_fp8=True,
             )
             return self._finish(o, g0, x.shape, o_normed=True)
-        q, k, v, raw_g, b_in, w_in, gate, _, qk_normed, bw_act = self._project_qkv_gates(x)
+        _skip_g_up = self._can_fuse_lowrank_out_gate_in_core(x)
+        q, k, v, raw_g, b_in, w_in, gate, _, qk_normed, bw_act = self._project_qkv_gates(
+            x, skip_g_up=_skip_g_up, **_m3a_kw
+        )
         if self._can_fuse_o_norm_in_core(q):
-            gate_4d = self._eval_out_gate(gate, x.shape)
+            gate_in = gate if (_skip_g_up and gate.ndim == 3) else self._eval_out_gate(gate, x.shape)
             o, _ = self._gdn2_core(
                 q, k, v, raw_g, b_in, w_in,
                 output_final_state=False, qk_l2normed=qk_normed, bw_activated=bw_act,
-                out_gate=gate_4d, fuse_o_proj_fp8=True,
+                out_gate=gate_in, fuse_o_proj_fp8=True,
             )
-            return self._finish(o, gate_4d, x.shape, o_normed=True)
+            return self._finish(o, gate_in, x.shape, o_normed=True)
         o, _ = self._gdn2_core(
             q, k, v, raw_g, b_in, w_in,
             output_final_state=False, qk_l2normed=qk_normed, bw_activated=bw_act,
@@ -614,6 +677,8 @@ class GDN2Attention(nn.Module):
         if state is not None:
             state = state.detach()
         need_state = bool(output_final_state)
+        _defer_m3a = self._can_defer_conv_lowrank_to_core(x)
+        _m3a_kw = {"allow_raw_conv_bundle": True} if _defer_m3a else {}
         if self._can_recompute_lowrank_gates(x):
             q, k, v, f0, b0, w0, g0, new_conv, qk_normed, bw_act = self._project_qkv_gates(
                 x,
@@ -621,6 +686,7 @@ class GDN2Attention(nn.Module):
                 output_final_state=need_state,
                 return_lowrank_gates=True,
                 packed_conv_cache=packed_conv_cache,
+                **_m3a_kw,
             )
             o, state = self._gdn2_core(
                 q, k, v, f0, b0, w0,
@@ -639,26 +705,29 @@ class GDN2Attention(nn.Module):
                 if need_state
                 else {"conv": None, "recurrent_state": None}
             )
+        _skip_g_up = self._can_fuse_lowrank_out_gate_in_core(x)
         q, k, v, raw_g, b_in, w_in, gate, new_conv, qk_normed, bw_act = self._project_qkv_gates(
             x,
             conv_cache=conv_cache,
             output_final_state=need_state,
             packed_conv_cache=packed_conv_cache,
+            skip_g_up=_skip_g_up,
+            **_m3a_kw,
         )
         if self._can_fuse_o_norm_in_core(q):
-            gate_4d = self._eval_out_gate(gate, x.shape)
+            gate_in = gate if (_skip_g_up and gate.ndim == 3) else self._eval_out_gate(gate, x.shape)
             o, state = self._gdn2_core(
                 q, k, v, raw_g, b_in, w_in,
                 initial_state=state, output_final_state=need_state,
                 qk_l2normed=qk_normed, bw_activated=bw_act,
-                out_gate=gate_4d,
+                out_gate=gate_in,
                 outer_ckpt_exclude_o=outer_ckpt_exclude_o,
                 save_o_for_replay=save_o_for_replay,
                 fuse_o_proj_fp8=fuse_o_proj_fp8,
             )
             if need_state and state is None:
                 raise RuntimeError("logical GDN-2 path did not return a recurrent_state")
-            return self._finish_pre_o(o, gate_4d, x.shape, o_normed=True), (
+            return self._finish_pre_o(o, gate_in, x.shape, o_normed=True), (
                 {
                     "conv": detach_state_tree(new_conv),
                     "recurrent_state": state.detach(),

@@ -35,7 +35,80 @@ _DELTA_H_WAVE17_STATS: dict[str, int] = {
     "bwd_dhu_fused_dv_hits": 0,
     "bwd_dhu_fused_dv_fallbacks": 0,
     "bwd_dhu_gk_last_only_hits": 0,
+    "bwd_dhu_cuda_hits": 0,
+    "bwd_dhu_cuda_fallbacks": 0,
+    "intracard_cp_fwd_hits": 0,
+    "intracard_cp_bwd_hits": 0,
+    "intracard_cp_fallbacks": 0,
+    "blackwell_fwd_h_4warp_hits": 0,
 }
+
+
+_CUDA_DEVICE_INFO_CACHE: dict[int, tuple[int, str]] = {}
+
+
+def _get_cuda_device_info(tensor: torch.Tensor) -> tuple[int, str]:
+    if not tensor.is_cuda:
+        return 1, "generic"
+    dev_idx = int(tensor.device.index if tensor.device.index is not None else torch.cuda.current_device())
+    cached = _CUDA_DEVICE_INFO_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    props = torch.cuda.get_device_properties(dev_idx)
+    info = (int(props.multi_processor_count), f"sm{int(props.major)}{int(props.minor)}")
+    _CUDA_DEVICE_INFO_CACHE[dev_idx] = info
+    return info
+
+
+def _maybe_intracard_cp_check(
+    *,
+    tensor: torch.Tensor,
+    gk: torch.Tensor | None,
+    g: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    state_v_first: bool,
+    chunk_size: int,
+    B: int,
+    NT: int,
+    H: int,
+    HV: int,
+    K: int,
+    V: int,
+    tile_v: int = 32,
+    mode: str = "train",
+    tile_v_bwd: int | None = None,
+    use_cp_cache: bool | None = None,
+    include_recompute_h: bool = False,
+):
+    if os.environ.get("GDN2_INTRACARD_CP", "0").strip() == "0" and os.environ.get("GDN2_REQUIRE_INTRACARD_CP", "0").strip() == "0":
+        return False, 1, -14.426950408889635, None, None
+    from speed.gdn2.cuda_intracard_cp import evaluate_intracard_cp
+    sm_count, arch = _get_cuda_device_info(tensor)
+    ok, _reason, P, tau_log2, decision, cfg = evaluate_intracard_cp(
+        is_cuda=bool(tensor.is_cuda),
+        dtype_is_bf16=(tensor.dtype == torch.bfloat16),
+        gk_is_present=(gk is not None),
+        g_is_none=(g is None),
+        cu_seqlens_is_none=(cu_seqlens is None),
+        state_v_first=bool(state_v_first),
+        chunk_size=int(chunk_size),
+        B=int(B),
+        NT=int(NT),
+        H=int(H),
+        HV=int(HV),
+        K=int(K),
+        V=int(V),
+        sm_count=int(sm_count),
+        tile_v=int(tile_v),
+        mode=mode,
+        arch=arch,
+        tile_v_bwd=tile_v_bwd,
+        use_cp_cache=use_cp_cache,
+        include_recompute_h=bool(include_recompute_h),
+    )
+    if not ok:
+        _DELTA_H_WAVE17_STATS["intracard_cp_fallbacks"] += 1
+    return ok, P, tau_log2, decision, cfg
 
 
 def get_delta_h_wave17_stats(reset: bool = False) -> dict[str, int]:
@@ -1019,6 +1092,155 @@ def chunk_gdn2_fwd_kernel_rmsnorm_gate_fp8_tiled(
 
 
 @triton.jit
+def chunk_gdn2_fwd_kernel_rmsnorm_gate_lowrank_tiled(
+    x_ptr,
+    g0_ptr,
+    gw_ptr,
+    gb_ptr,
+    weight_ptr,
+    out_ptr,
+    rstd_ptr,
+    M,
+    R,
+    stride_g0m,
+    stride_gwn,
+    HV: tl.constexpr,
+    n_cols: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+    BK: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    STORE_RSTD: tl.constexpr,
+    EVEN_R: tl.constexpr,
+):
+    """Single-pass low-rank gate up-proj + headwise RMSNorm + sigmoid-gate (BF16 output)."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    rows_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    cols = tl.arange(0, BLOCK_COLS).to(tl.int64)
+    mask_m = rows_m < M
+    mask_c = cols < n_cols
+    mask = mask_m[:, None] & mask_c[None, :]
+
+    offs_k = tl.arange(0, BK).to(tl.int64)
+    g0_ptrs = g0_ptr + rows_m[:, None] * stride_g0m + offs_k[None, :]
+    gw_ptrs = gw_ptr + (pid_h * n_cols + cols[:, None]) * stride_gwn + offs_k[None, :]
+    gate_acc = tl.zeros((BLOCK_M, BLOCK_COLS), dtype=tl.float32)
+    for k_start in range(0, R, BK):
+        if EVEN_R:
+            g0_tile = tl.load(g0_ptrs, mask=mask_m[:, None], other=0.0)
+            gw_tile = tl.load(gw_ptrs, mask=mask_c[:, None], other=0.0)
+        else:
+            k_mask = (k_start + offs_k) < R
+            g0_tile = tl.load(g0_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0.0)
+            gw_tile = tl.load(gw_ptrs, mask=mask_c[:, None] & k_mask[None, :], other=0.0)
+        gate_acc = tl.dot(g0_tile, tl.trans(gw_tile), gate_acc)
+        g0_ptrs += BK
+        gw_ptrs += BK
+    if HAS_BIAS:
+        gb = tl.load(gb_ptr + pid_h * n_cols + cols, mask=mask_c, other=0.0).to(tl.float32)[None, :]
+        gate_acc = gate_acc + gb
+    gate = gate_acc.to(x_ptr.dtype.element_ty).to(tl.float32)
+
+    row_idx = rows_m * HV + pid_h
+    offsets = row_idx[:, None] * n_cols + cols[None, :]
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + cols, mask=mask_c, other=0.0).to(tl.float32)[None, :]
+
+    variance = tl.sum(x * x, axis=1) / n_cols
+    rstd = tl.rsqrt(variance + eps)
+    gate_sigmoid = 1.0 / (1.0 + tl.exp(-gate))
+    out = x * rstd[:, None] * weight * gate_sigmoid
+
+    tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
+    if STORE_RSTD:
+        tl.store(rstd_ptr + row_idx, rstd, mask=mask_m)
+
+
+@triton.jit
+def chunk_gdn2_fwd_kernel_rmsnorm_gate_lowrank_fp8_tiled(
+    x_ptr,
+    g0_ptr,
+    gw_ptr,
+    gb_ptr,
+    weight_ptr,
+    scale_ptr,
+    amax_i32_ptr,
+    out_e4m3_row_ptr,
+    out_e4m3_col_ptr,
+    rstd_ptr,
+    M,
+    R,
+    stride_g0m,
+    stride_gwn,
+    HV: tl.constexpr,
+    n_cols: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+    BK: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    STORE_RSTD: tl.constexpr,
+    STORE_COLWISE: tl.constexpr,
+    EVEN_R: tl.constexpr,
+):
+    """Single-pass low-rank gate up-proj + headwise RMSNorm + sigmoid-gate -> Delayed-FP8 E4M3."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    rows_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    cols = tl.arange(0, BLOCK_COLS).to(tl.int64)
+    mask_m = rows_m < M
+    mask_c = cols < n_cols
+    mask = mask_m[:, None] & mask_c[None, :]
+
+    offs_k = tl.arange(0, BK).to(tl.int64)
+    g0_ptrs = g0_ptr + rows_m[:, None] * stride_g0m + offs_k[None, :]
+    gw_ptrs = gw_ptr + (pid_h * n_cols + cols[:, None]) * stride_gwn + offs_k[None, :]
+    gate_acc = tl.zeros((BLOCK_M, BLOCK_COLS), dtype=tl.float32)
+    for k_start in range(0, R, BK):
+        if EVEN_R:
+            g0_tile = tl.load(g0_ptrs, mask=mask_m[:, None], other=0.0)
+            gw_tile = tl.load(gw_ptrs, mask=mask_c[:, None], other=0.0)
+        else:
+            k_mask = (k_start + offs_k) < R
+            g0_tile = tl.load(g0_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0.0)
+            gw_tile = tl.load(gw_ptrs, mask=mask_c[:, None] & k_mask[None, :], other=0.0)
+        gate_acc = tl.dot(g0_tile, tl.trans(gw_tile), gate_acc)
+        g0_ptrs += BK
+        gw_ptrs += BK
+    if HAS_BIAS:
+        gb = tl.load(gb_ptr + pid_h * n_cols + cols, mask=mask_c, other=0.0).to(tl.float32)[None, :]
+        gate_acc = gate_acc + gb
+    gate = gate_acc.to(x_ptr.dtype.element_ty).to(tl.float32)
+
+    row_idx = rows_m * HV + pid_h
+    offsets = row_idx[:, None] * n_cols + cols[None, :]
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + cols, mask=mask_c, other=0.0).to(tl.float32)[None, :]
+    scale = tl.load(scale_ptr).to(tl.float32)
+
+    variance = tl.sum(x * x, axis=1) / n_cols
+    rstd = tl.rsqrt(variance + eps)
+    gate_sigmoid = 1.0 / (1.0 + tl.exp(-gate))
+    out_bf16 = (x * rstd[:, None] * weight * gate_sigmoid).to(x_ptr.dtype.element_ty)
+    out_f = out_bf16.to(tl.float32)
+
+    cta_amax = tl.max(tl.where(mask, tl.abs(out_f), 0.0))
+    amax_i32 = cta_amax.to(tl.int32, bitcast=True)
+    if amax_i32 > tl.load(amax_i32_ptr, cache_modifier=".cg"):
+        tl.atomic_max(amax_i32_ptr, amax_i32)
+
+    yq = tl.clamp(out_f * scale, -448.0, 448.0).to(out_e4m3_row_ptr.dtype.element_ty)
+    tl.store(out_e4m3_row_ptr + offsets, yq, mask=mask)
+    if STORE_COLWISE:
+        col_offsets = (pid_h * n_cols + cols[:, None]) * M + rows_m[None, :]
+        tl.store(out_e4m3_col_ptr + col_offsets, tl.trans(yq), mask=mask_c[:, None] & mask_m[None, :])
+    if STORE_RSTD:
+        tl.store(rstd_ptr + row_idx, rstd, mask=mask_m)
+
+
+@triton.jit
 def chunk_gdn2_fwd_kernel_o_sq_to_rstd(
     sq_ptr,
     rstd_ptr,
@@ -1146,6 +1368,274 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_fused_dv_blockdim64(
         tl.store(p_dh0, b_dh1.to(p_dh0.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
 
 
+@triton.jit(do_not_specialize=['T', 'NT_PARAM', 'P_PARAM'])
+def chunk_gated_delta_rule_fwd_kernel_h_o_pre_cp_blockdim64(
+    q,
+    k,
+    v,
+    w,
+    v_new,
+    gk_last,
+    h,
+    h_init_cp,
+    fwd_win_ptr,
+    weak_fwd_ptr,
+    ht,
+    A,
+    o_pre,
+    o_sq_partial,
+    scale,
+    T,
+    NT_PARAM,
+    P_PARAM,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+    NV: tl.constexpr,
+    STORE_FINAL_STATE: tl.constexpr,
+    SAVE_H: tl.constexpr,
+    SAVE_NEW_VALUE: tl.constexpr,
+    FUSE_O_PRE: tl.constexpr,
+    STORE_O_SQ_PARTIAL: tl.constexpr,
+    GK_IS_LAST_ONLY: tl.constexpr,
+):
+    """Stage 3 Intra-Card CP forward recurrence: P parallel partitions reading CUDA H_init[b, p, hv]."""
+    i_v, i_p, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_n, i_h = i_nh // HV, i_nh % HV
+    bos = i_n * T
+    NT = NT_PARAM
+    P = P_PARAM
+    boh = i_n * NT
+
+    c_start = (i_p * NT) // P
+    c_end = ((i_p + 1) * NT) // P
+
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_v = o_v < V
+    o_k1 = tl.arange(0, 64)
+    m_k1 = o_k1 < K
+    o_i = tl.arange(0, BT)
+    m_s = o_i[:, None] >= o_i[None, :]
+
+    if FUSE_O_PRE:
+        q += (bos * H + i_h // (HV // H)).to(tl.int64) * K
+        A += (bos * HV + i_h).to(tl.int64) * BT
+        o_pre += (bos * HV + i_h).to(tl.int64) * V
+    if STORE_O_SQ_PARTIAL:
+        o_sq_partial += (bos * HV + i_h).to(tl.int64) * NV + i_v
+    k += (bos * H + i_h // (HV // H)).to(tl.int64) * K
+    v += (bos * HV + i_h).to(tl.int64) * V
+    w += (bos * HV + i_h).to(tl.int64) * K
+    if SAVE_NEW_VALUE:
+        v_new += (bos * HV + i_h).to(tl.int64) * V
+    if SAVE_H:
+        h += (boh * HV + i_h).to(tl.int64) * (K * V)
+    if STORE_FINAL_STATE:
+        ht += i_nh * (K * V)
+    if GK_IS_LAST_ONLY:
+        gk_last += (boh * HV + i_h).to(tl.int64) * K
+    else:
+        gk_last += (bos * HV + i_h).to(tl.int64) * K
+
+    win_len = tl.load(fwd_win_ptr + i_nh.to(tl.int64) * P + i_p).to(tl.int32)
+    has_weak = tl.load(weak_fwd_ptr + i_nh.to(tl.int64)).to(tl.int32)
+    do_inline_warmup = (i_p > 0) & (win_len > 0) & (has_weak == 0)
+    if do_inline_warmup:
+        b_h1 = tl.zeros([64, BV], dtype=tl.float32)
+        loop_start = c_start - win_len
+    else:
+        h_init_base = ((i_n * P + i_p) * HV + i_h).to(tl.int64) * (K * V)
+        p_h0 = h_init_cp + h_init_base + o_k1[:, None] * V + o_v[None, :]
+        b_h1 = tl.load(p_h0, mask=m_k1[:, None] & m_v[None, :], other=0.0).to(tl.float32)
+        loop_start = c_start
+
+    # Single unified recurrence loop (eliminates dual-loop register & SMEM blowup).
+    for i_t in range(loop_start, c_end):
+        in_main = i_t >= c_start
+        i_t_int64 = i_t.to(tl.int64)
+        o_t = i_t * BT + o_i
+        m_t = o_t < T
+
+        if SAVE_H:
+            if in_main:
+                p_h1 = h + i_t_int64 * (HV * K * V) + o_k1[:, None] * V + o_v[None, :]
+                tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
+
+        p_w = w + o_t[:, None] * (HV * K) + o_k1[None, :]
+        b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
+        b_h1_bf = b_h1.to(b_w.dtype)
+        b_v_sub = tl.dot(b_w, b_h1_bf)
+        p_v = v + o_t[:, None] * (HV * V) + o_v[None, :]
+        b_v_fp = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v_sub
+        b_v_bf = b_v_fp.to(k.dtype.element_ty)
+
+        if SAVE_NEW_VALUE:
+            if in_main:
+                p_vn = v_new + o_t[:, None] * (HV * V) + o_v[None, :]
+                tl.store(p_vn, b_v_bf, mask=m_t[:, None] & m_v[None, :])
+
+        if FUSE_O_PRE:
+            if in_main:
+                p_q = q + o_t[:, None] * (H * K) + o_k1[None, :]
+                b_q = tl.load(p_q, mask=m_t[:, None] & m_k1[None, :], other=0.0)
+                b_o = tl.dot(b_q, b_h1_bf) * scale
+                p_A = A + o_t[:, None] * (HV * BT) + o_i[None, :]
+                b_A = tl.load(p_A, mask=m_t[:, None] & (o_i[None, :] < BT), other=0.0)
+                b_A = tl.where(m_s, b_A, 0.0).to(b_v_bf.dtype)
+                b_o += tl.dot(b_A, b_v_bf)
+                b_o_cast = b_o.to(o_pre.dtype.element_ty)
+                p_o = o_pre + o_t[:, None] * (HV * V) + o_v[None, :]
+                tl.store(p_o, b_o_cast, mask=m_t[:, None] & m_v[None, :])
+                if STORE_O_SQ_PARTIAL:
+                    b_o_f = tl.where(m_t[:, None] & m_v[None, :], b_o_cast.to(tl.float32), 0.0)
+                    b_sq = tl.sum(b_o_f * b_o_f, axis=1)
+                    tl.store(o_sq_partial + o_t.to(tl.int64) * (HV * NV), b_sq, mask=m_t)
+
+        last_idx = tl.minimum((i_t + 1) * BT, T) - 1
+        if GK_IS_LAST_ONLY:
+            b_gk_last1 = tl.load(gk_last + i_t_int64 * (HV * K) + o_k1, mask=m_k1, other=0.0).to(tl.float32)
+        else:
+            b_gk_last1 = tl.load(gk_last + last_idx.to(tl.int64) * (HV * K) + o_k1, mask=m_k1, other=0.0).to(tl.float32)
+        b_h1 *= exp2(b_gk_last1)[:, None]
+
+        p_k = k + o_k1[:, None] + o_t[None, :] * (H * K)
+        b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_h1 += tl.dot(b_k, b_v_bf)
+
+    if STORE_FINAL_STATE and (i_p == P - 1):
+        p_ht = ht + o_k1[:, None] * V + o_v[None, :]
+        tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
+
+
+@triton.jit(do_not_specialize=['T', 'NT_PARAM', 'P_PARAM'])
+def chunk_gated_delta_rule_bwd_kernel_dhu_cp_blockdim64(
+    q,
+    k,
+    w,
+    gk_last,
+    A,
+    dv,
+    dh0,
+    dh_init_cp,
+    bwd_win_ptr,
+    weak_bwd_ptr,
+    do,
+    dh,
+    dv2,
+    scale,
+    T,
+    NT_PARAM,
+    P_PARAM,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    FUSE_DV_INIT: tl.constexpr,
+    GK_IS_LAST_ONLY: tl.constexpr,
+):
+    """Stage 3 Intra-Card CP backward recurrence: P parallel partitions reading CUDA dH_init[b, p, hv]."""
+    i_v, i_p, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_n, i_h = i_nh // HV, i_nh % HV
+    bos = i_n * T
+    NT = NT_PARAM
+    P = P_PARAM
+    boh = i_n * NT
+
+    c_start = (i_p * NT) // P
+    c_end = ((i_p + 1) * NT) // P
+
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_v = o_v < V
+    o_k1 = tl.arange(0, 64)
+    m_k1 = o_k1 < K
+    o_A = tl.arange(0, BT)
+
+    q += (bos * H + i_h // (HV // H)).to(tl.int64) * K
+    k += (bos * H + i_h // (HV // H)).to(tl.int64) * K
+    w += (bos * HV + i_h).to(tl.int64) * K
+    do += (bos * HV + i_h).to(tl.int64) * V
+    dv2 += (bos * HV + i_h).to(tl.int64) * V
+    dh += (boh * HV + i_h).to(tl.int64) * (K * V)
+    if FUSE_DV_INIT:
+        A += (bos * HV + i_h).to(tl.int64) * BT
+    else:
+        dv += (bos * HV + i_h).to(tl.int64) * V
+    if GK_IS_LAST_ONLY:
+        gk_last += (boh * HV + i_h).to(tl.int64) * K
+    else:
+        gk_last += (bos * HV + i_h).to(tl.int64) * K
+
+    if USE_INITIAL_STATE:
+        dh0 += i_nh * (K * V)
+
+    win_len = tl.load(bwd_win_ptr + i_nh.to(tl.int64) * P + i_p).to(tl.int32)
+    has_weak = tl.load(weak_bwd_ptr + i_nh.to(tl.int64)).to(tl.int32)
+    do_inline_warmup = (i_p < P - 1) & (win_len > 0) & (has_weak == 0)
+    if do_inline_warmup:
+        b_dh1 = tl.zeros([64, BV], dtype=tl.float32)
+        loop_end = c_end + win_len
+    else:
+        dh_init_base = ((i_n * P + i_p) * HV + i_h).to(tl.int64) * (K * V)
+        p_dh_init = dh_init_cp + dh_init_base + o_k1[:, None] * V + o_v[None, :]
+        b_dh1 = tl.load(p_dh_init, mask=m_k1[:, None] & m_v[None, :], other=0.0).to(tl.float32)
+        loop_end = c_end
+
+    # Single unified backward recurrence loop (keeps register count <= 128 for 2 CTAs/SM on sm_89).
+    for i_t in range(loop_end - 1, c_start - 1, -1):
+        in_main = i_t < c_end
+        i_t_int64 = i_t.to(tl.int64)
+        o_t = i_t * BT + tl.arange(0, BT)
+        m_t = o_t < T
+
+        if in_main:
+            p_dh1 = dh + i_t_int64 * (HV * K * V) + o_k1[:, None] * V + o_v[None, :]
+            tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
+
+        last_idx = tl.minimum((i_t + 1) * BT, T) - 1
+        p_do = do + o_t[:, None] * (HV * V) + o_v[None, :]
+        b_do = tl.load(p_do, mask=m_t[:, None] & m_v[None, :], other=0.0)
+
+        p_k = k + o_t[:, None] * (H * K) + o_k1[None, :]
+        b_k = tl.load(p_k, mask=m_t[:, None] & m_k1[None, :], other=0.0)
+        if GK_IS_LAST_ONLY:
+            b_gk_last1 = tl.load(gk_last + i_t_int64 * (HV * K) + o_k1, mask=m_k1, other=0.0).to(tl.float32)
+        else:
+            b_gk_last1 = tl.load(gk_last + last_idx.to(tl.int64) * (HV * K) + o_k1, mask=m_k1, other=0.0).to(tl.float32)
+
+        b_dv = tl.dot(b_k, b_dh1.to(b_k.dtype))
+        if FUSE_DV_INIT:
+            p_A = A + o_A[:, None] + o_t[None, :] * (HV * BT)
+            m_AT = (o_A[:, None] < BT) & m_t[None, :]
+            b_A = tl.load(p_A, mask=m_AT, other=0.0)
+            m_A = (o_t[:, None] <= o_t[None, :]) & (m_t[:, None] & m_t[None, :])
+            b_A = tl.where(m_A, b_A, 0.0).to(b_do.dtype)
+            b_dv += tl.dot(b_A, b_do)
+        else:
+            p_dv = dv + o_t[:, None] * (HV * V) + o_v[None, :]
+            b_dv += tl.load(p_dv, mask=m_t[:, None] & m_v[None, :], other=0.0)
+
+        if in_main:
+            p_dv2 = dv2 + o_t[:, None] * (HV * V) + o_v[None, :]
+            tl.store(p_dv2, b_dv.to(p_dv2.dtype.element_ty), mask=m_t[:, None] & m_v[None, :])
+
+        p_w = w + o_k1[:, None] + o_t[None, :] * (HV * K)
+        p_q = q + o_k1[:, None] + o_t[None, :] * (H * K)
+        b_w = tl.load(p_w, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_q = tl.load(p_q, mask=m_k1[:, None] & m_t[None, :], other=0.0)
+        b_dh1 *= exp2(b_gk_last1[:, None])
+        b_dh1 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) * scale - tl.dot(b_w, b_dv.to(b_w.dtype))
+
+    if USE_INITIAL_STATE and (i_p == 0):
+        p_dh0 = dh0 + o_k1[:, None] * V + o_v[None, :]
+        tl.store(p_dh0, b_dh1.to(p_dh0.dtype.element_ty), mask=m_k1[:, None] & m_v[None, :])
+
+
 @dispatch('common')
 def chunk_gated_delta_rule_fwd_h(
     k: torch.Tensor,
@@ -1164,6 +1654,10 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_offsets: torch.LongTensor | None = None,
     use_graph: bool = False,
     gk_is_last_only: bool | None = None,
+    cp_cache_slot: list | None = None,
+    cp_cache: object | None = None,
+    cp_cache_keep_fwd_h_init: bool = True,
+    initial_state_id: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     if use_graph:
         raise RuntimeError(
@@ -1212,6 +1706,265 @@ def chunk_gated_delta_rule_fwd_h(
         final_state = k.new_zeros(N, HV, K, V, dtype=torch.float32) if output_final_state else None
 
     v_new = torch.empty_like(u) if save_new_value else None
+    BV_cp = min(32, triton.next_power_of_2(max(16, V)))
+    BV_bwd = min(16, triton.next_power_of_2(max(16, V)))
+
+    # P0 Fast-Path: h_only recompute reuses cached h_init/fwd_win/weak_fwd directly
+    # and skips CUDA Stage 0-2 prepare_fwd_boundary_states completely.
+    if cp_cache is not None and not (
+        os.environ.get("GDN2_INTRACARD_CP", "0").strip() == "0"
+        and os.environ.get("GDN2_REQUIRE_INTRACARD_CP", "0").strip() == "0"
+    ):
+        from speed.gdn2.cuda_intracard_cp import (
+            CHUNK_SIZE as _CP_CHUNK_SIZE,
+            MAX_K_DIM as _CP_MAX_K,
+            GDN2IntraCPCache,
+            parse_intracard_cp_env,
+            record_intracard_cp_stat,
+        )
+        cfg_cp = parse_intracard_cp_env()
+        cache_hit = (
+            cfg_cp.enabled
+            and cfg_cp.cache_enabled
+            and isinstance(cp_cache, GDN2IntraCPCache)
+            and k.is_cuda
+            and k.dtype == torch.bfloat16
+            and gk is not None
+            and g is None
+            and cu_seqlens is None
+            and (not state_v_first)
+            and BT == _CP_CHUNK_SIZE
+            and 0 < K <= _CP_MAX_K
+            and (K % 8 == 0)
+            and V > 0
+            and (V % 8 == 0)
+            and HV >= H
+            and (HV % H == 0)
+            and (
+                not isinstance(cfg_cp.partitions_cfg, int)
+                or int(cp_cache.P) == min(cfg_cp.partitions_cfg, NT)
+            )
+            and cp_cache.is_valid_for_fwd_recompute(
+                B=B,
+                T=T,
+                NT=NT,
+                HV=HV,
+                K=K,
+                V=V,
+                device=k.device,
+                gk_is_last_only=gk_last_only,
+                tau_log2=cfg_cp.tau_log2,
+                initial_state=initial_state,
+                initial_state_id=initial_state_id,
+            )
+        )
+        if cache_hit:
+            P_cp = int(cp_cache.P)
+            BV = BV_cp
+            NV = triton.cdiv(V, BV)
+            dummy_vn = u if v_new is None else v_new
+            dummy_ht = h if final_state is None else final_state
+            cp_warps = 4 if cfg_cp.stage3_warps is None else int(cfg_cp.stage3_warps)
+            cp_stages = 2 if cfg_cp.stage3_stages is None else int(cfg_cp.stage3_stages)
+            chunk_gated_delta_rule_fwd_kernel_h_o_pre_cp_blockdim64[(NV, P_cp, N * HV)](
+                q=k,
+                k=k,
+                v=u,
+                w=w,
+                v_new=dummy_vn,
+                gk_last=gk,
+                h=h,
+                h_init_cp=cp_cache.h_init,
+                fwd_win_ptr=cp_cache.fwd_win,
+                weak_fwd_ptr=cp_cache.weak_fwd,
+                ht=dummy_ht,
+                A=k,
+                o_pre=u,
+                o_sq_partial=gk,
+                scale=1.0,
+                T=T,
+                NT_PARAM=NT,
+                P_PARAM=P_cp,
+                H=H,
+                HV=HV,
+                K=K,
+                V=V,
+                BT=BT,
+                BV=BV,
+                NV=NV,
+                STORE_FINAL_STATE=output_final_state,
+                SAVE_H=True,
+                SAVE_NEW_VALUE=save_new_value,
+                FUSE_O_PRE=False,
+                STORE_O_SQ_PARTIAL=False,
+                GK_IS_LAST_ONLY=gk_last_only,
+                num_warps=cp_warps,
+                num_stages=cp_stages,
+            )
+            if cp_cache_slot is not None:
+                cp_cache_slot.append(cp_cache)
+                record_intracard_cp_stat("cp_cache_outer_replay_hits")
+            record_intracard_cp_stat("cp_cache_fwd_recompute_hits")
+            _DELTA_H_WAVE17_STATS["intracard_cp_fwd_hits"] += 1
+            return h, v_new, final_state
+        if cfg_cp.enabled:
+            record_intracard_cp_stat("cp_cache_misses")
+
+    want_cp_mode = "train" if cp_cache_slot is not None else "fwd_only"
+    use_cp, P_cp, tau_log2, cp_decision, cp_cfg = _maybe_intracard_cp_check(
+        tensor=k,
+        gk=gk,
+        g=g,
+        cu_seqlens=cu_seqlens,
+        state_v_first=state_v_first,
+        chunk_size=BT,
+        B=B,
+        NT=NT,
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        tile_v=BV_cp,
+        mode=want_cp_mode,
+        tile_v_bwd=BV_bwd,
+        use_cp_cache=(None if cp_cache_slot is not None else False),
+        include_recompute_h=False,
+    )
+    if use_cp:
+        from speed.gdn2.cuda_intracard_cp import prepare_fwd_boundary_states
+        cp_cache_enabled = bool(cp_cfg is not None and cp_cfg.cache_enabled)
+        emit_cache = (cp_cache_slot is not None) and cp_cache_enabled
+        if emit_cache:
+            h_init_cp, fwd_win_cp, weak_fwd_cp, created_cache = prepare_fwd_boundary_states(
+                k,
+                w,
+                u,
+                gk,
+                initial_state,
+                P_cp,
+                tau_log2,
+                gk_last_only,
+                skip_strong_in_prepare=True,
+                compute_bwd_cache=True,
+                return_cache=True,
+                decision=cp_decision,
+                keep_fwd_h_init_in_cache=bool(cp_cache_keep_fwd_h_init),
+                initial_state_id=initial_state_id,
+            )
+            cp_cache_slot.append(created_cache)
+        else:
+            h_init_cp, fwd_win_cp, weak_fwd_cp = prepare_fwd_boundary_states(
+                k,
+                w,
+                u,
+                gk,
+                initial_state,
+                P_cp,
+                tau_log2,
+                gk_last_only,
+                skip_strong_in_prepare=True,
+                compute_bwd_cache=False,
+                return_cache=False,
+            )
+        BV = BV_cp
+        NV = triton.cdiv(V, BV)
+        dummy_vn = u if v_new is None else v_new
+        dummy_ht = h if final_state is None else final_state
+        cp_warps = 4 if (cp_cfg is None or cp_cfg.stage3_warps is None) else int(cp_cfg.stage3_warps)
+        cp_stages = 2 if (cp_cfg is None or cp_cfg.stage3_stages is None) else int(cp_cfg.stage3_stages)
+        chunk_gated_delta_rule_fwd_kernel_h_o_pre_cp_blockdim64[(NV, P_cp, N * HV)](
+            q=k,
+            k=k,
+            v=u,
+            w=w,
+            v_new=dummy_vn,
+            gk_last=gk,
+            h=h,
+            h_init_cp=h_init_cp,
+            fwd_win_ptr=fwd_win_cp,
+            weak_fwd_ptr=weak_fwd_cp,
+            ht=dummy_ht,
+            A=k,
+            o_pre=u,
+            o_sq_partial=gk,
+            scale=1.0,
+            T=T,
+            NT_PARAM=NT,
+            P_PARAM=P_cp,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=BV,
+            NV=NV,
+            STORE_FINAL_STATE=output_final_state,
+            SAVE_H=True,
+            SAVE_NEW_VALUE=save_new_value,
+            FUSE_O_PRE=False,
+            STORE_O_SQ_PARTIAL=False,
+            GK_IS_LAST_ONLY=gk_last_only,
+            num_warps=cp_warps,
+            num_stages=cp_stages,
+        )
+        _DELTA_H_WAVE17_STATS["intracard_cp_fwd_hits"] += 1
+        return h, v_new, final_state
+
+    # Phase 1 Bug 3 fix: keep legacy 2-warp Blackwell workaround for KDA (K=128),
+    # while routing GDN-2 (K<=64, per-channel gk, non-varlen, non-state_v_first) to
+    # the race-free 4-warp BV=32 kernel with FUSE_O_PRE=False.
+    if (
+        IS_NVIDIA_BLACKWELL
+        and k.is_cuda
+        and K <= 64
+        and g is None
+        and gk is not None
+        and cu_seqlens is None
+        and (not state_v_first)
+        and HV >= H
+        and (HV % H) == 0
+    ):
+        BV_bw = min(32, triton.next_power_of_2(max(16, V)))
+        NV_bw = triton.cdiv(V, BV_bw)
+        dummy_vn = u if v_new is None else v_new
+        dummy_h0 = h if initial_state is None else initial_state
+        dummy_ht = h if final_state is None else final_state
+        chunk_gated_delta_rule_fwd_kernel_h_o_pre_blockdim64[(NV_bw, B * HV)](
+            q=k,
+            k=k,
+            v=u,
+            w=w,
+            v_new=dummy_vn,
+            gk_last=gk,
+            h=h,
+            h0=dummy_h0,
+            ht=dummy_ht,
+            A=k,
+            o_pre=u,
+            o_sq_partial=gk,
+            scale=1.0,
+            T=T,
+            NT_PARAM=NT,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=BV_bw,
+            NV=NV_bw,
+            USE_INITIAL_STATE=(initial_state is not None),
+            STORE_FINAL_STATE=output_final_state,
+            SAVE_H=True,
+            SAVE_NEW_VALUE=save_new_value,
+            FUSE_O_PRE=False,
+            STORE_O_SQ_PARTIAL=False,
+            GK_IS_LAST_ONLY=gk_last_only,
+            num_warps=4,
+            num_stages=2,
+        )
+        _DELTA_H_WAVE17_STATS["blackwell_fwd_h_4warp_hits"] += 1
+        return h, v_new, final_state
+
     def grid(meta): return (triton.cdiv(V, meta['BV']), N*HV)
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
         k=k,
@@ -1259,6 +2012,12 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
     out_fp8_quantizer: object | None = None,
     out_fp8_need_colwise: bool = False,
     out_fp8_slot: list | None = None,
+    out_gate_weight: torch.Tensor | None = None,
+    out_gate_bias: torch.Tensor | None = None,
+    cp_cache_slot: list | None = None,
+    cp_cache: object | None = None,
+    cp_cache_keep_fwd_h_init: bool | None = None,
+    initial_state_id: int | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Wave 17 Axis 2: Fused chunk_fwd_h + o_pre + optional tiled RMSNormGate or partial-sq rstd."""
     B, T, H, K, V, HV = *k.shape, u.shape[-1], u.shape[2]
@@ -1276,6 +2035,75 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
         _DELTA_H_WAVE17_STATS["fwd_h_gk_last_only_hits"] += 1
 
     want_partial_rstd = bool((not store_y) and store_o_rstd)
+
+    # M4b pure CUDA fused fwd_h + o + RMSNormGated + BF16/FP8 E4M3 check BEFORE allocating dead o_pre.
+    from speed.gdn2.cuda_kernels import (
+        can_use_cuda_fwd_h_o_rmsnorm,
+        parse_gdn2_cuda_env,
+        record_gdn2_cuda_fallback,
+        record_gdn2_cuda_hit,
+        run_cuda_fwd_h_o_rmsnorm,
+    )
+
+    _m4b_want_fp8 = bool(store_y and out_fp8_quantizer is not None and out_fp8_slot is not None)
+    _m4b_want_bf16 = bool(store_y and not _m4b_want_fp8)
+    _m4b_og_full = None
+    _m4b_g0 = None
+    _m4b_gw = None
+    _m4b_gb = None
+    if store_y:
+        if out_gate_weight is not None:
+            _m4b_g0 = out_gate.reshape(-1, out_gate.shape[-1])
+            if _m4b_g0.stride(-1) != 1:
+                _m4b_g0 = _m4b_g0.contiguous()
+            if _m4b_g0.dtype != q.dtype:
+                _m4b_g0 = _m4b_g0.to(q.dtype)
+            _m4b_gw = (
+                out_gate_weight
+                if (out_gate_weight.dtype == q.dtype and out_gate_weight.stride(-1) == 1)
+                else out_gate_weight.to(q.dtype).contiguous()
+            )
+            _m4b_gb = (
+                None
+                if out_gate_bias is None
+                else (
+                    out_gate_bias
+                    if (out_gate_bias.dtype in (torch.float32, q.dtype) and out_gate_bias.is_contiguous())
+                    else out_gate_bias.to(q.dtype).contiguous()
+                )
+            )
+        elif out_gate is not None:
+            _m4b_og_full = out_gate if (out_gate.dtype == q.dtype and out_gate.stride(-1) == 1) else out_gate.to(q.dtype).contiguous()
+    _m4b_nw = None
+    if out_norm_weight is not None:
+        _m4b_nw = out_norm_weight if (out_norm_weight.dtype in (torch.float32, q.dtype) and out_norm_weight.is_contiguous()) else out_norm_weight.to(q.dtype).contiguous()
+
+    # Check non-CP tensor eligibility first so AutoCP uses tile_v_fwd = V (1 CTA/(p,b,hv)) when M4b runs.
+    _m4b_env_cfg = parse_gdn2_cuda_env()
+    _m4b_base_ok = False
+    _m4b_base_reason = "disabled"
+    if _m4b_env_cfg.fwd_h_o_rmsnorm_mode != "0" or _m4b_env_cfg.fwd_h_o_rmsnorm_require:
+        _m4b_base_ok, _m4b_base_reason = can_use_cuda_fwd_h_o_rmsnorm(
+            q=q,
+            k=k,
+            w=w,
+            u=u,
+            gk=gk,
+            gk_is_last_only=gk_last_only,
+            A=A,
+            h0=initial_state,
+            norm_weight=_m4b_nw,
+            out_gate_full=_m4b_og_full,
+            g0=_m4b_g0,
+            gw=_m4b_gw,
+            gb=_m4b_gb,
+            fp8_scale=(out_fp8_quantizer.scale if _m4b_want_fp8 else None),
+            num_partitions=1,
+            store_bf16_y=_m4b_want_bf16,
+            store_fp8=_m4b_want_fp8,
+            allow_p1_underfill=True,
+        )
+
     # Use BV=16, W=4, S=2 when saving h/v_new or partial sq (45 KiB SMEM, 2 CTAs/SM, 0 spills);
     # use BV=32, W=4, S=3 on orig_fwd (!save_h and !want_partial_rstd: 86 KiB SMEM, 0 spills, ~506 us).
     if save_h or save_new_value or want_partial_rstd:
@@ -1285,6 +2113,268 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
         BV = min(32, triton.next_power_of_2(max(16, V)))
         num_warps, num_stages = 4, 3
     NV = triton.cdiv(V, BV)
+
+    _autocp_tile_v_fwd = min(128, max(32, V)) if _m4b_base_ok else BV
+    _autocp_tile_v_bwd = (
+        min(128, max(16, V))
+        if (_m4b_env_cfg.bwd_cp_fused_mode != "0" and K in (32, 64) and V in (32, 64, 96, 128))
+        else min(16, triton.next_power_of_2(max(16, V)))
+    )
+
+    # Resolve Intra-Card CP (CPCache reuse or Stage 0-2 prepare_fwd) cleanly before M4b vs Triton dispatch.
+    _reused_cp_cache = False
+    _cp_h_init: torch.Tensor | None = None
+    _cp_fwd_win: torch.Tensor | None = None
+    _cp_weak_fwd: torch.Tensor | None = None
+    P_cp = 1
+    use_cp = False
+    cp_decision = None
+    cp_cfg = None
+    if cp_cache is not None and not (
+        os.environ.get("GDN2_INTRACARD_CP", "0").strip() == "0"
+        and os.environ.get("GDN2_REQUIRE_INTRACARD_CP", "0").strip() == "0"
+    ):
+        from speed.gdn2.cuda_intracard_cp import (
+            CHUNK_SIZE as _CP_CHUNK_SIZE,
+            MAX_K_DIM as _CP_MAX_K,
+            GDN2IntraCPCache,
+            parse_intracard_cp_env,
+            record_intracard_cp_stat,
+        )
+        cfg_cp = parse_intracard_cp_env()
+        cache_hit = (
+            cfg_cp.enabled
+            and cfg_cp.cache_enabled
+            and isinstance(cp_cache, GDN2IntraCPCache)
+            and k.is_cuda
+            and k.dtype == torch.bfloat16
+            and gk is not None
+            and BT == _CP_CHUNK_SIZE
+            and 0 < K <= _CP_MAX_K
+            and (K % 8 == 0)
+            and V > 0
+            and (V % 8 == 0)
+            and HV >= H
+            and (HV % H == 0)
+            and (
+                not isinstance(cfg_cp.partitions_cfg, int)
+                or int(cp_cache.P) == min(cfg_cp.partitions_cfg, NT)
+            )
+            and cp_cache.is_valid_for_fwd_recompute(
+                B=B,
+                T=T,
+                NT=NT,
+                HV=HV,
+                K=K,
+                V=V,
+                device=k.device,
+                gk_is_last_only=gk_last_only,
+                tau_log2=cfg_cp.tau_log2,
+                initial_state=initial_state,
+                initial_state_id=initial_state_id,
+            )
+        )
+        if cache_hit:
+            P_cp = int(cp_cache.P)
+            cp_cfg = cfg_cp
+            _cp_h_init = cp_cache.h_init
+            _cp_fwd_win = cp_cache.fwd_win
+            _cp_weak_fwd = cp_cache.weak_fwd
+            if cp_cache_slot is not None:
+                cp_cache_slot.append(cp_cache)
+                record_intracard_cp_stat("cp_cache_outer_replay_hits")
+            record_intracard_cp_stat("cp_cache_fwd_recompute_hits")
+            _DELTA_H_WAVE17_STATS["intracard_cp_fwd_hits"] += 1
+            _reused_cp_cache = True
+        elif cfg_cp.enabled:
+            record_intracard_cp_stat("cp_cache_misses")
+
+    want_cp_mode = "train" if cp_cache_slot is not None else "fwd_only"
+    if not _reused_cp_cache:
+        use_cp, P_cp, tau_log2, cp_decision, cp_cfg = _maybe_intracard_cp_check(
+            tensor=k,
+            gk=gk,
+            g=None,
+            cu_seqlens=None,
+            state_v_first=False,
+            chunk_size=BT,
+            B=B,
+            NT=NT,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            tile_v=_autocp_tile_v_fwd,
+            mode=want_cp_mode,
+            tile_v_bwd=_autocp_tile_v_bwd,
+            use_cp_cache=(None if cp_cache_slot is not None else False),
+            include_recompute_h=bool(
+                cp_cache_slot is not None
+                and ((not save_h) or bool(cp_cache_keep_fwd_h_init))
+            ),
+        )
+    if (not _reused_cp_cache) and use_cp:
+        from speed.gdn2.cuda_intracard_cp import prepare_fwd_boundary_states
+        cp_cache_enabled = bool(cp_cfg is not None and cp_cfg.cache_enabled)
+        emit_cache = (cp_cache_slot is not None) and cp_cache_enabled
+        keep_h_init = (not save_h) if cp_cache_keep_fwd_h_init is None else bool(cp_cache_keep_fwd_h_init)
+        if emit_cache:
+            _cp_h_init, _cp_fwd_win, _cp_weak_fwd, created_cache = prepare_fwd_boundary_states(
+                k,
+                w,
+                u,
+                gk,
+                initial_state,
+                P_cp,
+                tau_log2,
+                gk_last_only,
+                skip_strong_in_prepare=True,
+                compute_bwd_cache=True,
+                return_cache=True,
+                decision=cp_decision,
+                keep_fwd_h_init_in_cache=keep_h_init,
+                initial_state_id=initial_state_id,
+                use_v2=True,
+            )
+            cp_cache_slot.append(created_cache)
+        else:
+            _cp_h_init, _cp_fwd_win, _cp_weak_fwd = prepare_fwd_boundary_states(
+                k,
+                w,
+                u,
+                gk,
+                initial_state,
+                P_cp,
+                tau_log2,
+                gk_last_only,
+                skip_strong_in_prepare=True,
+                compute_bwd_cache=False,
+                return_cache=False,
+                use_v2=True,
+            )
+        _DELTA_H_WAVE17_STATS["intracard_cp_fwd_hits"] += 1
+
+    # Dispatch M4b pure CUDA fwd_h_o_rmsnorm (serial P=1 or CP P>=2).
+    if _m4b_base_ok:
+        _m4b_P = int(P_cp) if (_reused_cp_cache or use_cp) else 1
+        _m4b_ok, _m4b_reason = can_use_cuda_fwd_h_o_rmsnorm(
+            q=q,
+            k=k,
+            w=w,
+            u=u,
+            gk=gk,
+            gk_is_last_only=gk_last_only,
+            A=A,
+            h0=initial_state,
+            h_init_cp=_cp_h_init,
+            fwd_win_len=_cp_fwd_win,
+            head_has_weak_fwd=_cp_weak_fwd,
+            norm_weight=_m4b_nw,
+            out_gate_full=_m4b_og_full,
+            g0=_m4b_g0,
+            gw=_m4b_gw,
+            gb=_m4b_gb,
+            fp8_scale=(out_fp8_quantizer.scale if _m4b_want_fp8 else None),
+            num_partitions=_m4b_P,
+            store_bf16_y=_m4b_want_bf16,
+            store_fp8=_m4b_want_fp8,
+        )
+        if _m4b_ok:
+            try:
+                M_fp8 = B * T
+                C_fp8 = HV * V
+                y_e4m3 = None
+                y_e4m3_col = None
+                if _m4b_want_fp8:
+                    y_e4m3 = torch.empty((M_fp8, C_fp8), device=q.device, dtype=torch.float8_e4m3fn)
+                    y_e4m3_col = (
+                        torch.empty((C_fp8, M_fp8), device=q.device, dtype=torch.float8_e4m3fn)
+                        if out_fp8_need_colwise
+                        else None
+                    )
+                with torch.cuda.device(q.device):
+                    (
+                        h_cu,
+                        vn_cu,
+                        ht_cu,
+                        o_pre_cu,
+                        rstd_cu,
+                        bf16_y_cu,
+                        fp8_row_cu,
+                        fp8_col_cu,
+                        _fp8_amax_cu,
+                    ) = run_cuda_fwd_h_o_rmsnorm(
+                        q=q,
+                        k=k,
+                        w=w,
+                        u=u,
+                        gk=gk,
+                        gk_is_last_only=gk_last_only,
+                        A=A,
+                        h0=initial_state,
+                        h_init_cp=_cp_h_init,
+                        fwd_win_len=_cp_fwd_win,
+                        head_has_weak_fwd=_cp_weak_fwd,
+                        norm_weight=_m4b_nw,
+                        norm_eps=float(out_norm_eps),
+                        out_gate_full=_m4b_og_full,
+                        g0=_m4b_g0,
+                        gw=_m4b_gw,
+                        gb=_m4b_gb,
+                        fp8_scale=(out_fp8_quantizer.scale if _m4b_want_fp8 else None),
+                        fp8_amax_in=(out_fp8_quantizer.amax if _m4b_want_fp8 else None),
+                        fp8_out_row_in=y_e4m3,
+                        fp8_out_col_in=y_e4m3_col,
+                        num_partitions=_m4b_P,
+                        scale=scale,
+                        save_h=bool(save_h),
+                        save_v_new=bool(save_new_value),
+                        store_ht=bool(output_final_state),
+                        ht_is_fp32=True,
+                        save_o_pre=bool(store_o_rstd),
+                        store_rstd=bool(store_o_rstd),
+                        store_bf16_y=_m4b_want_bf16,
+                        store_fp8=_m4b_want_fp8,
+                        store_fp8_col=bool(_m4b_want_fp8 and out_fp8_need_colwise),
+                    )
+                if _m4b_want_fp8:
+                    scale_inv = torch.reciprocal(out_fp8_quantizer.scale)
+                    out_fp8_slot.append((
+                        fp8_row_cu,
+                        fp8_col_cu,
+                        scale_inv,
+                        int(out_fp8_quantizer.scale.data_ptr()),
+                        int(out_fp8_quantizer.amax.data_ptr()),
+                        M_fp8,
+                        C_fp8,
+                        bool(out_fp8_need_colwise),
+                    ))
+                    y_norm = q.new_empty((1,), dtype=q.dtype).expand(B, T, HV, V)
+                    record_gdn2_cuda_hit("fwd_h_o_rmsnorm_fp8")
+                elif _m4b_want_bf16:
+                    y_norm = bf16_y_cu
+                    record_gdn2_cuda_hit("fwd_h_o_rmsnorm_bf16")
+                else:
+                    y_norm = None
+                    record_gdn2_cuda_hit("fwd_h_o_rmsnorm_bf16")
+                if _m4b_P >= 2:
+                    record_gdn2_cuda_hit("fwd_h_o_rmsnorm_cp")
+                rstd_ret = None if rstd_cu is None else rstd_cu.view(-1)
+                if (not save_h) and (not save_new_value) and store_y and (not store_o_rstd):
+                    _DELTA_H_WAVE17_STATS["fwd_h_o_pre_orig_hits"] += 1
+                elif save_h and store_o_rstd and (not store_y):
+                    _DELTA_H_WAVE17_STATS["fwd_h_o_pre_replay_skip_y_hits"] += 1
+                else:
+                    _DELTA_H_WAVE17_STATS["fwd_h_o_pre_direct_hits"] += 1
+                return h_cu, vn_cu, ht_cu, o_pre_cu, y_norm, rstd_ret
+            except Exception as exc:
+                if _m4b_env_cfg.fwd_h_o_rmsnorm_require:
+                    raise
+                record_gdn2_cuda_fallback("fwd_h_o_rmsnorm", f"cuda_exec_failed:{type(exc).__name__}")
+        elif _m4b_reason != "disabled" and not _m4b_reason.startswith("disabled_by_env"):
+            record_gdn2_cuda_fallback("fwd_h_o_rmsnorm", _m4b_reason)
+    elif _m4b_env_cfg.fwd_h_o_rmsnorm_mode != "0" and not _m4b_base_reason.startswith("disabled_by_env"):
+        record_gdn2_cuda_fallback("fwd_h_o_rmsnorm", _m4b_base_reason)
 
     h = k.new_empty(B, NT, HV, K, V) if save_h else None
     v_new = torch.empty_like(u) if save_new_value else None
@@ -1298,46 +2388,125 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
     dummy_h0 = o_pre if initial_state is None else initial_state
     dummy_sq = gk if o_sq_partial is None else o_sq_partial
 
-    grid = (NV, B * HV)
-    chunk_gated_delta_rule_fwd_kernel_h_o_pre_blockdim64[grid](
-        q=q,
-        k=k,
-        v=u,
-        w=w,
-        v_new=dummy_vn,
-        gk_last=gk,
-        h=dummy_h,
-        h0=dummy_h0,
-        ht=dummy_ht,
-        A=A,
-        o_pre=o_pre,
-        o_sq_partial=dummy_sq,
-        scale=scale,
-        T=T,
-        NT_PARAM=NT,
-        H=H,
-        HV=HV,
-        K=K,
-        V=V,
-        BT=BT,
-        BV=BV,
-        NV=NV,
-        USE_INITIAL_STATE=(initial_state is not None),
-        STORE_FINAL_STATE=output_final_state,
-        SAVE_H=save_h,
-        SAVE_NEW_VALUE=save_new_value,
-        FUSE_O_PRE=True,
-        STORE_O_SQ_PARTIAL=want_partial_rstd,
-        GK_IS_LAST_ONLY=gk_last_only,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    if _reused_cp_cache:
+        cp_warps = num_warps if cp_cfg.stage3_warps is None else int(cp_cfg.stage3_warps)
+        cp_stages = 2 if cp_cfg.stage3_stages is None else int(cp_cfg.stage3_stages)
+        grid = (NV, P_cp, B * HV)
+        chunk_gated_delta_rule_fwd_kernel_h_o_pre_cp_blockdim64[grid](
+            q=q,
+            k=k,
+            v=u,
+            w=w,
+            v_new=dummy_vn,
+            gk_last=gk,
+            h=dummy_h,
+            h_init_cp=_cp_h_init,
+            fwd_win_ptr=_cp_fwd_win,
+            weak_fwd_ptr=_cp_weak_fwd,
+            ht=dummy_ht,
+            A=A,
+            o_pre=o_pre,
+            o_sq_partial=dummy_sq,
+            scale=scale,
+            T=T,
+            NT_PARAM=NT,
+            P_PARAM=P_cp,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=BV,
+            NV=NV,
+            STORE_FINAL_STATE=output_final_state,
+            SAVE_H=save_h,
+            SAVE_NEW_VALUE=save_new_value,
+            FUSE_O_PRE=True,
+            STORE_O_SQ_PARTIAL=want_partial_rstd,
+            GK_IS_LAST_ONLY=gk_last_only,
+            num_warps=cp_warps,
+            num_stages=cp_stages,
+        )
+    elif use_cp:
+        # Keep stages <= 2 by default so BV=32 stays <= 48 KiB SMEM on L40S (sm_89).
+        cp_warps = num_warps if (cp_cfg is None or cp_cfg.stage3_warps is None) else int(cp_cfg.stage3_warps)
+        cp_stages = 2 if (cp_cfg is None or cp_cfg.stage3_stages is None) else int(cp_cfg.stage3_stages)
+        grid = (NV, P_cp, B * HV)
+        chunk_gated_delta_rule_fwd_kernel_h_o_pre_cp_blockdim64[grid](
+            q=q,
+            k=k,
+            v=u,
+            w=w,
+            v_new=dummy_vn,
+            gk_last=gk,
+            h=dummy_h,
+            h_init_cp=_cp_h_init,
+            fwd_win_ptr=_cp_fwd_win,
+            weak_fwd_ptr=_cp_weak_fwd,
+            ht=dummy_ht,
+            A=A,
+            o_pre=o_pre,
+            o_sq_partial=dummy_sq,
+            scale=scale,
+            T=T,
+            NT_PARAM=NT,
+            P_PARAM=P_cp,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=BV,
+            NV=NV,
+            STORE_FINAL_STATE=output_final_state,
+            SAVE_H=save_h,
+            SAVE_NEW_VALUE=save_new_value,
+            FUSE_O_PRE=True,
+            STORE_O_SQ_PARTIAL=want_partial_rstd,
+            GK_IS_LAST_ONLY=gk_last_only,
+            num_warps=cp_warps,
+            num_stages=cp_stages,
+        )
+    elif not _reused_cp_cache:
+        grid = (NV, B * HV)
+        chunk_gated_delta_rule_fwd_kernel_h_o_pre_blockdim64[grid](
+            q=q,
+            k=k,
+            v=u,
+            w=w,
+            v_new=dummy_vn,
+            gk_last=gk,
+            h=dummy_h,
+            h0=dummy_h0,
+            ht=dummy_ht,
+            A=A,
+            o_pre=o_pre,
+            o_sq_partial=dummy_sq,
+            scale=scale,
+            T=T,
+            NT_PARAM=NT,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=BV,
+            NV=NV,
+            USE_INITIAL_STATE=(initial_state is not None),
+            STORE_FINAL_STATE=output_final_state,
+            SAVE_H=save_h,
+            SAVE_NEW_VALUE=save_new_value,
+            FUSE_O_PRE=True,
+            STORE_O_SQ_PARTIAL=want_partial_rstd,
+            GK_IS_LAST_ONLY=gk_last_only,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
 
     y_norm = None
     rstd = None
     n_rows = B * T * HV
     if store_y:
-        out_gate_c = out_gate if out_gate.is_contiguous() else out_gate.contiguous()
         out_norm_w_c = out_norm_weight if out_norm_weight.is_contiguous() else out_norm_weight.contiguous()
         block_cols = triton.next_power_of_2(V)
         if store_o_rstd:
@@ -1347,6 +2516,25 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
         else:
             block_rows, norm_warps = (32 if n_rows >= 32 else (16 if n_rows >= 16 else 1)), 8
             dummy_rstd = o_pre
+        _use_lr_gate = False
+        if out_gate_weight is not None:
+            g0_2d = out_gate.reshape(-1, out_gate.shape[-1])
+            if g0_2d.stride(-1) != 1:
+                g0_2d = g0_2d.contiguous()
+            if g0_2d.dtype != o_pre.dtype:
+                g0_2d = g0_2d.to(o_pre.dtype)
+            gw_c = out_gate_weight if (out_gate_weight.dtype == o_pre.dtype and out_gate_weight.stride(-1) == 1) else out_gate_weight.to(o_pre.dtype).contiguous()
+            gb_c = None if out_gate_bias is None else (out_gate_bias if (out_gate_bias.dtype == o_pre.dtype and out_gate_bias.is_contiguous()) else out_gate_bias.to(o_pre.dtype).contiguous())
+            R_g = int(g0_2d.shape[-1])
+            if o_pre.dtype == torch.bfloat16 and R_g >= 16 and (R_g % 16 == 0) and block_cols >= 16:
+                _use_lr_gate = True
+                # BK=32, BLOCK_M=32, num_stages=2 keeps SMEM ~20 KiB (<=32 KiB) and <=96 regs
+                # instead of 168 regs / 49 KiB SMEM / 16.7% occ on SM89/SM120.
+                bk_g = 32 if R_g >= 32 else 16
+            else:
+                out_gate_c = torch.nn.functional.linear(g0_2d, gw_c, gb_c).view(B, T, HV, V)
+        else:
+            out_gate_c = out_gate if out_gate.is_contiguous() else out_gate.contiguous()
         if out_fp8_quantizer is not None and out_fp8_slot is not None:
             M_fp8 = B * T
             C_fp8 = HV * V
@@ -1357,26 +2545,56 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
                 else None
             )
             scale_inv = torch.reciprocal(out_fp8_quantizer.scale)
-            bm_fp8 = 64 if M_fp8 >= 64 else (32 if M_fp8 >= 32 else 16)
-            chunk_gdn2_fwd_kernel_rmsnorm_gate_fp8_tiled[(triton.cdiv(M_fp8, bm_fp8), HV)](
-                x_ptr=o_pre,
-                gate_ptr=out_gate_c,
-                weight_ptr=out_norm_w_c,
-                scale_ptr=out_fp8_quantizer.scale,
-                amax_i32_ptr=out_fp8_quantizer.amax.view(torch.int32),
-                out_e4m3_row_ptr=y_e4m3,
-                out_e4m3_col_ptr=(y_e4m3 if y_e4m3_col is None else y_e4m3_col),
-                rstd_ptr=dummy_rstd,
-                M=M_fp8,
-                HV=HV,
-                n_cols=V,
-                eps=float(out_norm_eps),
-                BLOCK_M=bm_fp8,
-                BLOCK_COLS=block_cols,
-                STORE_RSTD=store_o_rstd,
-                STORE_COLWISE=bool(out_fp8_need_colwise),
-                num_warps=4,
-            )
+            bm_fp8 = (32 if M_fp8 >= 32 else 16) if _use_lr_gate else (64 if M_fp8 >= 64 else (32 if M_fp8 >= 32 else 16))
+            if _use_lr_gate:
+                chunk_gdn2_fwd_kernel_rmsnorm_gate_lowrank_fp8_tiled[(triton.cdiv(M_fp8, bm_fp8), HV)](
+                    x_ptr=o_pre,
+                    g0_ptr=g0_2d,
+                    gw_ptr=gw_c,
+                    gb_ptr=(out_norm_w_c if gb_c is None else gb_c),
+                    weight_ptr=out_norm_w_c,
+                    scale_ptr=out_fp8_quantizer.scale,
+                    amax_i32_ptr=out_fp8_quantizer.amax.view(torch.int32),
+                    out_e4m3_row_ptr=y_e4m3,
+                    out_e4m3_col_ptr=(y_e4m3 if y_e4m3_col is None else y_e4m3_col),
+                    rstd_ptr=dummy_rstd,
+                    M=M_fp8,
+                    R=R_g,
+                    stride_g0m=int(g0_2d.stride(0)),
+                    stride_gwn=int(gw_c.stride(0)),
+                    HV=HV,
+                    n_cols=V,
+                    eps=float(out_norm_eps),
+                    BLOCK_M=bm_fp8,
+                    BLOCK_COLS=block_cols,
+                    BK=bk_g,
+                    HAS_BIAS=(gb_c is not None),
+                    STORE_RSTD=store_o_rstd,
+                    STORE_COLWISE=bool(out_fp8_need_colwise),
+                    EVEN_R=(R_g % bk_g == 0),
+                    num_warps=4,
+                    num_stages=2,
+                )
+            else:
+                chunk_gdn2_fwd_kernel_rmsnorm_gate_fp8_tiled[(triton.cdiv(M_fp8, bm_fp8), HV)](
+                    x_ptr=o_pre,
+                    gate_ptr=out_gate_c,
+                    weight_ptr=out_norm_w_c,
+                    scale_ptr=out_fp8_quantizer.scale,
+                    amax_i32_ptr=out_fp8_quantizer.amax.view(torch.int32),
+                    out_e4m3_row_ptr=y_e4m3,
+                    out_e4m3_col_ptr=(y_e4m3 if y_e4m3_col is None else y_e4m3_col),
+                    rstd_ptr=dummy_rstd,
+                    M=M_fp8,
+                    HV=HV,
+                    n_cols=V,
+                    eps=float(out_norm_eps),
+                    BLOCK_M=bm_fp8,
+                    BLOCK_COLS=block_cols,
+                    STORE_RSTD=store_o_rstd,
+                    STORE_COLWISE=bool(out_fp8_need_colwise),
+                    num_warps=4,
+                )
             out_fp8_slot.append((
                 y_e4m3,
                 y_e4m3_col,
@@ -1390,20 +2608,48 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
             y_norm = o_pre.new_empty((1,), dtype=o_pre.dtype).expand_as(o_pre)
         else:
             y_norm = torch.empty_like(o_pre)
-            chunk_gdn2_fwd_kernel_rmsnorm_gate_tiled[(triton.cdiv(n_rows, block_rows),)](
-                x_ptr=o_pre,
-                gate_ptr=out_gate_c,
-                weight_ptr=out_norm_w_c,
-                out_ptr=y_norm,
-                rstd_ptr=dummy_rstd,
-                n_rows=n_rows,
-                n_cols=V,
-                eps=float(out_norm_eps),
-                BLOCK_ROWS=block_rows,
-                BLOCK_COLS=block_cols,
-                STORE_RSTD=store_o_rstd,
-                num_warps=norm_warps,
-            )
+            if _use_lr_gate:
+                M_bf = B * T
+                bm_bf = 32 if M_bf >= 32 else 16
+                chunk_gdn2_fwd_kernel_rmsnorm_gate_lowrank_tiled[(triton.cdiv(M_bf, bm_bf), HV)](
+                    x_ptr=o_pre,
+                    g0_ptr=g0_2d,
+                    gw_ptr=gw_c,
+                    gb_ptr=(out_norm_w_c if gb_c is None else gb_c),
+                    weight_ptr=out_norm_w_c,
+                    out_ptr=y_norm,
+                    rstd_ptr=dummy_rstd,
+                    M=M_bf,
+                    R=R_g,
+                    stride_g0m=int(g0_2d.stride(0)),
+                    stride_gwn=int(gw_c.stride(0)),
+                    HV=HV,
+                    n_cols=V,
+                    eps=float(out_norm_eps),
+                    BLOCK_M=bm_bf,
+                    BLOCK_COLS=block_cols,
+                    BK=bk_g,
+                    HAS_BIAS=(gb_c is not None),
+                    STORE_RSTD=store_o_rstd,
+                    EVEN_R=(R_g % bk_g == 0),
+                    num_warps=4,
+                    num_stages=2,
+                )
+            else:
+                chunk_gdn2_fwd_kernel_rmsnorm_gate_tiled[(triton.cdiv(n_rows, block_rows),)](
+                    x_ptr=o_pre,
+                    gate_ptr=out_gate_c,
+                    weight_ptr=out_norm_w_c,
+                    out_ptr=y_norm,
+                    rstd_ptr=dummy_rstd,
+                    n_rows=n_rows,
+                    n_cols=V,
+                    eps=float(out_norm_eps),
+                    BLOCK_ROWS=block_rows,
+                    BLOCK_COLS=block_cols,
+                    STORE_RSTD=store_o_rstd,
+                    num_warps=norm_warps,
+                )
     elif store_o_rstd:
         rstd = torch.empty(n_rows, device=o_pre.device, dtype=torch.float32)
         block_rows = 128
@@ -1456,6 +2702,7 @@ def chunk_gated_delta_rule_bwd_dhu(
     use_graph: bool = False,
     A: torch.Tensor | None = None,
     gk_is_last_only: bool | None = None,
+    cp_cache: object | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     if use_graph:
         raise RuntimeError(
@@ -1504,6 +2751,136 @@ def chunk_gated_delta_rule_bwd_dhu(
     if gk_last_only:
         _DELTA_H_WAVE17_STATS["bwd_dhu_gk_last_only_hits"] += 1
 
+    if dv is None and A is None:
+        raise ValueError("chunk_gated_delta_rule_bwd_dhu requires either dv or A")
+
+    BV_bwd = min(16, triton.next_power_of_2(max(16, V)))
+    use_cp = False
+    P_cp = 1
+    tau_log2 = -14.426950408889635
+    active_cp_cache = None
+    bwd_cp_cfg = None
+
+    if cp_cache is not None and not (
+        os.environ.get("GDN2_INTRACARD_CP", "0").strip() == "0"
+        and os.environ.get("GDN2_REQUIRE_INTRACARD_CP", "0").strip() == "0"
+    ):
+        from speed.gdn2.cuda_intracard_cp import (
+            CHUNK_SIZE as _CP_CHUNK_SIZE,
+            MAX_K_DIM as _CP_MAX_K,
+            GDN2IntraCPCache,
+            parse_intracard_cp_env,
+        )
+        cfg_cp = parse_intracard_cp_env()
+        if (
+            cfg_cp.enabled
+            and cfg_cp.cache_enabled
+            and isinstance(cp_cache, GDN2IntraCPCache)
+            and q.is_cuda
+            and q.dtype == torch.bfloat16
+            and gk is not None
+            and g is None
+            and cu_seqlens is None
+            and (not state_v_first)
+            and BT == _CP_CHUNK_SIZE
+            and 0 < K <= _CP_MAX_K
+            and (K % 8 == 0)
+            and V > 0
+            and (V % 8 == 0)
+            and HV >= H
+            and (HV % H == 0)
+            and (
+                not isinstance(cfg_cp.partitions_cfg, int)
+                or int(cp_cache.P) == min(cfg_cp.partitions_cfg, NT)
+            )
+            and cp_cache.is_valid_for_bwd(
+                B=B,
+                T=T,
+                NT=NT,
+                HV=HV,
+                K=K,
+                device=q.device,
+                gk_is_last_only=gk_last_only,
+                tau_log2=cfg_cp.tau_log2,
+            )
+        ):
+            use_cp = True
+            P_cp = int(cp_cache.P)
+            tau_log2 = float(cfg_cp.tau_log2)
+            active_cp_cache = cp_cache
+            bwd_cp_cfg = cfg_cp
+
+    if not use_cp:
+        use_cp, P_cp, tau_log2, _cp_decision, bwd_cp_cfg = _maybe_intracard_cp_check(
+            tensor=q,
+            gk=gk,
+            g=g,
+            cu_seqlens=cu_seqlens,
+            state_v_first=state_v_first,
+            chunk_size=BT,
+            B=B,
+            NT=NT,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            tile_v=BV_bwd,
+            mode="bwd_only",
+            tile_v_bwd=BV_bwd,
+            use_cp_cache=False,
+            include_recompute_h=False,
+        )
+    bwd_cp_warps = 4 if (bwd_cp_cfg is None or bwd_cp_cfg.stage3_warps is None) else int(bwd_cp_cfg.stage3_warps)
+    bwd_cp_stages = 2 if (bwd_cp_cfg is None or bwd_cp_cfg.stage3_stages is None) else int(bwd_cp_cfg.stage3_stages)
+    eff_scale = float(K ** -0.5) if scale is None else float(scale)
+
+    from speed.gdn2.cuda_kernels import (
+        can_use_cuda_bwd_dhu,
+        record_gdn2_cuda_fallback,
+        record_gdn2_cuda_hit,
+        run_cuda_bwd_dhu,
+    )
+    use_cuda_dhu, cuda_dhu_reason = can_use_cuda_bwd_dhu(
+        q=q,
+        k=k,
+        w=w,
+        do=do,
+        dv=dv,
+        A=A,
+        g=g,
+        gk=gk,
+        h0=h0,
+        dht=dht,
+        scale=eff_scale,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_size=BT,
+        gk_is_last_only=gk_last_only,
+        use_cp=use_cp,
+    )
+    if use_cuda_dhu:
+        dh, dh0, dv2 = run_cuda_bwd_dhu(
+            q=q,
+            k=k,
+            w=w,
+            do=do,
+            dv=dv,
+            A=A,
+            gk=gk,
+            h0=h0,
+            dht=dht,
+            scale=eff_scale,
+            gk_is_last_only=gk_last_only,
+        )
+        record_gdn2_cuda_hit("bwd_dhu")
+        _DELTA_H_WAVE17_STATS["bwd_dhu_cuda_hits"] += 1
+        if dv is None and A is not None:
+            _DELTA_H_WAVE17_STATS["bwd_dhu_fused_dv_hits"] += 1
+        return dh, dh0, dv2
+    if cuda_dhu_reason not in ("disabled", "yielded_to_intracard_cp"):
+        record_gdn2_cuda_fallback("bwd_dhu", cuda_dhu_reason)
+        _DELTA_H_WAVE17_STATS["bwd_dhu_cuda_fallbacks"] += 1
+
     if state_v_first:
         dh = q.new_empty(B, NT, HV, V, K)
     else:
@@ -1518,8 +2895,50 @@ def chunk_gated_delta_rule_bwd_dhu(
                 f"g={g is not None}, gk={gk is not None}"
             )
         dv2 = torch.empty_like(do)
-        BV = min(16, triton.next_power_of_2(max(16, V)))
+        BV = BV_bwd
         dummy_dh0 = do if dh0 is None else dh0
+        if use_cp:
+            from speed.gdn2.cuda_intracard_cp import prepare_bwd_boundary_states
+            dh_init_cp, bwd_win_cp, weak_bwd_cp = prepare_bwd_boundary_states(
+                q, k, w, do, None, A, gk, dht, eff_scale, P_cp, tau_log2, gk_last_only,
+                skip_strong_in_prepare=True,
+                cp_cache=active_cp_cache,
+            )
+            grid = (triton.cdiv(V, BV), P_cp, N * HV)
+            chunk_gated_delta_rule_bwd_kernel_dhu_cp_blockdim64[grid](
+                q=q,
+                k=k,
+                w=w,
+                gk_last=gk,
+                A=A,
+                dv=do,
+                dh0=dummy_dh0,
+                dh_init_cp=dh_init_cp,
+                bwd_win_ptr=bwd_win_cp,
+                weak_bwd_ptr=weak_bwd_cp,
+                do=do,
+                dh=dh,
+                dv2=dv2,
+                scale=eff_scale,
+                T=T,
+                NT_PARAM=NT,
+                P_PARAM=P_cp,
+                H=H,
+                HV=HV,
+                K=K,
+                V=V,
+                BT=BT,
+                BV=BV,
+                USE_INITIAL_STATE=(h0 is not None),
+                FUSE_DV_INIT=True,
+                GK_IS_LAST_ONLY=gk_last_only,
+                num_warps=bwd_cp_warps,
+                num_stages=bwd_cp_stages,
+            )
+            _DELTA_H_WAVE17_STATS["intracard_cp_bwd_hits"] += 1
+            _DELTA_H_WAVE17_STATS["bwd_dhu_fused_dv_hits"] += 1
+            return dh, dh0, dv2
+
         dummy_dht = do if dht is None else dht
         grid = (triton.cdiv(V, BV), N * HV)
         chunk_gated_delta_rule_bwd_kernel_dhu_fused_dv_blockdim64[grid](
@@ -1533,7 +2952,7 @@ def chunk_gated_delta_rule_bwd_dhu(
             do=do,
             dh=dh,
             dv2=dv2,
-            scale=scale,
+            scale=eff_scale,
             T=T,
             NT_PARAM=NT,
             H=H,
@@ -1554,6 +2973,48 @@ def chunk_gated_delta_rule_bwd_dhu(
     if dv is None:
         raise ValueError("chunk_gated_delta_rule_bwd_dhu requires either dv or A")
     dv2 = torch.empty_like(dv)
+    if use_cp:
+        from speed.gdn2.cuda_intracard_cp import prepare_bwd_boundary_states
+        dh_init_cp, bwd_win_cp, weak_bwd_cp = prepare_bwd_boundary_states(
+            q, k, w, do, dv, None, gk, dht, eff_scale, P_cp, tau_log2, gk_last_only,
+            skip_strong_in_prepare=True,
+            cp_cache=active_cp_cache,
+        )
+        BV = BV_bwd
+        dummy_dh0 = do if dh0 is None else dh0
+        grid = (triton.cdiv(V, BV), P_cp, N * HV)
+        chunk_gated_delta_rule_bwd_kernel_dhu_cp_blockdim64[grid](
+            q=q,
+            k=k,
+            w=w,
+            gk_last=gk,
+            A=q,
+            dv=dv,
+            dh0=dummy_dh0,
+            dh_init_cp=dh_init_cp,
+            bwd_win_ptr=bwd_win_cp,
+            weak_bwd_ptr=weak_bwd_cp,
+            do=do,
+            dh=dh,
+            dv2=dv2,
+            scale=eff_scale,
+            T=T,
+            NT_PARAM=NT,
+            P_PARAM=P_cp,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=BV,
+            USE_INITIAL_STATE=(h0 is not None),
+            FUSE_DV_INIT=False,
+            GK_IS_LAST_ONLY=gk_last_only,
+            num_warps=bwd_cp_warps,
+            num_stages=bwd_cp_stages,
+        )
+        _DELTA_H_WAVE17_STATS["intracard_cp_bwd_hits"] += 1
+        return dh, dh0, dv2
 
     def grid(meta): return (triton.cdiv(V, meta['BV']), N*HV)
     chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64[grid](
@@ -1570,7 +3031,7 @@ def chunk_gated_delta_rule_bwd_dhu(
         dv2=dv2,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
-        scale=scale,
+        scale=eff_scale,
         T=T,
         H=H,
         HV=HV,

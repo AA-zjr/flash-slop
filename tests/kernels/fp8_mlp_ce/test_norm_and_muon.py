@@ -24,7 +24,7 @@ from speed.optim.newton_schulz import (
 from speed.rmsnorm.native import rmsnorm_ref
 from speed.rmsnorm.triton_kernel import fused_add_rmsnorm, get_rmsnorm_fusion_stats
 from speed.runtime.step_ops import clip_and_scale_gradients
-from tests.helpers import assert_parity, require_cuda, require_triton
+from tests.helpers import assert_grad_parity, assert_parity, require_cuda, require_triton
 
 
 @pytest.mark.cpu
@@ -126,7 +126,18 @@ def test_gpu_fused_add_rmsnorm_fwd_bwd_parity(shape: tuple[int, int, int]) -> No
         assert_parity(r2.grad, r1.grad, name=f"add_rmsnorm.{case_name}.dres")
         assert_parity(d2.grad, d1.grad, name=f"add_rmsnorm.{case_name}.ddelta")
         if use_dy:
-            assert_parity(w2.grad, w1.grad, name=f"add_rmsnorm.{case_name}.dw")
+            # dw sums over M=274..512 rows (ref_max_abs ~ 55-60 where 1 BF16 ULP = 0.25)
+            assert_grad_parity(
+                w2.grad,
+                w1.grad,
+                atol=2e-2,
+                rtol=2e-2,
+                min_cos=0.9998,
+                max_rel_l2=1e-2,
+                ulp_mult=4.0,
+                dtype="bf16",
+                name=f"add_rmsnorm.{case_name}.dw",
+            )
         else:
             assert w2.grad is None
 

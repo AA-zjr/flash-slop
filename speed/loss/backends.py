@@ -118,12 +118,29 @@ CUT_CE_VERSION: str | None = None
 CUT_CE_SOURCE: str | None = None
 CUTCE_SM120_STATIC_TUNED: bool = False
 CUTCE_SM120_STATIC_TUNING_ID: str | None = None
+CUTCE_SOURCE_KIND: str | None = None
+CUTCE_IS_LEGACY_FP32_ATOMIC_OVERLAY: bool = False
+CUTCE_BLOCKMAX_ACTIVE: bool = False
 linear_cross_entropy: Any = None
 LinearCrossEntropyImpl: Any = None
 
 
+def _parse_cutce_allow_legacy_overlay_flag() -> bool:
+    raw = os.environ.get("CUTCE_ALLOW_LEGACY_OVERLAY", "0").strip().lower()
+    if raw not in ("0", "1"):
+        raise RuntimeError(f"CUTCE_ALLOW_LEGACY_OVERLAY must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
+CUTCE_ALLOW_LEGACY_OVERLAY: bool = _parse_cutce_allow_legacy_overlay_flag()
+
+
 def _should_prefer_cutce_overlay() -> bool:
-    """Use bundled SM120 overlay on RTX 5090 (or explicit opt-in); prefer official PyPI elsewhere."""
+    """Prefer official PyPI CutCE (>=25.9.3 tile-locked BF16) on ALL GPUs including SM120.
+
+    Only prepend the bundled legacy 25.1.1 FP32-atomic overlay when explicitly opted in via
+    ``CUTCE_USE_OVERLAY=1`` or ``CUTCE_REQUIRE_SM120_STATIC=1``.
+    """
     if os.environ.get("CUTCE_DISABLE_OVERLAY", "0") == "1":
         return False
     raw = os.environ.get("CUTCE_USE_OVERLAY", "auto").strip().lower()
@@ -133,13 +150,6 @@ def _should_prefer_cutce_overlay() -> bool:
         return False
     if os.environ.get("CUTCE_REQUIRE_SM120_STATIC", "0") == "1":
         return True
-    try:
-        import torch
-
-        if torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (12, 0):
-            return True
-    except Exception:
-        pass
     return False
 
 
@@ -268,6 +278,25 @@ try:
     CUTCE_SM120_STATIC_TUNING_ID = getattr(
         _cutce_tl_autotune, "SM120_STATIC_TUNING_ID", None
     )
+    _is_from_bundled_overlay = False
+    if CUT_CE_SOURCE is not None:
+        try:
+            _is_from_bundled_overlay = (
+                Path(CUT_CE_SOURCE).resolve().is_relative_to(_bundled_cutce_overlay.resolve())
+            )
+        except Exception:
+            _is_from_bundled_overlay = CUTCE_SM120_STATIC_TUNED
+    elif CUTCE_SM120_STATIC_TUNED:
+        _is_from_bundled_overlay = True
+    CUTCE_SOURCE_KIND = "overlay" if _is_from_bundled_overlay else "pypi"
+    CUTCE_IS_LEGACY_FP32_ATOMIC_OVERLAY = bool(_is_from_bundled_overlay)
+    try:
+        from cut_cross_entropy import cce as _cutce_cce_mod
+
+        _bm_fn = getattr(_cutce_cce_mod, "_use_sm120_blockmax_prefilter", None)
+        CUTCE_BLOCKMAX_ACTIVE = bool(_is_from_bundled_overlay and callable(_bm_fn) and _bm_fn())
+    except Exception:
+        CUTCE_BLOCKMAX_ACTIVE = False
     (
         CUTCE_ZERO_SPILL_PATCHED,
         CUTCE_ZERO_SPILL_CONFIG,
@@ -276,7 +305,8 @@ try:
     USE_CUT_CE = True
     print(
         f"✅ Cut Cross Entropy detected: version={CUT_CE_VERSION} | "
-        f"source={CUT_CE_SOURCE} | sm120_static={CUTCE_SM120_STATIC_TUNED} | "
+        f"kind={CUTCE_SOURCE_KIND} | source={CUT_CE_SOURCE} | "
+        f"sm120_static={CUTCE_SM120_STATIC_TUNED} | blockmax={CUTCE_BLOCKMAX_ACTIVE} | "
         f"zero_spill={CUTCE_ZERO_SPILL_PATCHED}({CUTCE_ZERO_SPILL_CONFIG})."
     )
 except Exception as _exc:
@@ -457,6 +487,17 @@ def build_liger_flce_loss(ignore_index: int = -1) -> Any:
     return None
 
 
+def is_legacy_cutce_overlay_explicitly_allowed() -> bool:
+    """Return True iff the caller explicitly opted into the legacy 25.1.1 FP32-atomic overlay."""
+    return bool(
+        CUTCE_ALLOW_LEGACY_OVERLAY
+        or CUTCE_REQUIRE_SM120_STATIC
+        or os.environ.get("CUTCE_ALLOW_LEGACY_OVERLAY", "0").strip().lower() == "1"
+        or os.environ.get("CUTCE_USE_OVERLAY", "auto").strip().lower() == "1"
+        or os.environ.get("CUTCE_REQUIRE_SM120_STATIC", "0").strip() == "1"
+    )
+
+
 def validate_loss_backend_config(loss_backend: str) -> None:
     """Fail closed at startup if the requested loss backend is invalid or unavailable."""
     backend = str(loss_backend).lower()
@@ -468,6 +509,17 @@ def validate_loss_backend_config(loss_backend: str) -> None:
         if backend == "cut" and not USE_CUT_CE:
             raise RuntimeError(
                 f"LOSS_BACKEND=cut is required but unavailable: {CUT_CE_IMPORT_ERROR}"
+            )
+        if (
+            backend == "cut"
+            and CUTCE_IS_LEGACY_FP32_ATOMIC_OVERLAY
+            and not is_legacy_cutce_overlay_explicitly_allowed()
+        ):
+            raise RuntimeError(
+                "LOSS_BACKEND=cut with LOSS_REQUIRE_BACKEND=1 resolved to the legacy vendored "
+                "CutCE 25.1.1 FP32-atomic overlay (5.9-7.8x slower backward). Install official "
+                "PyPI cut-cross-entropy>=25.9.3, switch to LOSS_BACKEND=fused_chunked, or "
+                "explicitly opt in with CUTCE_ALLOW_LEGACY_OVERLAY=1."
             )
         if backend == "liger" and not USE_LIGER_FLCE:
             raise RuntimeError(
@@ -483,6 +535,15 @@ def validate_loss_backend_config(loss_backend: str) -> None:
                 f"requires Triton: {FUSED_CHUNKED_CE_TRITON_ERROR}"
             )
     if backend == "cut" and USE_CUT_CE:
+        if (
+            CUTCE_IS_LEGACY_FP32_ATOMIC_OVERLAY
+            and not is_legacy_cutce_overlay_explicitly_allowed()
+        ):
+            print(
+                "⚠️ LOSS_BACKEND=cut resolved to legacy vendored CutCE 25.1.1 FP32-atomic "
+                "overlay (5.9-7.8x slower backward); validation will fall back to zero-atomic "
+                "fused_chunked unless CUTCE_ALLOW_LEGACY_OVERLAY=1 is set."
+            )
         # Fail during startup instead of silently changing implementation or
         # filtering policy on a CutCE package upgrade.
         cutce_call_kwargs(ignore_index=-1, reduction="mean")

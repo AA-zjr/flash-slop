@@ -838,11 +838,11 @@ class _FusedGDN2LowRankUpFunc(torch.autograd.Function):
         f0: torch.Tensor,
         b0: torch.Tensor,
         w0: torch.Tensor,
-        g0: torch.Tensor,
+        g0: torch.Tensor | None,
         fw: torch.Tensor,
         bw: torch.Tensor,
         ww: torch.Tensor,
-        gw: torch.Tensor,
+        gw: torch.Tensor | None,
         gb: torch.Tensor | None,
         shape_meta: tuple[int, int, int, int, int, int],
         param_refs: tuple[Any, Any, Any, Any, Any],
@@ -858,22 +858,27 @@ class _FusedGDN2LowRankUpFunc(torch.autograd.Function):
         f0_2d = (f0 if f0.dtype == run_dtype else f0.to(run_dtype)).reshape(-1, f0.shape[-1])
         b0_2d = (b0 if b0.dtype == run_dtype else b0.to(run_dtype)).reshape(-1, b0.shape[-1])
         w0_2d = (w0 if w0.dtype == run_dtype else w0.to(run_dtype)).reshape(-1, w0.shape[-1])
-        g0_2d = (g0 if g0.dtype == run_dtype else g0.to(run_dtype)).reshape(-1, g0.shape[-1])
+        has_g = g0 is not None and gw is not None
+        g0_2d = None if not has_g else (g0 if g0.dtype == run_dtype else g0.to(run_dtype)).reshape(-1, g0.shape[-1])
 
         fw_c = fw if fw.dtype == run_dtype else fw.to(run_dtype)
         bw_c = bw if bw.dtype == run_dtype else bw.to(run_dtype)
         ww_c = ww if ww.dtype == run_dtype else ww.to(run_dtype)
-        gw_c = gw if gw.dtype == run_dtype else gw.to(run_dtype)
-        gb_c = None if gb is None else (gb if gb.dtype == run_dtype else gb.to(run_dtype))
+        gw_c = None if not has_g else (gw if gw.dtype == run_dtype else gw.to(run_dtype))
+        gb_c = None if (not has_g or gb is None) else (gb if gb.dtype == run_dtype else gb.to(run_dtype))
 
         raw_g_2d, b_flat_2d = lowrank_up_dual(f0_2d, fw_c, b0_2d, bw_c)
         raw_g = raw_g_2d.view(B, T, H, K)
         b_flat = b_flat_2d.view(B, T, H * K)
-        w_flat_2d, gate_2d = lowrank_up_dual(w0_2d, ww_c, g0_2d, gw_c, bias1=gb_c)
-        w_flat = w_flat_2d.view(B, T, HV * V)
-        gate_4d = gate_2d.view(B, T, HV, V)
-        if gb_c is not None:
-            _GDN2_FRONTEND_STATS["g_up_2d_addmm_hits"] += 1
+        if has_g:
+            w_flat_2d, gate_2d = lowrank_up_dual(w0_2d, ww_c, g0_2d, gw_c, bias1=gb_c)
+            w_flat = w_flat_2d.view(B, T, HV * V)
+            gate_4d = gate_2d.view(B, T, HV, V)
+            if gb_c is not None:
+                _GDN2_FRONTEND_STATS["g_up_2d_addmm_hits"] += 1
+        else:
+            w_flat = lowrank_up_single(w0_2d, ww_c).view(B, T, HV * V)
+            gate_4d = None
 
         record_wave19_hit("lowrank_up_fused_hits")
 
@@ -881,11 +886,12 @@ class _FusedGDN2LowRankUpFunc(torch.autograd.Function):
         ctx.shape_meta = shape_meta
         ctx.param_refs = param_refs
         ctx.dtypes = (
-            f0.dtype, b0.dtype, w0.dtype, g0.dtype,
-            fw.dtype, bw.dtype, ww.dtype, gw.dtype,
-            gb.dtype if gb is not None else None,
+            f0.dtype, b0.dtype, w0.dtype, g0.dtype if has_g else None,
+            fw.dtype, bw.dtype, ww.dtype, gw.dtype if has_g else None,
+            gb.dtype if (has_g and gb is not None) else None,
         )
-        ctx.has_gb = gb is not None
+        ctx.has_g = has_g
+        ctx.has_gb = has_g and (gb is not None)
         return raw_g, b_flat, w_flat, gate_4d
 
     @staticmethod
@@ -898,20 +904,21 @@ class _FusedGDN2LowRankUpFunc(torch.autograd.Function):
         f0_dt, b0_dt, w0_dt, g0_dt, fw_dt, bw_dt, ww_dt, gw_dt, gb_dt = ctx.dtypes
         run_dtype = fw_c.dtype
         M = B * T
+        has_g = bool(getattr(ctx, "has_g", True))
         df_c = int(f0_2d.shape[-1])
         db_c = int(b0_2d.shape[-1])
         dw_c = int(w0_2d.shape[-1])
-        dg_c = int(g0_2d.shape[-1])
+        dg_c = int(g0_2d.shape[-1]) if (has_g and g0_2d is not None) else 0
 
         use_packed = bool(
             ctx.needs_input_grad[0]
             and ctx.needs_input_grad[1]
             and ctx.needs_input_grad[2]
-            and ctx.needs_input_grad[3]
+            and ((not has_g) or ctx.needs_input_grad[3])
             and f0_dt == run_dtype
             and b0_dt == run_dtype
             and w0_dt == run_dtype
-            and g0_dt == run_dtype
+            and ((not has_g) or g0_dt == run_dtype)
         )
         dfgbw_buf = (
             torch.empty((M, df_c + db_c + dw_c + dg_c), device=f0_2d.device, dtype=run_dtype)
@@ -997,7 +1004,7 @@ class _FusedGDN2LowRankUpFunc(torch.autograd.Function):
         # Pair 2: (w_up, g_up) [N = HV * V]
         dw0 = dg0 = dww = dgw = dgb = None
         need_dw0 = dw_2d is not None and ctx.needs_input_grad[2]
-        need_dg0 = dgate_2d is not None and ctx.needs_input_grad[3]
+        need_dg0 = has_g and dgate_2d is not None and ctx.needs_input_grad[3]
         if need_dw0 and need_dg0:
             if dfgbw_buf is not None:
                 w_slot = dfgbw_buf[:, df_c + db_c : df_c + db_c + dw_c]
@@ -1036,14 +1043,14 @@ class _FusedGDN2LowRankUpFunc(torch.autograd.Function):
                     dg0 = lowrank_dgrad_single(dgate_2d, gw_c).view(B, T, dg_c)
                     if dg0.dtype != g0_dt:
                         dg0 = dg0.to(g0_dt)
-            elif dfgbw_buf is not None and d_gate is None:
+            elif has_g and dfgbw_buf is not None and d_gate is None:
                 g_slot = dfgbw_buf[:, df_c + db_c + dw_c : df_c + db_c + dw_c + dg_c]
                 g_slot.zero_()
                 dg0 = g_slot.view(B, T, dg_c)
 
         need_dww = dw_2d is not None and ctx.needs_input_grad[6]
-        need_dgw = dgate_2d is not None and ctx.needs_input_grad[7]
-        need_dgb = dgate_2d is not None and ctx.has_gb and ctx.needs_input_grad[8]
+        need_dgw = has_g and dgate_2d is not None and ctx.needs_input_grad[7]
+        need_dgb = has_g and dgate_2d is not None and ctx.has_gb and ctx.needs_input_grad[8]
         if need_dww and need_dgw:
             dww, dgw, dgb = lowrank_wgrad_dual(
                 dw_2d, w0_2d, w_p,
@@ -1082,6 +1089,8 @@ def fused_gdn2_project(
     *,
     return_lowrank_gates: bool = False,
     packed_conv_cache: bool = False,
+    skip_g_up: bool = False,
+    allow_raw_conv_bundle: bool = False,
 ):
     """Optimized fused GDN-2 frontend bound onto a native GDN2Attention instance."""
     B, T, _ = x.shape
@@ -1089,6 +1098,22 @@ def fused_gdn2_project(
     br = int(getattr(self, "bw_rank", 0) or 0)
     if return_lowrank_gates and br <= 0:
         raise RuntimeError("return_lowrank_gates=True requires bw_rank > 0")
+    _want_m3a_defer = bool(
+        allow_raw_conv_bundle
+        and self.use_short_conv
+        and self.short_conv_kernel_size == 4
+        and br > 0
+        and br <= 256
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and type(getattr(self, "f_up", None)) is nn.Linear
+        and getattr(self.f_up, "bias", None) is None
+        and type(getattr(self, "b_up", None)) is nn.Linear
+        and getattr(self.b_up, "bias", None) is None
+        and type(getattr(self, "w_up", None)) is nn.Linear
+        and getattr(self.w_up, "bias", None) is None
+    )
+    _defer_lowrank_up = bool(return_lowrank_gates or _want_m3a_defer)
     split_decay = bool(getattr(self, "_split_decay_from_in_proj", False))
     split_bw = bool(getattr(self, "_split_bw_from_in_proj", False))
     split_te_outputs = bool(getattr(self, "_split_te_outputs", False))
@@ -1188,7 +1213,7 @@ def fused_gdn2_project(
                 if not _is_2d_mm_compatible(g0):
                     g0 = g0.contiguous()
             _lr_up_fused = False
-            if not return_lowrank_gates:
+            if not _defer_lowrank_up:
                 _lr_up_env = os.environ.get("GDN2_FUSED_LOWRANK_UP", "1").strip()
                 if _lr_up_env not in ("0", "1"):
                     raise ValueError(
@@ -1205,25 +1230,27 @@ def fused_gdn2_project(
                     and self.b_up.bias is None
                     and self.w_up.bias is None
                 ):
-                    raw_g, b_flat, w_flat, g0 = _FusedGDN2LowRankUpFunc.apply(
+                    raw_g, b_flat, w_flat, _g_out = _FusedGDN2LowRankUpFunc.apply(
                         f0,
                         b0,
                         w0,
-                        g0,
+                        None if skip_g_up else g0,
                         self.f_up.weight,
                         self.b_up.weight,
                         self.w_up.weight,
-                        self.g_up.weight,
-                        self.g_up.bias,
+                        None if skip_g_up else self.g_up.weight,
+                        None if skip_g_up else self.g_up.bias,
                         (B, T, self.num_heads, self.head_k_dim, self.num_v_heads, self.head_v_dim),
                         (
                             self.f_up.weight,
                             self.b_up.weight,
                             self.w_up.weight,
-                            self.g_up.weight,
-                            self.g_up.bias,
+                            None if skip_g_up else self.g_up.weight,
+                            None if skip_g_up else self.g_up.bias,
                         ),
                     )
+                    if not skip_g_up:
+                        g0 = _g_out
                     _lr_up_fused = True
                 else:
                     b_flat = self.b_up(b0)
@@ -1316,7 +1343,7 @@ def fused_gdn2_project(
                 if not _is_2d_mm_compatible(g0):
                     g0 = g0.contiguous()
             _lr_up_fused = False
-            if not return_lowrank_gates:
+            if not _defer_lowrank_up:
                 b_flat = self.b_up(b0)
                 w_flat = self.w_up(w0)
         else:
@@ -1331,7 +1358,7 @@ def fused_gdn2_project(
             if torch.is_grad_enabled() and not _in_checkpoint_replay_scope():
                 f0, g0 = f0.contiguous(), g0.contiguous()
 
-    if return_lowrank_gates:
+    if _defer_lowrank_up:
         raw_g = None
     elif not (br > 0 and locals().get("_lr_up_fused", False)):
         raw_g = self.f_up(f0).view(B, T, self.num_heads, self.head_k_dim)
@@ -1355,6 +1382,57 @@ def fused_gdn2_project(
                 packed=packed_conv_cache,
                 zero_copy_view=packed_conv_cache and _in_checkpoint_recompute_replay(),
             )
+        _armed_dx_box = (
+            dqkv_fp8_box
+            if (locals().get("dqkv_fp8_box") is not None and dqkv_fp8_box.get("quantizer") is not None)
+            else None
+        )
+        if _want_m3a_defer:
+            from speed.gdn2.cuda_kernels import (
+                can_use_cuda_conv_lowrank_intra_wy_fwd,
+                record_gdn2_cuda_fallback,
+            )
+
+            _m3a_ok, _m3a_reason = can_use_cuda_conv_lowrank_intra_wy_fwd(
+                qkv_raw=qkv_raw,
+                conv_prefix=prefix,
+                conv_weight=self.qkv_conv1d.conv.weight,
+                conv_bias=self.qkv_conv1d.conv.bias,
+                f0=f0,
+                fw=self.f_up.weight,
+                b0=b0,
+                bw=self.b_up.weight,
+                w0=w0,
+                ww=self.w_up.weight,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                num_heads=self.num_heads,
+                num_v_heads=self.num_v_heads,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                eps=1e-6,
+            )
+            if _m3a_ok:
+                raw_conv_bundle = {
+                    "qkv_raw": qkv_raw,
+                    "prefix": prefix,
+                    "conv_weight": self.qkv_conv1d.conv.weight,
+                    "conv_bias": self.qkv_conv1d.conv.bias,
+                    "dx_fp8_box": _armed_dx_box,
+                    "num_heads": int(self.num_heads),
+                    "num_v_heads": int(self.num_v_heads),
+                    "head_k_dim": int(self.head_k_dim),
+                    "head_v_dim": int(self.head_v_dim),
+                    "eps": 1e-6,
+                }
+                return raw_conv_bundle, None, None, f0, b0, w0, g0, new_cache, True, False
+            if not _m3a_reason.startswith("disabled_by_env"):
+                record_gdn2_cuda_fallback("conv_lowrank_intra_wy", _m3a_reason)
+            if not return_lowrank_gates:
+                b_flat = self.b_up(b0)
+                w_flat = self.w_up(w0)
+                raw_g = self.f_up(f0).view(B, T, self.num_heads, self.head_k_dim)
+
         if (
             fused_qkv_conv_silu_l2norm is not None
             and can_fuse_qkv_conv_silu_l2norm is not None
@@ -1363,11 +1441,6 @@ def fused_gdn2_project(
             )
         ):
             weight, bias = self.qkv_conv1d.conv_weight_bias()
-            _armed_dx_box = (
-                dqkv_fp8_box
-                if (locals().get("dqkv_fp8_box") is not None and dqkv_fp8_box.get("quantizer") is not None)
-                else None
-            )
             q, k, v = fused_qkv_conv_silu_l2norm(
                 qkv_raw,
                 weight,

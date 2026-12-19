@@ -8,13 +8,17 @@ import torch
 import torch.nn.functional as F
 
 from .backends import (
+    CUTCE_BLOCKMAX_ACTIVE,
     CUTCE_DENSE_IGNORE,
     CUTCE_DENSE_IGNORE_GRAPH_AVAILABLE,
     CUTCE_DENSE_IGNORE_GRAPH_ERROR,
     CUTCE_FILTER_EPS,
+    CUTCE_IS_LEGACY_FP32_ATOMIC_OVERLAY,
+    CUTCE_SOURCE_KIND,
     CUTCE_ZERO_SPILL_CONFIG,
     CUTCE_ZERO_SPILL_ERROR,
     CUTCE_ZERO_SPILL_PATCHED,
+    CUT_CE_VERSION,
     FUSED_CHUNKED_CE_CHUNK_SIZE,
     FUSED_CHUNKED_CE_REQUIRE_FP8,
     FUSED_CHUNKED_CE_REQUIRE_TRITON,
@@ -29,6 +33,7 @@ from .backends import (
     fused_chunked_main_mtp_combined_linear_cross_entropy,
     fused_chunked_main_mtp_linear_cross_entropy,
     get_fused_chunked_ce_stats,
+    is_legacy_cutce_overlay_explicitly_allowed,
     linear_cross_entropy,
     resolve_default_fused_chunked_ce_chunk_size,
     resolve_fp8_ce_mode,
@@ -106,6 +111,10 @@ _CUTCE_STATS: dict[str, Any] = {
 
 def get_cutce_stats(reset: bool = False) -> dict[str, Any]:
     stats = dict(_CUTCE_STATS)
+    stats["source_kind"] = CUTCE_SOURCE_KIND
+    stats["version"] = CUT_CE_VERSION
+    stats["is_legacy_overlay"] = CUTCE_IS_LEGACY_FP32_ATOMIC_OVERLAY
+    stats["block_max_active"] = CUTCE_BLOCKMAX_ACTIVE
     stats["zero_spill_patched"] = CUTCE_ZERO_SPILL_PATCHED
     stats["zero_spill_config"] = CUTCE_ZERO_SPILL_CONFIG
     stats["zero_spill_error"] = CUTCE_ZERO_SPILL_ERROR
@@ -177,11 +186,32 @@ def _validate_linear_ce_backend_once(
             )
 
         requested = str(requested_backend).lower()
+        legacy_overlay_blocked = bool(
+            CUTCE_IS_LEGACY_FP32_ATOMIC_OVERLAY
+            and not is_legacy_cutce_overlay_explicitly_allowed()
+        )
         if requested == "auto":
-            candidates = ["cut", "fused_chunked"] if (USE_CUT_CE and h_ce.is_cuda) else ["fused_chunked"]
+            candidates = ["fused_chunked"]
+            if USE_CUT_CE and h_ce.is_cuda and not legacy_overlay_blocked:
+                candidates.append("cut")
         elif requested == "cut" and (not h_ce.is_cuda) and (not LOSS_REQUIRE_BACKEND):
             _CUTCE_STATS["fallback_hits"] += 1
             _CUTCE_STATS["last_fallback_reason"] = f"non_cuda_device:{h_ce.device.type}"
+            candidates = ["fused_chunked"]
+        elif requested == "cut" and legacy_overlay_blocked:
+            if LOSS_REQUIRE_BACKEND:
+                raise RuntimeError(
+                    "LOSS_BACKEND=cut with LOSS_REQUIRE_BACKEND=1 resolved to legacy CutCE 25.1.1 "
+                    "FP32-atomic overlay (5.9-7.8x slower backward). Install PyPI "
+                    "cut-cross-entropy>=25.9.3, use LOSS_BACKEND=fused_chunked, or set "
+                    "CUTCE_ALLOW_LEGACY_OVERLAY=1."
+                )
+            _CUTCE_STATS["fallback_hits"] += 1
+            _CUTCE_STATS["last_fallback_reason"] = "legacy_25.1.1_overlay_rejected"
+            print(
+                "⚠️ Rejecting legacy CutCE 25.1.1 FP32-atomic overlay; redirecting to "
+                "zero-atomic fused_chunked CE (set CUTCE_ALLOW_LEGACY_OVERLAY=1 to override)."
+            )
             candidates = ["fused_chunked"]
         else:
             candidates = [requested]

@@ -32,11 +32,31 @@ def _temp_env(overrides: dict[str, str | None]):
 @pytest.mark.cpu
 def test_wy_intra_env_and_eligibility_cpu() -> None:
     """Validate env parsing, BV/warp resolution, and fail-closed CPU eligibility."""
-    from speed.overlays.fla.fla.ops.gdn2.wy_intra_gate_tilelang import (
-        can_use_tilelang_wy_intra_fused,
-        resolve_tilelang_wy_intra_bv_warps,
-        validate_tilelang_wy_intra_env,
-    )
+    import importlib.util
+    from pathlib import Path
+    import sys
+
+    try:
+        from speed.overlays.fla.fla.ops.gdn2.wy_intra_gate_tilelang import (
+            can_use_tilelang_wy_intra_fused,
+            resolve_tilelang_wy_intra_bv_warps,
+            validate_tilelang_wy_intra_env,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name != "triton":
+            raise
+        mod_path = (
+            Path(__file__).resolve().parents[3]
+            / "speed/overlays/fla/fla/ops/gdn2/wy_intra_gate_tilelang.py"
+        )
+        spec = importlib.util.spec_from_file_location("_wy_intra_gate_tl_cpu_probe", mod_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_wy_intra_gate_tl_cpu_probe"] = mod
+        spec.loader.exec_module(mod)
+        can_use_tilelang_wy_intra_fused = mod.can_use_tilelang_wy_intra_fused
+        resolve_tilelang_wy_intra_bv_warps = mod.resolve_tilelang_wy_intra_bv_warps
+        validate_tilelang_wy_intra_env = mod.validate_tilelang_wy_intra_env
 
     assert resolve_tilelang_wy_intra_bv_warps(64, 128) == (64, 16)
     assert resolve_tilelang_wy_intra_bv_warps(32, 64) == (64, 8)

@@ -21,6 +21,7 @@ class _ReplayEntry:
     def __init__(self):
         self.payload = None
         self.saved_o = None
+        self.saved_cp_cache = None
         self.generation = None
 
     def take(self):
@@ -32,6 +33,10 @@ class _ReplayEntry:
         saved_o, self.saved_o = self.saved_o, None
         return saved_o
 
+    def take_saved_cp_cache(self):
+        saved_cp_cache, self.saved_cp_cache = self.saved_cp_cache, None
+        return saved_cp_cache
+
 
 def _release_generation(entries, generation):
     # A queued callback owns weak refs and a tensor-free token only. An older
@@ -41,6 +46,7 @@ def _release_generation(entries, generation):
         if entry is not None and entry.generation is generation:
             entry.take()
             entry.take_saved_o()
+            entry.take_saved_cp_cache()
 
 
 class _ReplaySlot:
@@ -59,6 +65,7 @@ class _ReplaySlot:
             if entry is not None:
                 entry.take()
                 entry.take_saved_o()
+                entry.take_saved_cp_cache()
 
     @contextmanager
     def phase(self, replay):

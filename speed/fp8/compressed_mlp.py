@@ -203,6 +203,7 @@ _WAVE23_FP8_STATS: dict[str, Any] = {
     "gdn2_frontend_fused_norm_fwd_skip_col_hits": 0,
     "gdn2_frontend_fused_norm_fwd_fallback_hits": 0,
     "gdn2_frontend_fused_norm_bwd_hits": 0,
+    "gdn2_frontend_fused_norm_bwd_residual_hits": 0,
     "gdn2_frontend_fused_norm_bwd_dw_inplace_hits": 0,
     "te_linear_inplace_fwd_hits": 0,
     "te_linear_inplace_skip_col_hits": 0,
@@ -1035,9 +1036,7 @@ def gdn2_frontend_rmsnorm_bwd(
     )
     _WAVE23_FP8_STATS["gdn2_frontend_fused_norm_bwd_hits"] += 1
     if has_res:
-        _WAVE23_FP8_STATS["gdn2_frontend_fused_norm_bwd_residual_hits"] = (
-            int(_WAVE23_FP8_STATS.get("gdn2_frontend_fused_norm_bwd_residual_hits", 0)) + 1
-        )
+        _WAVE23_FP8_STATS["gdn2_frontend_fused_norm_bwd_residual_hits"] += 1
     d_ln_w = None
     if requires_ln_wgrad and ln_w_dtype is not None:
         d_ln_w = rmsnorm_dw_inplace_or_return(

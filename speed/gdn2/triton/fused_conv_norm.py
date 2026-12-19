@@ -540,20 +540,16 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
         else:
             prefix = None
 
-        q = torch.empty((B, T, num_heads, head_k_dim), device=x.device, dtype=x.dtype)
-        k = torch.empty_like(q)
-        v = torch.empty((B, T, num_v_heads, head_v_dim), device=x.device, dtype=x.dtype)
-
         if B > 0 and T > 0:
-            pack_qk2_enabled = _gdn2_conv_pack_qk2_enabled()
-            bd = max(16, triton.next_power_of_2(max(head_k_dim, head_v_dim)))
-            pack_qk2 = (
-                pack_qk2_enabled
-                and (num_heads % 2 == 0)
-                and (2 * head_k_dim == bd)
-                and (head_v_dim == bd)
+            from speed.gdn2.cuda_kernels import (
+                can_use_cuda_conv_norm_fwd,
+                parse_gdn2_cuda_env,
+                record_gdn2_cuda_fallback,
+                record_gdn2_cuda_hit,
+                run_cuda_conv_norm_fwd,
             )
-            use_tl, tl_reason = can_use_tilelang_conv_norm(
+
+            use_cuda_fwd, cuda_fwd_reason = can_use_cuda_conv_norm_fwd(
                 x=x,
                 weight=weight,
                 bias=bias,
@@ -562,45 +558,97 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                 num_v_heads=num_v_heads,
                 head_k_dim=head_k_dim,
                 head_v_dim=head_v_dim,
-                pack_qk2_enabled=pack_qk2_enabled,
-                is_backward=False,
+                eps=eps,
             )
-            if use_tl:
-                with torch.cuda.device(x.device):
-                    run_tilelang_conv_norm_fwd_into(
-                        x=x,
-                        weight=weight,
-                        bias=bias,
-                        prefix=prefix,
-                        q=q,
-                        k=k,
-                        v=v,
-                        num_heads=num_heads,
-                        head_k_dim=head_k_dim,
-                        head_v_dim=head_v_dim,
-                        eps=eps,
-                    )
-                record_tilelang_conv_norm_hit("fwd")
-            else:
-                record_tilelang_conv_norm_fallback("fwd", tl_reason)
-                bt = 1 if T == 1 else 16
-                nt = triton.cdiv(T, bt)
-                pre_arg = x if prefix is None else prefix
-                grid_heads = (num_heads + num_v_heads) if pack_qk2 else (2 * num_heads + num_v_heads)
-                with torch.cuda.device(x.device):
-                    _qkv_conv_silu_l2norm_fwd_kernel[(B * nt, grid_heads)](
-                        x, pre_arg, weight, weight if bias is None else bias, q, k, v,
-                        x.stride(0), x.stride(1), pre_arg.stride(0), pre_arg.stride(1),
-                        T, nt,
-                        H=num_heads, HV=num_v_heads, K=head_k_dim, V=head_v_dim,
-                        W=W, BT=bt, BD=bd, EPS=eps,
-                        HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
-                        PACK_QK2=pack_qk2,
-                        num_warps=4,
-                    )
-            _FUSED_CONV_NORM_STATS["fwd_hits"] += 1
-            if pack_qk2:
-                record_wave20_hit("conv_pack_qk2_fwd_hits")
+            used_cuda_fwd = False
+            if use_cuda_fwd:
+                try:
+                    with torch.cuda.device(x.device):
+                        q, k, v = run_cuda_conv_norm_fwd(
+                            x=x,
+                            weight=weight,
+                            bias=bias,
+                            prefix=prefix,
+                            num_heads=num_heads,
+                            num_v_heads=num_v_heads,
+                            head_k_dim=head_k_dim,
+                            head_v_dim=head_v_dim,
+                            eps=eps,
+                        )
+                    record_gdn2_cuda_hit("conv_fwd")
+                    _FUSED_CONV_NORM_STATS["fwd_hits"] += 1
+                    used_cuda_fwd = True
+                except Exception as exc:
+                    if parse_gdn2_cuda_env().conv_norm_fwd_require:
+                        raise
+                    record_gdn2_cuda_fallback("conv_fwd", f"cuda_exec_failed:{type(exc).__name__}")
+            elif cuda_fwd_reason not in ("disabled", "yielded_to_require_tilelang"):
+                record_gdn2_cuda_fallback("conv_fwd", cuda_fwd_reason)
+
+            if not used_cuda_fwd:
+                q = torch.empty((B, T, num_heads, head_k_dim), device=x.device, dtype=x.dtype)
+                k = torch.empty_like(q)
+                v = torch.empty((B, T, num_v_heads, head_v_dim), device=x.device, dtype=x.dtype)
+                pack_qk2_enabled = _gdn2_conv_pack_qk2_enabled()
+                bd = max(16, triton.next_power_of_2(max(head_k_dim, head_v_dim)))
+                pack_qk2 = (
+                    pack_qk2_enabled
+                    and (num_heads % 2 == 0)
+                    and (2 * head_k_dim == bd)
+                    and (head_v_dim == bd)
+                )
+                use_tl, tl_reason = can_use_tilelang_conv_norm(
+                    x=x,
+                    weight=weight,
+                    bias=bias,
+                    prefix=prefix,
+                    num_heads=num_heads,
+                    num_v_heads=num_v_heads,
+                    head_k_dim=head_k_dim,
+                    head_v_dim=head_v_dim,
+                    pack_qk2_enabled=pack_qk2_enabled,
+                    is_backward=False,
+                )
+                if use_tl:
+                    with torch.cuda.device(x.device):
+                        run_tilelang_conv_norm_fwd_into(
+                            x=x,
+                            weight=weight,
+                            bias=bias,
+                            prefix=prefix,
+                            q=q,
+                            k=k,
+                            v=v,
+                            num_heads=num_heads,
+                            head_k_dim=head_k_dim,
+                            head_v_dim=head_v_dim,
+                            eps=eps,
+                        )
+                    record_tilelang_conv_norm_hit("fwd")
+                else:
+                    record_tilelang_conv_norm_fallback("fwd", tl_reason)
+                    bt = 1 if T == 1 else 16
+                    nt = triton.cdiv(T, bt)
+                    pre_arg = x if prefix is None else prefix
+                    grid_heads = (num_heads + num_v_heads) if pack_qk2 else (2 * num_heads + num_v_heads)
+                    with torch.cuda.device(x.device):
+                        _qkv_conv_silu_l2norm_fwd_kernel[(B * nt, grid_heads)](
+                            x, pre_arg, weight, weight if bias is None else bias, q, k, v,
+                            x.stride(0), x.stride(1), pre_arg.stride(0), pre_arg.stride(1),
+                            T, nt,
+                            H=num_heads, HV=num_v_heads, K=head_k_dim, V=head_v_dim,
+                            W=W, BT=bt, BD=bd, EPS=eps,
+                            HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
+                            PACK_QK2=pack_qk2,
+                            num_warps=4,
+                        )
+                _FUSED_CONV_NORM_STATS["fwd_hits"] += 1
+                if pack_qk2:
+                    record_wave20_hit("conv_pack_qk2_fwd_hits")
+        else:
+            q = torch.empty((B, T, num_heads, head_k_dim), device=x.device, dtype=x.dtype)
+            k = torch.empty_like(q)
+            v = torch.empty((B, T, num_v_heads, head_v_dim), device=x.device, dtype=x.dtype)
 
         ctx.save_for_backward(x, weight, bias, prefix)
         ctx.meta = (num_heads, num_v_heads, head_k_dim, head_v_dim, eps, has_prefix)
@@ -637,6 +685,114 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
         require_fused = os.environ.get("GDN2_REQUIRE_FUSED", "0") == "1"
 
         pack_qk2_enabled = _gdn2_conv_pack_qk2_enabled()
+
+        # Phase 1 M3b: Pure CUDA conv-silu-l2norm backward (<=31 KiB SMEM, 3 CTAs/SM,
+        # direct L2 atomicAdd dw/db, fused Wave 27 E5M2 row+col+amax epilogue).
+        # Evaluated unconditionally so GDN2_REQUIRE_CUDA_CONV_NORM_BWD=1 fails closed
+        # even when GDN2_FUSED_CONV_BWD=0 or W != 4.
+        from speed.gdn2.cuda_kernels import (
+            can_use_cuda_conv_norm_bwd,
+            can_use_cuda_conv_norm_bwd_e5m2,
+            parse_gdn2_cuda_env,
+            record_gdn2_cuda_fallback,
+            record_gdn2_cuda_hit,
+            run_cuda_conv_norm_bwd_bf16,
+            run_cuda_conv_norm_bwd_e5m2,
+        )
+
+        use_cuda_bwd, cuda_bwd_reason = can_use_cuda_conv_norm_bwd(
+            x=x,
+            weight=weight,
+            bias=bias,
+            prefix=prefix,
+            dq=dq,
+            dk=dk,
+            dv=dv,
+            num_heads=num_heads,
+            num_v_heads=num_v_heads,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            want_single_pass=want_single_pass,
+        )
+        if use_cuda_bwd:
+            try:
+                use_cuda_fp8 = False
+                if need_dx and dx_fp8_box is not None and dx_fp8_box.get("quantizer") is not None:
+                    use_cuda_fp8, _cuda_fp8_reason = can_use_cuda_conv_norm_bwd_e5m2(
+                        x=x,
+                        bias=bias,
+                        need_db=need_db,
+                        quantizer=dx_fp8_box["quantizer"],
+                    )
+                if use_cuda_fp8:
+                    from speed.fp8.compressed_mlp import _wrap_fp8_storage
+
+                    in_go_q = dx_fp8_box["quantizer"]
+                    need_wgrad = bool(dx_fp8_box.get("need_wgrad", True))
+                    M_fp8 = B * T
+                    dx_e5m2_row = torch.empty((M_fp8, C), device=x.device, dtype=torch.float8_e5m2)
+                    dx_e5m2_col = (
+                        torch.empty((C, M_fp8), device=x.device, dtype=torch.float8_e5m2)
+                        if need_wgrad
+                        else None
+                    )
+                    scale_inv = torch.reciprocal(in_go_q.scale)
+                    with torch.cuda.device(x.device):
+                        dweight, dbias = run_cuda_conv_norm_bwd_e5m2(
+                            x=x,
+                            weight=weight,
+                            bias=bias,
+                            prefix=prefix,
+                            dq=dq,
+                            dk=dk,
+                            dv=dv,
+                            dx_row_e5m2=dx_e5m2_row,
+                            dx_col_e5m2=dx_e5m2_col,
+                            fp8_scale=in_go_q.scale,
+                            fp8_amax=in_go_q.amax,
+                            num_heads=num_heads,
+                            num_v_heads=num_v_heads,
+                            head_k_dim=head_k_dim,
+                            head_v_dim=head_v_dim,
+                            eps=eps,
+                            need_dw=need_dw,
+                            need_db=need_db,
+                        )
+                    dx_fp8_box["quantized_grad"] = _wrap_fp8_storage(
+                        dx_e5m2_row, dx_e5m2_col, in_go_q, scale_inv, in_go_q.dtype
+                    )
+                    dx = x.new_empty((1,), dtype=x.dtype).expand_as(x)
+                    record_gdn2_cuda_hit("conv_bwd_e5m2")
+                else:
+                    with torch.cuda.device(x.device):
+                        dx, dweight, dbias = run_cuda_conv_norm_bwd_bf16(
+                            x=x,
+                            weight=weight,
+                            bias=bias,
+                            prefix=prefix,
+                            dq=dq,
+                            dk=dk,
+                            dv=dv,
+                            num_heads=num_heads,
+                            num_v_heads=num_v_heads,
+                            head_k_dim=head_k_dim,
+                            head_v_dim=head_v_dim,
+                            eps=eps,
+                            need_dx=need_dx,
+                            need_dw=need_dw,
+                            need_db=need_db,
+                        )
+                    record_gdn2_cuda_hit("conv_bwd_bf16")
+                _FUSED_CONV_NORM_STATS["bwd_single_pass_hits"] += 1
+                _FUSED_CONV_NORM_STATS["bwd_hits"] += 1
+                return dx, dweight, dbias, None, None, None, None, None, None, None
+            except Exception as exc:
+                if parse_gdn2_cuda_env().conv_norm_require:
+                    raise
+                record_gdn2_cuda_fallback("conv_bwd", f"cuda_exec_failed:{type(exc).__name__}")
+        elif cuda_bwd_reason != "disabled":
+            record_gdn2_cuda_fallback("conv_bwd", cuda_bwd_reason)
+
         use_tl_bwd, tl_bwd_reason = can_use_tilelang_conv_norm(
             x=x,
             weight=weight,

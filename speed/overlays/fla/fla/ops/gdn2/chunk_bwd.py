@@ -38,7 +38,11 @@ import triton
 import triton.language as tl
 
 from fla.backends import dispatch
-from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
+from fla.ops.common.chunk_delta_h import (
+    _DELTA_H_WAVE17_STATS,
+    chunk_gated_delta_rule_bwd_dhu,
+    chunk_gated_delta_rule_fwd_h,
+)
 from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu_pre_process, expand_h0
 from fla.ops.gdn2.chunk_intra import (
     _GDN2_INTRA_STATS,
@@ -83,6 +87,9 @@ _GDN2_BWD_STATS: dict[str, int] = {
     "bwd_fuse_dav_fallbacks": 0,
     "bwd_g_last_only_hits": 0,
     "bwd_g_last_materialized_fallbacks": 0,
+    "bwd_core_recomp_g_compact_hits": 0,
+    "wy_intra_cuda_fused_hits": 0,
+    "wy_intra_cuda_fused_fallbacks": 0,
     "wy_intra_tilelang_fused_hits": 0,
     "wy_intra_tilelang_fused_fallbacks": 0,
 }
@@ -901,6 +908,9 @@ def chunk_gdn2_bwd(
     beta_guard: bool = False,
     beta_guard_margin: float = 1.0,
     beta_guard_b_is_logits: bool = False,
+    b_guarded: torch.Tensor | None = None,
+    cp_cache: object | None = None,
+    g_is_last_only: bool | None = None,
 ):
     """End-to-end GDN-2 backward.
 
@@ -911,7 +921,7 @@ def chunk_gdn2_bwd(
     _beta_guard = bool(beta_guard)
     _fuse_b_sigmoid = bool(use_bw_sigmoid_in_kernel) and (not _beta_guard)
     _fuse_w_sigmoid = bool(use_bw_sigmoid_in_kernel) if use_w_sigmoid_in_kernel is None else bool(use_w_sigmoid_in_kernel)
-    _b_guarded_cache: torch.Tensor | None = None
+    _b_guarded_cache: torch.Tensor | None = b_guarded
 
     def _get_b_guarded() -> torch.Tensor:
         nonlocal _b_guarded_cache
@@ -926,7 +936,42 @@ def chunk_gdn2_bwd(
             )
         return _b_guarded_cache
 
+    _gqa_m1a_active = False
+    _gqa_m1a_groups = 1
+    _gqa_m1a_h = 0
+    _gqa_m1a_b = 0
+    _gqa_m1a_t = 0
+    _gqa_m1a_k = 0
+    _orig_q = q
+    _orig_k = k
+    _orig_b = b
+    _orig_g_org = g_org
+    _orig_g = g
+    _orig_A_log = A_log
+    _orig_dt_bias = dt_bias
+    _orig_beta_guard = _beta_guard
+
     def _finish_beta_guard_fallback(dq_r, dk_r, dv_r, db_g, dw_r, dg_r, dh0_r, dA_r, dbias_r):
+        nonlocal b, k, g_org, g, A_log, dt_bias, _beta_guard
+        if _gqa_m1a_active:
+            dq_r = dq_r.float().view(_gqa_m1a_b, _gqa_m1a_t, _gqa_m1a_h, _gqa_m1a_groups, _gqa_m1a_k).sum(dim=3).to(_orig_q.dtype)
+            dk_r = dk_r.float().view(_gqa_m1a_b, _gqa_m1a_t, _gqa_m1a_h, _gqa_m1a_groups, _gqa_m1a_k).sum(dim=3).to(_orig_k.dtype)
+            if db_g is not None:
+                db_g = db_g.float().view(_gqa_m1a_b, _gqa_m1a_t, _gqa_m1a_h, _gqa_m1a_groups, _gqa_m1a_k).sum(dim=3).to(_orig_b.dtype)
+            if dg_r is not None:
+                dg_dtype = _orig_g_org.dtype if _orig_g_org is not None else dg_r.dtype
+                dg_r = dg_r.float().view(_gqa_m1a_b, _gqa_m1a_t, _gqa_m1a_h, _gqa_m1a_groups, _gqa_m1a_k).sum(dim=3).to(dg_dtype)
+            if dA_r is not None and _orig_A_log is not None:
+                dA_r = dA_r.float().view(_gqa_m1a_h, _gqa_m1a_groups).sum(dim=1).to(_orig_A_log.dtype).view_as(_orig_A_log)
+            if dbias_r is not None and _orig_dt_bias is not None:
+                dbias_r = dbias_r.float().view(_gqa_m1a_h, _gqa_m1a_groups, _gqa_m1a_k).sum(dim=1).to(_orig_dt_bias.dtype).view_as(_orig_dt_bias)
+            b = _orig_b
+            k = _orig_k
+            g_org = _orig_g_org
+            g = _orig_g
+            A_log = _orig_A_log
+            dt_bias = _orig_dt_bias
+            _beta_guard = _orig_beta_guard
         if not _beta_guard:
             return dq_r, dk_r, dv_r, db_g, dw_r, dg_r, dh0_r, dA_r, dbias_r
         from speed.gdn2.triton.beta_guard import triton_beta_guard_bwd
@@ -941,34 +986,119 @@ def chunk_gdn2_bwd(
             dk_accum=dk_r, dg_accum=dg_r, dA_accum=dA_r, dbias_accum=dbias_r,
         )
         return dq_r, dk_r, dv_r, db_r, dw_r, dg_r, dh0_r, dA_r, dbias_r
+
+    def _expand_gqa_to_hv() -> None:
+        nonlocal q, k, b, g_org, g, qg, kg, w_wy, Aqk, Akk, A_log, dt_bias, _beta_guard
+        nonlocal _gqa_m1a_active, _gqa_m1a_groups, _gqa_m1a_h, _gqa_m1a_b, _gqa_m1a_t, _gqa_m1a_k
+        if (not _gqa_m1a_active) and v.ndim == 4 and q.ndim == 4 and int(v.shape[2]) > int(q.shape[2]):
+            _gqa_m1a_b, _gqa_m1a_t, _gqa_m1a_h, _gqa_m1a_k = (int(x) for x in q.shape)
+            _gqa_m1a_hv = int(v.shape[2])
+            if _gqa_m1a_hv % _gqa_m1a_h != 0:
+                raise ValueError(f"GQA requires HV ({_gqa_m1a_hv}) divisible by H ({_gqa_m1a_h})")
+            _gqa_m1a_groups = _gqa_m1a_hv // _gqa_m1a_h
+            _gqa_m1a_active = True
+            if _beta_guard:
+                b = _get_b_guarded().repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+                _beta_guard = False
+            else:
+                b = b.repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+            q = q.repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+            k = k.repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+            if g_org is not None:
+                g_org = g_org.repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+            if g is not None and g.shape[2] == _gqa_m1a_h:
+                g = g.repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+            if qg is not None and qg.shape[2] == _gqa_m1a_h:
+                qg = qg.repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+            if kg is not None and kg.shape[2] == _gqa_m1a_h:
+                kg = kg.repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+            if w_wy is not None and w_wy.shape[2] == _gqa_m1a_h:
+                w_wy = w_wy.repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+            if Aqk is not None and Aqk.shape[2] == _gqa_m1a_h:
+                Aqk = Aqk.repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+            if Akk is not None and Akk.shape[2] == _gqa_m1a_h:
+                Akk = Akk.repeat_interleave(_gqa_m1a_groups, dim=2).contiguous()
+            if A_log is not None:
+                A_log = A_log.reshape(_gqa_m1a_h).repeat_interleave(_gqa_m1a_groups).contiguous()
+            if dt_bias is not None:
+                dt_bias = (
+                    dt_bias.reshape(_gqa_m1a_h, _gqa_m1a_k)
+                    .repeat_interleave(_gqa_m1a_groups, dim=0)
+                    .reshape(-1)
+                    .contiguous()
+                )
     if cp_context is not None:
         initial_state = expand_h0(initial_state, context=cp_context)
+    _eff_cp_cache = None if cp_context is not None else cp_cache
 
     T_seq = q.shape[1]
     NT_seq = triton.cdiv(T_seq, chunk_size)
-    g_is_last_only = bool(
-        g is not None and cu_seqlens is None and g.ndim == 4 and g.shape[1] == NT_seq and NT_seq < T_seq
-    )
+    if g_is_last_only is None:
+        g_is_last_only = bool(
+            g is not None and cu_seqlens is None and g.ndim == 4 and g.shape[1] == NT_seq and NT_seq < T_seq
+        )
+    else:
+        g_is_last_only = bool(g_is_last_only)
+    if g is not None and cu_seqlens is None and g.ndim == 4 and NT_seq < T_seq:
+        if g_is_last_only and int(g.shape[1]) != NT_seq:
+            raise RuntimeError(
+                f"chunk_gdn2_bwd: g_is_last_only=True requires g.shape[1]==NT ({NT_seq}), got {tuple(g.shape)} (T={T_seq})"
+            )
+        if (not g_is_last_only) and int(g.shape[1]) != T_seq:
+            raise RuntimeError(
+                f"chunk_gdn2_bwd: g_is_last_only=False requires g.shape[1]==T ({T_seq}), got {tuple(g.shape)} (NT={NT_seq})"
+            )
+
+    _cuda_bwd_skips_v_new = False
+    if chunk_indices is None:
+        try:
+            from speed.gdn2.cuda_kernels import can_skip_v_new_for_cuda_wy_intra
+
+            _cuda_bwd_skips_v_new = bool(
+                can_skip_v_new_for_cuda_wy_intra(
+                    q=q,
+                    k=k,
+                    v=v,
+                    b=b,
+                    w_gate=w_gate,
+                    g_org=g_org,
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    cu_seqlens=cu_seqlens,
+                    BT=chunk_size,
+                    K=q.shape[-1],
+                    V=v.shape[-1],
+                    state_v_first=state_v_first,
+                    safe_gate=safe_gate,
+                    use_gate_in_kernel=use_gate_in_kernel,
+                    cp_context=cp_context,
+                )
+            )
+        except Exception:
+            _cuda_bwd_skips_v_new = False
 
     _tl_bwd_skips_v_new = bool(
-        chunk_indices is None
-        and can_skip_v_new_for_tilelang_wy_intra(
-            q=q,
-            k=k,
-            v=v,
-            b=b,
-            w_gate=w_gate,
-            g_org=g_org,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            cu_seqlens=cu_seqlens,
-            BT=chunk_size,
-            K=q.shape[-1],
-            V=v.shape[-1],
-            state_v_first=state_v_first,
-            safe_gate=safe_gate,
-            use_gate_in_kernel=use_gate_in_kernel,
-            cp_context=cp_context,
+        _cuda_bwd_skips_v_new
+        or (
+            chunk_indices is None
+            and can_skip_v_new_for_tilelang_wy_intra(
+                q=q,
+                k=k,
+                v=v,
+                b=b,
+                w_gate=w_gate,
+                g_org=g_org,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                cu_seqlens=cu_seqlens,
+                BT=chunk_size,
+                K=q.shape[-1],
+                V=v.shape[-1],
+                state_v_first=state_v_first,
+                safe_gate=safe_gate,
+                use_gate_in_kernel=use_gate_in_kernel,
+                cp_context=cp_context,
+            )
         )
     )
 
@@ -977,43 +1107,211 @@ def chunk_gdn2_bwd(
         need_wu = (w_wy is None) or (u_wy is None) or (qg is None) or (kg is None)
         need_v_new_recomp = not _tl_bwd_skips_v_new
         need_h = (h is None) or (need_v_new_recomp and (v_new is None))
-        if need_g or (need_wu and g_is_last_only):
-            if g_is_last_only and need_wu:
-                _GDN2_BWD_STATS["bwd_g_last_materialized_fallbacks"] += 1
-                if os.environ.get("GDN2_REQUIRE_WAVE17_FUSIONS", "0") == "1" and q.shape[-1] <= 64:
-                    raise RuntimeError("GDN2_REQUIRE_WAVE17_FUSIONS=1 forbids materializing full g in backward")
-            g = kda_gate_chunk_cumsum(
-                g=g_org,
-                A_log=A_log,
-                dt_bias=dt_bias,
-                scale=RCP_LN2,
-                chunk_size=chunk_size,
-                cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
-                lower_bound=lower_bound,
+
+        _m3a_rec_used = False
+        if (
+            (need_g or need_wu)
+            and bool(use_gate_in_kernel)
+            and Akk is not None
+            and g_org is not None
+            and A_log is not None
+            and cu_seqlens is None
+            and chunk_indices is None
+            and chunk_size == 64
+            and (_tl_bwd_skips_v_new or need_g)
+        ):
+            from speed.gdn2.cuda_kernels import (
+                can_use_cuda_recompute_gate_wy,
+                parse_gdn2_cuda_env,
+                record_gdn2_cuda_fallback,
+                record_gdn2_cuda_hit,
+                run_cuda_recompute_gate_wy,
             )
-            g_is_last_only = False
-        if need_wu:
-            w_wy, u_wy, qg, kg = recompute_w_u_fwd_gdn2(
+
+            _b_rec_in = _get_b_guarded() if _beta_guard else b
+            _akk_rec = (
+                Akk
+                if (Akk.shape[2] == v.shape[2])
+                else Akk.repeat_interleave(v.shape[2] // q.shape[2], dim=2).contiguous()
+            )
+            _rec_ok, _rec_reason = can_use_cuda_recompute_gate_wy(
+                q=q,
                 k=k,
                 v=v,
-                b=(_get_b_guarded() if _beta_guard else b),
+                b=_b_rec_in,
                 w_gate=w_gate,
-                A=Akk,
-                q=q,
-                gk=g,
-                cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
-                use_bw_sigmoid_in_kernel=_fuse_b_sigmoid,
-                use_w_sigmoid_in_kernel=_fuse_w_sigmoid,
-                b_scale=b_scale,
+                Akk=_akk_rec,
+                g_org=g_org,
+                A_log=A_log,
+                dt_bias=dt_bias,
             )
+            if _rec_ok:
+                try:
+                    w_wy, u_wy, qg, kg, g = run_cuda_recompute_gate_wy(
+                        q=q,
+                        k=k,
+                        v=v,
+                        b=_b_rec_in,
+                        w_gate=w_gate,
+                        Akk=_akk_rec,
+                        g_org=g_org,
+                        A_log=A_log,
+                        dt_bias=dt_bias,
+                        use_lower_bound=(lower_bound is not None),
+                        lower_bound=float(lower_bound if lower_bound is not None else 0.0),
+                        b_scale=float(b_scale),
+                        use_bw_sigmoid=(False if _beta_guard else _fuse_b_sigmoid),
+                        use_w_sigmoid=_fuse_w_sigmoid,
+                    )
+                    g_is_last_only = True
+                    _m3a_rec_used = True
+                    record_gdn2_cuda_hit("recompute_gate_wy")
+                    if _tl_bwd_skips_v_new and NT_seq < T_seq:
+                        _GDN2_BWD_STATS["bwd_core_recomp_g_compact_hits"] += 1
+                except Exception as exc:
+                    if parse_gdn2_cuda_env().recompute_gate_wy_require:
+                        raise
+                    record_gdn2_cuda_fallback("recompute_gate_wy", f"cuda_exec_failed:{type(exc).__name__}")
+            elif not _rec_reason.startswith("disabled_by_env"):
+                record_gdn2_cuda_fallback("recompute_gate_wy", _rec_reason)
+
+        if not _m3a_rec_used:
+            _rec_gqa_groups = (v.shape[2] // q.shape[2]) if (v.ndim == 4 and q.ndim == 4 and v.shape[2] > q.shape[2]) else 1
+            if need_wu and _rec_gqa_groups > 1:
+                _q_wu = q.repeat_interleave(_rec_gqa_groups, dim=2).contiguous()
+                _k_wu = k.repeat_interleave(_rec_gqa_groups, dim=2).contiguous()
+                _b_wu = (_get_b_guarded() if _beta_guard else b).repeat_interleave(_rec_gqa_groups, dim=2).contiguous()
+                _g_org_wu = None if g_org is None else g_org.repeat_interleave(_rec_gqa_groups, dim=2).contiguous()
+                _A_log_wu = None if A_log is None else A_log.reshape(q.shape[2]).repeat_interleave(_rec_gqa_groups).contiguous()
+                _dt_bias_wu = None if dt_bias is None else dt_bias.reshape(q.shape[2], q.shape[3]).repeat_interleave(_rec_gqa_groups, dim=0).reshape(-1).contiguous()
+                _akk_wu = Akk if Akk.shape[2] == v.shape[2] else Akk.repeat_interleave(_rec_gqa_groups, dim=2).contiguous()
+                if need_g or g_is_last_only:
+                    if g_is_last_only:
+                        _GDN2_BWD_STATS["bwd_g_last_materialized_fallbacks"] += 1
+                        if os.environ.get("GDN2_REQUIRE_WAVE17_FUSIONS", "0") == "1" and q.shape[-1] <= 64:
+                            raise RuntimeError("GDN2_REQUIRE_WAVE17_FUSIONS=1 forbids materializing full g in backward")
+                    g = kda_gate_chunk_cumsum(
+                        g=_g_org_wu,
+                        A_log=_A_log_wu,
+                        dt_bias=_dt_bias_wu,
+                        scale=RCP_LN2,
+                        chunk_size=chunk_size,
+                        cu_seqlens=cu_seqlens,
+                        chunk_indices=chunk_indices,
+                        lower_bound=lower_bound,
+                    )
+                    g_is_last_only = False
+                elif g is not None and g.shape[2] == q.shape[2]:
+                    g = g.repeat_interleave(_rec_gqa_groups, dim=2).contiguous()
+                w_wy, u_wy, qg, kg = recompute_w_u_fwd_gdn2(
+                    k=_k_wu,
+                    v=v,
+                    b=_b_wu,
+                    w_gate=w_gate,
+                    A=_akk_wu,
+                    q=_q_wu,
+                    gk=g,
+                    cu_seqlens=cu_seqlens,
+                    chunk_indices=chunk_indices,
+                    use_bw_sigmoid_in_kernel=False if _beta_guard else _fuse_b_sigmoid,
+                    use_w_sigmoid_in_kernel=_fuse_w_sigmoid,
+                    b_scale=b_scale,
+                )
+                if (
+                    _tl_bwd_skips_v_new
+                    and (not g_is_last_only)
+                    and g is not None
+                    and cu_seqlens is None
+                    and chunk_indices is None
+                    and g.ndim == 4
+                    and g.shape[1] == T_seq
+                    and NT_seq < T_seq
+                ):
+                    _end_idx = torch.arange(
+                        chunk_size - 1,
+                        NT_seq * chunk_size,
+                        chunk_size,
+                        device=g.device,
+                        dtype=torch.long,
+                    ).clamp_max(T_seq - 1)
+                    g = g.index_select(1, _end_idx).contiguous()
+                    g_is_last_only = True
+                    _GDN2_BWD_STATS["bwd_core_recomp_g_compact_hits"] += 1
+            else:
+                if need_g or (need_wu and g_is_last_only):
+                    if g_is_last_only and need_wu:
+                        _GDN2_BWD_STATS["bwd_g_last_materialized_fallbacks"] += 1
+                        if os.environ.get("GDN2_REQUIRE_WAVE17_FUSIONS", "0") == "1" and q.shape[-1] <= 64:
+                            raise RuntimeError("GDN2_REQUIRE_WAVE17_FUSIONS=1 forbids materializing full g in backward")
+                    g = kda_gate_chunk_cumsum(
+                        g=g_org,
+                        A_log=A_log,
+                        dt_bias=dt_bias,
+                        scale=RCP_LN2,
+                        chunk_size=chunk_size,
+                        cu_seqlens=cu_seqlens,
+                        chunk_indices=chunk_indices,
+                        lower_bound=lower_bound,
+                    )
+                    g_is_last_only = False
+                if need_wu:
+                    w_wy, u_wy, qg, kg = recompute_w_u_fwd_gdn2(
+                        k=k,
+                        v=v,
+                        b=(_get_b_guarded() if _beta_guard else b),
+                        w_gate=w_gate,
+                        A=Akk,
+                        q=q,
+                        gk=g,
+                        cu_seqlens=cu_seqlens,
+                        chunk_indices=chunk_indices,
+                        use_bw_sigmoid_in_kernel=_fuse_b_sigmoid,
+                        use_w_sigmoid_in_kernel=_fuse_w_sigmoid,
+                        b_scale=b_scale,
+                    )
+                    # Phase 1 Bug 2 fix: once recompute_w_u_fwd_gdn2 has consumed full FP32 g,
+                    # compact g -> g_last [B, NT, H, K] and free the 80 MiB buffer whenever
+                    # downstream fused WY+intra backward (CUDA or TileLang) only needs g_last.
+                    if (
+                        _tl_bwd_skips_v_new
+                        and (not g_is_last_only)
+                        and g is not None
+                        and cu_seqlens is None
+                        and chunk_indices is None
+                        and g.ndim == 4
+                        and g.shape[1] == T_seq
+                        and NT_seq < T_seq
+                    ):
+                        _end_idx = torch.arange(
+                            chunk_size - 1,
+                            NT_seq * chunk_size,
+                            chunk_size,
+                            device=g.device,
+                            dtype=torch.long,
+                        ).clamp_max(T_seq - 1)
+                        g = g.index_select(1, _end_idx).contiguous()
+                        g_is_last_only = True
+                        _GDN2_BWD_STATS["bwd_core_recomp_g_compact_hits"] += 1
         if need_h:
+            _hv_rec = int(v.shape[2])
+            _h_rec = int(q.shape[2])
+            if _hv_rec > _h_rec:
+                _grp_rec = _hv_rec // _h_rec
+                _kg_h_rec = kg.repeat_interleave(_grp_rec, dim=2).contiguous() if kg.shape[2] == _h_rec else kg
+                _w_h_rec = w_wy.repeat_interleave(_grp_rec, dim=2).contiguous() if w_wy.shape[2] == _h_rec else w_wy
+                _g_h_rec = (
+                    g.repeat_interleave(_grp_rec, dim=2).contiguous()
+                    if (g is not None and g.shape[2] == _h_rec)
+                    else g
+                )
+            else:
+                _kg_h_rec, _w_h_rec, _g_h_rec = kg, w_wy, g
+            _recomp_cp_slot: list | None = [] if (_eff_cp_cache is None and cp_context is None) else None
             h, v_new, _ = chunk_gated_delta_rule_fwd_h(
-                k=kg,
-                w=w_wy,
+                k=_kg_h_rec,
+                w=_w_h_rec,
                 u=u_wy,
-                gk=g,
+                gk=_g_h_rec,
                 initial_state=initial_state,
                 output_final_state=False,
                 cu_seqlens=cu_seqlens,
@@ -1022,11 +1320,28 @@ def chunk_gdn2_bwd(
                 save_new_value=need_v_new_recomp,
                 state_v_first=state_v_first,
                 gk_is_last_only=g_is_last_only,
+                cp_cache_slot=_recomp_cp_slot,
+                cp_cache=_eff_cp_cache,
+                cp_cache_keep_fwd_h_init=False,
             )
+            if _recomp_cp_slot:
+                _eff_cp_cache = _recomp_cp_slot[0]
         if need_h and not need_wu and not need_g:
             _GDN2_BWD_STATS["partial_h_only_recompute_hits"] += 1
         elif need_wu or need_g:
             _GDN2_BWD_STATS["full_core_recompute_hits"] += 1
+    elif (g is None) and bool(use_gate_in_kernel) and (g_org is not None):
+        g = kda_gate_chunk_cumsum(
+            g=g_org,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=RCP_LN2,
+            chunk_size=chunk_size,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            lower_bound=lower_bound,
+        )
+        g_is_last_only = False
 
     _want_factored_wy = os.environ.get("GDN2_BWD_FACTORED_WY", "1") == "1"
     _req_factored_wy = os.environ.get("GDN2_REQUIRE_BWD_FACTORED_WY", "0") == "1"
@@ -1130,7 +1445,306 @@ def chunk_gdn2_bwd(
             f"cp={cp_context is not None}, varlen={cu_seqlens is not None}, state_v_first={state_v_first}, chunk={chunk_size}"
         )
 
+    if not _can_fuse_dav:
+        from speed.gdn2.cuda_kernels import parse_gdn2_cuda_env, record_gdn2_cuda_fallback
+
+        _cuda_cfg = parse_gdn2_cuda_env()
+        _bypass_reason = (
+            f"fuse_dav_ineligible(want={_want_fuse_dav},factored={_can_factored_wy},"
+            f"K={q.shape[-1]},cp={cp_context is not None},varlen={cu_seqlens is not None},"
+            f"state_v_first={state_v_first},chunk={chunk_size})"
+        )
+        if _cuda_cfg.bwd_cp_fused_require:
+            raise RuntimeError(
+                f"GDN2_REQUIRE_CUDA_BWD_CP_FUSED=1 but CUDA bwd_cp_fused is ineligible: {_bypass_reason}"
+            )
+        if _cuda_cfg.wy_intra_require:
+            raise RuntimeError(
+                f"GDN2_REQUIRE_CUDA_WY_INTRA_BWD=1 but CUDA wy_intra_gate_bwd is ineligible: {_bypass_reason}"
+            )
+        if _cuda_cfg.bwd_cp_fused_mode != "0":
+            record_gdn2_cuda_fallback("bwd_cp_fused", _bypass_reason)
+        if _cuda_cfg.wy_intra_mode != "0" and not (
+            _cuda_cfg.wy_intra_mode == "auto"
+            and os.environ.get("GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED", "0").strip() == "1"
+        ):
+            record_gdn2_cuda_fallback("wy_intra_bwd", _bypass_reason)
+            _GDN2_BWD_STATS["wy_intra_cuda_fused_fallbacks"] += 1
+
     if _can_fuse_dav:
+        # M1b: Wave-aligned CP-Fused Backward (fuses bwd_dhu + wy_intra_gate_bwd in 1 launch,
+        # eliminating 160 MiB/layer HBM dh/dv round-trip when NT >= 32 and B*HV < sm_count).
+        from speed.gdn2.cuda_kernels import (
+            can_use_cuda_bwd_cp_fused,
+            parse_gdn2_cuda_env,
+            record_gdn2_cuda_fallback,
+            record_gdn2_cuda_hit,
+            run_cuda_bwd_cp_fused,
+        )
+
+        _m1b_cfg = parse_gdn2_cuda_env()
+        if _m1b_cfg.bwd_cp_fused_mode != "0" or _m1b_cfg.bwd_cp_fused_require:
+            _B_b, _T_b, _H_b, _K_b = q.shape
+            _HV_b, _V_b = v.shape[2], v.shape[3]
+            _NT_b = triton.cdiv(_T_b, chunk_size)
+            _sm_count = (
+                int(torch.cuda.get_device_properties(q.device).multi_processor_count)
+                if q.is_cuda
+                else 0
+            )
+            _heuristic_ok = (
+                (_NT_b >= 32 and (_B_b * _HV_b) < _sm_count)
+                or (_m1b_cfg.bwd_cp_fused_mode == "1")
+                or _m1b_cfg.bwd_cp_fused_require
+            )
+            if not _heuristic_ok:
+                _h_reason = "nt_lt_32" if _NT_b < 32 else "bh_saturates_sms"
+                record_gdn2_cuda_fallback("bwd_cp_fused", _h_reason)
+            elif h is None or g is None or qg is None or not safe_gate or not use_gate_in_kernel:
+                _m1b_pre_reason = (
+                    "missing_h"
+                    if h is None
+                    else (
+                        "missing_g"
+                        if g is None
+                        else ("missing_qg" if qg is None else "unsafe_gate_or_no_gate")
+                    )
+                )
+                if _m1b_cfg.bwd_cp_fused_require:
+                    raise RuntimeError(
+                        f"GDN2_REQUIRE_CUDA_BWD_CP_FUSED=1 but CUDA bwd_cp_fused is ineligible: {_m1b_pre_reason}"
+                    )
+                record_gdn2_cuda_fallback("bwd_cp_fused", _m1b_pre_reason)
+            else:
+                _qg_m1b = qg if (qg.shape[2] == _H_b and qg.is_contiguous()) else (
+                    qg[:, :, :: (_HV_b // _H_b), :].contiguous() if qg.shape[2] == _HV_b else qg.contiguous()
+                )
+                _kg_m1b = kg if (kg.shape[2] == _H_b and kg.is_contiguous()) else (
+                    kg[:, :, :: (_HV_b // _H_b), :].contiguous() if kg.shape[2] == _HV_b else kg.contiguous()
+                )
+                _b_m1b = _get_b_guarded() if _beta_guard else b
+                _w_wy_m1b = (
+                    w_wy
+                    if (w_wy is None or (w_wy.shape[2] == _HV_b and w_wy.is_contiguous()))
+                    else (
+                        w_wy.contiguous()
+                        if w_wy.shape[2] == _HV_b
+                        else w_wy.repeat_interleave(_HV_b // _H_b, dim=2).contiguous()
+                    )
+                )
+                # Pre-check base tensor eligibility before launching Stage 0-2 CP prepare so an
+                # ineligible call (e.g., V=256 or non-BF16) never wastes prepare launches or
+                # double-counts CPCache stats before falling back to bwd_dhu + M1a.
+                _m1b_base_ok, _m1b_reason = can_use_cuda_bwd_cp_fused(
+                    qg=_qg_m1b,
+                    kg=_kg_m1b,
+                    w_wy=_w_wy_m1b,
+                    g_last=g,
+                    gk_is_last_only=g_is_last_only,
+                    Aqk=Aqk,
+                    q=q,
+                    k=k,
+                    v=v,
+                    b=_b_m1b,
+                    w_gate=w_gate,
+                    g_org=g_org,
+                    Akk=Akk,
+                    h=h,
+                    do_tensor=do,
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    dh_init_cp=None,
+                    bwd_win_len=None,
+                    head_has_weak_bwd=None,
+                    num_partitions=1,
+                )
+                _m1b_ok = False
+                _dh_init_cp = None
+                _bwd_win_cp = None
+                _weak_bwd_cp = None
+                _P_bwd = 1
+                _cp_env = None
+                if _m1b_base_ok:
+                    from speed.gdn2.cuda_intracard_cp import (
+                        GDN2IntraCPCache,
+                        parse_intracard_cp_env,
+                        prepare_bwd_boundary_states,
+                    )
+
+                    _cp_env = parse_intracard_cp_env()
+                    try:
+                        _cache_p_matches = (
+                            _eff_cp_cache is not None
+                            and isinstance(_eff_cp_cache, GDN2IntraCPCache)
+                            and (
+                                not isinstance(_cp_env.partitions_cfg, int)
+                                or int(_eff_cp_cache.P) == min(_cp_env.partitions_cfg, _NT_b)
+                            )
+                        )
+                        if (
+                            _cache_p_matches
+                            and _cp_env.enabled
+                            and _cp_env.cache_enabled
+                            and _eff_cp_cache.is_valid_for_bwd(
+                                B=_B_b,
+                                T=_T_b,
+                                NT=_NT_b,
+                                HV=_HV_b,
+                                K=_K_b,
+                                device=q.device,
+                                gk_is_last_only=g_is_last_only,
+                                tau_log2=_cp_env.tau_log2,
+                            )
+                        ):
+                            _g_prep = g if g.shape[2] == _HV_b else g.repeat_interleave(_HV_b // _H_b, dim=2)
+                            _aqk_prep = Aqk if Aqk.shape[2] == _HV_b else Aqk.repeat_interleave(_HV_b // _H_b, dim=2)
+                            _P_bwd = int(_eff_cp_cache.P)
+                            _dh_init_cp, _bwd_win_cp, _weak_bwd_cp = prepare_bwd_boundary_states(
+                                _qg_m1b,
+                                _kg_m1b,
+                                _w_wy_m1b,
+                                do,
+                                None,
+                                _aqk_prep,
+                                _g_prep,
+                                dht,
+                                float(scale),
+                                _P_bwd,
+                                float(_cp_env.tau_log2),
+                                bool(g_is_last_only),
+                                skip_strong_in_prepare=True,
+                                cp_cache=_eff_cp_cache,
+                                use_v2=True,
+                            )
+                        else:
+                            if _cp_env.enabled and isinstance(_cp_env.partitions_cfg, int):
+                                _P_bwd = max(1, min(_cp_env.partitions_cfg, _NT_b))
+                            else:
+                                _max_w1_p = max(1, _sm_count // max(1, _B_b * _HV_b)) if _sm_count > 0 else 1
+                                _P_bwd = max(1, min(8, _NT_b // 4 if _NT_b >= 8 else _NT_b, _max_w1_p))
+                                if _cp_env.enabled and (_cp_env.required or _cp_env.force_cp) and _NT_b >= 2:
+                                    _P_bwd = max(2, _P_bwd)
+                            if _P_bwd >= 2:
+                                _g_prep = g if g.shape[2] == _HV_b else g.repeat_interleave(_HV_b // _H_b, dim=2)
+                                _aqk_prep = Aqk if Aqk.shape[2] == _HV_b else Aqk.repeat_interleave(_HV_b // _H_b, dim=2)
+                                _dh_init_cp, _bwd_win_cp, _weak_bwd_cp = prepare_bwd_boundary_states(
+                                    _qg_m1b,
+                                    _kg_m1b,
+                                    _w_wy_m1b,
+                                    do,
+                                    None,
+                                    _aqk_prep,
+                                    _g_prep,
+                                    dht,
+                                    float(scale),
+                                    _P_bwd,
+                                    float(_cp_env.tau_log2),
+                                    bool(g_is_last_only),
+                                    skip_strong_in_prepare=True,
+                                    cp_cache=None,
+                                    use_v2=True,
+                                )
+                            elif dht is not None:
+                                _dh_init_cp = dht.unsqueeze(1).contiguous()
+                    except Exception:
+                        if _cp_env.required:
+                            raise
+                        _P_bwd = 1
+                        _dh_init_cp = dht.unsqueeze(1).contiguous() if dht is not None else None
+                        _bwd_win_cp = None
+                        _weak_bwd_cp = None
+
+                    if _cp_env.required and _P_bwd < 2:
+                        raise RuntimeError(
+                            f"GDN2_REQUIRE_INTRACARD_CP=1 but M1b resolved P_bwd={_P_bwd} < 2 "
+                            f"(B={_B_b}, NT={_NT_b}, H={_H_b}, HV={_HV_b}, sm_count={_sm_count})"
+                        )
+
+                    _m1b_ok, _m1b_reason = can_use_cuda_bwd_cp_fused(
+                        qg=_qg_m1b,
+                        kg=_kg_m1b,
+                        w_wy=_w_wy_m1b,
+                        g_last=g,
+                        gk_is_last_only=g_is_last_only,
+                        Aqk=Aqk,
+                        q=q,
+                        k=k,
+                        v=v,
+                        b=_b_m1b,
+                        w_gate=w_gate,
+                        g_org=g_org,
+                        Akk=Akk,
+                        h=h,
+                        do_tensor=do,
+                        A_log=A_log,
+                        dt_bias=dt_bias,
+                        dh_init_cp=_dh_init_cp,
+                        bwd_win_len=_bwd_win_cp,
+                        head_has_weak_bwd=_weak_bwd_cp,
+                        num_partitions=_P_bwd,
+                    )
+                if _m1b_ok:
+                    try:
+                        with torch.cuda.device(q.device):
+                            dq2, dk2, dv2, db2, dw, dg_out, dA_log, dt_bias_grad, dh0_cu = run_cuda_bwd_cp_fused(
+                                qg=_qg_m1b,
+                                kg=_kg_m1b,
+                                w_wy=_w_wy_m1b,
+                                g_last=g,
+                                gk_is_last_only=g_is_last_only,
+                                Aqk=Aqk,
+                                q=q,
+                                k=k,
+                                v=v,
+                                b=_b_m1b,
+                                w_gate=w_gate,
+                                g_org=g_org,
+                                Akk=Akk,
+                                h=h,
+                                do_tensor=do,
+                                A_log=A_log,
+                                dt_bias=dt_bias,
+                                dh_init_cp=_dh_init_cp,
+                                bwd_win_len=_bwd_win_cp,
+                                head_has_weak_bwd=_weak_bwd_cp,
+                                num_partitions=_P_bwd,
+                                scale=scale,
+                                use_lower_bound=(lower_bound is not None),
+                                lower_bound=float(lower_bound if lower_bound is not None else 0.0),
+                                b_scale=float(b_scale),
+                                fuse_bw_sigmoid=_fuse_b_sigmoid,
+                                fuse_w_sigmoid=_fuse_w_sigmoid,
+                                need_dh0=(initial_state is not None),
+                            )
+                        record_gdn2_cuda_hit("bwd_cp_fused")
+                        _DELTA_H_WAVE17_STATS["bwd_dhu_fused_dv_hits"] += 1
+                        if g_is_last_only:
+                            _DELTA_H_WAVE17_STATS["bwd_dhu_gk_last_only_hits"] += 1
+                        if _cp_env is not None and _cp_env.enabled and _P_bwd >= 2:
+                            _DELTA_H_WAVE17_STATS["intracard_cp_bwd_hits"] += 1
+                        _GDN2_BWD_STATS["wy_intra_cuda_fused_hits"] += 1
+                        _GDN2_BWD_STATS["wy_bf16_intermediate_hits"] += 1
+                        _GDN2_BWD_STATS["wy_factored_hits"] += 1
+                        _GDN2_BWD_STATS["bwd_fuse_dav_hits"] += 1
+                        if _fuse_b_sigmoid or _fuse_w_sigmoid:
+                            _GDN2_BWD_STATS["wy_bw_sigmoid_fused_hits"] += 1
+                            _GDN2_INTRA_STATS["bwd_bw_sigmoid_fused_hits"] += 1
+                        _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
+                        _GDN2_INTRA_STATS["bwd_intra_gate_dqkg_hits"] += 1
+                        _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
+                        return _finish_beta_guard_fallback(
+                            dq2, dk2, dv2, db2, dw, dg_out, dh0_cu, dA_log, dt_bias_grad
+                        )
+                    except Exception as exc:
+                        if _m1b_cfg.bwd_cp_fused_require:
+                            raise
+                        record_gdn2_cuda_fallback("bwd_cp_fused", f"cuda_exec_failed:{type(exc).__name__}")
+                elif not _m1b_reason.startswith("disabled_by_env"):
+                    record_gdn2_cuda_fallback("bwd_cp_fused", _m1b_reason)
+
+        # Expand H -> HV cleanly for M1a / TileLang / Triton fallback when GQA (HV > H).
+        _expand_gqa_to_hv()
+
         # Wave 17 Axis 1: Delete chunk_kda_bwd_dAv by folding dv_init = Aqk^T @ do into bwd_dhu
         # and Phase-3 sequential dAqk = tril(do @ v_new^T * scale) into wy_kv_dA.
         dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
@@ -1149,12 +1763,92 @@ def chunk_gdn2_bwd(
             chunk_size=chunk_size,
             state_v_first=False,
             gk_is_last_only=g_is_last_only,
+            cp_cache=_eff_cp_cache,
         )
         _use_bf16_inter = (
             os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "1") == "1"
             and w_wy.dtype == torch.bfloat16
         )
         _inter_dtype = torch.bfloat16 if _use_bf16_inter else torch.float32
+
+        # Phase 1 M1a: Pure CUDA fused WY+Intra backward (8 warps, <=45 KiB SMEM,
+        # 2 CTAs/SM, full FP32 dq/dk/dw_flow in regs, direct L2 atomicAdd dA/dbias).
+        from speed.gdn2.cuda_kernels import (
+            can_use_cuda_wy_intra_bwd,
+            parse_gdn2_cuda_env,
+            record_gdn2_cuda_fallback,
+            record_gdn2_cuda_hit,
+            run_cuda_wy_intra_gate_bwd,
+        )
+
+        _use_cuda_fused, _cuda_fused_reason = can_use_cuda_wy_intra_bwd(
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            w_gate=w_gate,
+            g_org=g_org,
+            Akk=Akk,
+            h=h,
+            do=do,
+            dh=dh,
+            dv=dv,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            cu_seqlens=cu_seqlens,
+            BT=chunk_size,
+            K=q.shape[-1],
+            V=v.shape[-1],
+            state_v_first=state_v_first,
+            safe_gate=safe_gate,
+            inter_dtype=_inter_dtype,
+            dA_dtype=dA_dtype,
+        )
+        if _use_cuda_fused:
+            try:
+                dv2, dw, dq2, dk2, db2, dg_out, dA_log, dt_bias_grad = run_cuda_wy_intra_gate_bwd(
+                    q=q,
+                    k=k,
+                    v=v,
+                    b=(_get_b_guarded() if _beta_guard else b),
+                    w_gate=w_gate,
+                    g_org=g_org,
+                    Akk=Akk,
+                    h=h,
+                    do=do,
+                    dh=dh,
+                    dv=dv,
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    scale=scale,
+                    lower_bound=lower_bound,
+                    b_scale=b_scale,
+                    fuse_bw_sigmoid=_fuse_b_sigmoid,
+                    fuse_w_sigmoid=_fuse_w_sigmoid,
+                )
+                record_gdn2_cuda_hit("wy_intra_bwd")
+                _GDN2_BWD_STATS["wy_intra_cuda_fused_hits"] += 1
+                _GDN2_BWD_STATS["wy_bf16_intermediate_hits"] += 1
+                _GDN2_BWD_STATS["wy_factored_hits"] += 1
+                _GDN2_BWD_STATS["bwd_fuse_dav_hits"] += 1
+                if _fuse_b_sigmoid or _fuse_w_sigmoid:
+                    _GDN2_BWD_STATS["wy_bw_sigmoid_fused_hits"] += 1
+                    _GDN2_INTRA_STATS["bwd_bw_sigmoid_fused_hits"] += 1
+                _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
+                _GDN2_INTRA_STATS["bwd_intra_gate_dqkg_hits"] += 1
+                _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
+                return _finish_beta_guard_fallback(
+                    dq2, dk2, dv2, db2, dw, dg_out, dh0, dA_log, dt_bias_grad
+                )
+            except Exception as exc:
+                if parse_gdn2_cuda_env().wy_intra_require:
+                    raise
+                record_gdn2_cuda_fallback("wy_intra_bwd", f"cuda_exec_failed:{type(exc).__name__}")
+                _GDN2_BWD_STATS["wy_intra_cuda_fused_fallbacks"] += 1
+        elif _cuda_fused_reason != "disabled":
+            record_gdn2_cuda_fallback("wy_intra_bwd", _cuda_fused_reason)
+            _GDN2_BWD_STATS["wy_intra_cuda_fused_fallbacks"] += 1
+
         _use_tl_fused, _tl_fused_reason = can_use_tilelang_wy_intra_fused(
             q=q,
             k=k,
@@ -1258,6 +1952,7 @@ def chunk_gdn2_bwd(
                 save_new_value=True,
                 state_v_first=state_v_first,
                 gk_is_last_only=g_is_last_only,
+                cp_cache=_eff_cp_cache,
             )
         dv, dw, dq_raw, dk_raw, dkgb, s_last, dAkk, dAqk = chunk_gdn2_bwd_wy_kv_dA(
             v=v,
@@ -1310,6 +2005,9 @@ def chunk_gdn2_bwd(
     if _want_fuse_dav and q.shape[-1] <= 64:
         _GDN2_BWD_STATS["bwd_fuse_dav_fallbacks"] += 1
 
+    # Expand H -> HV cleanly for legacy (non-fused dAv) path when GQA (HV > H).
+    _expand_gqa_to_hv()
+
     dAqk, dv = chunk_kda_bwd_dAv(
         q=q,
         k=k,
@@ -1355,6 +2053,7 @@ def chunk_gdn2_bwd(
         chunk_size=chunk_size,
         state_v_first=state_v_first,
         gk_is_last_only=g_is_last_only,
+        cp_cache=_eff_cp_cache,
     )
 
     dA_log, dt_bias_grad = None, None

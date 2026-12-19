@@ -3,59 +3,141 @@
 from __future__ import annotations
 
 import pytest
-import torch
 
-from tests.helpers import assert_parity, require_cuda, require_triton
+try:
+    import torch
+    import torch.nn.functional as F
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+from tests.helpers import assert_parity, compute_parity_metrics, require_cuda, require_triton
+
+
+def _make_gpt_cfg(
+    *,
+    n_layer: int,
+    loop_steps: int,
+    kimi_linear_enabled: bool,
+    kda_to_mla_ratio: int = 1,
+    landmark_enabled: bool = False,
+    block_size: int = 64,
+    landmark_block_size: int = 16,
+):
+    from speed.landmark.training import LandmarkTrainingGeometry
+    from speed.model.config import GPTConfig
+
+    cfg = GPTConfig()
+    if landmark_enabled:
+        geom = LandmarkTrainingGeometry.from_model_length(
+            model_length=block_size, block_size=landmark_block_size
+        )
+        real_len = int(geom.real_length)
+        num_blocks = int(geom.num_blocks)
+    else:
+        real_len = int(block_size)
+        num_blocks = 0
+
+    for attr, val in (
+        ("vocab_size", 256),
+        ("n_layer", int(n_layer)),
+        ("n_embd", 128),
+        ("n_head", 4),
+        ("block_size", int(block_size)),
+        ("tie_embeddings", True),
+        ("kimi_linear_enabled", bool(kimi_linear_enabled)),
+        ("kda_to_mla_ratio", int(kda_to_mla_ratio)),
+        ("kda_mixer", "gdn2"),
+        ("gdn2_head_dim", 32),
+        ("gdn2_expand_v", 1.0),
+        ("gdn2_num_v_heads", 4),
+        ("gdn2_bw_rank", 32),
+        ("gdn2_short_conv_kernel_size", 4),
+        ("gdn2_use_short_conv", True),
+        ("gdn2_allow_neg_eigval", False),
+        ("gdn2_safe_gate", True),
+        ("gdn2_gate_lower_bound", -5.0),
+        ("gdn2_beta_guard", False),
+        ("gdn2_fused", False),
+        ("gdn2_fuse_in_norm", False),
+        ("mla_q_rank", 64),
+        ("mla_kv_rank", 32),
+        ("mla_qk_nope_head_dim", 16),
+        ("mla_qk_rope_head_dim", 16),
+        ("mla_v_head_dim", 32),
+        ("mla_use_nope", True),
+        ("mla_attention_backend", "sdpa"),
+        ("landmark_enabled", bool(landmark_enabled)),
+        ("landmark_backend", "reference"),
+        ("landmark_block_size", int(landmark_block_size)),
+        ("training_real_context_size", real_len),
+        ("landmark_num_blocks", num_blocks),
+        ("logical_context_size", int(block_size)),
+        ("logical_context_chunks", 1),
+        ("logical_real_context_size", real_len),
+        ("logical_history_model_positions", 0),
+        ("hisa_enabled", False),
+        ("mtp_enabled", False),
+        ("loop_steps", int(loop_steps)),
+        ("activation_checkpoint_mode", "off"),
+        ("kda_block_checkpoint", False),
+        ("fp8_enabled", False),
+        ("sm120_fp4_enabled", False),
+    ):
+        setattr(cfg, attr, val)
+    return cfg
+
+
+def _keep_gdn2_fp32_params(model) -> None:
+    for blk in model.transformer.h:
+        if hasattr(blk.attn, "A_log"):
+            blk.attn.A_log.data = blk.attn.A_log.data.float()
+        if hasattr(blk.attn, "dt_bias"):
+            blk.attn.dt_bias.data = blk.attn.dt_bias.data.float()
 
 
 def _make_loop2_pair(device: torch.device):
     """Build a 4-layer Loop-2 GPT and an identical unrolled 8-layer GPT oracle."""
     from speed.loop2 import install_loop_runtime
-    from speed.model.config import GPTConfig
     from speed.model.gpt import GPT
 
-    base_pattern = ("gdn", "mla", "gdn", "mla")
-    common_kwargs = dict(
-        vocab_size=256,
-        n_embd=128,
-        n_head=4,
-        n_kv_head=4,
-        mlp_hidden=256,
-        block_size=64,
-        gdn_n_heads=4,
-        gdn_head_dim=32,
-        gdn_value_dim=32,
-        mla_q_lora_rank=64,
-        mla_kv_lora_rank=32,
-        mla_qk_nope_head_dim=16,
-        mla_qk_rope_head_dim=16,
-        mla_v_head_dim=32,
-        mtp_num_tokens=0,
-    )
-
-    cfg_loop = GPTConfig(
+    # kda_to_mla_ratio=1 yields (GDN2, MLA, GDN2, MLA) for n_layer=4 and *2 for n_layer=8
+    cfg_loop = _make_gpt_cfg(
         n_layer=4,
-        layer_types=base_pattern,
         loop_steps=2,
-        **common_kwargs,
+        kimi_linear_enabled=True,
+        kda_to_mla_ratio=1,
+        landmark_enabled=True,
+        block_size=64,
+        landmark_block_size=16,
     )
-    cfg_unrolled = GPTConfig(
+    cfg_unrolled = _make_gpt_cfg(
         n_layer=8,
-        layer_types=base_pattern * 2,
         loop_steps=1,
-        **common_kwargs,
+        kimi_linear_enabled=True,
+        kda_to_mla_ratio=1,
+        landmark_enabled=True,
+        block_size=64,
+        landmark_block_size=16,
     )
 
     torch.manual_seed(77)
     model_loop = GPT(cfg_loop).to(device=device, dtype=torch.bfloat16)
+    _keep_gdn2_fp32_params(model_loop)
     install_loop_runtime(model_loop)
+
     model_ref = GPT(cfg_unrolled).to(device=device, dtype=torch.bfloat16)
+    _keep_gdn2_fp32_params(model_ref)
+
+    assert [b.mixer_kind for b in model_loop.transformer.h] == ["GDN2", "MLA", "GDN2", "MLA"]
+    assert [b.mixer_kind for b in model_ref.transformer.h] == ["GDN2", "MLA", "GDN2", "MLA"] * 2
 
     # Copy shared parameters into both passes of the unrolled oracle
     with torch.no_grad():
         model_ref.transformer.wte.weight.copy_(model_loop.transformer.wte.weight)
         model_ref.transformer.ln_f.weight.copy_(model_loop.transformer.ln_f.weight)
-        if not cfg_loop.tie_word_embeddings:
+        model_ref.landmark_embedding.copy_(model_loop.landmark_embedding)
+        if not cfg_loop.tie_embeddings:
             model_ref.lm_head.weight.copy_(model_loop.lm_head.weight)
         for idx in range(4):
             sd = model_loop.transformer.h[idx].state_dict()
@@ -79,22 +161,29 @@ def test_gpt_loop2_vs_unrolled_oracle_parity_and_audit() -> None:
     model_ref.train()
 
     torch.manual_seed(88)
-    B, T = 2, 32
-    idx = torch.randint(0, 256, (B, T), device=device, dtype=torch.long)
-    targets = torch.randint(0, 256, (B, T), device=device, dtype=torch.long)
+    B = 2
+    T_real = int(model_loop.config.training_real_context_size)
+    idx = torch.randint(0, 256, (B, T_real), device=device, dtype=torch.long)
+    targets = torch.randint(0, 256, (B, T_real), device=device, dtype=torch.long)
 
     # Forward/backward on unrolled 8-layer oracle
-    loss_ref = model_ref(idx, targets=targets)
-    if isinstance(loss_ref, tuple):
-        loss_ref = loss_ref[0]
+    hidden_ref = model_ref(idx)
+    logits_ref = model_ref.lm_head(hidden_ref)
+    loss_ref = F.cross_entropy(logits_ref.reshape(-1, logits_ref.size(-1)).float(), targets.reshape(-1))
     loss_ref.backward()
 
     # Forward/backward on 4-layer Loop-2 model via full forward
     model_loop.zero_grad(set_to_none=True)
-    loss_loop = model_loop(idx, targets=targets)
-    if isinstance(loss_loop, tuple):
-        loss_loop = loss_loop[0]
+    hidden_loop = model_loop(idx)
+    logits_loop = model_loop.lm_head(hidden_loop)
+    loss_loop = F.cross_entropy(logits_loop.reshape(-1, logits_loop.size(-1)).float(), targets.reshape(-1))
     loss_loop.backward()
+
+    print(
+        f"[gpt_loop2] loss_loop={float(loss_loop.item()):.6f} loss_ref={float(loss_ref.item()):.6f} "
+        f"hidden={compute_parity_metrics(hidden_loop, hidden_ref)}",
+        flush=True,
+    )
 
     assert_parity(
         loss_loop.unsqueeze(0),
@@ -140,25 +229,14 @@ def test_gpt_kv_cache_prefill_decode_equivalence() -> None:
     device = require_cuda()
     require_triton()
 
-    from speed.model.config import GPTConfig
     from speed.model.gpt import GPT
 
-    cfg = GPTConfig(
-        vocab_size=256,
+    cfg = _make_gpt_cfg(
         n_layer=2,
-        n_embd=128,
-        n_head=4,
-        n_kv_head=4,
-        mlp_hidden=256,
-        block_size=64,
-        layer_types=("mla", "mla"),
-        mla_q_lora_rank=64,
-        mla_kv_lora_rank=32,
-        mla_qk_nope_head_dim=16,
-        mla_qk_rope_head_dim=16,
-        mla_v_head_dim=32,
-        mtp_num_tokens=0,
         loop_steps=1,
+        kimi_linear_enabled=False,
+        landmark_enabled=False,
+        block_size=64,
     )
     torch.manual_seed(99)
     model = GPT(cfg).to(device=device, dtype=torch.bfloat16).eval()
@@ -168,14 +246,17 @@ def test_gpt_kv_cache_prefill_decode_equivalence() -> None:
     full_seq = torch.cat([prompt, next_tok], dim=1)
 
     with torch.no_grad():
-        full_logits = model(full_seq)
-        if isinstance(full_logits, tuple):
-            full_logits = full_logits[0]
+        full_hidden = model(full_seq)
+        full_logits = model.lm_head(full_hidden)
         expected_last = full_logits[:, -1:, :]
 
         _prefill_logits, cache = model.prefill_kv_cache(prompt)
         step_logits, _cache2 = model.decode_step(next_tok, cache)
 
+    print(
+        f"[gpt_kv_cache] decode={compute_parity_metrics(step_logits, expected_last)}",
+        flush=True,
+    )
     assert_parity(
         step_logits,
         expected_last,

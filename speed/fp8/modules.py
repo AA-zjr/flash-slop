@@ -1136,6 +1136,7 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 w_quantizers,
                 on_bwd_cb,
                 dqkv_fp8_box,
+                expect_dqkv_fp8_box,
                 residual_passthrough,
             ) = non_tensor_args
 
@@ -1457,6 +1458,7 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 ctx.w_go_q = w_go_q
                 ctx.on_bwd_cb = on_bwd_cb
                 ctx.dqkv_fp8_box = dqkv_fp8_box
+                ctx.expect_dqkv_fp8_box = bool(expect_dqkv_fp8_box)
                 ctx.residual_passthrough = bool(residual_passthrough)
 
                 ctx.reduce_and_update_bwd_fp8_tensors = False
@@ -1541,6 +1543,17 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                     grad_fp8 = ctx.dqkv_fp8_box.pop("quantized_grad", None)
                     if grad_fp8 is not None:
                         record_wave23_hit("gdn2_dqkv_fp8_e5m2_hits")
+                if idx == 0 and grad_fp8 is None and getattr(ctx, "expect_dqkv_fp8_box", False):
+                    _fb_reason = (
+                        "dqkv_fp8_box_empty"
+                        if getattr(ctx, "dqkv_fp8_box", None) is not None
+                        else "dqkv_fp8_box_not_armed"
+                    )
+                    record_wave23_fallback("gdn2_dqkv_fp8_e5m2_fallback_hits", _fb_reason)
+                    if os.environ.get("GDN2_REQUIRE_FUSED_DQKV_FP8_E5M2", "0").strip() == "1":
+                        raise RuntimeError(
+                            f"GDN2_REQUIRE_FUSED_DQKV_FP8_E5M2=1 failed: {_fb_reason}"
+                        )
                 if grad_fp8 is None:
                     grad_fp8 = _quantize_te_grad(grad_out, grad_q, need_wgrad=req_w)
 
@@ -1877,15 +1890,21 @@ def te_fused_gdn2_frontend_apply(
         w_b_tensor = b_proj.weight if (bw_rank_i == 0 and b_proj is not None) else None
         w_w_tensor = w_proj.weight if (bw_rank_i == 0 and w_proj is not None) else None
         dqkv_fp8_box: dict[str, Any] | None = None
-        if (
+        _want_dqkv_fp8 = (
             dqkv_fp8_box_out is not None
             and is_grad_enabled
             and bw_rank_i > 0
             and os.environ.get("GDN2_FUSED_DQKV_FP8_E5M2", "1").strip() == "1"
+            and x_in.is_cuda
+        )
+        # Note: Do NOT skip arming under _is_outer_ckpt_orig_fwd()! Under non-reentrant
+        # checkpointing (te.checkpoint(..., use_reentrant=False)), backward runs on the
+        # original forward's autograd ctx (replay ctx is discarded). dqkv_fp8_box holds
+        # zero activation tensors until backward populates quantized_grad.
+        if (
+            _want_dqkv_fp8
             and in_quantizers[5] is not None
             and not _te_is_custom(in_quantizers[5])
-            and not _is_outer_ckpt_orig_fwd()
-            and x_in.is_cuda
         ):
             _rcp = _te_FP8GlobalStateManager.get_fp8_recipe()
             _cc = torch.cuda.get_device_capability(x_in.device)
@@ -1894,6 +1913,13 @@ def te_fused_gdn2_frontend_apply(
                 dqkv_fp8_box["quantizer"] = in_quantizers[5]
                 dqkv_fp8_box["need_wgrad"] = bool(in_proj.weight.requires_grad)
                 dqkv_fp8_box["quantized_grad"] = None
+        expect_dqkv_fp8_box = bool(
+            _want_dqkv_fp8
+            and _te_FP8GlobalStateManager.get_fp8_recipe() is not None
+            and _te_FP8GlobalStateManager.get_fp8_recipe().delayed()
+            and torch.cuda.get_device_capability(x_in.device) >= (8, 9)
+            and torch.cuda.get_device_capability(x_in.device)[0] != 10
+        )
 
         non_tensor_args = (
             in_proj,
@@ -1911,6 +1937,7 @@ def te_fused_gdn2_frontend_apply(
             w_quantizers,
             on_bwd_cb,
             dqkv_fp8_box,
+            expect_dqkv_fp8_box,
             res_req is not None,
         )
         if is_grad_enabled:

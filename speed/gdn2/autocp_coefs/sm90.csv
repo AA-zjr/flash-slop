@@ -1,0 +1,17 @@
+# GDN-2 Intra-Card CP AutoCP latency model coefficients for NVIDIA H100 SXM (sm90, 132 SMs)
+# Model: t_ms = a * schedule_depth + b * u + c  (chunk_size = 64, K <= 64)
+# source=analytic_prior until overwritten by GPU micro-benchmark calibration via fit_autocp_coefs/save_coefs_csv.
+kernel,a,b,c,sm_count,chunk_size,arch,source
+fwd_h_o_pre_v16,0.0006,9e-06,0.007,132,64,sm90,analytic_prior
+fwd_h_o_pre_v32,0.00092,1.2e-05,0.007,132,64,sm90,analytic_prior
+recompute_h_v16,0.0004,8e-06,0.006,132,64,sm90,analytic_prior
+recompute_h_v32,0.00058,1.1e-05,0.006,132,64,sm90,analytic_prior
+bwd_dhu_v16,0.00068,9e-06,0.007,132,64,sm90,analytic_prior
+bwd_dhu_v32,0.00105,1.2e-05,0.007,132,64,sm90,analytic_prior
+prepare_fwd,0.00095,1.3e-05,0.009,132,64,sm90,analytic_prior
+merge_fwd_v16,0.00052,5e-06,0.006,132,64,sm90,analytic_prior
+merge_fwd_v32,0.0009,7e-06,0.006,132,64,sm90,analytic_prior
+prepare_bwd,0.0005,8e-06,0.007,132,64,sm90,analytic_prior
+prepare_m_bwd,0.00082,1.2e-05,0.009,132,64,sm90,analytic_prior
+merge_bwd_v16,0.00052,5e-06,0.006,132,64,sm90,analytic_prior
+merge_bwd_v32,0.0009,7e-06,0.006,132,64,sm90,analytic_prior

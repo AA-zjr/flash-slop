@@ -9,12 +9,15 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import Iterator
+from types import SimpleNamespace
+from typing import Any, Callable, Iterator
 
 import pytest
 
+import audit_gdn2_cuobjdump as agc
 import audit_kernel_fragmentation as akf
 import colab_profile_gdn2_landmark as prof
+from speed.gdn2 import cuda_kernels as gdn2_ck
 from speed.mla import compute_sdpa_output_gate_dim
 from speed.mla.native import NativeMLASelfAttention
 from speed.model.config import plan_fine_grained_recompute_schedule
@@ -295,3 +298,756 @@ def test_audit_cli_synthetic_json_roundtrip() -> None:
         parsed = json.loads(out_json.read_text(encoding="utf-8"))
         for key in ("roofline", "conservation_summary", "excluded_crossed_ridge_kernels", "category_breakdown"):
             assert key in parsed
+
+
+# =============================================================================
+# cuobjdump -res-usage per-.so parser, inspector, and fail-closed resource gate
+# =============================================================================
+
+_SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP = """\
+Fatbin elf code:
+================
+arch = sm_120a
+code version = [1,7]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:0 CONSTANT[2]:64
+ Function _Z27gdn2_fwd_h_o_rmsnorm_kernelILb0ELb0EEvPK13__nv_bfloat16S2_S2_PKfS4_PS0_PfS5_iiiiii:
+  REG:96 STACK:0 SHARED:49152 LOCAL:0 CONSTANT[0]:640 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _Z27gdn2_fwd_h_o_rmsnorm_kernelILb1ELb1EEvPK13__nv_bfloat16S2_S2_PKfS4_PS0_PfS5_iiiiii:
+  REG:128 STACK:0
+  SHARED:65536 LOCAL:0 CONSTANT[0]:656 TEXTURE:0 SURFACE:0 SAMPLER:0
+
+Fatbin elf code:
+================
+arch = sm_120a
+code version = [1,7]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:64 CONSTANT[3]:16
+ Function _Z32gdn2_rmsnorm_gate_bwd_pers_kernelILi128ELi4EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii:
+  REG:80 STACK:0 SHARED:32768 LOCAL:0 CONSTANT[0]:528 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _Z32gdn2_rmsnorm_gate_bwd_main_kernelILi128ELi4EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii:
+  REG:72 STACK:0 SHARED:28672 LOCAL:0 CONSTANT[0]:528 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _Z32gdn2_rmsnorm_gate_bwd_main_kernelILi64ELi2EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii:
+  REG:64 LOCAL:0 CONSTANT[0]:384
+
+Fatbin elf code:
+================
+arch = sm_120a
+code version = [1,7]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:128 SHARED:98304 LOCAL:64 STACK:32 CONSTANT[2]:64
+ Function _Z24gdn2_bwd_cp_fused_kernelILi128ELi128EEvPK13__nv_bfloat16S2_S2_PKfPS0_PfS5_iiii:
+  REG:112 STACK:0 SHARED:45056 LOCAL:0 CONSTANT[0]:608 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _Z24gdn2_bwd_cp_fused_kernelILi64ELi128EEvPK13__nv_bfloat16S2_S2_PKfPS0_PfS5_iiii:
+  REG:104 STACK:0 SHARED:40960 LOCAL:0 CONSTANT[0]:592 TEXTURE:0 SURFACE:0 SAMPLER:0
+"""
+
+_SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP = """\
+Fatbin elf code:
+================
+arch = sm_120a
+code version = [1,7]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:0 CONSTANT[2]:32
+ Function _Z32gdn2_cp_prepare_sm_fwd_v2_kernelILi1EEvPK13__nv_bfloat16S2_PKfPS0_Pfiiii:
+  REG:144 STACK:0 SHARED:73728 LOCAL:0 CONSTANT[0]:576 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _Z32gdn2_cp_prepare_sm_fwd_v2_kernelILi2EEvPK13__nv_bfloat16S2_PKfPS0_Pfiiii:
+  REG:136 STACK:0 SHARED:69632 LOCAL:0 CONSTANT[0]:576 TEXTURE:0 SURFACE:0 SAMPLER:0
+
+Fatbin elf code:
+================
+arch = sm_120a
+code version = [1,7]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:0
+ Function _Z27gdn2_cp_merge_chunk_statev:
+  REG:48 STACK:0 SHARED:4096 LOCAL:0 CONSTANT[0]:400 TEXTURE:0 SURFACE:0 SAMPLER:0
+"""
+
+
+def _make_fake_so_pair(tmp_path: Path) -> tuple[Path, Path]:
+    so_cuda = tmp_path / "gdn2_cuda_sm120_ext.so"
+    so_cp = tmp_path / "gdn2_intracard_cp_sm120_ext.so"
+    so_cuda.write_bytes(b"\x7fELFfake-gdn2-cuda")
+    so_cp.write_bytes(b"\x7fELFfake-gdn2-intracard-cp")
+    return so_cuda, so_cp
+
+
+def _make_strict_cuobjdump_runner(
+    outputs_by_path: dict[str, tuple[int, str, str]],
+    recorded_calls: list[list[str]],
+) -> Callable[..., subprocess.CompletedProcess[str]]:
+    """Fake ``subprocess.run`` enforcing real ``cuobjdump`` single-input-file behavior."""
+
+    def _fake_run(
+        cmd: list[str] | tuple[str, ...],
+        *,
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd_list = [os.fspath(c) for c in cmd]
+        recorded_calls.append(cmd_list)
+        if not cmd_list or cmd_list[0] != "cuobjdump":
+            return subprocess.CompletedProcess(
+                cmd_list, 127, stdout="", stderr=f"unexpected command: {cmd_list!r}\n"
+            )
+        if len(cmd_list) != 3 or cmd_list[1] != "-res-usage":
+            return subprocess.CompletedProcess(
+                cmd_list,
+                1,
+                stdout="",
+                stderr="cuobjdump fatal   : Only one input file allowed\n",
+            )
+        target_path = cmd_list[2]
+        if target_path not in outputs_by_path:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                1,
+                stdout="",
+                stderr=f"cuobjdump fatal   : Input file '{target_path}' could not be opened\n",
+            )
+        rc, stdout, stderr = outputs_by_path[target_path]
+        return subprocess.CompletedProcess(cmd_list, rc, stdout=stdout, stderr=stderr)
+
+    return _fake_run
+
+
+def _extract_summary_json_from_stdout(stdout: str) -> dict[str, Any]:
+    marker = "CUOBJDUMP_SUMMARY_JSON:"
+    for line in stdout.splitlines():
+        if marker in line:
+            raw_json = line.split(marker, 1)[1].strip()
+            return json.loads(raw_json)
+    raise AssertionError(f"Expected {marker!r} in stdout, got:\n{stdout}")
+
+
+@pytest.mark.cpu
+def test_cuobjdump_per_so_invocation_and_two_so_aggregation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    so_cuda, so_cp = _make_fake_so_pair(tmp_path)
+    calls: list[list[str]] = []
+    fake_run = _make_strict_cuobjdump_runner(
+        {
+            str(so_cuda): (0, _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP, ""),
+            str(so_cp): (0, _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP, ""),
+        },
+        calls,
+    )
+
+    # Sanity-check that the fake itself rejects multi-file cuobjdump calls like real CUDA.
+    multi_probe = fake_run(["cuobjdump", "-res-usage", str(so_cuda), str(so_cp)])
+    assert multi_probe.returncode == 1
+    assert "cuobjdump fatal   : Only one input file allowed" in multi_probe.stderr
+    calls.clear()
+
+    monkeypatch.setattr(gdn2_ck.subprocess, "run", fake_run)
+
+    report = gdn2_ck.run_cuobjdump_res_usage([so_cuda, so_cp])
+
+    assert calls == [
+        ["cuobjdump", "-res-usage", str(so_cuda)],
+        ["cuobjdump", "-res-usage", str(so_cp)],
+    ]
+    assert report["errors"] == []
+    assert report["libpaths"] == [str(so_cuda), str(so_cp)]
+    assert report["total_kernels"] == 10
+    assert report["global_max_REG"] == 144
+    assert report["global_max_SHARED"] == 73728
+    assert report["global_max_LOCAL"] == 0
+    assert report["global_max_STACK"] == 0
+
+    assert len(report["per_file"]) == 2
+    assert report["per_file"][0]["libpath"] == str(so_cuda)
+    assert report["per_file"][0]["returncode"] == 0
+    assert report["per_file"][0]["count"] == 7
+    assert report["per_file"][0]["error"] is None
+    assert report["per_file"][1]["libpath"] == str(so_cp)
+    assert report["per_file"][1]["returncode"] == 0
+    assert report["per_file"][1]["count"] == 3
+    assert report["per_file"][1]["error"] is None
+
+    by_lib = {str(so_cuda): 0, str(so_cp): 0}
+    for entry in report["entries"]:
+        by_lib[entry["libpath"]] += 1
+    assert by_lib == {str(so_cuda): 7, str(so_cp): 3}
+
+    # Single Path/str input must be treated as one path, never iterated character-by-character.
+    calls.clear()
+    single_report = gdn2_ck.run_cuobjdump_res_usage(so_cuda)
+    assert calls == [["cuobjdump", "-res-usage", str(so_cuda)]]
+    assert single_report["total_kernels"] == 7
+
+    # Duplicate .so paths passed to audit_cuobjdump_gate are deduplicated (1 call per unique .so).
+    calls.clear()
+    rc_dup, summary_dup, failures_dup = agc.audit_cuobjdump_gate([so_cuda, so_cuda, so_cp])
+    assert rc_dup == 0 and failures_dup == []
+    assert calls == [
+        ["cuobjdump", "-res-usage", str(so_cuda)],
+        ["cuobjdump", "-res-usage", str(so_cp)],
+    ]
+    assert summary_dup["total_kernels"] == 10
+
+    with pytest.raises(ValueError, match="at least one"):
+        gdn2_ck.run_cuobjdump_res_usage([])
+
+
+@pytest.mark.cpu
+def test_cuobjdump_multi_fatbin_sm120a_parsing_and_no_bleed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    so_cuda, so_cp = _make_fake_so_pair(tmp_path)
+
+    parsed_cuda = gdn2_ck.parse_cuobjdump_res_usage(
+        _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP, lib_path=str(so_cuda)
+    )
+    parsed_cp = gdn2_ck.parse_cuobjdump_res_usage(_SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP)
+
+    assert len(parsed_cuda) == 7
+    assert len(parsed_cp) == 3
+    assert all(e["libpath"] == str(so_cuda) for e in parsed_cuda)
+    assert all("libpath" not in e for e in parsed_cp)
+
+    cuda_by_sym = {e["symbol"]: e for e in parsed_cuda}
+    # Multi-line resource block parsed intact.
+    assert cuda_by_sym[
+        "_Z27gdn2_fwd_h_o_rmsnorm_kernelILb1ELb1EEvPK13__nv_bfloat16S2_S2_PKfS4_PS0_PfS5_iiiiii"
+    ] == {
+        "symbol": "_Z27gdn2_fwd_h_o_rmsnorm_kernelILb1ELb1EEvPK13__nv_bfloat16S2_S2_PKfS4_PS0_PfS5_iiiiii",
+        "REG": 128,
+        "SHARED": 65536,
+        "LOCAL": 0,
+        "STACK": 0,
+        "libpath": str(so_cuda),
+    }
+    # Zero backward bleed from Fatbin 3 Common: (SHARED:98304 LOCAL:64 STACK:32) into Fatbin 2's tail kernel.
+    assert cuda_by_sym[
+        "_Z32gdn2_rmsnorm_gate_bwd_main_kernelILi64ELi2EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii"
+    ] == {
+        "symbol": "_Z32gdn2_rmsnorm_gate_bwd_main_kernelILi64ELi2EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii",
+        "REG": 64,
+        "SHARED": 0,
+        "LOCAL": 0,
+        "STACK": 0,
+        "libpath": str(so_cuda),
+    }
+    # Zero forward bleed from Fatbin 3 Common: into Fatbin 3's first kernel.
+    assert cuda_by_sym[
+        "_Z24gdn2_bwd_cp_fused_kernelILi128ELi128EEvPK13__nv_bfloat16S2_S2_PKfPS0_PfS5_iiii"
+    ] == {
+        "symbol": "_Z24gdn2_bwd_cp_fused_kernelILi128ELi128EEvPK13__nv_bfloat16S2_S2_PKfPS0_PfS5_iiii",
+        "REG": 112,
+        "SHARED": 45056,
+        "LOCAL": 0,
+        "STACK": 0,
+        "libpath": str(so_cuda),
+    }
+    assert all("Common" not in e["symbol"] and "Fatbin" not in e["symbol"] for e in parsed_cuda)
+
+    # Inline Function metrics + incomplete Function header must not bleed across adjacent Functions.
+    edge_dump = """\
+Fatbin elf code:
+Resource usage:
+ Function _Zincomplete_stubv:
+  REG:32 SHARED:8192
+ Function _Zinline_kernelv: REG:40 STACK:0 SHARED:2048 LOCAL:0
+"""
+    edge_parsed = gdn2_ck.parse_cuobjdump_res_usage(edge_dump)
+    assert edge_parsed == [
+        {
+            "symbol": "_Zinline_kernelv",
+            "REG": 40,
+            "SHARED": 2048,
+            "LOCAL": 0,
+            "STACK": 0,
+        }
+    ]
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        gdn2_ck.subprocess,
+        "run",
+        _make_strict_cuobjdump_runner(
+            {
+                str(so_cuda): (0, _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP, ""),
+                str(so_cp): (0, _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP, ""),
+            },
+            calls,
+        ),
+    )
+    monkeypatch.setattr(
+        gdn2_ck, "load_gdn2_cuda_ext", lambda **_kw: SimpleNamespace(__file__=str(so_cuda))
+    )
+
+    expected_cuda_targets = {
+        "gdn2_fwd_h_o_rmsnorm_kernel": (2, 128, 65536, 0, 0),
+        "gdn2_rmsnorm_gate_bwd_pers_kernel": (1, 80, 32768, 0, 0),
+        "gdn2_rmsnorm_gate_bwd_main_kernel": (2, 72, 28672, 0, 0),
+        "gdn2_bwd_cp_fused_kernel": (2, 112, 45056, 0, 0),
+    }
+    for sym, (cnt, reg, smem, loc, stk) in expected_cuda_targets.items():
+        res = gdn2_ck.inspect_gdn2_cuda_kernel_resources(sym)
+        assert res["libpath"] == str(so_cuda)
+        assert res["symbol_substr"] == sym
+        assert (res["count"], res["max_REG"], res["max_SHARED"], res["max_LOCAL"], res["max_STACK"]) == (
+            cnt,
+            reg,
+            smem,
+            loc,
+            stk,
+        )
+
+    calls.clear()
+    rc, summary, failures = agc.audit_cuobjdump_gate(
+        [so_cuda, so_cp],
+        require_kernels=(*agc.DEFAULT_PHASE3_TARGET_KERNELS, "gdn2_cp_prepare_sm_fwd_v2_kernel"),
+    )
+    assert rc == 0
+    assert failures == []
+    assert calls == [
+        ["cuobjdump", "-res-usage", str(so_cuda)],
+        ["cuobjdump", "-res-usage", str(so_cp)],
+    ]
+    assert summary["total_kernels"] == 10
+    assert summary["global_max_REG"] == 144
+    assert summary["global_max_SHARED"] == 73728
+    assert summary["global_max_LOCAL"] == 0
+    assert summary["global_max_STACK"] == 0
+    assert summary["targets"] == {
+        "gdn2_fwd_h_o_rmsnorm_kernel": {
+            "count": 2,
+            "max_REG": 128,
+            "max_SHARED": 65536,
+            "max_LOCAL": 0,
+            "max_STACK": 0,
+        },
+        "gdn2_rmsnorm_gate_bwd_pers_kernel": {
+            "count": 1,
+            "max_REG": 80,
+            "max_SHARED": 32768,
+            "max_LOCAL": 0,
+            "max_STACK": 0,
+        },
+        "gdn2_rmsnorm_gate_bwd_main_kernel": {
+            "count": 2,
+            "max_REG": 72,
+            "max_SHARED": 28672,
+            "max_LOCAL": 0,
+            "max_STACK": 0,
+        },
+        "gdn2_bwd_cp_fused_kernel": {
+            "count": 2,
+            "max_REG": 112,
+            "max_SHARED": 45056,
+            "max_LOCAL": 0,
+            "max_STACK": 0,
+        },
+        "gdn2_cp_prepare_sm_fwd_v2_kernel": {
+            "count": 2,
+            "max_REG": 144,
+            "max_SHARED": 73728,
+            "max_LOCAL": 0,
+            "max_STACK": 0,
+        },
+    }
+
+
+@pytest.mark.cpu
+def test_cuobjdump_fail_closed_diagnostics_and_print_before_assert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    so_cuda, so_cp = _make_fake_so_pair(tmp_path)
+    monkeypatch.setattr(
+        gdn2_ck, "load_gdn2_cuda_ext", lambda **_kw: SimpleNamespace(__file__=str(so_cuda))
+    )
+
+    # 1) Non-zero cuobjdump exit code -> raw stdout/stderr + CUOBJDUMP_SUMMARY_JSON + json_out before failing.
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        gdn2_ck.subprocess,
+        "run",
+        _make_strict_cuobjdump_runner(
+            {
+                str(so_cuda): (
+                    1,
+                    "partial cuobjdump banner\n",
+                    "cuobjdump fatal   : Only one input file allowed\n",
+                )
+            },
+            calls,
+        ),
+    )
+    json_nonzero = tmp_path / "nonzero_summary.json"
+    rc, summary, failures = agc.audit_cuobjdump_gate(
+        [so_cuda],
+        require_kernels=agc.DEFAULT_PHASE3_TARGET_KERNELS,
+        json_out=json_nonzero,
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert failures
+    assert "partial cuobjdump banner" in out
+    assert "cuobjdump fatal   : Only one input file allowed" in out
+    assert out.index("RAW cuobjdump output") < out.index("CUOBJDUMP_SUMMARY_JSON:") < out.index("FAILURES:")
+    printed_summary = _extract_summary_json_from_stdout(out)
+    assert printed_summary == summary
+    assert summary["per_file"][0]["returncode"] == 1
+    assert json_nonzero.is_file()
+    assert json.loads(json_nonzero.read_text(encoding="utf-8")) == summary
+
+    with pytest.raises(RuntimeError) as exc_nonzero:
+        gdn2_ck.inspect_gdn2_cuda_kernel_resources("gdn2_fwd_h_o_rmsnorm_kernel")
+    msg_nonzero = str(exc_nonzero.value)
+    assert "rc=1" in msg_nonzero
+    assert "partial cuobjdump banner" in msg_nonzero
+    assert "cuobjdump fatal   : Only one input file allowed" in msg_nonzero
+
+    # 2) rc=0 with garbage stdout (0 parsed functions) -> fails closed with raw output before failing.
+    calls.clear()
+    monkeypatch.setattr(
+        gdn2_ck.subprocess,
+        "run",
+        _make_strict_cuobjdump_runner(
+            {
+                str(so_cuda): (
+                    0,
+                    "ELF section dump without Resource usage table\n",
+                    "warning: fatbin payload empty\n",
+                )
+            },
+            calls,
+        ),
+    )
+    json_zero_parsed = tmp_path / "zero_parsed_summary.json"
+    rc, summary, failures = agc.audit_cuobjdump_gate(
+        [so_cuda],
+        require_kernels=("gdn2_fwd_h_o_rmsnorm_kernel",),
+        json_out=json_zero_parsed,
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert summary["total_kernels"] == 0
+    assert any("0 CUDA" in f or "No CUDA functions" in f for f in failures)
+    assert "ELF section dump without Resource usage table" in out
+    assert "warning: fatbin payload empty" in out
+    assert out.index("RAW cuobjdump output") < out.index("CUOBJDUMP_SUMMARY_JSON:") < out.index("FAILURES:")
+    assert _extract_summary_json_from_stdout(out) == summary
+    assert json_zero_parsed.is_file()
+    assert json.loads(json_zero_parsed.read_text(encoding="utf-8")) == summary
+
+    with pytest.raises(RuntimeError) as exc_zero:
+        gdn2_ck.inspect_gdn2_cuda_kernel_resources("gdn2_fwd_h_o_rmsnorm_kernel")
+    msg_zero = str(exc_zero.value)
+    assert "0 CUDA kernel functions" in msg_zero
+    assert "ELF section dump without Resource usage table" in msg_zero
+    assert "warning: fatbin payload empty" in msg_zero
+
+    # 3) Missing binary file -> fails closed with rc=1 (both alone and alongside a valid .so).
+    missing_so = tmp_path / "missing_ext.so"
+    calls.clear()
+    monkeypatch.setattr(
+        gdn2_ck.subprocess,
+        "run",
+        _make_strict_cuobjdump_runner(
+            {str(so_cp): (0, _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP, "")},
+            calls,
+        ),
+    )
+    json_missing = tmp_path / "missing_summary.json"
+    rc, summary, failures = agc.audit_cuobjdump_gate([missing_so], json_out=json_missing)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert calls == []
+    assert summary["per_file"][0]["returncode"] == -1
+    assert any("Binary not found" in f for f in failures)
+    assert out.index("RAW cuobjdump output") < out.index("CUOBJDUMP_SUMMARY_JSON:") < out.index("FAILURES:")
+    assert json_missing.is_file()
+    assert json.loads(json_missing.read_text(encoding="utf-8")) == summary
+
+    # Partial failure: one valid .so + one missing .so must still fail closed.
+    rc_mixed, summary_mixed, failures_mixed = agc.audit_cuobjdump_gate([so_cp, missing_so])
+    _ = capsys.readouterr()
+    assert rc_mixed == 1
+    assert summary_mixed["total_kernels"] == 3
+    assert any("Binary not found" in f for f in failures_mixed)
+
+    # inspect_gdn2_cuda_kernel_resources also fails closed on missing .so or missing symbol.
+    monkeypatch.setattr(
+        gdn2_ck, "load_gdn2_cuda_ext", lambda **_kw: SimpleNamespace(__file__=str(missing_so))
+    )
+    with pytest.raises(RuntimeError, match="not found"):
+        gdn2_ck.inspect_gdn2_cuda_kernel_resources("gdn2_fwd_h_o_rmsnorm_kernel")
+
+    monkeypatch.setattr(
+        gdn2_ck, "load_gdn2_cuda_ext", lambda **_kw: SimpleNamespace(__file__=str(so_cp))
+    )
+    with pytest.raises(RuntimeError, match="gdn2_absent_symbol"):
+        gdn2_ck.inspect_gdn2_cuda_kernel_resources("gdn2_absent_symbol")
+
+    # Empty .so list fails closed and still prints CUOBJDUMP_SUMMARY_JSON before FAILURES.
+    rc_empty, _, failures_empty = agc.audit_cuobjdump_gate([])
+    out_empty = capsys.readouterr().out
+    assert rc_empty == 1
+    assert failures_empty
+    assert out_empty.index("CUOBJDUMP_SUMMARY_JSON:") < out_empty.index("FAILURES:")
+
+    # Missing cuobjdump binary (FileNotFoundError) fails closed with rc=127 and raw diagnostic.
+    def _raise_enoent(*_args: Any, **_kwargs: Any) -> Any:
+        raise FileNotFoundError("[Errno 2] No such file or directory: 'cuobjdump'")
+
+    monkeypatch.setattr(gdn2_ck.subprocess, "run", _raise_enoent)
+    monkeypatch.setattr(
+        gdn2_ck, "load_gdn2_cuda_ext", lambda **_kw: SimpleNamespace(__file__=str(so_cuda))
+    )
+    json_enoent = tmp_path / "enoent_summary.json"
+    rc_enoent, summary_enoent, failures_enoent = agc.audit_cuobjdump_gate(
+        [so_cuda], json_out=json_enoent
+    )
+    out_enoent = capsys.readouterr().out
+    assert rc_enoent == 1
+    assert failures_enoent
+    assert summary_enoent["per_file"][0]["returncode"] == 127
+    assert "No such file or directory: 'cuobjdump'" in out_enoent
+    assert (
+        out_enoent.index("RAW cuobjdump output")
+        < out_enoent.index("CUOBJDUMP_SUMMARY_JSON:")
+        < out_enoent.index("FAILURES:")
+    )
+    assert json_enoent.is_file()
+    with pytest.raises(RuntimeError) as exc_enoent:
+        gdn2_ck.inspect_gdn2_cuda_kernel_resources("gdn2_fwd_h_o_rmsnorm_kernel")
+    assert "rc=127" in str(exc_enoent.value)
+    assert "cuobjdump" in str(exc_enoent.value)
+
+
+@pytest.mark.cpu
+def test_cuobjdump_resource_gate_violations_and_smem_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    so_cuda, so_cp = _make_fake_so_pair(tmp_path)
+
+    def _run_gate(
+        cuda_txt: str,
+        cp_txt: str,
+        *,
+        require_kernels: tuple[str, ...] = agc.DEFAULT_PHASE3_TARGET_KERNELS,
+        max_shared_limits: tuple[tuple[str, int], ...] = (),
+    ) -> tuple[int, dict[str, Any], list[str]]:
+        calls: list[list[str]] = []
+        monkeypatch.setattr(
+            gdn2_ck.subprocess,
+            "run",
+            _make_strict_cuobjdump_runner(
+                {str(so_cuda): (0, cuda_txt, ""), str(so_cp): (0, cp_txt, "")},
+                calls,
+            ),
+        )
+        return agc.audit_cuobjdump_gate(
+            [so_cuda, so_cp],
+            require_kernels=require_kernels,
+            max_shared_limits=max_shared_limits,
+        )
+
+    # Clean baseline passes.
+    rc, summary, failures = _run_gate(
+        _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP, _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP
+    )
+    assert rc == 0 and failures == [] and summary["global_max_LOCAL"] == 0 and summary["global_max_STACK"] == 0
+
+    # Mutation 1: LOCAL > 0 on a required target kernel -> rc=1.
+    cuda_local_spill = _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP.replace(
+        "REG:112 STACK:0 SHARED:45056 LOCAL:0",
+        "REG:112 STACK:0 SHARED:45056 LOCAL:16",
+        1,
+    )
+    assert cuda_local_spill != _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP
+    rc, summary, failures = _run_gate(cuda_local_spill, _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP)
+    assert rc == 1
+    assert summary["global_max_LOCAL"] == 16
+    assert summary["targets"]["gdn2_bwd_cp_fused_kernel"]["max_LOCAL"] == 16
+    assert any("LOCAL" in f for f in failures)
+
+    # Mutation 2: LOCAL > 0 on a non-target kernel in the second .so -> still fails with rc=1.
+    cp_local_spill = _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP.replace(
+        "REG:48 STACK:0 SHARED:4096 LOCAL:0",
+        "REG:48 STACK:0 SHARED:4096 LOCAL:8",
+        1,
+    )
+    assert cp_local_spill != _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP
+    rc, summary, failures = _run_gate(_SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP, cp_local_spill)
+    assert rc == 1
+    assert summary["global_max_LOCAL"] == 8
+    assert any("Global LOCAL spill" in f for f in failures)
+
+    # Mutation 3: STACK > 0 on a required target kernel -> rc=1.
+    cuda_stack_use = _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP.replace(
+        "REG:80 STACK:0 SHARED:32768 LOCAL:0",
+        "REG:80 STACK:32 SHARED:32768 LOCAL:0",
+        1,
+    )
+    assert cuda_stack_use != _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP
+    rc, summary, failures = _run_gate(cuda_stack_use, _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP)
+    assert rc == 1
+    assert summary["global_max_STACK"] == 32
+    assert summary["targets"]["gdn2_rmsnorm_gate_bwd_pers_kernel"]["max_STACK"] == 32
+    assert any("STACK" in f for f in failures)
+
+    # Mutation 4: STACK > 0 on a non-target kernel in the second .so -> still fails with rc=1.
+    cp_stack_use = _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP.replace(
+        "REG:48 STACK:0 SHARED:4096 LOCAL:0",
+        "REG:48 STACK:16 SHARED:4096 LOCAL:0",
+        1,
+    )
+    assert cp_stack_use != _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP
+    rc, summary, failures = _run_gate(_SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP, cp_stack_use)
+    assert rc == 1
+    assert summary["global_max_STACK"] == 16
+    assert any("Global STACK frame" in f for f in failures)
+
+    # Mutation 5: Missing required target kernel -> rc=1.
+    rc, summary, failures = _run_gate(
+        _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP,
+        _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP,
+        require_kernels=(*agc.DEFAULT_PHASE3_TARGET_KERNELS, "gdn2_missing_target_kernel"),
+    )
+    assert rc == 1
+    assert summary["targets"]["gdn2_missing_target_kernel"]["count"] == 0
+    assert any("Missing target kernel gdn2_missing_target_kernel" in f for f in failures)
+
+    # Mutation 6: --max-shared exact boundary (== limit passes, > limit fails).
+    rc_eq, _, failures_eq = _run_gate(
+        _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP,
+        _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP,
+        max_shared_limits=(
+            ("gdn2_fwd_h_o_rmsnorm_kernel", 65536),
+            ("gdn2_cp_prepare_sm_fwd_v2_kernel", 73728),
+        ),
+    )
+    assert rc_eq == 0 and failures_eq == []
+
+    rc_over, _, failures_over = _run_gate(
+        _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP,
+        _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP,
+        max_shared_limits=(("gdn2_fwd_h_o_rmsnorm_kernel", 65535),),
+    )
+    assert rc_over == 1
+    assert any("exceeded SMEM ceiling" in f and "65536 > 65535" in f for f in failures_over)
+
+    # Missing kernel listed only in max_shared_limits must also fail closed.
+    rc_smem_missing, _, failures_smem_missing = _run_gate(
+        _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP,
+        _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP,
+        max_shared_limits=(("gdn2_nonexistent_smem_kernel", 65536),),
+    )
+    assert rc_smem_missing == 1
+    assert any("Missing target kernel gdn2_nonexistent_smem_kernel" in f for f in failures_smem_missing)
+
+
+@pytest.mark.cpu
+def test_cuobjdump_cli_main_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert agc.DEFAULT_PHASE3_TARGET_KERNELS == (
+        "gdn2_fwd_h_o_rmsnorm_kernel",
+        "gdn2_rmsnorm_gate_bwd_pers_kernel",
+        "gdn2_rmsnorm_gate_bwd_main_kernel",
+        "gdn2_bwd_cp_fused_kernel",
+    )
+
+    so_cuda, so_cp = _make_fake_so_pair(tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        gdn2_ck.subprocess,
+        "run",
+        _make_strict_cuobjdump_runner(
+            {
+                str(so_cuda): (0, _SAMPLE_GDN2_CUDA_SM120_CUOBJDUMP, ""),
+                str(so_cp): (0, _SAMPLE_GDN2_INTRACARD_CP_SM120_CUOBJDUMP, ""),
+            },
+            calls,
+        ),
+    )
+
+    out_pass = tmp_path / "phase3_pass.json"
+    rc_pass = agc.main(
+        [
+            "--default-phase3-targets",
+            "--so",
+            str(so_cuda),
+            "--so",
+            str(so_cp),
+            "--max-shared",
+            "gdn2_fwd_h_o_rmsnorm_kernel=65536",
+            "--max-shared",
+            "gdn2_bwd_cp_fused_kernel=45056",
+            "--json-out",
+            str(out_pass),
+        ]
+    )
+    stdout_pass = capsys.readouterr().out
+    assert rc_pass == 0
+    assert calls == [
+        ["cuobjdump", "-res-usage", str(so_cuda)],
+        ["cuobjdump", "-res-usage", str(so_cp)],
+    ]
+    assert out_pass.is_file()
+    saved_pass = json.loads(out_pass.read_text(encoding="utf-8"))
+    assert saved_pass == _extract_summary_json_from_stdout(stdout_pass)
+    assert saved_pass["total_kernels"] == 10
+    assert saved_pass["global_max_REG"] == 144
+    assert saved_pass["global_max_SHARED"] == 73728
+    assert saved_pass["global_max_LOCAL"] == 0
+    assert saved_pass["global_max_STACK"] == 0
+    for sym in agc.DEFAULT_PHASE3_TARGET_KERNELS:
+        assert saved_pass["targets"][sym]["count"] >= 1
+        assert saved_pass["targets"][sym]["max_LOCAL"] == 0
+        assert saved_pass["targets"][sym]["max_STACK"] == 0
+
+    # Exceeding --max-shared via CLI returns rc=1, still prints summary and writes --json-out before failing.
+    calls.clear()
+    out_fail = tmp_path / "phase3_fail.json"
+    rc_fail = agc.main(
+        [
+            "--default-phase3-targets",
+            "--so",
+            str(so_cuda),
+            "--so",
+            str(so_cp),
+            "--max-shared",
+            "gdn2_fwd_h_o_rmsnorm_kernel=65535",
+            "--json-out",
+            str(out_fail),
+        ]
+    )
+    stdout_fail = capsys.readouterr().out
+    assert rc_fail == 1
+    assert out_fail.is_file()
+    assert stdout_fail.index("CUOBJDUMP_SUMMARY_JSON:") < stdout_fail.index("FAILURES:")
+    assert json.loads(out_fail.read_text(encoding="utf-8")) == _extract_summary_json_from_stdout(stdout_fail)
+
+    with pytest.raises(ValueError, match="KERNEL_SUBSTR=BYTES"):
+        agc.main(["--so", str(so_cuda), "--max-shared", "gdn2_fwd_h_o_rmsnorm_kernel"])
+    with pytest.raises(ValueError, match=">= 0"):
+        agc.main(["--so", str(so_cuda), "--max-shared", "gdn2_fwd_h_o_rmsnorm_kernel=-1"])

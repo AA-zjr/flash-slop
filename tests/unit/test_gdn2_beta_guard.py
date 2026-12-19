@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from speed.gdn2.native import gdn2_apply_beta_guard, gdn2_recurrent_reference
+from tests.helpers import assert_grad_parity
 
 
 def _erase_spectral_norm_exact(b: torch.Tensor, k_unit: torch.Tensor) -> torch.Tensor:
@@ -605,9 +606,19 @@ def test_gdn2_beta_guard_p3_fused_in_kernel_fwd_bwd_parity(bw_rank: int, monkeyp
 
     assert torch.isfinite(y_p3).all()
     assert torch.isfinite(x_p3.grad).all()
-    # 1. Exact parity between Phase 3 in-kernel fusion and Phase 2.5 standalone Triton path.
+    # 1. Parity between Phase 3 in-kernel FP32 sigmoid fusion and Phase 2.5 standalone BF16-roundtrip Triton path.
     torch.testing.assert_close(y_p3.float(), y_p25.float(), rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(x_p3.grad.float(), x_p25.grad.float(), rtol=2e-2, atol=2e-2)
+    assert_grad_parity(
+        x_p3.grad,
+        x_p25.grad,
+        atol=3e-2,
+        rtol=3e-2,
+        min_cos=0.9995,
+        max_rel_l2=1.5e-2,
+        ulp_mult=4.0,
+        dtype="bf16",
+        name=f"beta_guard_p3_vs_p25.bw{bw_rank}.dx",
+    )
     torch.testing.assert_close(tst_p3.A_log.grad.float(), tst_p25.A_log.grad.float(), rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(tst_p3.dt_bias.grad.float(), tst_p25.dt_bias.grad.float(), rtol=1e-1, atol=2e-1)
     # 2. Parity against eager mathematical reference (accounting for BF16 chunk intermediates).

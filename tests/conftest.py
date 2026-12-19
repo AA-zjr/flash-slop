@@ -6,7 +6,11 @@ from pathlib import Path
 import sys
 
 import pytest
-import torch
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - allows pure-Python CPU/contract tests without torch
+    torch = None
 
 from tests.helpers import require_cuda
 
@@ -23,12 +27,13 @@ for extra in (
 
 
 @pytest.fixture
-def cuda_device() -> torch.device:
+def cuda_device():
     return require_cuda()
 
 
 @pytest.fixture
 def seed_42() -> None:
-    torch.manual_seed(42)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(42)
+    if torch is not None:
+        torch.manual_seed(42)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(42)

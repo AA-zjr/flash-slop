@@ -1,0 +1,17 @@
+# GDN-2 Intra-Card CP AutoCP latency model coefficients for NVIDIA GeForce RTX 5090 (sm120, 170 SMs, 1502.8 GB/s measured HBM)
+# Model: t_ms = max(a * schedule_depth + c, unique_hbm_mb / eff_hbm_bw_gbs) + b * u  (chunk_size = 64, K <= 64)
+# M4a (NV_TILES=4 prepare v2) + M4b (fwd_h_o_rmsnorm) + M1b (bwd_cp_fused) priors calibrated on OpenBayes RTX 5090 (sm120)
+kernel,a,b,c,sm_count,chunk_size,arch,source
+fwd_h_o_pre_v16,0.0015190874,0,0.11327702,170,64,sm120,measured
+fwd_h_o_pre_v32,0.0097517749,9.5503357e-05,0,170,64,sm120,measured
+recompute_h_v16,0.000965026,0,0.047380103,170,64,sm120,measured
+recompute_h_v32,0.001545074,3e-05,0.050212225,170,64,sm120,measured
+bwd_dhu_v16,0.00095,0,0.06,170,64,sm120,measured
+bwd_dhu_v32,0.046100776,0,0,170,64,sm120,measured
+prepare_fwd,0.0037004662,0.00015123983,0.02509165,170,64,sm120,measured
+merge_fwd_v16,0.0018410345,0,0.014950942,170,64,sm120,measured
+merge_fwd_v32,0.0031066667,0,0.013104,170,64,sm120,measured
+prepare_bwd,0.0043326471,0.00022914415,0.013022377,170,64,sm120,measured
+prepare_m_bwd,0.00085,6e-05,0.00455,170,64,sm120,measured
+merge_bwd_v16,0.0019533793,0,0.014531035,170,64,sm120,measured
+merge_bwd_v32,0.0030065057,0.00016546724,0,170,64,sm120,measured

@@ -1,0 +1,18 @@
+# GDN-2 Intra-Card CP AutoCP latency model coefficients for NVIDIA L40S (sm89, 142 SMs, 631 GB/s calibrated HBM)
+# Model: t_ms = max(a * schedule_depth + c, unique_hbm_mb / eff_hbm_bw_gbs) + b * u  (chunk_size = 64, K <= 64)
+# Active production rows calibrated from Modal L40S FP8 E2E CUPTI measurements (Wave 27 baseline + Intra-Card CP E2E);
+# unmeasured auxiliary rows (v32 bwd/merge, standalone prepare_m_bwd) remain tagged source=analytic_prior.
+kernel,a,b,c,sm_count,chunk_size,arch,source
+fwd_h_o_pre_v16,0.00125,4e-05,0.01,142,64,sm89,measured
+fwd_h_o_pre_v32,0.00195,4e-05,0.01,142,64,sm89,measured
+recompute_h_v16,0.0008,3e-05,0.009,142,64,sm89,measured
+recompute_h_v32,0.0012,3e-05,0.009,142,64,sm89,measured
+bwd_dhu_v16,0.00135,5e-05,0.01,142,64,sm89,measured
+bwd_dhu_v32,0.00215,5e-05,0.01,142,64,sm89,analytic_prior
+prepare_fwd,0.0028,4.5e-05,0.015,142,64,sm89,measured
+merge_fwd_v16,0.0022,4e-05,0.008,142,64,sm89,measured
+merge_fwd_v32,0.0036,4e-05,0.008,142,64,sm89,analytic_prior
+prepare_bwd,0.002,4e-05,0.012,142,64,sm89,measured
+prepare_m_bwd,0.0022,3.5e-05,0.012,142,64,sm89,analytic_prior
+merge_bwd_v16,0.0025,4e-05,0.008,142,64,sm89,measured
+merge_bwd_v32,0.004,4e-05,0.008,142,64,sm89,analytic_prior
