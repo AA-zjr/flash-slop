@@ -255,6 +255,7 @@ def plan_fine_grained_recompute_schedule(
     extra_ce_scratch_b: int = 0,
     gdn2_skip_core_tier: str | None = None,
     mla_fp8_slim_act: bool = False,
+    fp8_mlp_checkpoint: str = "auto",
 ) -> dict[str, object]:
     """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
 
@@ -307,6 +308,11 @@ def plan_fine_grained_recompute_schedule(
         raise RuntimeError(
             f"GDN2_RECOMPUTE_SKIP_CORE must be auto|0|1, got {skip_core_raw!r}"
         )
+    fp8_mlp_req = str(fp8_mlp_checkpoint or "auto").strip().lower()
+    if fp8_mlp_req not in ("auto", "0", "1"):
+        raise RuntimeError(
+            f"FP8_MLP_CHECKPOINT must be auto|0|1, got {fp8_mlp_checkpoint!r}"
+        )
 
     interval = max(1, int(kda_to_mla_ratio) + 1)
     n_mla = sum(1 for i in range(int(n_layer)) if ((i + 1) % interval) == 0)
@@ -349,20 +355,34 @@ def plan_fine_grained_recompute_schedule(
     # Offloading Muon momentum buffers to pinned CPU RAM (R17) saves ~0.060 GiB/layer (~1.92 GiB on 32L).
     eff_mlp = int(n_layer) * loops + n_mtp
     eff_mla = n_mla * loops
-    static_per_layer_gib = 0.115 if bool(muon_offload_cpu) else 0.175
-    static_b = int((static_per_layer_gib * int(n_layer) + 0.50) * (1 << 30))
-    # Compressed FP8 MLP frees 190 MiB/call at 16K (-95 MiB at 8K scale=1); credit conservatively 90 MiB at scale=1.
-    mlp_per_eff_mib = 50.0 if bool(fp8_mlp_compress_act) else 140.0
-    # Wave 24 slim MLA FP8 saved-acts (headwise gate + slim saved tensors) use ~236.75 MiB/eff_layer at 16K;
-    # credit conservatively 150.0 MiB at 8K scale=1 (300 MiB/eff_layer at 16K, keeping ~1.0 GiB safety cushion).
-    mla_per_eff_mib = 150.0 if bool(mla_fp8_slim_act) else 215.0
-    non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 160) * scale * (1 << 20))
+    if bool(fp8_mlp_compress_act):
+        # Empirically calibrated from RTX 5090 TE v2.10 FP8 16Lx2 (W+G=1.71G, Saved=16.82G, Peak=23.30G)
+        # and 32Lx2 (W+G=3.05G, Saved=12.95G, Peak=21.42G, Drv=22.77G):
+        #   - static W+G with pinned-host Muon: ~0.084 GiB/L + 0.36 GiB
+        #   - compressed FP8 MLP: 7.125 * C * B * T (142.5 MiB/eff @16K); outer ckpt frees 5.125 * C * B * T
+        #   - Wave 24 slim MLA: ~230 MiB/eff @16K (118 MiB @8K)
+        #   - Transient peak above SavedAct+W+G (CE + backward scratch ~5.4 GiB) + ~1.05 GiB
+        #     expandable_segments anti-thrash cushion (RTX 5090 thrashes cuMemUnmap when DriverUsed > ~29 GiB).
+        static_per_layer_gib = 0.088 if bool(muon_offload_cpu) else 0.148
+        static_b = int((static_per_layer_gib * int(n_layer) + 0.36) * (1 << 30))
+        mlp_per_eff_mib = 7.125 * int(n_embd) * 8192.0 / float(1 << 20)
+        fp8_mlp_outer_save_b = int(5.125 * b * s_len * int(n_embd))
+        mla_per_eff_mib = 118.0 if bool(mla_fp8_slim_act) else 215.0
+        non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 120) * scale * (1 << 20))
+        ws_b = int(3.00 * scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
+    else:
+        static_per_layer_gib = 0.115 if bool(muon_offload_cpu) else 0.175
+        static_b = int((static_per_layer_gib * int(n_layer) + 0.50) * (1 << 30))
+        mlp_per_eff_mib = 140.0
+        fp8_mlp_outer_save_b = 0
+        mla_per_eff_mib = 150.0 if bool(mla_fp8_slim_act) else 215.0
+        non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 160) * scale * (1 << 20))
+        ws_b = int(1.65 * scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
     extra_loop_mem_b = (
         (loops - 1) * n_lin * (4 * b * int(n_head) * int(head_dim) * head_v_dim)
         if (loops > 1 and int(logical_chunks) > 1)
         else 0
     )
-    ws_b = int(1.65 * scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
     prefix_len = max(0, (max(1, int(logical_chunks)) - 1) * s_len)
     mla_prefix_b = eff_mla * (2 * b * int(n_head) * prefix_len * 64 * 2)
 
@@ -381,19 +401,26 @@ def plan_fine_grained_recompute_schedule(
         )
     )
     if is_calibrated_gdn2:
-        # Calibrated to L40S TE FP8 Option C (K=64, V=128, bw_rank=128) single-layer & 32L Loop-2 E2E:
-        # outer_no_o -> core: +1,594.6 MiB/phys (+797.3 MiB/eff_L)
-        # core -> h_only:     +560.0 MiB/phys (+280.0 MiB/eff_L), or +402.5 MiB/phys with Wave 17 g_last
-        # h_only -> none:     +320.0 MiB/phys (+160.0 MiB/eff_L)
-        t3_b = int(0.625 * bthk + 0.625 * bthv)
-        t2_b = int(1.25 * bthk + 2.0 * bthv)
-        t1b_b = t2_b + int(16.0 * bthk + 10.0 * bthv) + 4 * b * s_len * int(n_embd)
-        if skip_core_active and int(head_dim) <= 64:
-            # Wave 17 persistent-g saves only g_last [B, NT, H, K] FP32 (1.25 MiB) instead of full g_cumsum (80 MiB).
+        # Calibrated to L40S / RTX 5090 TE FP8 Option C (K=64, V=128, bw_rank=128) E2E:
+        # Under TE FP8 compressed MLP (measured 16Lx2 & 32Lx2 @16K on RTX 5090):
+        #   - outer_full: shared residual x + tiny conv/state (~10 MiB/eff_L = 0.25*bthk + 0.125*bthv)
+        #   - outer_no_o: TEManagedLinear saves only o_proj E4M3 colwise (40 MiB) + state (~50 MiB/eff_L)
+        #   - h_only (with lr_gates=True, skip_core=True): measured ~675 MiB/eff_L (modeled ~691 MiB/eff_L)
+        if bool(fp8_mlp_compress_act):
+            t3_b = int(0.25 * bthk + 0.125 * bthv)
+            t2_b = int(0.25 * bthk + 1.125 * bthv)
+            t1b_b = int(13.5 * bthk + 12.5 * bthv)
             g_last_b = 4 * b * nt * max(1, int(n_head)) * max(1, int(head_dim))
-            t1a_b = t1b_b + int(6.0 * bthk + 2.0 * bthv) + g_last_b
+            t1a_b = t1b_b + int(4.0 * bthk + 2.0 * bthv) + g_last_b
         else:
-            t1a_b = t1b_b + int(10.0 * bthk + 2.0 * bthv)
+            t3_b = int(0.625 * bthk + 0.625 * bthv)
+            t2_b = int(1.25 * bthk + 2.0 * bthv)
+            t1b_b = t2_b + int(16.0 * bthk + 10.0 * bthv) + 4 * b * s_len * int(n_embd)
+            if skip_core_active and int(head_dim) <= 64:
+                g_last_b = 4 * b * nt * max(1, int(n_head)) * max(1, int(head_dim))
+                t1a_b = t1b_b + int(6.0 * bthk + 2.0 * bthv) + g_last_b
+            else:
+                t1a_b = t1b_b + int(10.0 * bthk + 2.0 * bthv)
         t0_b = t1a_b + 2 * bthv + h_b
     else:
         # Scaled by (bthk, bthv) so expand_v=1.0 reproduces exact Wave-9 numbers (37.5 / 23.25 / 3.25 / 1.25 * bthd).
@@ -418,6 +445,11 @@ def plan_fine_grained_recompute_schedule(
     mtp_outer_ckpt = (mtp_req in ("1", "true")) if mtp_req != "auto" else False
     mla_recomp = (mla_pref_req in ("1", "true")) if mla_pref_req != "auto" else False
     mlp_flags: list[bool] = [False] * n_mlp
+    fp8_mlp_flags: list[bool] = (
+        [True] * int(n_layer)
+        if (bool(fp8_mlp_compress_act) and fp8_mlp_req == "1")
+        else [False] * int(n_layer)
+    )
 
     if explicit_mlp is not None:
         for idx in explicit_mlp:
@@ -476,15 +508,18 @@ def plan_fine_grained_recompute_schedule(
             for t in trunk_tiers:
                 tot += loops * g_map[t]
             if n_mtp:
-                # In Loop-2 calibrated runs, MTP backward completes & frees before trunk backward peaks
-                # (measured P2 == P4 = 41,249.2 MiB on L40S), so relaxing MTP adds +0.0 MiB to step peak.
-                if is_calibrated_gdn2 and loops > 1:
+                # Under compressed FP8 MLP, charge real MTP forward-peak activations so
+                # chunk-forward peak never crosses the caching-allocator thrash cliff.
+                if is_calibrated_gdn2 and loops > 1 and not bool(fp8_mlp_compress_act):
                     tot += t3_b
                 else:
                     tot += t3_b if mtp_outer_ckpt else g_map[mtp_tier]
             for idx, fl in enumerate(mlp_flags):
                 if fl:
                     tot -= (loops if idx < int(n_layer) else 1) * mlp_fc1_save_b
+            for fl in fp8_mlp_flags:
+                if fl:
+                    tot -= loops * fp8_mlp_outer_save_b
             return tot
 
         # Step 1: large MLA prefix (>=16K) first (6.4 ms/GiB)
@@ -635,13 +670,32 @@ def plan_fine_grained_recompute_schedule(
             if _est_bytes() > budget and n_mtp:
                 mlp_flags[int(n_layer)] = True
 
-        # Step 8: outer_no_o -> outer_full if still over budget (global exclude_o_proj toggle)
+        # Step 8: outer_no_o -> outer_full if still over budget (global exclude_o_proj toggle;
+        # recomputing FP8 o_proj costs ~7-25 ms/GiB, strictly cheaper than MLP outer checkpointing ~52.7 ms/GiB).
         if explicit_outer is None and str(gdn2_exclude_o_proj or "auto").strip().lower() == "auto":
             if _est_bytes() > budget and any(t in ("outer_no_o", "outer_no_o_save_o") for t in trunk_tiers):
                 trunk_tiers = [
                     "outer_full" if t in ("outer_no_o", "outer_no_o_save_o") else t
                     for t in trunk_tiers
                 ]
+
+        # Step 9: per-layer TE compressed FP8 MLP outer checkpointing (~52.7 ms/GiB), only if still over budget.
+        if (
+            fp8_mlp_req == "auto"
+            and bool(fp8_mlp_compress_act)
+            and fp8_mlp_outer_save_b > 0
+            and _est_bytes() > budget
+        ):
+            need_fp8_mlp = 0
+            cur_est = _est_bytes()
+            save_per_fp8_mlp = max(1, loops * fp8_mlp_outer_save_b)
+            for _ in range(int(n_layer)):
+                if cur_est <= budget:
+                    break
+                need_fp8_mlp += 1
+                cur_est -= save_per_fp8_mlp
+            for blk_i in _evenly_spaced_indices(need_fp8_mlp, int(n_layer)):
+                fp8_mlp_flags[blk_i] = True
 
         est_peak_gib = round(_est_bytes() / (1 << 30), 2)
         budget_gib = round(budget / (1 << 30), 2)
@@ -659,6 +713,7 @@ def plan_fine_grained_recompute_schedule(
         ("core" if t in ("outer_no_o", "outer_no_o_save_o", "outer_full") else t) for t in trunk_tiers
     )
     mlp_fc1_blocks = tuple(i for i, fl in enumerate(mlp_flags) if fl)
+    fp8_mlp_outer_blocks = tuple(i for i, fl in enumerate(fp8_mlp_flags) if fl)
     any_outer_full = any(t == "outer_full" for t in trunk_tiers)
     exclude_o_resolved = (
         False
@@ -678,6 +733,7 @@ def plan_fine_grained_recompute_schedule(
         "mtp_gdn2_internal_recompute_mode": mtp_tier,
         "mtp_checkpoint_block": bool(mtp_outer_ckpt),
         "mlp_recompute_fc1_blocks": mlp_fc1_blocks,
+        "fp8_mlp_outer_ckpt_blocks": fp8_mlp_outer_blocks,
         "mla_recompute_prefix": "1" if mla_recomp else "0",
         "gdn2_exclude_o_proj": "1" if exclude_o_resolved else "0",
         "summary": {
@@ -693,6 +749,7 @@ def plan_fine_grained_recompute_schedule(
             "mtp_tier": ("outer_ckpt" if mtp_outer_ckpt else mtp_tier) if n_mtp else "disabled",
             "mlp_fc1_recompute_count": len(mlp_fc1_blocks),
             "mlp_fc1_supported": bool(mlp_fc1_supported),
+            "fp8_mlp_outer_ckpt_count": len(fp8_mlp_outer_blocks),
             "mla_recompute_prefix": bool(mla_recomp),
             "exclude_o_proj": bool(exclude_o_resolved),
             "gdn2_head_dim": int(head_dim),

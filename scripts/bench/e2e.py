@@ -422,7 +422,12 @@ def _build_e2e_config(
     cfg.gdn2_internal_recompute_modes = None
     cfg.mtp_gdn2_internal_recompute_mode = None
     cfg.mlp_recompute_fc1_blocks = None
+    cfg.fp8_mlp_outer_ckpt_blocks = None
     cfg.recompute_plan_summary = None
+    _fp8_mlp_ckpt_env = os.environ.get(
+        "FP8_MLP_CHECKPOINT",
+        "auto" if ckpt_on else "0",
+    ).strip().lower()
 
     if not ckpt_on:
         cfg.activation_checkpoint_mode = "off"
@@ -488,6 +493,7 @@ def _build_e2e_config(
             extra_ce_scratch_b=_eff_ce_extra_b,
             gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
             mla_fp8_slim_act=_eff_mla_fp8_slim_act,
+            fp8_mlp_checkpoint=_fp8_mlp_ckpt_env,
         )
         outer_ords = plan["gdn2_outer_ckpt_ordinals"]
         cfg.gdn2_outer_ckpt_ordinals = outer_ords if outer_ords else None
@@ -498,6 +504,7 @@ def _build_e2e_config(
         cfg.mtp_gdn2_internal_recompute_mode = plan["mtp_gdn2_internal_recompute_mode"]
         mlp_blks = plan["mlp_recompute_fc1_blocks"]
         cfg.mlp_recompute_fc1_blocks = mlp_blks if mlp_blks else None
+        cfg.fp8_mlp_outer_ckpt_blocks = plan["fp8_mlp_outer_ckpt_blocks"]
         cfg.mla_recompute_prefix = plan["mla_recompute_prefix"]
         cfg.gdn2_checkpoint_exclude_o_proj = plan["gdn2_exclude_o_proj"]
         cfg.mtp_checkpoint_block = bool(plan["mtp_checkpoint_block"])
@@ -1105,6 +1112,19 @@ def run_e2e_anatomy(
                     cfg.fp8_mlp_checkpoint == "1"
                     or (cfg.fp8_mlp_checkpoint == "auto" and gpu.vram_gib < 40.0)
                 )
+            ),
+            checkpoint_fp8_mlp_count=(
+                (
+                    int(cfg.n_layer)
+                    if cfg.fp8_mlp_checkpoint == "1"
+                    else (
+                        0
+                        if cfg.fp8_mlp_checkpoint == "0"
+                        else len(cfg.fp8_mlp_outer_ckpt_blocks)
+                    )
+                )
+                if (cfg.fp8_enabled and getattr(cfg, "fp8_mlp_outer_ckpt_blocks", None) is not None)
+                else None
             ),
             mlp_fc1_recompute_trunk_count=sum(
                 1 for idx in (getattr(cfg, "mlp_recompute_fc1_blocks", None) or ()) if int(idx) < int(cfg.n_layer)

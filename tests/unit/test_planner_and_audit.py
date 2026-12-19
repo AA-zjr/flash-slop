@@ -274,6 +274,57 @@ def test_calibrated_mla_slim_act_planner() -> None:
 
 
 @pytest.mark.cpu
+def test_rtx5090_fp8_compressed_mlp_recompute_planner() -> None:
+    rtx5090_vram_b = int(32110.9 * (1 << 20))
+    common = dict(
+        kda_mixer="gdn2",
+        sm120_fp4_enabled=False,
+        n_embd=1280,
+        n_head=20,
+        head_dim=64,
+        expand_v=2.0,
+        gdn2_bw_rank=128,
+        kda_to_mla_ratio=3,
+        batch_size=1,
+        seq_len=16384,
+        logical_chunks=2,
+        loop_steps=2,
+        mtp_enabled=True,
+        total_vram_bytes=rtx5090_vram_b,
+        budget_frac="auto",
+        muon_offload_cpu=True,
+        mlp_fc1_supported=False,
+        fp8_mlp_compress_act=True,
+        mla_fp8_slim_act=True,
+        extra_ce_scratch_b=(480 << 20),
+    )
+    # 16Lx2 on RTX 5090: fits under budget with 0 FP8 MLP outer checkpoints (avoiding redundant ~169ms recompute)
+    p16 = plan_fine_grained_recompute_schedule(n_layer=16, **common)
+    assert p16["summary"]["est_peak_gib"] <= p16["summary"]["budget_gib"]
+    assert p16["fp8_mlp_outer_ckpt_blocks"] == ()
+    assert p16["gdn2_exclude_o_proj"] == "1"
+
+    # 32Lx2 on RTX 5090: uses outer_no_o + partial h_only + save_o slack promotion with 0 MLP outer ckpt
+    p32 = plan_fine_grained_recompute_schedule(n_layer=32, **common)
+    assert p32["summary"]["est_peak_gib"] <= p32["summary"]["budget_gib"]
+    assert p32["gdn2_exclude_o_proj"] == "1"
+    assert p32["summary"]["outer_ckpt_count"] < 24
+    assert p32["summary"]["trunk_gdn2_tiers"].get("h_only", 0) >= 1
+    assert p32["summary"]["outer_save_o_count"] >= 4
+    assert p32["fp8_mlp_outer_ckpt_blocks"] == ()
+    assert p32["mtp_checkpoint_block"] is False
+
+    # Explicit fp8_mlp_checkpoint="1" checkpoints all trunk MLPs; ultra-tight 24 GiB triggers Step 9 automatically
+    p32_force = plan_fine_grained_recompute_schedule(n_layer=32, fp8_mlp_checkpoint="1", **common)
+    assert len(p32_force["fp8_mlp_outer_ckpt_blocks"]) == 32
+    tight_kwargs = dict(common)
+    tight_kwargs["total_vram_bytes"] = int(24.0 * (1 << 30))
+    p32_tight = plan_fine_grained_recompute_schedule(n_layer=32, **tight_kwargs)
+    assert len(p32_tight["fp8_mlp_outer_ckpt_blocks"]) > 0
+    assert p32_tight["summary"]["est_peak_gib"] <= p32_tight["summary"]["budget_gib"]
+
+
+@pytest.mark.cpu
 def test_audit_cli_synthetic_json_roundtrip() -> None:
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)

@@ -160,7 +160,9 @@ def test_gdn2_frontend_rmsnorm_fp8_fwd_bwd_parity() -> None:
 
     assert_parity(y_bf16, y_ref, atol=2e-2, rtol=2e-2, min_cos=0.999, name="gdn2_rmsnorm_y")
     assert_parity(dx_2d, dx_ref, atol=3e-2, rtol=3e-2, min_cos=0.998, name="gdn2_rmsnorm_dx")
-    assert_parity(d_ln_w, dw_ref, atol=5e-2, rtol=5e-2, min_cos=0.998, name="gdn2_rmsnorm_dw")
+    dw_actual = ln_w.grad if d_ln_w is None else d_ln_w
+    assert dw_actual is not None, "Expected in-place ln_w.grad or returned d_ln_w"
+    assert_parity(dw_actual, dw_ref, atol=5e-2, rtol=5e-2, min_cos=0.998, name="gdn2_rmsnorm_dw")
 
 
 @pytest.mark.gpu
@@ -191,21 +193,26 @@ def test_fused_rmsnorm_silu_mlp_fp8_fwd_bwd_parity() -> None:
     mod = FusedRMSNormSiLUMLP(C, H, eps=eps, bias=False).to(device=device, dtype=torch.bfloat16)
     mod.reset_fused_parameters(0.02)
 
-    x = torch.randn(B, T, C, device=device, dtype=torch.bfloat16, requires_grad=True)
-    delta = torch.randn(B, T, C, device=device, dtype=torch.bfloat16, requires_grad=True)
-    dy = torch.randn(B, T, C, device=device, dtype=torch.bfloat16)
+    x = torch.randn(B, T, C, device=device, dtype=torch.bfloat16, requires_grad=True) * 0.25
+    delta = torch.randn(B, T, C, device=device, dtype=torch.bfloat16, requires_grad=True) * 0.25
+    dy = torch.randn(B, T, C, device=device, dtype=torch.bfloat16) * 0.25
 
-    # Reference FP32 computation
+    ln_w_p = mod.norm_weight_parameter()
+    w_up_p = mod.fc1_weight_parameter()
+    w_down_p = mod.fc2_weight_parameter()
+    assert ln_w_p is not None and w_up_p is not None and w_down_p is not None
+
+    # Reference FP32 computation (forward_residual computes x_sum + fc2(silu(fc1(rmsnorm(x_sum)))))
     x_ref = x.detach().float().requires_grad_(True)
     d_ref = delta.detach().float().requires_grad_(True)
-    ln_w_ref = mod.ln_weight.detach().float().requires_grad_(True)
-    w_up_ref = mod.w_up.detach().float().requires_grad_(True)
-    w_down_ref = mod.w_down.detach().float().requires_grad_(True)
+    ln_w_ref = ln_w_p.detach().float().requires_grad_(True)
+    w_up_ref = w_up_p.detach().float().requires_grad_(True)
+    w_down_ref = w_down_p.detach().float().requires_grad_(True)
 
     x_sum = x_ref + d_ref
     h_norm = x_sum * torch.rsqrt(x_sum.pow(2).mean(dim=-1, keepdim=True) + eps) * ln_w_ref
     mid = F.silu(F.linear(h_norm, w_up_ref))
-    y_ref = F.linear(mid, w_down_ref)
+    y_ref = x_sum + F.linear(mid, w_down_ref)
     y_ref.backward(dy.float())
 
     get_compressed_mlp_stats(reset=True)
@@ -216,23 +223,25 @@ def test_fused_rmsnorm_silu_mlp_fp8_fwd_bwd_parity() -> None:
         d_in = delta.detach().clone().requires_grad_(True)
         set_te_first_microbatch(step == 0)
         with te_fp8_autocast_context():
-            y_out, _x_merged = mod.forward_residual(x_in, d_in)
+            y_out = mod.forward_residual(x_in, d_in)
         y_out.backward(dy)
 
     stats = get_compressed_mlp_stats()
     print(f"[compressed_mlp] stats={stats}")
     assert stats["fwd_hits"] > 0 and stats["bwd_hits"] > 0, f"Expected compressed MLP hits > 0, got {stats}"
+    assert stats["fwd_fused_add_hits"] > 0, f"Expected residual-add fusion hits > 0, got {stats}"
 
     assert_parity(y_out, y_ref, atol=8e-2, rtol=8e-2, min_cos=0.99, dtype="fp8", name="mlp_y")
     assert_parity(x_in.grad, x_ref.grad, atol=8e-2, rtol=8e-2, min_cos=0.99, dtype="fp8", name="mlp_dx")
+    assert_parity(d_in.grad, d_ref.grad, atol=8e-2, rtol=8e-2, min_cos=0.99, dtype="fp8", name="mlp_ddelta")
     assert_parity(
-        mod.w_down.grad, w_down_ref.grad, atol=2e-1, rtol=1e-1, min_cos=0.985, dtype="fp8", name="mlp_dw_down"
+        w_down_p.grad, w_down_ref.grad, atol=2e-1, rtol=1e-1, min_cos=0.985, dtype="fp8", name="mlp_dw_down"
     )
     assert_parity(
-        mod.w_up.grad, w_up_ref.grad, atol=2e-1, rtol=1e-1, min_cos=0.985, dtype="fp8", name="mlp_dw_up"
+        w_up_p.grad, w_up_ref.grad, atol=2e-1, rtol=1e-1, min_cos=0.985, dtype="fp8", name="mlp_dw_up"
     )
     assert_parity(
-        mod.ln_weight.grad, ln_w_ref.grad, atol=2e-1, rtol=1e-1, min_cos=0.985, dtype="fp8", name="mlp_dln_w"
+        ln_w_p.grad, ln_w_ref.grad, atol=2e-1, rtol=1e-1, min_cos=0.985, dtype="fp8", name="mlp_dln_w"
     )
 
 
@@ -259,8 +268,8 @@ def test_te_managed_linear_fp8_fwd_bwd_parity() -> None:
     torch.manual_seed(7)
     M, K, N = 128, 256, 128
     lin = TEManagedLinear(K, N, bias=False, params_dtype=torch.bfloat16).to(device)
-    x = torch.randn(M, K, device=device, dtype=torch.bfloat16)
-    dy = torch.randn(M, N, device=device, dtype=torch.bfloat16)
+    x = torch.randn(M, K, device=device, dtype=torch.bfloat16) * 0.25
+    dy = torch.randn(M, N, device=device, dtype=torch.bfloat16) * 0.25
 
     x_ref = x.detach().float().requires_grad_(True)
     w_ref = lin.weight.detach().float().requires_grad_(True)

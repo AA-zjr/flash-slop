@@ -319,6 +319,7 @@ def estimate_model_flops_per_step(
     checkpoint_linear_attn_offset: int = 0,
     checkpoint_linear_attn_count: int | None = None,
     checkpoint_mla_mlp: bool = False,
+    checkpoint_fp8_mlp_count: int | None = None,
     mlp_fc1_recompute_trunk_count: int = 0,
     mlp_fc1_recompute_mtp: bool = False,
     grad_accum: int = 1,
@@ -411,7 +412,11 @@ def estimate_model_flops_per_step(
                 _l_off = int(checkpoint_linear_attn_offset) % _l_stride
                 _n_lin_ckpt = sum(1 for _k in range(n_lin) if (_k % _l_stride) == _l_off)
             total_recompute_fwd += eff_passes * _n_lin_ckpt * one_lin_fwd
-        if checkpoint_mla_mlp:
+        if checkpoint_fp8_mlp_count is not None:
+            total_recompute_fwd += (
+                eff_passes * max(0, min(n_layer, int(checkpoint_fp8_mlp_count))) * one_mlp_fwd
+            )
+        elif checkpoint_mla_mlp:
             total_recompute_fwd += eff_passes * n_mla * one_mlp_fwd
         if mlp_fc1_recompute_trunk_count > 0:
             total_recompute_fwd += eff_passes * min(n_layer, int(mlp_fc1_recompute_trunk_count)) * 0.5 * one_mlp_fwd

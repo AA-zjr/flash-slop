@@ -136,6 +136,7 @@ class GPTConfig:
     gdn2_internal_recompute_modes: tuple[str, ...] | None = None
     mtp_gdn2_internal_recompute_mode: str | None = None
     mlp_recompute_fc1_blocks: tuple[int, ...] | None = None
+    fp8_mlp_outer_ckpt_blocks: tuple[int, ...] | None = None
     recompute_plan_summary: dict[str, object] | None = None
 
     # Optional local compile islands. TE modules already launch optimized kernels;
@@ -386,6 +387,7 @@ class GPTConfig:
             extra_ce_scratch_b=_eff_ce_extra_b,
             gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
             mla_fp8_slim_act=_eff_mla_fp8_slim_act,
+            fp8_mlp_checkpoint=fp8_mlp_checkpoint,
         )
         _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
         gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None
@@ -404,6 +406,11 @@ class GPTConfig:
         )
         _mlp_blks = _fg_plan["mlp_recompute_fc1_blocks"]
         mlp_recompute_fc1_blocks = _mlp_blks if _mlp_blks else None
+        fp8_mlp_outer_ckpt_blocks = (
+            _fg_plan["fp8_mlp_outer_ckpt_blocks"]
+            if _fg_plan["summary"]["budget_gib"] is not None
+            else None
+        )
         mla_recompute_prefix = _fg_plan["mla_recompute_prefix"]
         gdn2_checkpoint_exclude_o_proj = _fg_plan["gdn2_exclude_o_proj"]
         recompute_plan_summary = _fg_plan["summary"]

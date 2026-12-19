@@ -27,6 +27,12 @@ class Block(nn.Module):
             getattr(config, "fp8_enabled", False)
         )
         self._fp8_mlp_checkpoint_policy = str(getattr(config, "fp8_mlp_checkpoint", "auto")).lower()
+        _fp8_mlp_outer_blocks = getattr(config, "fp8_mlp_outer_ckpt_blocks", None)
+        self._fp8_mlp_outer_ckpt: bool | None = (
+            None
+            if (_fp8_mlp_outer_blocks is None or self.is_mtp_block)
+            else (self.layer_idx in set(int(i) for i in _fp8_mlp_outer_blocks))
+        )
         self._fp8_enabled = bool(getattr(config, "fp8_enabled", False))
         self._loop_steps = int(getattr(config, "loop_steps", 1))
         self._activation_checkpoint_mode = str(
@@ -200,13 +206,10 @@ class Block(nn.Module):
         if policy == "1":
             return True
         if policy == "auto" and x.is_cuda:
-            # Compressed FP8 MLP already keeps saved activations tiny (~50 MiB/layer)
-            # and fuses residual-add into RMSNorm; forcing outer checkpoint on 32 GiB
-            # RTX 5090 defeats residual fusion and pays a full redundant MLP forward.
-            if getattr(self.mlp, "fuses_input_norm", False) and (
-                os.environ.get("FP8_MLP_COMPRESS_ACT", "1") == "1"
-            ):
-                return False
+            if self._fp8_mlp_outer_ckpt is not None:
+                return bool(self._fp8_mlp_outer_ckpt)
+            if self.mlp_fuses_norm and (os.environ.get("FP8_MLP_COMPRESS_ACT", "1") == "1"):
+                return torch.cuda.get_device_properties(x.device).total_memory < (24 << 30)
             return torch.cuda.get_device_properties(x.device).total_memory < (40 << 30)
         return False
 

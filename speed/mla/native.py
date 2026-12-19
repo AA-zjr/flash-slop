@@ -503,7 +503,24 @@ class NativeMLASelfAttention(nn.Module):
             prefix_k = memory.get("k")
             prefix_v = memory.get("v")
             if prefix_k is None or prefix_v is None:
-                raise RuntimeError("exact logical MLA memory requires both k and v")
+                c_kv = memory.get("compressed_kv")
+                k_rp = memory.get("k_rope")
+                if c_kv is None or k_rp is None:
+                    raise RuntimeError("exact logical MLA memory requires both k and v")
+                with torch.no_grad():
+                    b_p, np_p = int(c_kv.size(0)), int(c_kv.size(1))
+                    kv_p = self.kv_b_proj(c_kv.to(dtype=current_k.dtype)).view(
+                        b_p, np_p, self.n_head, self.qk_nope_head_dim + self.v_head_dim
+                    )
+                    k_nope_p, v_p = kv_p.split(
+                        [self.qk_nope_head_dim, self.v_head_dim], dim=-1
+                    )
+                    k_rp_4d = k_rp.unsqueeze(2) if k_rp.ndim == 3 else k_rp
+                    k_rope_p = k_rp_4d.to(dtype=k_nope_p.dtype).expand(
+                        b_p, np_p, self.n_head, self.qk_rope_head_dim
+                    )
+                    prefix_k = torch.cat((k_nope_p, k_rope_p), dim=-1).transpose(1, 2).contiguous()
+                    prefix_v = v_p.transpose(1, 2).contiguous()
             all_k = torch.cat((prefix_k, current_k), dim=-2).contiguous()
             all_v = torch.cat((prefix_v, current_v), dim=-2).contiguous()
         y_heads = landmark_attention_factorized(
