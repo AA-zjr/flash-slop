@@ -37,6 +37,7 @@ _EXCLUDE_ANYWHERE = frozenset({
     ".DS_Store",
 })
 _EXCLUDE_TOP_LEVEL = frozenset({
+    "TransformerEngine",
     "runs",
     "dist",
     "data",

@@ -45,7 +45,7 @@ EXPECTED_WAVE23_FP8_STATS_KEYS = {
 
 
 def _reset_te_fp8_state() -> None:
-    from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 
     FP8GlobalStateManager.reset()
 

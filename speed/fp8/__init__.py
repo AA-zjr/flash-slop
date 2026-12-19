@@ -22,20 +22,22 @@ from .converter import (
     summarize_fp8_coverage,
     verify_fp8_precision_contract,
 )
+from .gdn2_frontend import (
+    can_use_fused_gdn2_te_frontend,
+    te_fused_gdn2_frontend_apply,
+)
 from .modules import (
     FusedRMSNormLinear,
     FusedRMSNormSiLUMLP,
     PaddedTEManagedLinear,
     TEManagedLinear,
     build_fused_norm_linear,
-    can_use_fused_gdn2_te_frontend,
     is_te_fp8_module,
     is_te_fused_mlp,
     is_te_fused_norm_linear,
     is_te_linear,
     is_te_padded_linear,
     parent_module_for_fqn,
-    te_fused_gdn2_frontend_apply,
 )
 from .runtime import (
     TEDelayedScaling,
@@ -63,10 +65,14 @@ from .runtime import (
 )
 
 FP8_SOURCE_FILES: tuple[str, ...] = (
+    "speed/common_wgrad.py",
     "speed/fp8/__init__.py",
     "speed/fp8/runtime.py",
+    "speed/fp8/te_compat.py",
+    "speed/fp8/norm_fp8.py",
     "speed/fp8/compressed_mlp.py",
     "speed/fp8/modules.py",
+    "speed/fp8/gdn2_frontend.py",
     "speed/fp8/converter.py",
 )
 

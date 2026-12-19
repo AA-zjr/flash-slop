@@ -37,12 +37,6 @@ except Exception:
     can_fuse_qkv_conv_silu_l2norm = None
     fused_qkv_conv_silu_l2norm = None
 
-try:
-    from .fused_gates import can_fuse_bw_sigmoid, fused_bw_sigmoid
-except Exception:
-    can_fuse_bw_sigmoid = None
-    fused_bw_sigmoid = None
-
 _BRANCHES = GDN2_BRANCHES
 _UNFUSED_SUBMODULES = (
     "q_proj", "k_proj", "v_proj", "q_conv1d", "k_conv1d", "v_conv1d",
@@ -1483,16 +1477,6 @@ def fused_gdn2_project(
         # and -80 MiB/layer saved VRAM by sharing proj storage with qkv_raw).
         b_in = b_flat.unflatten(-1, (self.num_heads, self.head_k_dim))
         w_in = w_flat.unflatten(-1, (self.num_v_heads, self.head_v_dim))
-    elif (
-        fused_bw_sigmoid is not None
-        and can_fuse_bw_sigmoid is not None
-        and can_fuse_bw_sigmoid(b_flat, w_flat)
-    ):
-        b_scale = 2.0 if self.allow_neg_eigval else 1.0
-        b_act, w_act = fused_bw_sigmoid(b_flat, w_flat, b_scale=b_scale, out_dtype=q.dtype)
-        b_in = b_act.view(B, T, self.num_heads, self.head_k_dim)
-        w_in = w_act.view(B, T, self.num_v_heads, self.head_v_dim)
-        bw_activated = True
     else:
         b_in = b_flat.unflatten(-1, (self.num_heads, self.head_k_dim))
         w_in = w_flat.unflatten(-1, (self.num_v_heads, self.head_v_dim))

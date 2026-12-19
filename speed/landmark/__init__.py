@@ -24,8 +24,6 @@ CUDA/Triton modules are intentionally lazy and are not imported here, so the
 package remains importable on CPU-only validation hosts.
 """
 
-from .api import exact_landmark_attention
-from .hisa import HISAResult, TokenTopKResult, flat_token_topk, gather_selected_memory, hisa_token_topk, mean_pool_blocks
 from .training import LandmarkTrainingGeometry, augment_training_sequence, gather_training_real_states
 from .reference import (
     landmark_attention_explicit,
@@ -34,16 +32,9 @@ from .reference import (
 )
 
 __all__ = [
-    "HISAResult",
-    "TokenTopKResult",
-    "exact_landmark_attention",
-    "flat_token_topk",
-    "gather_selected_memory",
-    "hisa_token_topk",
     "landmark_attention_explicit",
     "landmark_attention_factorized",
     "landmark_attention_weights_explicit",
-    "mean_pool_blocks",
     "LandmarkTrainingGeometry",
     "augment_training_sequence",
     "gather_training_real_states",

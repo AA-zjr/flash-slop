@@ -11,6 +11,8 @@ MODEL_SOURCE_FILES: tuple[str, ...] = (
     "speed/model/block.py",
     "speed/model/config.py",
     "speed/model/gpt.py",
+    "speed/model/recompute_planner.py",
+    "speed/model/residual_passthrough.py",
 )
 
 __all__ = [

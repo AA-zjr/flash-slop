@@ -60,10 +60,26 @@ try:
         _te_in_fp8_activation_recompute_phase = _te_in_fp8_recompute_fn
     except Exception:
         _te_in_fp8_activation_recompute_phase = None
+    TE_VERSION = "unknown"
     try:
+        from importlib.metadata import PackageNotFoundError as _PkgNotFound
         from importlib.metadata import version as _package_version
 
-        TE_VERSION = _package_version("transformer-engine")
+        for _dist_name in (
+            "transformer-engine",
+            "transformer-engine-cu12",
+            "transformer-engine-torch",
+        ):
+            try:
+                TE_VERSION = _package_version(_dist_name)
+                if TE_VERSION:
+                    break
+            except _PkgNotFound:
+                continue
+        if TE_VERSION == "unknown":
+            import transformer_engine as _te_root
+
+            TE_VERSION = str(getattr(_te_root, "__version__", "unknown"))
     except Exception:
         TE_VERSION = "unknown"
     USE_TE = True

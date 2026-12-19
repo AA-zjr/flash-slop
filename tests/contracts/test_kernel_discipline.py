@@ -31,16 +31,9 @@ _ACTIVE_DISCIPLINE_PACKAGES: tuple[str, ...] = (
     "speed/runtime",
 )
 
-# Legacy FLA 0.5.1 KDA SM120 overlay modules that predate bundled FLA 0.6.0.
-# Tracked explicitly in a strict xfail contract so active GDN-2/common/gla
-# overlays remain 100% byte-identical while legacy drift stays visible.
-_LEGACY_KDA_OVERLAY_RELS: frozenset[str] = frozenset({
-    "ops/kda/chunk.py",
-    "ops/kda/chunk_intra.py",
-    "ops/kda/chunk_intra_gluon.py",
-    "ops/kda/wy_fast.py",
-    "ops/kda/backends/tilelang/chunk_bwd_dqkg.py",
-})
+# Active FLA overlays under speed/overlays/fla/fla/ are kept 100% byte-identical
+# to bundled fla/fla/ (legacy KDA overlays were moved to archive/kda/fla_overlay_kda/).
+_LEGACY_KDA_OVERLAY_RELS: frozenset[str] = frozenset()
 
 
 def _git_modified_overlay_rels(repo_root: Path) -> set[str]:
@@ -330,30 +323,6 @@ def test_no_hardcode_kernel_discipline_audit() -> None:
 
 @pytest.mark.contract
 @pytest.mark.cpu
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known P1 production finding: speed/kda/native.py:402 hardcodes "
-        "output_final_state=True inside forward_logical_chunk without plumbing output_final_state"
-    ),
-)
-def test_legacy_kda_kernel_discipline_audit() -> None:
-    script = (
-        REPO_ROOT
-        / ".agents/skills/no-hardcode-kernel-discipline/scripts/audit_hardcode_and_antipatterns.py"
-    )
-    proc = subprocess.run(
-        [sys.executable, str(script), str(REPO_ROOT / "speed" / "kda")],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"Legacy KDA discipline violations:\n{proc.stdout}\n{proc.stderr}"
-
-
-@pytest.mark.contract
-@pytest.mark.cpu
 def test_speed_overlays_compile_cleanly() -> None:
     overlay_root = REPO_ROOT / "speed" / "overlays" / "fla"
     py_files = sorted(p for p in overlay_root.rglob("*.py") if "__pycache__" not in str(p))
@@ -378,7 +347,7 @@ def test_speed_overlay_fla_mirrors_byte_identical() -> None:
         include_legacy_kda=False,
         extra_required_rels=modified_rels,
     )
-    assert len(checked) >= 10, f"Expected >= 10 mirrored overlay files, checked only {checked}"
+    assert len(checked) >= 9, f"Expected >= 9 mirrored overlay files, checked only {checked}"
     # Sanity-check critical GDN-2 + Intra-Card CP files were verified
     for must_have in (
         "ops/common/chunk_delta_h.py",
@@ -386,29 +355,9 @@ def test_speed_overlay_fla_mirrors_byte_identical() -> None:
         "ops/gdn2/chunk_bwd.py",
         "ops/gdn2/chunk_intra.py",
         "ops/gdn2/wy_fast.py",
-        "ops/gdn2/wy_intra_gate_tilelang.py",
     ):
         assert must_have in checked, f"Critical overlay mirror was not verified: {must_have}"
     assert not errors, "FLA overlay <-> fla/fla mirror contract violations:\n" + "\n".join(errors)
-
-
-@pytest.mark.contract
-@pytest.mark.cpu
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known drift: 5 legacy FLA 0.5.1 KDA overlay files "
-        "(ops/kda/{chunk,chunk_intra,chunk_intra_gluon,wy_fast}.py & backends/tilelang/chunk_bwd_dqkg.py) "
-        "diverge from bundled FLA 0.6.0 fla/fla/"
-    ),
-)
-def test_legacy_kda_overlay_fla_mirrors_byte_identical() -> None:
-    overlay_root = REPO_ROOT / "speed" / "overlays" / "fla" / "fla"
-    fla_root = REPO_ROOT / "fla" / "fla"
-    if not fla_root.is_dir():
-        pytest.skip("Bundled fla/fla directory absent in this checkout")
-    _checked, errors = check_fla_overlay_mirrors(overlay_root, fla_root, include_legacy_kda=True)
-    assert not errors, "Legacy KDA overlay drift:\n" + "\n".join(errors)
 
 
 @pytest.mark.contract
@@ -553,7 +502,7 @@ def test_gdn2_outer_ckpt_dqkv_fp8_arming_static_contract() -> None:
     """P0-2 L0 contract: speed/fp8/modules.py must NEVER block dqkv_fp8_box arming with
     _is_outer_ckpt_orig_fwd() and must wire fallback counters + fail-closed env check.
     """
-    modules_path = REPO_ROOT / "speed" / "fp8" / "modules.py"
+    modules_path = REPO_ROOT / "speed" / "fp8" / "gdn2_frontend.py"
     modules_src = modules_path.read_text(encoding="utf-8")
     tree = ast.parse(modules_src, filename=str(modules_path))
 
@@ -567,8 +516,8 @@ def test_gdn2_outer_ckpt_dqkv_fp8_arming_static_contract() -> None:
                 if isinstance(item, ast.FunctionDef) and item.name == "backward":
                     bwd_fn = item
 
-    assert apply_fn is not None, "Missing te_fused_gdn2_frontend_apply in speed/fp8/modules.py"
-    assert bwd_fn is not None, "Missing _FusedGDN2SplitTEFrontendFunc.backward in speed/fp8/modules.py"
+    assert apply_fn is not None, "Missing te_fused_gdn2_frontend_apply in speed/fp8/gdn2_frontend.py"
+    assert bwd_fn is not None, "Missing _FusedGDN2SplitTEFrontendFunc.backward in speed/fp8/gdn2_frontend.py"
 
     # 1. te_fused_gdn2_frontend_apply MUST NOT call _is_outer_ckpt_orig_fwd() (AST check ignores comments!)
     called_in_apply: set[str] = set()
@@ -629,8 +578,8 @@ def test_gdn2_outer_ckpt_dqkv_fp8_arming_static_contract() -> None:
         "_FusedGDN2SplitTEFrontendFunc.backward must raise RuntimeError when GDN2_REQUIRE_FUSED_DQKV_FP8_E5M2=1"
     )
 
-    # 3. Verify compressed_mlp.py stats dictionary registers both counters
-    cmlp_path = REPO_ROOT / "speed" / "fp8" / "compressed_mlp.py"
+    # 3. Verify speed/common_wgrad.py stats dictionary registers both counters
+    cmlp_path = REPO_ROOT / "speed" / "common_wgrad.py"
     cmlp_tree = ast.parse(cmlp_path.read_text(encoding="utf-8"), filename=str(cmlp_path))
     wave23_keys: set[str] | None = None
     for node in ast.walk(cmlp_tree):
@@ -644,7 +593,7 @@ def test_gdn2_outer_ckpt_dqkv_fp8_arming_static_contract() -> None:
                 k.value for k in node.value.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)
             }
             break
-    assert wave23_keys is not None, "Missing _WAVE23_FP8_STATS in speed/fp8/compressed_mlp.py"
+    assert wave23_keys is not None, "Missing _WAVE23_FP8_STATS in speed/common_wgrad.py"
     assert "gdn2_dqkv_fp8_e5m2_hits" in wave23_keys
     assert "gdn2_dqkv_fp8_e5m2_fallback_hits" in wave23_keys
 

@@ -8,37 +8,9 @@ from typing import Any
 
 import torch
 
+from speed.common import is_kimi_kda_layer
 from speed.fp8 import TE_IMPORT_ERROR, TE_VERSION, USE_TE
-from speed.kda import (
-    CAUSAL_CONV1D_IMPORT_ERROR,
-    FLA_BACKEND_DISPATCH_DISABLED,
-    FLA_CONV_IMPORT_ERROR,
-    FLA_KDA_API_SIGNATURE,
-    FLA_KDA_IMPORT_ERROR,
-    FLA_KDA_SUPPORTS_DISABLE_RECOMPUTE,
-    FLA_KDA_SUPPORTS_GATE_BETA_FUSION,
-    FLA_KDA_SUPPORTS_PRECOMPUTED_QK_NORM,
-    FLA_KDA_TILELANG_AVAILABLE,
-    FLA_KDA_TILELANG_ERROR,
-    FLA_PACKAGE_VERSIONS,
-    FLA_TILELANG_ENABLED,
-    KDAPrecisionConfig,
-    KDA_FUSED_CONV_L2NORM_IMPORT_ERROR,
-    KDA_FUSED_CONV_L2NORM_TUNING_ID,
-    MAX_FUSED_NORM_GATE_COLS,
-    USE_CAUSAL_CONV1D,
-    USE_FLA_CONV,
-    USE_FLA_KDA,
-    USE_KDA_FUSED_CONV_L2NORM_D128,
-    _BWD_BT,
-    _BWD_WARPS,
-    _KDA_LOGICAL_A_MEMO,
-    _KDA_LOGICAL_FUSED_CONV,
-    _R26_KDA_MEMO_RECOMPUTE_LAYERS,
-    _R29_SPLIT_CONV_BWD,
-    attach_kda_precision_to_config,
-    is_kimi_kda_layer,
-)
+from speed.gdn2.triton.chunk_gdn2 import FLA_PACKAGE_VERSIONS
 from speed.logical_context import LogicalContextGeometry
 from speed.loop2 import _loop_validate_config, format_loop_architecture_summary
 from speed.loss import (
@@ -58,31 +30,23 @@ from speed.loss import (
     validate_loss_backend_config,
 )
 from speed.mla import (
-    FLASH_ATTN_IMPORT_ERROR,
-    USE_FLASH_ATTN,
     _effective_remote_top_m,
     _hisa_token_prune_active,
-    _validate_sparse_remote_cuda_once,
     normalize_gated_attention_config,
 )
-from speed.nvfp4 import (
-    _R22_FP4_WEIGHT_PREFETCH,
-    _R26_EPHEMERAL_MLP_FC2_INPUT,
-    _R26_EPHEMERAL_MLP_Q_LN,
-    _R26_RECOMPUTE_KDA_O_INPUT,
-    _R28_KDA_O_WGRAD_ONLY,
-    _R28_MLA_MLP_OUTER_CHECKPOINT,
-    _R29_FUSED_FC1_SILU_FP4,
-    _WGRAD_LANES,
-    _use_sm120_fp4,
-)
+from speed.mla.config import validate_hisa_config
 from speed.optim import R22_MUON_GROUP_MAX_MIN_DIM, R22_MUON_GROUP_SIZE
 from speed.rmsnorm import (
     TE_RMSNORM_BACKEND,
     resolve_effective_rmsnorm_backend,
     validate_rmsnorm_backend,
 )
-from speed.runtime.bootstrap import PINNED_TRITON_VERSION, validate_triton_version
+from speed.runtime.bootstrap import (
+    PINNED_TE_VERSION,
+    PINNED_TRITON_VERSION,
+    validate_te_version,
+    validate_triton_version,
+)
 from speed.runtime.profiling import (
     CHECKPOINT_DETERMINISM_CHECK,
     CHECKPOINT_PRESERVE_RNG_STATE,
@@ -170,9 +134,20 @@ class TrainOptions:
 
 def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
     """Validate production invariants, backend requirements, and runtime controls."""
-    attach_kda_precision_to_config(config, KDAPrecisionConfig.from_env_and_config(config))
     use_gdn2 = str(getattr(config, "kda_mixer", "gdn2")).lower() == "gdn2"
-    _loop_validate_config(config, uses_sm120_fp4=_use_sm120_fp4(config))
+    if not use_gdn2:
+        raise RuntimeError(
+            f"Legacy KDA mixer ({getattr(config, 'kda_mixer', None)!r}) is archived under "
+            "archive/kda/speed_kda/; set KDA_MIXER=gdn2."
+        )
+    if (
+        (os.environ.get("SM120_FP4_ENABLED", "0") == "1" or bool(getattr(config, "sm120_fp4_enabled", False)))
+        and not bool(getattr(config, "fp8_enabled", False))
+    ):
+        raise RuntimeError(
+            "SM120 NVFP4 is removed from main (preserved on git branch 'archive' under archive/nvfp4/; run with TE_FP8=1 or BF16."
+        )
+    _loop_validate_config(config, uses_sm120_fp4=False)
 
     production_locked_config = (
         int(config.bnb_min_8bit_size), float(config.init_std),
@@ -226,44 +201,10 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
                     f"{distribution_name}={actual_version!r}"
                 )
     validate_triton_version(getattr(config, "triton_expected_version", ""))
-    if not use_gdn2:
-        if config.kda_require_fla:
-            if not config.kda_use_fla:
-                raise RuntimeError("KDA_REQUIRE_FLA=1 conflicts with KDA_USE_FLA=0")
-            if not USE_FLA_KDA:
-                raise RuntimeError(f"KDA_REQUIRE_FLA=1 but fla-core KDA import failed: {FLA_KDA_IMPORT_ERROR}")
-        if config.kda_require_gate_beta_fusion:
-            if not config.kda_fuse_gate_beta:
-                raise RuntimeError("KDA_REQUIRE_GATE_BETA_FUSION=1 conflicts with KDA_FUSE_GATE_BETA=0")
-            if not (USE_FLA_KDA and FLA_KDA_SUPPORTS_GATE_BETA_FUSION):
-                raise RuntimeError(
-                    "KDA_REQUIRE_GATE_BETA_FUSION=1 but chunk_kda does not expose the required "
-                    f"explicit API; observed signature chain: {FLA_KDA_API_SIGNATURE}"
-                )
-        if config.kda_require_disable_recompute:
-            if not config.kda_disable_internal_recompute:
-                raise RuntimeError("KDA_REQUIRE_DISABLE_RECOMPUTE=1 requires KDA_DISABLE_INTERNAL_RECOMPUTE=1")
-            if not FLA_KDA_SUPPORTS_DISABLE_RECOMPUTE:
-                raise RuntimeError("KDA_REQUIRE_DISABLE_RECOMPUTE=1 but chunk_kda lacks disable_recompute")
-        if config.fla_require_tilelang:
-            if FLA_BACKEND_DISPATCH_DISABLED:
-                raise RuntimeError("FLA_REQUIRE_TILELANG=1 conflicts with FLA_DISABLE_BACKEND_DISPATCH=1")
-            if not FLA_TILELANG_ENABLED:
-                raise RuntimeError("FLA_REQUIRE_TILELANG=1 conflicts with FLA_TILELANG=0")
-            if FLA_PACKAGE_VERSIONS.get("tilelang") is None:
-                raise RuntimeError("FLA_REQUIRE_TILELANG=1 but the tilelang distribution is not installed")
-            if not FLA_KDA_TILELANG_AVAILABLE:
-                raise RuntimeError(
-                    "FLA_REQUIRE_TILELANG=1 but FLA reports the KDA TileLang backend unavailable; "
-                    f"detail={FLA_KDA_TILELANG_ERROR!r}. Check CUDA_HOME and nvcc."
-                )
-
+    validate_te_version(actual_version=TE_VERSION if USE_TE else None)
     print(
         "Strict backend requirements: "
-        f"mixer={'gdn2' if use_gdn2 else 'kda'} | "
-        f"kda_fla={config.kda_require_fla and not use_gdn2} | "
-        f"gate_beta_fusion={config.kda_require_gate_beta_fusion and not use_gdn2} | "
-        f"tilelang={config.fla_require_tilelang and not use_gdn2} | "
+        f"mixer=gdn2 | "
         f"loss_backend={LOSS_REQUIRE_BACKEND}"
     )
     validate_rmsnorm_backend(TE_RMSNORM_BACKEND, use_te=USE_TE)
@@ -288,50 +229,6 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         config.kda_conv_backend = "torch"
     if config.kda_conv_backend not in ("fla", "dao", "torch", "auto"):
         raise RuntimeError("KDA_CONV_BACKEND must be one of: fla, dao, torch, auto")
-    if not use_gdn2:
-        if config.kda_require_fused_conv_l2norm_d128 and not config.kda_fused_conv_l2norm_d128:
-            raise RuntimeError(
-                "KDA_REQUIRE_FUSED_CONV_L2NORM_D128=1 requires KDA_FUSED_CONV_L2NORM_D128=1"
-            )
-        if config.kda_fused_conv_l2norm_d128:
-            if not USE_KDA_FUSED_CONV_L2NORM_D128:
-                raise RuntimeError(
-                    "KDA_FUSED_CONV_L2NORM_D128=1 but the operator import failed: "
-                    f"{KDA_FUSED_CONV_L2NORM_IMPORT_ERROR}"
-                )
-            expected = {
-                "block_size": 16384,
-                "n_head": 20,
-                "kda_head_dim": 128,
-                "kda_short_conv_kernel_size": 4,
-            }
-            mismatches = [
-                f"{name}={getattr(config, name)!r} (expected {value!r})"
-                for name, value in expected.items()
-                if getattr(config, name) != value
-            ]
-            if mismatches:
-                raise RuntimeError(
-                    "Fused KDA conv+L2Norm production-shape mismatch: " + "; ".join(mismatches)
-                )
-            if not str(device).startswith("cuda") or model_dtype != torch.bfloat16:
-                raise RuntimeError("Fused KDA conv+L2Norm requires CUDA BF16 training")
-            if not config.kda_use_fla or not USE_FLA_KDA:
-                raise RuntimeError("Fused KDA conv+L2Norm requires the FLA KDA core")
-            if not FLA_KDA_SUPPORTS_PRECOMPUTED_QK_NORM:
-                raise RuntimeError(
-                    "Fused KDA conv+L2Norm requires explicit FLA q_rstd_precomputed/"
-                    "k_rstd_precomputed support so FP32 KDA gradients are normalized before casting"
-                )
-            if config.kda_conv_backend not in ("dao", "auto") or not USE_CAUSAL_CONV1D:
-                raise RuntimeError(
-                    "Fused KDA conv+L2Norm backward requires KDA_CONV_BACKEND=dao/auto "
-                    "and the Dao causal-conv1d extension"
-                )
-            print(
-                "Verified fused KDA conv+L2Norm operator: "
-                f"{KDA_FUSED_CONV_L2NORM_TUNING_ID}"
-            )
     if config.mla_attention_backend not in ("flash", "sdpa", "auto"):
         raise RuntimeError("MLA_ATTENTION_BACKEND must be one of: flash, sdpa, auto")
     if config.landmark_enabled:
@@ -346,7 +243,6 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         if config.landmark_backend != "triton":
             raise RuntimeError("Production Landmark training requires LANDMARK_BACKEND=triton")
     if config.hisa_enabled:
-        from speed.landmark.hisa_training import validate_hisa_config
         validate_hisa_config(config)
 
     _gate_cfg = normalize_gated_attention_config(
@@ -393,28 +289,9 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
     if config.compile_fp8_attention_scope not in ("mla", "kda_qkv_o", "mla_kda_qkv_o", "all_attn"):
         raise RuntimeError("COMPILE_FP8_ATTENTION_SCOPE must be one of: mla, kda_qkv_o, mla_kda_qkv_o, all_attn")
     if config.mla_attention_backend == "flash" and not config.landmark_enabled:
-        if not USE_FLASH_ATTN:
-            raise RuntimeError(f"MLA_ATTENTION_BACKEND=flash requested but flash-attn is unavailable: {FLASH_ATTN_IMPORT_ERROR}")
-        mla_q_head_dim = int(config.mla_qk_nope_head_dim) + int(config.mla_qk_rope_head_dim)
-        if int(config.mla_v_head_dim) != mla_q_head_dim:
-            raise RuntimeError(
-                "MLA_ATTENTION_BACKEND=flash requires MLA_V_HEAD_DIM == "
-                f"MLA_QK_NOPE_HEAD_DIM + MLA_QK_ROPE_HEAD_DIM ({config.mla_v_head_dim} != {mla_q_head_dim})"
-            )
-    if config.kimi_linear_enabled and (not use_gdn2) and device.startswith("cuda"):
-        if config.kda_conv_backend == "fla" and not USE_FLA_CONV:
-            raise RuntimeError(f"KDA_CONV_BACKEND=fla requested but fla-core causal_conv1d is unavailable: {FLA_CONV_IMPORT_ERROR}")
-        if config.kda_conv_backend == "dao" and not USE_CAUSAL_CONV1D:
-            raise RuntimeError(f"KDA_CONV_BACKEND=dao requested but Dao causal-conv1d is unavailable: {CAUSAL_CONV1D_IMPORT_ERROR}")
-    if bool(getattr(config, "kda_disable_internal_recompute", False)) and not FLA_KDA_SUPPORTS_DISABLE_RECOMPUTE:
-        print(
-            "⚠️ KDA_DISABLE_INTERNAL_RECOMPUTE=1 requested, but installed flash-linear-attention "
-            "does not expose chunk_kda(disable_recompute=...). Keeping FLA internal recompute enabled."
-        )
-    if bool(getattr(config, "kda_fuse_gate_beta", True)) and USE_FLA_KDA and not FLA_KDA_SUPPORTS_GATE_BETA_FUSION:
-        print(
-            "⚠️ Installed flash-linear-attention lacks KDA in-kernel gate/beta fusion; "
-            "raw gate/beta are being precomputed in PyTorch. Upgrade FLA for lower memory/overhead."
+        raise RuntimeError(
+            "Non-landmark flash-attn backend is removed from main (preserved on git branch 'archive' under archive/landmark_mla_legacy/mla/backends.py; "
+            "enable LANDMARK_ENABLED=1 or use MLA_ATTENTION_BACKEND=sdpa."
         )
 
     if config.mtp_depth < 0:
@@ -454,7 +331,6 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         if not bool(config.mla_use_nope):
             raise RuntimeError("Logical-context training currently requires MLA_USE_NOPE=1")
         if bool(config.hisa_enabled):
-            from speed.landmark.hisa_training import validate_hisa_config
             validate_hisa_config(config)
         if use_torch_compile or use_cuda_graph_model:
             raise RuntimeError(
@@ -487,7 +363,6 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
             if packed_qk_dim != 64 or int(config.mla_v_head_dim) != 64:
                 raise RuntimeError("Sparse remote Landmark requires packed Q/K and V head dimensions of 64")
             if bool(config.hisa_enabled):
-                from speed.landmark.hisa_training import validate_hisa_config
                 validate_hisa_config(config)
             effective_top_m = _effective_remote_top_m(
                 config.hisa_enabled, config.hisa_block_top_m, remote_top_m
@@ -500,9 +375,6 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
                 )
             if not str(device).startswith("cuda"):
                 raise RuntimeError("Sparse remote Landmark requires DEVICE=cuda")
-            _validate_sparse_remote_cuda_once(
-                top_m=effective_top_m, route_tile=remote_route_tile
-            )
 
     if config.fp8_enabled:
         main_linear_rows = int(micro_batch_size) * int(config.block_size)
@@ -569,10 +441,10 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
             raise RuntimeError(
                 "CUDA_GRAPH_CACHE_QUANTIZED_PARAMS=1 requires TE_FP8_CACHE_WEIGHTS=1"
             )
-        if TE_VERSION != "2.17.1" or torch.cuda.get_device_capability() != (12, 0):
+        if not str(TE_VERSION or "").startswith(PINNED_TE_VERSION) or torch.cuda.get_device_capability() != (12, 0):
             raise RuntimeError(
                 "CUDA_GRAPH_CACHE_QUANTIZED_PARAMS is restricted to the validated "
-                f"TE 2.17.1 / SM120 experiment, got TE={TE_VERSION} "
+                f"TE {PINNED_TE_VERSION} / SM120 configuration, got TE={TE_VERSION} "
                 f"capability={torch.cuda.get_device_capability()}"
             )
 
@@ -664,48 +536,13 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         if bool(getattr(config, "kda_block_checkpoint", False))
         else 0
     )
-    effective_kda_gate_beta_fusion = (
-        bool(config.kda_fuse_gate_beta)
-        and USE_FLA_KDA
-        and FLA_KDA_SUPPORTS_GATE_BETA_FUSION
-        and device.startswith("cuda")
-    )
-    effective_kda_norm_gate_fusion = (
-        bool(config.kda_fuse_norm_gate)
-        and device.startswith("cuda")
-        and 0 < int(config.kda_head_dim) <= MAX_FUSED_NORM_GATE_COLS
-    )
-    effective_kda_causal_conv1d = (
-        config.kda_conv_backend in ("dao", "auto")
-        and bool(config.kda_use_causal_conv1d)
-        and USE_CAUSAL_CONV1D
-        and device.startswith("cuda")
-        and int(config.kda_short_conv_kernel_size) in (2, 3, 4)
-    )
-    effective_kda_fused_conv_l2norm = (
-        bool(getattr(config, "kda_fused_conv_l2norm_d128", False))
-        and USE_KDA_FUSED_CONV_L2NORM_D128
-        and device.startswith("cuda")
-    )
-    effective_kda_fla_conv = (
-        config.kda_conv_backend in ("fla", "auto")
-        and USE_FLA_CONV
-        and device.startswith("cuda")
-    )
-    effective_kda_conv_backend = (
-        "fla" if effective_kda_fla_conv
-        else "dao" if effective_kda_causal_conv1d
-        else "torch"
-    )
-    effective_mla_flash_attn = (
-        config.mla_attention_backend in ("flash", "auto")
-        and USE_FLASH_ATTN
-        and device.startswith("cuda")
-        and int(config.mla_v_head_dim) == int(config.mla_qk_nope_head_dim) + int(config.mla_qk_rope_head_dim)
-    )
+    effective_kda_gate_beta_fusion = False
+    effective_kda_norm_gate_fusion = False
+    effective_kda_causal_conv1d = False
+    effective_kda_fused_conv_l2norm = False
+    effective_kda_conv_backend = "gdn2_cuda_triton"
     effective_mla_attention_backend = (
-        f"landmark_{config.landmark_backend}" if config.landmark_enabled
-        else ("flash" if effective_mla_flash_attn else "sdpa")
+        f"landmark_{config.landmark_backend}" if config.landmark_enabled else "sdpa"
     )
     max_rmsnorm_dim = max(int(config.n_embd), int(config.mla_kv_rank), int(config.mla_q_rank))
     effective_rmsnorm_backend = resolve_effective_rmsnorm_backend(
@@ -801,21 +638,14 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
         f"remote_route_tile={int(getattr(config, 'landmark_remote_route_tile', 16))}"
     )
     print(
-        f"🧠 Attention: Kimi Linear hybrid={config.kimi_linear_enabled} | KDA={opts.kda_layers} | MLA={opts.mla_layers} | "
+        f"🧠 Attention: Kimi Linear hybrid={config.kimi_linear_enabled} | GDN2={opts.kda_layers} | MLA={opts.mla_layers} | "
         f"layers={config.n_layer} | n_head={config.n_head} | n_embd={config.n_embd} | "
-        f"kda_head_dim={config.kda_head_dim} | kda_conv={config.kda_short_conv_kernel_size} | kda_chunk={config.kda_chunk_size} | "
-        f"kda_conv_backend={config.kda_conv_backend} | kda_conv_effective={opts.effective_kda_conv_backend} | "
-        f"kda_dao_causal_conv1d={opts.effective_kda_causal_conv1d} | "
-        f"kda_fused_conv_l2norm={opts.effective_kda_fused_conv_l2norm} | "
-        f"kda_gate_beta_fuse={opts.effective_kda_gate_beta_fusion} | "
-        f"kda_norm_gate_fuse={opts.effective_kda_norm_gate_fusion} | "
-        f"kda_inner_recompute_disabled={bool(getattr(config, 'kda_disable_internal_recompute', False)) and FLA_KDA_SUPPORTS_DISABLE_RECOMPUTE} | "
+        f"gdn2_head_dim={config.gdn2_head_dim} | gdn2_conv={config.kda_short_conv_kernel_size} | "
         f"rmsnorm={opts.effective_rmsnorm_backend} | "
         f"activation_ckpt={config.activation_checkpoint_mode} | "
-        f"kda_block_ckpt={opts.kda_block_ckpt_layers}/{opts.kda_layers} | "
-        f"kda_ckpt_scope={config.kda_checkpoint_scope} | "
-        f"kda_block_stride={opts.kda_block_stride} | kda_block_offset={opts.kda_block_offset} | "
-        f"kda_strided_uncheckpointed={config.kda_strided_uncheckpointed} | "
+        f"gdn2_block_ckpt={opts.kda_block_ckpt_layers}/{opts.kda_layers} | "
+        f"gdn2_ckpt_scope={config.kda_checkpoint_scope} | "
+        f"gdn2_block_stride={opts.kda_block_stride} | gdn2_block_offset={opts.kda_block_offset} | "
         f"mla_attn_backend={config.mla_attention_backend} | mla_attn_effective={opts.effective_mla_attention_backend} | "
         f"landmark={config.landmark_enabled}/{config.landmark_backend}/block{config.landmark_block_size} | "
         f"chunk_real_ctx={config.training_real_context_size}/chunk_model_pos={config.block_size} | "
@@ -860,26 +690,11 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
         f"scope={config.fp8_scope} | cache_weights={config.fp8_cache_weights} | "
         f"include_mtp={config.fp8_include_mtp} | RMSNorm={opts.effective_rmsnorm_backend}"
     )
-    kda_o_memory_mode = (
-        "shared-replay" if _R26_RECOMPUTE_KDA_O_INPUT
-        else ("row-shared+column-retained" if _R28_KDA_O_WGRAD_ONLY else "private-full")
-    )
     print(
-        "🧠 R29 memory: "
-        f"MLP_q_ln={'ephemeral' if _R26_EPHEMERAL_MLP_Q_LN else 'retained'} | "
-        f"MLP_fc2={'shared-recompute' if _R26_EPHEMERAL_MLP_FC2_INPUT else 'legacy'} | "
-        f"MLA_MLP_outer_ckpt={int(_R28_MLA_MLP_OUTER_CHECKPOINT)} | "
-        f"KDA_O={kda_o_memory_mode} | "
-        f"KDA_memo_cache={24 - len(_R26_KDA_MEMO_RECOMPUTE_LAYERS)}/24/tri-packed(2080/4096) | "
-        f"FP8={'off' if not config.fp8_enabled else 'on'}"
-    )
-    print(
-        "⚡ R29 dataflow: "
-        f"wgrad_lanes={_WGRAD_LANES} | weight_prefetch={int(_R22_FP4_WEIGHT_PREFETCH)} | "
-        f"conv_bwd={'split-dqdkdv/no-dconv' if _R29_SPLIT_CONV_BWD else f'legacy-pack-BT{_BWD_BT}/W{_BWD_WARPS}'} | "
-        f"fc1_producer={'dot_scaled+bf16+silu+fp4' if _R29_FUSED_FC1_SILU_FP4 else 'legacy-cublas+quant'} | "
+        "⚡ Active dataflow: "
+        f"mixer=GDN2 | precision={'TE_FP8' if config.fp8_enabled else opts.model_dtype_label} | "
         f"muon_schedule={os.environ.get('MUON_MATRIX_SCHEDULE', 'production')}/group={R22_MUON_GROUP_SIZE}(max_min_dim={R22_MUON_GROUP_MAX_MIN_DIM}) | "
-        f"grouped_muon={'on' if R22_MUON_GROUP_SIZE > 1 else 'off'} | speculative_prefetch/BT32=off"
+        f"grouped_muon={'on' if R22_MUON_GROUP_SIZE > 1 else 'off'}"
     )
     print(
         f"🧬 Fusion islands: MLP={config.fused_mlp_enabled}:{config.fused_mlp_backend} | "
@@ -950,11 +765,9 @@ def verify_model_layout_and_contract(model: Any, config: Any, opts: TrainOptions
 def log_post_optimization_summary(
     model: Any, config: Any, opts: TrainOptions, opt_summary: dict[str, Any]
 ) -> None:
-    """Log active precision backend, HISA status, and KDA precision verification."""
-    active_precision_backend = (
-        "TE_FP8" if bool(config.fp8_enabled)
-        else ("SM120_NVFP4" if _use_sm120_fp4(config) else "BF16")
-    )
+    """Log active precision backend and HISA status."""
+    del opt_summary
+    active_precision_backend = "TE_FP8" if bool(config.fp8_enabled) else "BF16"
     padded_te_linears = int(getattr(model, "_te_fp8_padded_linear_count", 0))
     if not bool(getattr(config, "hisa_enabled", False)):
         hisa_status = "disabled"
@@ -974,18 +787,6 @@ def log_post_optimization_summary(
         f"padded_te_linears={padded_te_linears} | "
         f"HISA={hisa_status}"
     )
-    kda_precision_summary = opt_summary.get("kda_precision")
-    if not opts.use_gdn2 and kda_precision_summary is not None:
-        print(
-            "🎯 KDA precision verified: "
-            f"qkv={config.kda_precision_config.qkv_precision}({kda_precision_summary['qkv_classes']}) | "
-            f"o={config.kda_precision_config.o_precision}({kda_precision_summary['o_classes']}) | "
-            f"gate_proj={config.kda_precision_config.gate_proj_precision} | "
-            f"compute={config.kda_precision_config.compute_dtype} | "
-            f"gate={config.kda_precision_config.gate_dtype} | "
-            f"state={config.kda_precision_config.state_dtype} | "
-            f"norm={config.kda_precision_config.norm_dtype}"
-        )
 
 
 def select_loss_backend(config: Any, device: str) -> Any:
@@ -1056,10 +857,7 @@ def verify_and_log_model_stats(model: Any, config: Any, opts: TrainOptions) -> N
         "Performance backends | landmark_bwd=" + os.environ.get("LANDMARK_BWD_IMPL", "split")
         + f" | landmark_remote={remote_backend_tag}"
         + f" | cutce_dense_ignore={CUTCE_DENSE_IGNORE} | filter_eps={CUTCE_FILTER_EPS}"
-        + " | kda_logical_conv="
-        + ("fused_l2norm+split_dao_bwd" if (_KDA_LOGICAL_FUSED_CONV and config.kda_fused_conv_l2norm_d128)
-           else "dao+l2norm")
-        + f" | kda_logical_a_memo={int(_KDA_LOGICAL_A_MEMO)}"
+        + " | mixer=gdn2"
     )
     print(f"📏 Parameters: {n_params / 1e6:.2f}M")
     param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())

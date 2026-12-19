@@ -291,11 +291,45 @@ def test_pinned_triton_version_contract_and_fail_closed(monkeypatch: pytest.Monk
 
 @pytest.mark.cpu
 @pytest.mark.contract
+def test_pinned_te_version_contract_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify single-source TE 2.10.0 pin, env registry, and fail-closed version validation."""
+    from pathlib import Path
+
+    from speed.runtime.bootstrap import (
+        PINNED_TE_COMMIT,
+        PINNED_TE_TAG,
+        PINNED_TE_VERSION,
+        validate_te_version,
+    )
+
+    assert PINNED_TE_VERSION == "2.10.0"
+    assert PINNED_TE_TAG == "v2.10"
+    assert PINNED_TE_COMMIT == "769ed778341a32c8c593fda391700c0a80f65f1f"
+
+    src = Path("speed/runtime/bootstrap.py").read_text(encoding="utf-8")
+    assert src.count('"TE_REQUIRE_VERSION"') >= 2, "TE_REQUIRE_VERSION must appear in fixed and caller_overrides"
+
+    assert validate_te_version("2.10.0", actual_version="2.10.0+769ed778") == "2.10.0+769ed778"
+    assert validate_te_version("2.10.0", actual_version="2.10.0") == "2.10.0"
+    assert validate_te_version("", actual_version="2.17.1") is None
+
+    for bad_ver in ("2.9.0", "2.17.1", "2.22.0", "unknown", ""):
+        with pytest.raises(RuntimeError, match="TE_REQUIRE_VERSION"):
+            validate_te_version("2.10.0", actual_version=bad_ver)
+
+    monkeypatch.setenv("TE_REQUIRE_VERSION", "2.10.0")
+    assert validate_te_version(actual_version="2.10.0+769ed778") == "2.10.0+769ed778"
+    with pytest.raises(RuntimeError, match="TE_REQUIRE_VERSION"):
+        validate_te_version(actual_version="2.17.1")
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
 def test_mla_dkdv_qt64_default_on_pinned_triton_360_and_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify dKdV selects QT=64 on SM120 + pinned Triton 3.6.0 and fails closed under REQUIRE."""
-    from speed.landmark.triton_split import _resolve_dkdv_default_cfg, _resolve_dkdv_hoist_dp
+    from speed.mla.config import _resolve_dkdv_default_cfg, _resolve_dkdv_hoist_dp
 
     monkeypatch.delenv("MLA_DKDV_CONFIG", raising=False)
     monkeypatch.delenv("MLA_DKDV_HOIST_DP", raising=False)

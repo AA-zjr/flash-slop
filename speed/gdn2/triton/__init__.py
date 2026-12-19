@@ -34,8 +34,6 @@ from .gdn2_core import (
 _LAZY = {
     "fused_qkv_conv_silu_l2norm": ".fused_conv_norm",
     "can_fuse_qkv_conv_silu_l2norm": ".fused_conv_norm",
-    "fused_bw_sigmoid": ".fused_gates",
-    "can_fuse_bw_sigmoid": ".fused_gates",
     "apply_fused_headwise_rmsnorm_gated": ".output_fusion",
     "install_fused_gdn2_output_norm": ".output_fusion",
     "restore_eager_output_norm": ".output_fusion",

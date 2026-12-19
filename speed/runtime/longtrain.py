@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import importlib.metadata as importlib_metadata
 import json
 import os
 import signal
@@ -29,29 +30,13 @@ from speed.checkpoint import (
 )
 from speed.data import (
     DATA_SOURCE_FILES,
-    LegacyMultiSourceDataset,
     StructuredOnlinePacker,
     dataset_manifest as _dataset_manifest_signature,
     evaluate_holdout as evaluate_logical_holdout,
 )
 from speed.fp8 import FP8_SOURCE_FILES, TE_VERSION
 from speed.gdn2 import GDN2_SOURCE_FILES
-from speed.kda import (
-    FLA_PACKAGE_VERSIONS,
-    KDA_SOURCE_FILES,
-    _BWD_BT,
-    _BWD_WARPS,
-    _KDA_LOGICAL_A_MEMO,
-    _KDA_LOGICAL_FUSED_CONV,
-    _R26_KDA_MEMO_RECOMPUTE_LAYERS,
-    _R27_KDA_TRI,
-    _R27_PACK_KDA_TRI_MEMO,
-    _R29_SPLIT_CONV_BWD,
-    _R29_SPLIT_CONV_EXT,
-    _TRACKER,
-    _distribution_version,
-    reset_exact_kda_tracker,
-)
+from speed.gdn2.triton.chunk_gdn2 import FLA_PACKAGE_VERSIONS
 from speed.loop2 import (
     LOOP2_SOURCE_FILES,
     _loop_validate_resume_architecture,
@@ -61,25 +46,6 @@ from speed.loss import CUT_CE_VERSION, LOSS_SOURCE_FILES
 from speed.mla import MLA_SOURCE_FILES
 from speed.model import MODEL_SOURCE_FILES
 from speed.mtp import MTP_SOURCE_FILES
-from speed.nvfp4 import (
-    NVFP4_SOURCE_FILES,
-    _R22_FP4_WEIGHT_PREFETCH,
-    _R22_FP4_WGRAD_GEMM_ACCUM,
-    _R26_EPHEMERAL_MLP_FC2_INPUT,
-    _R26_EPHEMERAL_MLP_Q_LN,
-    _R26_RECOMPUTE_KDA_O_INPUT,
-    _R28_KDA_O_WGRAD_ONLY,
-    _R28_MLA_MLP_OUTER_CHECKPOINT,
-    _R29_FUSED_FC1_SILU_FP4,
-    _WGRAD_LANES,
-    _model_uses_gdn2,
-    _model_uses_sm120_fp4,
-    get_mlp_audit_step,
-    get_nvfp4_ext_path,
-    is_sm120_fp4_env_enabled,
-    reset_nvfp4_audit_state,
-    stage_sm120_fp4_training_state,
-)
 from speed.optim import (
     OPTIM_SOURCE_FILES,
     R22_MUON_GROUP_MAX_MIN_DIM,
@@ -91,6 +57,13 @@ from speed.rmsnorm import RMSNORM_SOURCE_FILES, TE_RMSNORM_BACKEND
 from speed.runtime import RUNTIME_SOURCE_FILES
 from speed.runtime.bootstrap import REPO_ROOT, is_long_train
 from speed.runtime.validation import TrainOptions, parse_csv_floats
+
+
+def _distribution_version(name: str) -> str | None:
+    try:
+        return importlib_metadata.version(name)
+    except importlib_metadata.PackageNotFoundError:
+        return None
 
 _LONGTRAIN_STOP_REQUESTED = False
 _LONGTRAIN_STOP_SIGNAL: int | None = None
@@ -122,35 +95,24 @@ def install_longtrain_signal_handlers() -> None:
 
 
 def capture_longtrain_runtime_state(
-    step: int, optimizer: Any, *, use_gdn2: bool = False, use_sm120_fp4: bool = True
+    step: int, optimizer: Any, *, use_gdn2: bool = True, use_sm120_fp4: bool = False
 ) -> dict[str, Any]:
-    if _TRACKER.live:
-        raise RuntimeError("cannot checkpoint with live exact-KDA memos")
-    if not use_gdn2 and use_sm120_fp4 and int(_TRACKER.optimizer_step) != int(step):
-        raise RuntimeError(
-            f"checkpoint step/tracker mismatch: step={step} tracker={_TRACKER.optimizer_step}"
-        )
+    del use_gdn2, use_sm120_fp4
     muon_diag = r17_muon_diagnostics(optimizer)
     if int(muon_diag.get("steps", -1)) != int(step):
         raise RuntimeError(
             f"checkpoint step/Muon mismatch: step={step} muon={muon_diag.get('steps')}"
         )
-    state: dict[str, Any] = {
+    return {
         "step": int(step),
-        "mlp_audit_step": get_mlp_audit_step(),
         "muon_steps": int(muon_diag["steps"]),
     }
-    if not use_gdn2 and use_sm120_fp4:
-        state["exact_kda_optimizer_step"] = int(_TRACKER.optimizer_step)
-    return state
 
 
 def restore_longtrain_runtime_step(step: int, state: dict[str, Any] | None = None) -> None:
     step = int(step)
-    reset_exact_kda_tracker(step)
-    reset_nvfp4_audit_state(step)
     if state is not None:
-        for key in ("step", "exact_kda_optimizer_step", "mlp_audit_step", "muon_steps"):
+        for key in ("step", "muon_steps"):
             if int(state.get(key, step)) != step:
                 raise RuntimeError(
                     f"long-train runtime checkpoint mismatch: {key}={state.get(key)} step={step}"
@@ -176,8 +138,6 @@ def compute_longtrain_code_sha256(repo_root: Path | None = None) -> str:
         "train.py",
         *MODEL_SOURCE_FILES,
         *RUNTIME_SOURCE_FILES,
-        *NVFP4_SOURCE_FILES,
-        *KDA_SOURCE_FILES,
         *GDN2_SOURCE_FILES,
         *FP8_SOURCE_FILES,
         *MLA_SOURCE_FILES,
@@ -191,11 +151,9 @@ def compute_longtrain_code_sha256(repo_root: Path | None = None) -> str:
         *OPTIMIZE_SOURCE_FILES,
         "speed/sbstruct_worker.py",
         "speed/training_metrics.py",
-        "speed/landmark/api.py",
+        "speed/landmark/mla_prefix.py",
+        "speed/landmark/reference.py",
         "speed/landmark/training.py",
-        "speed/landmark/triton_exact.py",
-        "speed/landmark/triton_hisa.py",
-        "speed/landmark/hisa_training.py",
     )
     return compute_code_sha256(root, rel_paths)
 
@@ -218,11 +176,11 @@ def save_training_checkpoint(
         dataset=dataset,
         checkpoint_config=checkpoint_config,
         long_train=bool(is_long_train()),
-        capture_runtime_state=lambda s, opt, raw: capture_longtrain_runtime_state(
+        capture_runtime_state=lambda s, opt, _raw: capture_longtrain_runtime_state(
             s,
             opt,
-            use_gdn2=_model_uses_gdn2(raw),
-            use_sm120_fp4=_model_uses_sm120_fp4(raw),
+            use_gdn2=True,
+            use_sm120_fp4=False,
         ),
         code_sha256=lambda: compute_longtrain_code_sha256(repo_root),
     )
@@ -236,22 +194,6 @@ def longtrain_runtime_signature(repo_root: Path | None = None) -> dict[str, Any]
     except Exception:
         triton_ver = "unknown"
 
-    ext_path = get_nvfp4_ext_path()
-    ext_hash = (
-        _sha256_file(ext_path)
-        if ext_path and os.path.isfile(ext_path)
-        else ("disabled" if not is_sm120_fp4_env_enabled() else "unavailable")
-    )
-    split_ext_path = (
-        str(getattr(_R29_SPLIT_CONV_EXT, "__file__", ""))
-        if _R29_SPLIT_CONV_EXT is not None
-        else ""
-    )
-    split_ext_hash = (
-        _sha256_file(split_ext_path)
-        if split_ext_path and os.path.isfile(split_ext_path)
-        else "disabled" if not _R29_SPLIT_CONV_BWD else "unavailable"
-    )
     return {
         "python": sys.version,
         "torch": str(torch.__version__),
@@ -260,25 +202,19 @@ def longtrain_runtime_signature(repo_root: Path | None = None) -> dict[str, Any]
         "transformer_engine": str(TE_VERSION),
         "fla_core": FLA_PACKAGE_VERSIONS.get("fla-core"),
         "flash_linear_attention": FLA_PACKAGE_VERSIONS.get("flash-linear-attention"),
-        "tilelang": FLA_PACKAGE_VERSIONS.get("tilelang"),
         "cut_cross_entropy": CUT_CE_VERSION,
         "causal_conv1d": _distribution_version("causal-conv1d"),
         "datasets": _distribution_version("datasets"),
         "pyarrow": _distribution_version("pyarrow"),
         "tokenizers": _distribution_version("tokenizers"),
-        "sm120_nvfp4_ext_path": os.path.realpath(ext_path) if ext_path else ("disabled" if not is_sm120_fp4_env_enabled() else "unavailable"),
-        "sm120_nvfp4_ext_sha256": ext_hash,
-        "r29_split_conv_ext_path": os.path.realpath(split_ext_path) if split_ext_path else ("disabled" if not _R29_SPLIT_CONV_BWD else "unavailable"),
-        "r29_split_conv_ext_sha256": split_ext_hash,
-        "r29_fc1_producer_policy": (
-            "r29-triton-dot-scaled-bm128-bn128-bk256-bf16-boundary-silu-row-nvfp4-v1"
-            if _R29_FUSED_FC1_SILU_FP4
-            else "disabled"
-        ),
+        "sm120_nvfp4_ext_path": "disabled",
+        "sm120_nvfp4_ext_sha256": "disabled",
+        "r29_split_conv_ext_path": "disabled",
+        "r29_split_conv_ext_sha256": "disabled",
+        "r29_fc1_producer_policy": "disabled",
         "landmark_training_sha256": _sha256_file(str(root / "speed" / "landmark" / "training.py")),
-        "landmark_triton_exact_sha256": _sha256_file(str(root / "speed" / "landmark" / "triton_exact.py")),
-        "landmark_triton_hisa_sha256": _sha256_file(str(root / "speed" / "landmark" / "triton_hisa.py")),
-        "landmark_hisa_training_sha256": _sha256_file(str(root / "speed" / "landmark" / "hisa_training.py")),
+        "landmark_mla_prefix_sha256": _sha256_file(str(root / "speed" / "landmark" / "mla_prefix.py")),
+        "mla_fused_pipeline_sha256": _sha256_file(str(root / "speed" / "mla" / "fused_pipeline.py")),
         "train_sha256": _sha256_file(str(root / "train.py")),
         "hisa_enabled": os.environ.get("HISA_ENABLED", "1") == "1",
         "hisa_block_top_m": int(os.environ.get("HISA_BLOCK_TOP_M", "32")),
@@ -314,14 +250,9 @@ def resume_or_warmstart(
         optimizer.load_state_dict(resume_ckpt["opt"])
         start_step = int(resume_ckpt["step"])
         if long_train and schema >= LONGTRAIN_BACKEND_STATE_SCHEMA:
-            stage_sm120_fp4_training_state(model, resume_ckpt["fp4_runtime"])
             restore_longtrain_runtime_step(start_step, resume_ckpt.get("runtime_state"))
         elif long_train:
             restore_longtrain_runtime_step(start_step, None)
-            print(
-                "⚠️ Legacy long-train resume: FP4 delayed-amax/SR state starts fresh; "
-                "this migration is not bit-exact."
-            )
         print(f"🔄 Resumed from {checkpoint_path} at step {start_step} schema={schema}")
         append_longtrain_metric({
             "event": "resume",
@@ -377,26 +308,14 @@ def resolve_data_and_holdout(config: Any, opts: TrainOptions) -> DataSourcesSpec
     )
     raw_source_weights: list[float] | None = None
     if raw_mode:
-        sources = [
-            "/mnt/D/data/stack-v3",
-            "/mnt/D/data/fineweb-edu-ms-200B/sample/350BT",
-            "/mnt/D/data/raw/Nemotron-CC-Math-v1/4plus_MIND",
-            "/mnt/D/data/raw/finemath/finemath-3plus",
-            "/mnt/D/data/raw/pes2o/data/v3",
-            "/mnt/D/data/raw/wikipedia/snapshots/master/20231101.en",
-        ]
-        missing = [p for p in sources if not os.path.isdir(p)]
-        if missing:
-            raise RuntimeError(f"RAW_DATA_SOURCES directories missing: {missing}")
-        raw_source_weights = [0.20, 0.45, 0.125, 0.125, 0.07, 0.03]
-        print(f"Training data: RAW multi-source mode ({len(sources)} datasets, RAW_DATA_SOURCES=1)")
-        for p in sources:
-            print(f"  - {p}")
-    else:
-        if not os.path.isdir(structured_data_path):
-            raise RuntimeError(f"STRUCTURED_DATA_PATH does not exist: {structured_data_path}")
-        sources = [structured_data_path]
-        print(f"Training data: SBSTRUCT1={structured_data_path}")
+        raise RuntimeError(
+            "RAW_DATA_SOURCES=1 (LegacyMultiSourceDataset) is archived under "
+            "archive/data_legacy/raw.py; use SBSTRUCT1 structured data."
+        )
+    if not os.path.isdir(structured_data_path):
+        raise RuntimeError(f"STRUCTURED_DATA_PATH does not exist: {structured_data_path}")
+    sources = [structured_data_path]
+    print(f"Training data: SBSTRUCT1={structured_data_path}")
 
     validation_path = os.environ.get("LONG_TRAIN_VALIDATION_PATH", "").strip()
     if validation_path and raw_mode:
@@ -494,29 +413,10 @@ def build_full_checkpoint_config(
         "bnb_min_8bit_size": int(config.bnb_min_8bit_size),
         "r22_muon_group_size": int(R22_MUON_GROUP_SIZE),
         "r22_muon_group_max_min_dim": int(R22_MUON_GROUP_MAX_MIN_DIM),
-        "r22_fp4_wgrad_lanes": int(_WGRAD_LANES),
-        "r22_fp4_weight_prefetch": bool(_R22_FP4_WEIGHT_PREFETCH),
-        "r22_fp4_wgrad_gemm_accum": bool(_R22_FP4_WGRAD_GEMM_ACCUM),
-        "r22_kda_conv_pack_bt": int(_BWD_BT),
-        "r22_kda_conv_pack_warps": int(_BWD_WARPS),
-        "r26_ephemeral_mlp_q_ln": bool(_R26_EPHEMERAL_MLP_Q_LN),
-        "r26_ephemeral_mlp_fc2_input": bool(_R26_EPHEMERAL_MLP_FC2_INPUT),
-        "r26_recompute_kda_o_input": bool(_R26_RECOMPUTE_KDA_O_INPUT),
-        "r28_kda_o_wgrad_only": bool(_R28_KDA_O_WGRAD_ONLY),
-        "r28_mla_mlp_outer_checkpoint": bool(_R28_MLA_MLP_OUTER_CHECKPOINT),
-        "r29_split_conv_bwd": bool(_R29_SPLIT_CONV_BWD),
-        "r29_fused_fc1_silu_fp4": bool(_R29_FUSED_FC1_SILU_FP4),
-        "r26_kda_memo_recompute_layers": tuple(sorted(_R26_KDA_MEMO_RECOMPUTE_LAYERS)),
-        "r27_kda_triangle_memo": bool(_R27_PACK_KDA_TRI_MEMO),
-        "r27_kda_triangle_values": int(_R27_KDA_TRI),
-        "kda_precision": config.kda_precision_config.to_dict(),
+        "kda_mixer": str(getattr(config, "kda_mixer", "gdn2")),
         "fp8_enabled": bool(config.fp8_enabled),
         "long_train_exact_data": True,
-        "data_pipeline": (
-            LegacyMultiSourceDataset.PIPELINE_ID
-            if data_spec.raw_mode
-            else StructuredOnlinePacker.PIPELINE_ID
-        ),
+        "data_pipeline": StructuredOnlinePacker.PIPELINE_ID,
     }
     data_pipeline_seed = int(os.environ.get("LONG_TRAIN_DATA_SEED", os.environ.get("SEED", "42")))
     checkpoint_config["training"]["data_pipeline_seed"] = int(data_pipeline_seed)
@@ -595,8 +495,7 @@ def log_longtrain_run_start(
             "hisa_enabled": bool(config.hisa_enabled),
             "hisa_block_top_m": int(config.hisa_block_top_m),
             "hisa_token_top_k": int(config.hisa_token_top_k),
-            "kda_logical_fused_conv": bool(_KDA_LOGICAL_FUSED_CONV),
-            "kda_logical_a_memo": bool(_KDA_LOGICAL_A_MEMO),
+            "kda_mixer": str(getattr(config, "kda_mixer", "gdn2")),
             "step_timing": os.environ.get("STEP_TIMING", "0") == "1",
             "model_warmstart": os.environ.get("MODEL_WARMSTART", "").strip() or None,
             "holdout_validation": data_spec.validation_info,

@@ -174,7 +174,7 @@ def test_gdn2_block_fp8_residual_passthrough_parity() -> None:
     require_triton()
     require_te()
 
-    from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 
     from speed.fp8.converter import apply_fp8_training_if_enabled
     from speed.fp8.runtime import (

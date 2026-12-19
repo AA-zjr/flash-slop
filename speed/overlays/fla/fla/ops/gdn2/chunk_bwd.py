@@ -52,11 +52,6 @@ from fla.ops.gdn2.chunk_intra import (
     chunk_gdn2_bwd_intra_gate_fused,
 )
 from fla.ops.gdn2.wy_fast import recompute_w_u_fwd_gdn2
-from fla.ops.gdn2.wy_intra_gate_tilelang import (
-    can_skip_v_new_for_tilelang_wy_intra,
-    can_use_tilelang_wy_intra_fused,
-    run_tilelang_wy_intra_gate_bwd_into,
-)
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv
 from fla.ops.kda.gate import kda_gate_bwd, kda_gate_chunk_cumsum
 try:
@@ -1077,30 +1072,7 @@ def chunk_gdn2_bwd(
         except Exception:
             _cuda_bwd_skips_v_new = False
 
-    _tl_bwd_skips_v_new = bool(
-        _cuda_bwd_skips_v_new
-        or (
-            chunk_indices is None
-            and can_skip_v_new_for_tilelang_wy_intra(
-                q=q,
-                k=k,
-                v=v,
-                b=b,
-                w_gate=w_gate,
-                g_org=g_org,
-                A_log=A_log,
-                dt_bias=dt_bias,
-                cu_seqlens=cu_seqlens,
-                BT=chunk_size,
-                K=q.shape[-1],
-                V=v.shape[-1],
-                state_v_first=state_v_first,
-                safe_gate=safe_gate,
-                use_gate_in_kernel=use_gate_in_kernel,
-                cp_context=cp_context,
-            )
-        )
-    )
+    _tl_bwd_skips_v_new = bool(_cuda_bwd_skips_v_new)
 
     if not disable_recompute:
         need_g = (g is None) and bool(use_gate_in_kernel)
@@ -1761,94 +1733,6 @@ def chunk_gdn2_bwd(
         )
         _inter_dtype = torch.bfloat16 if _use_bf16_inter else torch.float32
 
-        _use_tl_fused, _tl_fused_reason = can_use_tilelang_wy_intra_fused(
-            q=q,
-            k=k,
-            v=v,
-            v_new=v_new,
-            b=b,
-            w_gate=w_gate,
-            u_wy=u_wy,
-            w_wy=w_wy,
-            g_org=g_org,
-            Akk=Akk,
-            h=h,
-            do=do,
-            dh=dh,
-            dv=dv,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            cu_seqlens=cu_seqlens,
-            BT=chunk_size,
-            K=q.shape[-1],
-            V=v.shape[-1],
-            state_v_first=state_v_first,
-            safe_gate=safe_gate,
-            inter_dtype=_inter_dtype,
-            dA_dtype=dA_dtype,
-        )
-        if _use_tl_fused:
-            B_sz, T_len, H_sz, K_sz = q.shape
-            V_sz = v.shape[-1]
-            NT_sz = triton.cdiv(T_len, chunk_size)
-            dv2 = torch.empty_like(v)
-            dw = torch.empty((B_sz, T_len, H_sz, V_sz), device=w_gate.device, dtype=w_gate.dtype)
-            dq2 = torch.empty_like(q)
-            dk2 = torch.empty_like(k)
-            db2 = torch.empty((B_sz, T_len, H_sz, K_sz), device=b.device, dtype=b.dtype)
-            dg_out = torch.empty_like(g_org)
-            dA_partial = A_log.new_empty((B_sz, 1, NT_sz, H_sz), dtype=torch.float32)
-            dbias_partial = (
-                dt_bias.new_empty((B_sz * NT_sz, H_sz * K_sz), dtype=torch.float32)
-                if dt_bias is not None
-                else None
-            )
-            run_tilelang_wy_intra_gate_bwd_into(
-                q=q,
-                k=k,
-                v=v,
-                v_new=v_new,
-                b=(_get_b_guarded() if _beta_guard else b),
-                w_gate=w_gate,
-                u_wy=u_wy,
-                w_wy=w_wy,
-                g_org=g_org,
-                Akk=Akk,
-                h=h,
-                do=do,
-                dh=dh,
-                dv=dv,
-                A_log=A_log,
-                dt_bias=dt_bias,
-                dv2=dv2,
-                dw=dw,
-                dq2=dq2,
-                dk2=dk2,
-                db2=db2,
-                dg_out=dg_out,
-                dA_partial=dA_partial,
-                dbias_partial=dbias_partial,
-                scale=scale,
-                lower_bound=lower_bound,
-                b_scale=b_scale,
-                BT=chunk_size,
-                fuse_bw_sigmoid=_fuse_b_sigmoid,
-                fuse_w_sigmoid=_fuse_w_sigmoid,
-            )
-            dA_log, dt_bias_grad = _reduce_da_dbias(dA_partial, dbias_partial, A_log, dt_bias)
-            _GDN2_BWD_STATS["wy_intra_tilelang_fused_hits"] += 1
-            _GDN2_BWD_STATS["wy_bf16_intermediate_hits"] += 1
-            _GDN2_BWD_STATS["wy_factored_hits"] += 1
-            _GDN2_BWD_STATS["bwd_fuse_dav_hits"] += 1
-            if _fuse_b_sigmoid or _fuse_w_sigmoid:
-                _GDN2_BWD_STATS["wy_bw_sigmoid_fused_hits"] += 1
-                _GDN2_INTRA_STATS["bwd_bw_sigmoid_fused_hits"] += 1
-            _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
-            _GDN2_INTRA_STATS["bwd_intra_gate_dqkg_hits"] += 1
-            _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
-            return _finish_beta_guard_fallback(dq2, dk2, dv2, db2, dw, dg_out, dh0, dA_log, dt_bias_grad)
-
-        _GDN2_BWD_STATS["wy_intra_tilelang_fused_fallbacks"] += 1
         if v_new is None:
             # Fail-safe recovery if caller skipped v_new in forward but later disabled TileLang bwd.
             _, v_new, _ = chunk_gated_delta_rule_fwd_h(

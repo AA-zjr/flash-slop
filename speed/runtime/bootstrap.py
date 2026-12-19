@@ -20,6 +20,9 @@ from pathlib import Path
 LONG_TRAIN: bool = os.environ.get("LONG_TRAIN", "0") == "1"
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 PINNED_TRITON_VERSION: str = "3.6.0"
+PINNED_TE_VERSION: str = "2.10.0"
+PINNED_TE_TAG: str = "v2.10"
+PINNED_TE_COMMIT: str = "769ed778341a32c8c593fda391700c0a80f65f1f"
 
 
 def validate_triton_version(
@@ -52,6 +55,55 @@ def validate_triton_version(
         raise RuntimeError(
             f"TRITON_REQUIRE_VERSION={expected!r}, but installed triton={actual!r}. "
             f"Pin triton=={expected} or explicitly pass TRITON_REQUIRE_VERSION='' to bypass."
+        )
+    return actual
+
+
+def validate_te_version(
+    expected_version: str | None = None,
+    *,
+    actual_version: str | None = None,
+) -> str | None:
+    """Fail closed when TE_REQUIRE_VERSION is set and does not match installed Transformer Engine."""
+    expected = (
+        os.environ.get("TE_REQUIRE_VERSION", "").strip()
+        if expected_version is None
+        else str(expected_version).strip()
+    )
+    if not expected:
+        return None
+    if actual_version is None:
+        actual = ""
+        for dist_name in (
+            "transformer-engine",
+            "transformer-engine-cu12",
+            "transformer-engine-torch",
+        ):
+            try:
+                actual = str(importlib_metadata.version(dist_name)).strip()
+                if actual:
+                    break
+            except importlib_metadata.PackageNotFoundError:
+                continue
+        if not actual:
+            try:
+                import transformer_engine as _te_pkg  # type: ignore[import-not-found]
+                actual = str(getattr(_te_pkg, "__version__", "")).strip()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"TE_REQUIRE_VERSION={expected!r}, but transformer_engine import failed: {exc!r}. "
+                    f"Build/install TransformerEngine {PINNED_TE_TAG} ({PINNED_TE_COMMIT[:8]}) "
+                    "or set TE_REQUIRE_VERSION='' to bypass."
+                ) from exc
+    else:
+        actual = str(actual_version).strip()
+    actual_norm = actual.split("+", 1)[0].strip()
+    expected_norm = expected.split("+", 1)[0].strip()
+    if not actual_norm or actual_norm != expected_norm:
+        raise RuntimeError(
+            f"TE_REQUIRE_VERSION={expected!r}, but installed transformer_engine={actual!r}. "
+            f"Pin TransformerEngine {PINNED_TE_TAG} ({PINNED_TE_COMMIT[:8]}) "
+            "or explicitly pass TE_REQUIRE_VERSION='' to bypass."
         )
     return actual
 
@@ -182,141 +234,26 @@ def apply_production_defaults(root: Path | None = None) -> None:
 
     mode = os.environ.get("KDA_MODE", "r29_fused")
     os.environ["KDA_MODE"] = mode
-    if mode == "wgrad2_muon":
-        print(
-            "⚠️ R29.1 train.py is running under legacy KDA_MODE=wgrad2_muon; "
-            "the R29 split-conv and fused-FC1 kernels are disabled in this mode. "
-            "Use the full R29.1 train.sh (KDA_MODE=r29_fused) for the new operators."
-        )
-
-    mode_profiles: dict[str, dict[str, str]] = {
-        "baseline": {
-            "SM120_FP4_WGRAD_LANES": "1",
-            "MUON_MATRIX_SCHEDULE": "production",
-            "R22_MUON_GROUP_SIZE": "1",
-            "KDA_FUSED_CONV_PACK_BT": "16",
-            "KDA_FUSED_CONV_PACK_WARPS": "1",
-            "R22_FP4_WEIGHT_PREFETCH": "0",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
-            "R29_SPLIT_CONV_BWD": "0",
-            "R29_FUSED_FC1_SILU_FP4": "0",
-        },
-        "wgrad2": {
-            "SM120_FP4_WGRAD_LANES": "2",
-            "MUON_MATRIX_SCHEDULE": "production",
-            "R22_MUON_GROUP_SIZE": "1",
-            "KDA_FUSED_CONV_PACK_BT": "16",
-            "KDA_FUSED_CONV_PACK_WARPS": "1",
-            "R22_FP4_WEIGHT_PREFETCH": "0",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
-            "R29_SPLIT_CONV_BWD": "0",
-            "R29_FUSED_FC1_SILU_FP4": "0",
-        },
-        "wgrad2_muon": {
-            "SM120_FP4_WGRAD_LANES": "2",
-            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
-            "R22_MUON_GROUP_SIZE": "1",
-            "KDA_FUSED_CONV_PACK_BT": "16",
-            "KDA_FUSED_CONV_PACK_WARPS": "1",
-            "R22_FP4_WEIGHT_PREFETCH": "0",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
-            "R29_SPLIT_CONV_BWD": "0",
-            "R29_FUSED_FC1_SILU_FP4": "0",
-        },
-        "r27_positive": {
-            "SM120_FP4_WGRAD_LANES": "2",
-            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
-            "R22_MUON_GROUP_SIZE": "1",
-            "KDA_FUSED_CONV_PACK_BT": "16",
-            "KDA_FUSED_CONV_PACK_WARPS": "1",
-            "R22_FP4_WEIGHT_PREFETCH": "0",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
-            "R29_SPLIT_CONV_BWD": "0",
-            "R29_FUSED_FC1_SILU_FP4": "0",
-        },
-        "r28_positive": {
-            "SM120_FP4_WGRAD_LANES": "2",
-            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
-            "R22_MUON_GROUP_SIZE": "1",
-            "KDA_FUSED_CONV_PACK_BT": "16",
-            "KDA_FUSED_CONV_PACK_WARPS": "1",
-            "R22_FP4_WEIGHT_PREFETCH": "0",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
-            "R29_SPLIT_CONV_BWD": "0",
-            "R29_FUSED_FC1_SILU_FP4": "0",
-        },
-        "r29_fused": {
-            "SM120_FP4_WGRAD_LANES": "2",
-            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
-            "R22_MUON_GROUP_SIZE": "4",
-            "KDA_FUSED_CONV_PACK_BT": "32",
-            "KDA_FUSED_CONV_PACK_WARPS": "4",
-            "R22_FP4_WEIGHT_PREFETCH": "1",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "1",
-            "R29_SPLIT_CONV_BWD": "1",
-            "R29_FUSED_FC1_SILU_FP4": "1",
-        },
-        "r29_ab_legacy_conv": {
-            "SM120_FP4_WGRAD_LANES": "2",
-            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
-            "R22_MUON_GROUP_SIZE": "1",
-            "KDA_FUSED_CONV_PACK_BT": "16",
-            "KDA_FUSED_CONV_PACK_WARPS": "1",
-            "R22_FP4_WEIGHT_PREFETCH": "0",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
-            "R29_SPLIT_CONV_BWD": "0",
-            "R29_FUSED_FC1_SILU_FP4": "1",
-        },
-        "r29_ab_legacy_fc1": {
-            "SM120_FP4_WGRAD_LANES": "2",
-            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
-            "R22_MUON_GROUP_SIZE": "1",
-            "KDA_FUSED_CONV_PACK_BT": "16",
-            "KDA_FUSED_CONV_PACK_WARPS": "1",
-            "R22_FP4_WEIGHT_PREFETCH": "0",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
-            "R29_SPLIT_CONV_BWD": "1",
-            "R29_FUSED_FC1_SILU_FP4": "0",
-        },
-        "memory_perf": {
-            "SM120_FP4_WGRAD_LANES": "2",
-            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
-            "R22_MUON_GROUP_SIZE": "1",
-            "KDA_FUSED_CONV_PACK_BT": "16",
-            "KDA_FUSED_CONV_PACK_WARPS": "1",
-            "R22_FP4_WEIGHT_PREFETCH": "0",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
-            "R29_SPLIT_CONV_BWD": "0",
-            "R29_FUSED_FC1_SILU_FP4": "0",
-        },
-        "extreme": {
-            "SM120_FP4_WGRAD_LANES": "2",
-            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
-            "R22_MUON_GROUP_SIZE": "4",
-            "KDA_FUSED_CONV_PACK_BT": "32",
-            "KDA_FUSED_CONV_PACK_WARPS": "4",
-            "R22_FP4_WEIGHT_PREFETCH": "1",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "0",
-            "R29_SPLIT_CONV_BWD": "0",
-            "R29_FUSED_FC1_SILU_FP4": "0",
-        },
-        "extreme_accum": {
-            "SM120_FP4_WGRAD_LANES": "2",
-            "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
-            "R22_MUON_GROUP_SIZE": "4",
-            "KDA_FUSED_CONV_PACK_BT": "32",
-            "KDA_FUSED_CONV_PACK_WARPS": "4",
-            "R22_FP4_WEIGHT_PREFETCH": "1",
-            "R22_FP4_WGRAD_GEMM_ACCUM": "1",
-            "R29_SPLIT_CONV_BWD": "0",
-            "R29_FUSED_FC1_SILU_FP4": "0",
-        },
+    _mode_muon_profiles: dict[str, tuple[str, str]] = {
+        "baseline": ("production", "1"),
+        "wgrad2": ("production", "1"),
+        "wgrad2_muon": ("ns_cost_desc", "1"),
+        "r27_positive": ("ns_cost_desc", "1"),
+        "r28_positive": ("ns_cost_desc", "1"),
+        "r29_fused": ("ns_cost_desc", "4"),
+        "r29_ab_legacy_conv": ("ns_cost_desc", "1"),
+        "r29_ab_legacy_fc1": ("ns_cost_desc", "1"),
+        "memory_perf": ("ns_cost_desc", "1"),
+        "extreme": ("ns_cost_desc", "4"),
+        "extreme_accum": ("ns_cost_desc", "4"),
     }
-    if mode not in mode_profiles:
+    if mode not in _mode_muon_profiles:
         raise RuntimeError(
-            "KDA_MODE must be baseline|wgrad2|wgrad2_muon|r27_positive|r28_positive|r29_fused|r29_ab_legacy_conv|r29_ab_legacy_fc1|memory_perf|extreme|extreme_accum; "
-            f"got {mode!r}"
+            "KDA_MODE must be one of "
+            + "|".join(_mode_muon_profiles)
+            + f"; got {mode!r}"
         )
+    muon_schedule_default, muon_group_default = _mode_muon_profiles[mode]
 
     fp8_env_raw = os.environ.get("FP8_ENABLED")
     sm120_env_raw = os.environ.get("SM120_FP4_ENABLED")
@@ -345,21 +282,6 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "N_HEAD": "20",
         "KDA_HEAD_DIM": "128",
         "VOCAB_SIZE": "65536",
-        "SM120_FP4_SHARED_GRAD_SCRATCH": "1",
-        "SM120_FP4_SHARED_RECOMPUTE_FC2": "1",
-        "SM120_FP4_MANUAL_GRAD_ACCUMULATION": "1",
-        "SM120_FP4_PARALLEL_WGRAD": "1",
-        "SM120_FP4_KDA_QKV": "1",
-        "SM120_FP4_KDA_O": "1",
-        "R26_EPHEMERAL_MLP_Q_LN": "1",
-        "R26_EPHEMERAL_MLP_FC2_INPUT": "1",
-        "R26_RECOMPUTE_KDA_O_INPUT": "0",
-        "R28_KDA_O_WGRAD_ONLY": "1",
-        "R28_MLA_MLP_OUTER_CHECKPOINT": "0",
-        "R29_SPLIT_CONV_BWD": "0",
-        "R29_FUSED_FC1_SILU_FP4": "0",
-        "R26_KDA_MEMO_RECOMPUTE_LAYERS": "",
-        "R27_PACK_KDA_TRI_MEMO": "1",
         "CHECKPOINT_USE_REENTRANT": "0",
         "CHECKPOINT_PRESERVE_RNG_STATE": "0",
         "CHECKPOINT_DETERMINISM_CHECK": "none",
@@ -502,10 +424,6 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "GDN2_SAVE_B_GUARDED_H_ONLY": "1",
         "GDN2_FUSED_RMSNORM_FP8_NOG": "1",
         "GDN2_CONV_PACK_QK2": "1",
-        "GDN2_TILELANG_WY_INTRA_FUSED": "auto",
-        "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED": "0",
-        "GDN2_TILELANG_CONV_NORM": "auto",
-        "GDN2_REQUIRE_TILELANG_CONV_NORM": "0",
         "GDN2_CUDA_CONV_NORM_BWD": "auto",
         "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": "0",
         "GDN2_CUDA_PTXAS_VERBOSE": "0",
@@ -556,37 +474,25 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "KDA_FUSE_NORM_GATE": "1",
         "KDA_NORM_GATE_BWD_SPLIT_REDUCTION": "1",
         "KDA_NORM_GATE_BWD_HIERARCHICAL": "1",
-        "KDA_DISABLE_INTERNAL_RECOMPUTE": "1",
-        "KDA_REQUIRE_DISABLE_RECOMPUTE": "1",
+        "KDA_DISABLE_INTERNAL_RECOMPUTE": "0",
+        "KDA_REQUIRE_DISABLE_RECOMPUTE": "0",
         "KDA_DELTA_FORCE_BV": "0" if is_gdn2_mixer else "16",
-        "KDA_REQUIRE_DELTA_BV16": "0" if is_gdn2_mixer else "1",
         "KDA_RTX5090_STATIC": "0" if is_gdn2_mixer else "1",
-        "KDA_REQUIRE_RTX5090_POLICY": "0" if is_gdn2_mixer else "1",
         "KDA_DELTA_BWD_D128_STAGES": "0" if is_gdn2_mixer else "2",
         "KDA_GLA_FWD_D128_EMPTY_OUTPUT": "0" if is_gdn2_mixer else "1",
         "KDA_FUSED_GATE_CUMSUM_BWD_D128": "0" if is_gdn2_mixer else "1",
         "KDA_FUSED_GATE_CUMSUM_BWD_D128_BS": "32",
         "KDA_FUSED_GATE_CUMSUM_BWD_D128_WARPS": "4",
-        "KDA_INTRA_BWD_D128_BK": "0" if is_gdn2_mixer else "64",
-        "KDA_TILELANG_WY_D128_BK": "32",
-        "KDA_TILELANG_WY_D128_BV": "64",
-        "KDA_TILELANG_WY_D128_WARPS": "8",
         "KDA_DELTA_FWD_D128_WARPS": "0" if is_gdn2_mixer else "4",
         "KDA_FUSED_CONV_L2NORM_D128": "1",
         "KDA_REQUIRE_FUSED_CONV_L2NORM_D128": "1",
-        "KDA_LOGICAL_FUSED_CONV": "1",
-        "KDA_LOGICAL_A_MEMO": "0",
-        "FLA_TILELANG": "1",
-        "FLA_REQUIRE_TILELANG": "1",
         "FLA_USE_TMA": "0",
-        "FLA_DISABLE_BACKEND_DISPATCH": "0",
         "FLA_BACKEND_LOG": "1",
         "KDA_REQUIRE_FLA": "1",
         "KDA_REQUIRE_GATE_BETA_FUSION": "1",
         "FLA_REQUIRE_VERSION": "0.5.1",
         "TRITON_REQUIRE_VERSION": PINNED_TRITON_VERSION,
-        "CUTCE_BLOCKMAX_AB_MODE": "1",
-        "CUTCE_SM120_BLOCKMAX_PREFILTER": "1",
+        "TE_REQUIRE_VERSION": "",
         "CUTCE_REQUIRE_SM120_STATIC": "0",
         "CUTCE_ALLOW_LEGACY_OVERLAY": "0",
         "CUTCE_REQUIRED_SM120_TUNING_ID": "rtx5090-b16384-v128256-d1280-bf16-v2",
@@ -605,9 +511,8 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "LOSS_VALIDATION_ATOL": "0.05",
         "LOSS_VALIDATION_RTOL": "0.01",
         "LOSS_SANITY_MAX": "50.0",
-        "FLASH_ATTN_REQUIRE_SM120_TUNE": "0",
         "FP8_ENABLED": "1" if fp8_default_on else "0",
-        "SM120_FP4_ENABLED": "0" if fp8_default_on else "1",
+        "SM120_FP4_ENABLED": "0",
         "FP8_MLP_CHECKPOINT": "auto",
         "FP8_MLP_COMPRESS_ACT": "1",
         "FP8_MLP_FUSE_RESIDUAL_ADD": "1",
@@ -641,24 +546,13 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "COMPILE_DENSE_MLP": "0",
         "COMPILE_TE_ATTENTION_LINEARS": "0",
         "NVTE_TORCH_COMPILE": "0",
-        "MUON_COMPILE": "0",
-        "MUON_NS_DTYPE": "bf16",
-        "MUON_LR": "0.01",
-        "MUON_MOMENTUM": "0.95",
-        "MUON_NS_STEPS": "5",
-        "MUON_NESTEROV": "1",
-        "MUON_WEIGHT_DECAY": "0.0",
-        "MUON_AUX_WEIGHT_DECAY": "0.0",
-        "LEARNING_RATE": "1e-4",
-        "MIN_LR": "1e-5",
-        "WARMUP_STEPS": "10",
-        "BNB_MIN_8BIT_SIZE": "4096",
+        "R22_MUON_GROUP_SIZE": muon_group_default,
         "R22_MUON_GROUP_MAX_MIN_DIM": "640",
         "MUON_TRITON_FUSED": "1",
         "MUON_REQUIRE_TRITON_FUSED": "0",
         "MUON_NS_ALGO": "turbo_aol",
         "MUON_TURBO_STEPS": "auto",
-        "MUON_MATRIX_SCHEDULE": "ns_cost_desc",
+        "MUON_MATRIX_SCHEDULE": muon_schedule_default,
         "GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE": "0",
         "KDA_STRICT_AUDIT": "0",
         "KDA_RUNTIME_FILE_VERIFY": "0",
@@ -676,11 +570,9 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "SEED": "1234",
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "KDA_D128_OVERLAY": str(speed / "overlays" / "fla"),
     }
     fixed.update(LOCKED_OPTIMIZER_ENV)
     fixed.update(LOCKED_MTP_ENV)
-    fixed.update(mode_profiles[mode])
 
     fixed.setdefault("STRUCTURED_DATA_PATH", resolve_default_structured_data_path(resolved_root))
 
@@ -695,19 +587,18 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "LOSS_BACKEND", "FUSED_CHUNKED_CE_CHUNK_SIZE", "FUSED_CHUNKED_CE_REQUIRE_TRITON",
         "FUSED_CHUNKED_CE_FP8", "FUSED_CHUNKED_CE_REQUIRE_FP8", "CUTCE_FUSE_MAIN_MTP",
         "CUTCE_ZERO_SPILL", "CUTCE_REQUIRE_ZERO_SPILL",
-        "CUTCE_FILTER_EPS", "CUTCE_REQUIRE_SM120_STATIC", "CUTCE_SM120_BLOCKMAX_PREFILTER",
-        "CUTCE_BLOCKMAX_AB_MODE", "CUTCE_DISABLE_OVERLAY", "CUTCE_USE_OVERLAY",
+        "CUTCE_FILTER_EPS", "CUTCE_REQUIRE_SM120_STATIC",
+        "CUTCE_DISABLE_OVERLAY", "CUTCE_USE_OVERLAY",
         "CUTCE_ALLOW_LEGACY_OVERLAY",
         "HISA_ENABLED", "HISA_BLOCK_TOP_M", "HISA_TOKEN_TOP_K",
         "GDN2_SAFE_GATE", "GDN2_GATE_LOWER_BOUND", "GDN2_BETA_GUARD", "GDN2_BETA_GUARD_MARGIN", "GDN2_REQUIRE_FLA",
-        "KDA_LOGICAL_FUSED_CONV", "KDA_LOGICAL_A_MEMO",
         "R22_MUON_GROUP_SIZE", "R22_MUON_GROUP_MAX_MIN_DIM",
         "MUON_TRITON_FUSED", "MUON_REQUIRE_TRITON_FUSED",
         "MUON_NS_ALGO", "MUON_TURBO_STEPS", "MUON_MATRIX_SCHEDULE",
         "GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE", "MTP_CHECKPOINT_BLOCK",
-        "FLA_TILELANG", "FLA_REQUIRE_TILELANG", "FLA_REQUIRE_VERSION", "TRITON_REQUIRE_VERSION", "FLA_DISABLE_BACKEND_DISPATCH",
+        "FLA_REQUIRE_VERSION", "TRITON_REQUIRE_VERSION", "RMSNORM_BACKEND",
         "FUSED_MLP",
-        "SM120_FP4_PARALLEL_WGRAD", "CUDA_GRAPH_MODEL",
+        "CUDA_GRAPH_MODEL",
         "FP8_ENABLED", "FP8_SCOPE", "FP8_INCLUDE_MTP", "FP8_MLP_CHECKPOINT",
         "FP8_MLP_COMPRESS_ACT", "FP8_MLP_FUSE_RESIDUAL_ADD", "FP8_MLP_FUSE_RESIDUAL_OUT",
         "RESIDUAL_GRAD_PASSTHROUGH", "REQUIRE_RESIDUAL_GRAD_PASSTHROUGH",
@@ -718,10 +609,10 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "MLA_FUSED_REMOTE_ROUTER", "MLA_REQUIRE_FUSED_REMOTE_ROUTER",
         "MLA_FP8_FUSED_PIPELINE", "MLA_REQUIRE_FP8_FUSED_PIPELINE",
         "MLA_FUSE_IN_NORM", "MLA_SLIM_SAVED_ACT",
+        "TE_REQUIRE_VERSION",
         "TE_FP8_RECIPE", "TE_FP8_FORMAT", "TE_FP8_MARGIN", "TE_FP8_AMAX_HISTORY_LEN",
         "TE_FP8_AMAX_COMPUTE_ALGO", "TE_FP8_CACHE_WEIGHTS", "SM120_FP4_ENABLED",
-        "MLA_FUSE_GATE_O_PROJ", "R22_FP4_WEIGHT_PREFETCH", "R22_FP4_WGRAD_GEMM_ACCUM",
-        "KDA_FUSED_CONV_PACK_BT", "KDA_FUSED_CONV_PACK_WARPS", "MUON_COMPILE",
+        "MLA_FUSE_GATE_O_PROJ", "MUON_COMPILE",
         "KDA_MIXER", "GDN2_FUSED", "GDN2_FUSE_IN_NORM",
         "GDN2_HEAD_DIM", "GDN2_EXPAND_V", "GDN2_NUM_V_HEADS", "GDN2_BW_RANK",
         "GDN2_DECAY_PRECISION", "GDN2_BW_PRECISION", "GDN2_OUT_GATE_PRECISION",
@@ -748,8 +639,6 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "GDN2_RECOMPUTE_SKIP_CORE", "GDN2_PERSISTENT_BK64",
         "GDN2_FUSED_LOWRANK_UP", "GDN2_FUSED_LOWRANK_OUT_GATE", "GDN2_SAVE_B_GUARDED_H_ONLY", "GDN2_FUSED_RMSNORM_FP8_NOG",
         "GDN2_CONV_PACK_QK2",
-        "GDN2_TILELANG_WY_INTRA_FUSED", "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED",
-        "GDN2_TILELANG_CONV_NORM", "GDN2_REQUIRE_TILELANG_CONV_NORM",
         "GDN2_CUDA_CONV_NORM_BWD", "GDN2_REQUIRE_CUDA_CONV_NORM_BWD",
         "GDN2_CUDA_PTXAS_VERBOSE", "GDN2_CUDA_BUILD_VERBOSE",
         "GDN2_CUDA_BUILD_DIR",
@@ -770,7 +659,6 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "KDA_BLOCK_CHECKPOINT", "KDA_BLOCK_CHECKPOINT_STRIDE", "KDA_BLOCK_CHECKPOINT_OFFSET",
         "KDA_PRECISION", "KDA_QKV_PRECISION", "KDA_O_PRECISION", "KDA_GATE_PROJ_PRECISION",
         "KDA_COMPUTE_DTYPE", "KDA_GATE_DTYPE", "KDA_STATE_DTYPE", "KDA_NORM_DTYPE",
-        "SM120_FP4_KDA_QKV", "SM120_FP4_KDA_O",
     }
     for name, value in fixed.items():
         if name in caller_overrides:
@@ -883,10 +771,6 @@ def prepare_run_controls() -> None:
             os.environ.pop(name, None)
     if removed:
         print("R24 ignored stale CUDA debug overrides: " + ", ".join(sorted(removed)))
-
-    os.environ["KDA_DISABLE_INTERNAL_RECOMPUTE"] = "0"
-    os.environ["KDA_REQUIRE_DISABLE_RECOMPUTE"] = "0"
-    os.environ["MTP_CHECKPOINT_BLOCK"] = "0"
 
     if LONG_TRAIN:
         total_steps = int(os.environ.get("LONG_TRAIN_TOTAL_STEPS", "500"))

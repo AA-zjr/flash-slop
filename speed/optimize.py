@@ -24,15 +24,8 @@ from speed.fp8 import (
     install_fp8_optimizations,
 )
 from speed.gdn2 import install_gdn2_optimizations
-from speed.kda import install_kda_optimizations, verify_kda_optimizations
 from speed.loop2 import _loop_install_runtime, ensure_logical_kda_checkpoint_hooks
 from speed.mla import install_mla_optimizations
-from speed.nvfp4 import (
-    build_sm120_trunk_fp4_mlp,
-    verify_sm120_kda_o_fp4_model,
-    verify_sm120_kda_qkv_fp4_model,
-    verify_sm120_trunk_fp4_model,
-)
 from speed.rmsnorm import install_rmsnorm_optimizations
 
 OPTIMIZE_SOURCE_FILES: tuple[str, ...] = ("speed/optimize.py",)
@@ -80,10 +73,11 @@ def install_fused_mlp_optimizations(model: nn.Module, config: Any) -> int:
         if not (isinstance(fc1, nn.Linear) and isinstance(fc2, nn.Linear)):
             continue
         ref_w = fc1.weight
-        fused_mlp = build_sm120_trunk_fp4_mlp(
-            config=config,
-            layer_idx=int(block.layer_idx),
-            fallback_cls=FusedRMSNormSiLUMLP,
+        fused_mlp = FusedRMSNormSiLUMLP(
+            hidden_size=int(config.n_embd),
+            intermediate_size=4 * int(config.n_embd),
+            eps=1e-5,
+            bias=False,
         )
         fused_mlp = fused_mlp.to(device=ref_w.device, dtype=ref_w.dtype)
         with torch.no_grad():
@@ -114,33 +108,20 @@ def install_model_optimizations(
     # 2. Fused MLP upgrade (SM120 NVFP4 or TE LayerNormMLP), copying native weights.
     mlp_upgraded = install_fused_mlp_optimizations(model, config)
 
-    # 3. Linear attention optimizations (GDN-2 or KDA + NVFP4 precision adapter).
-    if use_gdn2:
-        linear_attn_summary = install_gdn2_optimizations(model, config)
-    else:
-        linear_attn_summary = install_kda_optimizations(model, config, apply_precision=True)
-        if callable(post_kda_hook):
-            post_kda_hook(model, config)
-
-    verify_sm120_trunk_fp4_model(model, config)
+    # 3. Linear attention optimizations (GDN-2).
     if not use_gdn2:
-        verify_sm120_kda_qkv_fp4_model(model, config)
-        verify_sm120_kda_o_fp4_model(model, config)
+        raise RuntimeError(
+            "Legacy KDA mixer is removed from main (preserved on git branch 'archive' under archive/kda/speed_kda/; set KDA_MIXER=gdn2."
+        )
+    linear_attn_summary = install_gdn2_optimizations(model, config)
 
-    # 4. MLA optimizations (Triton RoPE/Pack/Gate, FlashAttn/Landmark/HISA/Unified).
+    # 4. MLA optimizations (fused Landmark/NoPE pipeline + in_norm fusion).
     mla_summary = install_mla_optimizations(model, config)
 
     # 5. TE FP8 conversion + precision contract verification.
     fp8_summary = install_fp8_optimizations(model, config)
 
-    # 6. Post-FP8 KDA verification & R20 observer re-check when KDA is active.
-    kda_precision_summary = None
-    if not use_gdn2:
-        if callable(post_kda_hook):
-            post_kda_hook(model, config)
-        kda_precision_summary = verify_kda_optimizations(model, config)
-
-    # 7. Loop2 runtime installation (no-op when loop_steps == 1).
+    # 6. Loop2 runtime installation (no-op when loop_steps == 1).
     _loop_install_runtime(model)
 
     return {
@@ -149,7 +130,7 @@ def install_model_optimizations(
         "linear_attn": linear_attn_summary,
         "mla": mla_summary,
         "fp8": fp8_summary,
-        "kda_precision": kda_precision_summary,
+        "kda_precision": None,
     }
 
 

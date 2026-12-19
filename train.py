@@ -30,11 +30,6 @@ from speed.checkpoint import restore_rng_state
 from speed.common import nvtx_range
 from speed.data import load_tokenizer, open_train_stream
 from speed.fp8 import set_te_first_microbatch, te_fp8_autocast_context
-from speed.kda import (
-    _install_production_kda_intra,
-    assert_fla_tilelang_dispatch_once,
-    audit_r20_exact_mla8_optimizer_step,
-)
 from speed.loop2 import (
     _loop_audit_optimizer_boundary,
     _loop_validate_fp4_cuda_once,
@@ -48,15 +43,6 @@ from speed.loss import (
     compute_main_mtp_cutce_eager,
 )
 from speed.model import Block, GPT, GPTConfig
-from speed.nvfp4 import (
-    _use_sm120_fp4,
-    audit_and_invalidate_sm120_fp4_weight_caches,
-    audit_r20_mlp_checkpoint_state,
-    materialize_sm120_fp4_accumulated_grads,
-    prefetch_sm120_fp4_weight_caches,
-    reset_sm120_fp4_accumulated_grads,
-    verify_sm120_fp4_workspace_topology_once,
-)
 from speed.optim import build_optimizer, get_lr, verify_r17_optimizer_topology
 from speed.optimize import install_model_optimizations
 from speed.runtime.longtrain import (
@@ -150,7 +136,7 @@ def main():
         config,
         learning_rate=opts.learning_rate,
         weight_decay=0.0,
-        allow_dynamic_inventory=(opts.use_gdn2 or not _use_sm120_fp4(config)),
+        allow_dynamic_inventory=True,
     )
     verify_r17_optimizer_topology(optimizer)
     verify_and_log_model_stats(model, config, opts)
@@ -214,11 +200,6 @@ def main():
 
     previous_data_counters = dataset_counters(dataset) if long_train else None
     hisa_stats = None
-    if long_train and opts.hisa_prune_active:
-        from speed.landmark.hisa_training import get_hisa_runtime_stats
-
-        hisa_stats = get_hisa_runtime_stats
-        hisa_stats(reset=True)
     log_longtrain_run_start(
         start_step,
         config,
@@ -271,7 +252,6 @@ def main():
         torch.cuda.reset_peak_memory_stats()
 
     optimizer.zero_grad(set_to_none=True)
-    prefetch_sm120_fp4_weight_caches(model)
     timing = StepTimingTracker(enabled=(os.environ.get("STEP_TIMING", "0") == "1"), device=opts.device)
     profiler = StepProfiler(opts.gradient_accumulation_steps)
     print_training_start_banner(config, opts, use_mtp_compile=False)
@@ -442,8 +422,6 @@ def main():
             loss.backward()
         if opts.logical_context_enabled and logical_chunk_slot == logical_geometry.chunks - 1:
             logical_train_state = None
-        if not opts.use_gdn2:
-            assert_fla_tilelang_dispatch_once()
         timing_t7 = timing.now()
         timing.add("backward", timing_t7 - timing_t6)
 
@@ -452,11 +430,6 @@ def main():
         if micro_step % opts.gradient_accumulation_steps == 0:
             timing_t8 = timing.now()
             _loop_audit_optimizer_boundary(model, opts.gradient_accumulation_steps)
-            materialize_sm120_fp4_accumulated_grads(model)
-            verify_sm120_fp4_workspace_topology_once(model)
-            audit_r20_mlp_checkpoint_state(model)
-            if not opts.use_gdn2:
-                audit_r20_exact_mla8_optimizer_step()
 
             grad_denom = max(1, valid_loss_tokens_accum)
             will_log_this_step = ((step + 1) % opts.log_interval == 0)
@@ -495,10 +468,7 @@ def main():
 
             with nvtx_range("TRAIN/OPTIMIZER_MUON_LION8BIT"):
                 optimizer.step()
-                audit_and_invalidate_sm120_fp4_weight_caches(model)
                 optimizer.zero_grad(set_to_none=True)
-                reset_sm120_fp4_accumulated_grads(model)
-                prefetch_sm120_fp4_weight_caches(model)
                 record_loop_graph_probe_step(model)
                 memory_report = sample_memory_budget_light()
             timing_t10 = timing.now()
@@ -686,6 +656,4 @@ def main():
 
 
 if __name__ == "__main__":
-    if os.environ.get("KDA_MIXER", "gdn2").strip().lower() != "gdn2":
-        print("KDA intra installed | " + repr(_install_production_kda_intra()), flush=True)
     main()
