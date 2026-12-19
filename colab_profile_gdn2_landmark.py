@@ -873,14 +873,13 @@ def setup_repo_paths(repo_root: Path) -> dict[str, Any]:
             )
 
     ordered_paths = [str(repo_root)]
-    prefer_cutce_overlay = os.environ.get("CUTCE_USE_OVERLAY", "auto").strip().lower() == "1"
-    if not prefer_cutce_overlay and os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1":
-        try:
-            import torch as _t_probe
-            if _t_probe.cuda.is_available() and _t_probe.cuda.get_device_capability(0) == (12, 0):
-                prefer_cutce_overlay = True
-        except Exception:
-            pass
+    prefer_cutce_overlay = (
+        os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1"
+        and (
+            os.environ.get("CUTCE_USE_OVERLAY", "auto").strip().lower() == "1"
+            or os.environ.get("CUTCE_REQUIRE_SM120_STATIC", "0") == "1"
+        )
+    )
     for d in (overlay_fla, overlay_flash, local_fla_dir):
         if d.is_dir():
             ordered_paths.append(str(d))
@@ -888,7 +887,7 @@ def setup_repo_paths(repo_root: Path) -> dict[str, Any]:
         if prefer_cutce_overlay:
             ordered_paths.insert(2, str(overlay_cutce))
         elif str(overlay_cutce) not in sys.path:
-            # Prefer official PyPI cut-cross-entropy on non-SM120; keep overlay as fallback
+            # Prefer official PyPI cut-cross-entropy on ALL GPUs (incl. SM120); keep overlay as tail fallback
             sys.path.append(str(overlay_cutce))
     for p in reversed(ordered_paths):
         if p in sys.path:
@@ -1582,7 +1581,7 @@ def _build_e2e_config(
     cfg.compile_fp8_attention_linears = False
 
     req_loss = os.environ.get(
-        "LOSS_BACKEND", "fused_chunked" if cfg.fp8_enabled else "cut"
+        "LOSS_BACKEND", "fused_chunked"
     ).strip().lower()
     if req_loss == "cut" and not use_cutce:
         req_loss = "fused_chunked"
@@ -2029,6 +2028,13 @@ def run_e2e_anatomy(
     real_stream = None
     nvml = NVMLHardwareMonitor(device_index=0, interval_s=0.05, enabled=enable_nvml)
 
+    if str(mixer).strip().lower() == "gdn2":
+        # Match production speed/runtime/bootstrap.py:503-509 defaults without overriding explicit user env vars.
+        os.environ.setdefault("GDN2_INTRACARD_CP", "1")
+        os.environ.setdefault("GDN2_INTRACARD_CP_CACHE", "1")
+        os.environ.setdefault("GDN2_INTRACARD_CP_PARTITIONS", "auto")
+        os.environ.setdefault("GDN2_INTRACARD_CP_REUSE_REPLAY", "1")
+
     try:
         from speed.loss.linear_ce import (
             compute_lm_loss_eager,
@@ -2468,6 +2474,16 @@ def run_e2e_anatomy(
         try:
             from fla.ops.common.chunk_delta_h import get_delta_h_wave17_stats
             get_delta_h_wave17_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from speed.gdn2.cuda_intracard_cp import get_intracard_cp_stats
+            get_intracard_cp_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from speed.gdn2.cuda_kernels import get_gdn2_cuda_stats
+            get_gdn2_cuda_stats(reset=True)
         except Exception:
             pass
         try:
@@ -2913,11 +2929,13 @@ def run_e2e_anatomy(
                 get_fp8_gemm_accum_config,
                 get_wave19_defrag_stats,
                 get_wave20_bw_stats,
+                get_wave23_fp8_stats,
             )
             res["runtime_counters"]["fp8_gemm_accum"] = get_fp8_gemm_accum_config()
             res["runtime_counters"]["compressed_mlp"] = get_compressed_mlp_stats(reset=False)
             res["runtime_counters"]["wave19_defrag"] = get_wave19_defrag_stats(reset=False)
             res["runtime_counters"]["wave20_bw"] = get_wave20_bw_stats(reset=False)
+            res["runtime_counters"]["wave23_fp8"] = get_wave23_fp8_stats(reset=False)
         except Exception:
             pass
         try:
@@ -2965,6 +2983,16 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
+            from speed.gdn2.cuda_intracard_cp import get_intracard_cp_stats
+            res["runtime_counters"]["gdn2_intracard_cp"] = get_intracard_cp_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.gdn2.cuda_kernels import get_gdn2_cuda_stats
+            res["runtime_counters"]["gdn2_cuda"] = get_gdn2_cuda_stats(reset=False)
+        except Exception:
+            pass
+        try:
             from fla.ops.gla.chunk import get_gla_fwd_o_norm_stats
             res["runtime_counters"]["gla_fwd_o_norm"] = get_gla_fwd_o_norm_stats(reset=False)
         except Exception:
@@ -2972,6 +3000,11 @@ def run_e2e_anatomy(
         try:
             from speed.gdn2.triton.fused_conv_norm import get_fused_conv_norm_stats
             res["runtime_counters"]["gdn2_conv_norm"] = get_fused_conv_norm_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.gdn2.triton.conv_norm_tilelang import get_tilelang_conv_norm_stats
+            res["runtime_counters"]["gdn2_tl_conv_norm"] = get_tilelang_conv_norm_stats(reset=False)
         except Exception:
             pass
         try:
@@ -5016,6 +5049,16 @@ def main(argv: list[str] | None = None) -> int:
     if (gpu.cc_major, gpu.cc_minor) != (12, 0) or args.precision != "nvfp4":
         os.environ.setdefault("SM120_FP4_ENABLED", "0")
 
+    selected_suites = {s.strip().lower() for s in args.suite.split(",") if s.strip()}
+    run_all = "all" in selected_suites
+    want = lambda name: run_all or (name in selected_suites)
+    if want("e2e") and str(args.mixer).strip().lower() == "gdn2":
+        # Match production speed/runtime/bootstrap.py:503-509 defaults without overriding explicit user env vars.
+        os.environ.setdefault("GDN2_INTRACARD_CP", "1")
+        os.environ.setdefault("GDN2_INTRACARD_CP_CACHE", "1")
+        os.environ.setdefault("GDN2_INTRACARD_CP_PARTITIONS", "auto")
+        os.environ.setdefault("GDN2_INTRACARD_CP_REUSE_REPLAY", "1")
+
     env_diag = setup_repo_paths(repo_root)
 
     if args.dtype == "auto":
@@ -5063,11 +5106,15 @@ def main(argv: list[str] | None = None) -> int:
             if eff_grad_accum == 1:
                 eff_grad_accum = 4 if eff_batch_size >= 2 else 8
 
-    selected_suites = {s.strip().lower() for s in args.suite.split(",") if s.strip()}
-    run_all = "all" in selected_suites
-    want = lambda name: run_all or (name in selected_suites)
-
     triton_ver = env_diag.get("backends", {}).get("triton", {}).get("version") or "unavailable"
+    from speed.runtime.bootstrap import PINNED_TRITON_VERSION, validate_triton_version
+
+    expected_triton = os.environ.get("TRITON_REQUIRE_VERSION", PINNED_TRITON_VERSION).strip()
+    if expected_triton:
+        validate_triton_version(
+            expected_triton,
+            actual_version=None if triton_ver == "unavailable" else str(triton_ver),
+        )
     report: dict[str, Any] = {
         "gpu": asdict(gpu),
         "meta": {
@@ -5075,6 +5122,7 @@ def main(argv: list[str] | None = None) -> int:
             "torch": torch.__version__,
             "cuda": torch.version.cuda,
             "triton": triton_ver,
+            "triton_pinned": PINNED_TRITON_VERSION,
             "dtype": dtype_str,
             "suites": sorted(selected_suites),
             "seq_len": seq_len,

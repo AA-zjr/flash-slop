@@ -1,6 +1,9 @@
 """Unit tests for GPTConfig defaults, Block state_dict invariance, and NativeRMSNorm isolation."""
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +15,7 @@ from speed.mla import NativeMLASelfAttention, install_mla_optimizations
 from speed.model.block import Block
 from speed.model.config import GPTConfig
 from speed.rmsnorm import NativeRMSNorm, RMSNorm, install_rmsnorm_optimizations
+from tests.helpers import assert_grad_parity
 
 
 def _small_block_cfg() -> SimpleNamespace:
@@ -157,3 +161,171 @@ def test_mla_optimization_preserves_state_dict_keys() -> None:
     assert info["fused_pipeline"] is True
     keys_after = [k for k in mla.state_dict().keys() if not k.endswith("._extra_state")]
     assert keys_after == keys_before
+
+
+@pytest.mark.cpu
+@pytest.mark.unit
+@pytest.mark.parametrize("fp8_env", ["0", "1"])
+def test_gpt_config_loss_backend_default_bf16_and_fp8(fp8_env: str) -> None:
+    """P0-1 L0 contract: GPTConfig defaults loss_backend == 'fused_chunked' for both BF16 & FP8."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("LOSS_BACKEND", "FP8_ENABLED", "SM120_FP4_ENABLED")
+    }
+    env["FP8_ENABLED"] = fp8_env
+    env["SM120_FP4_ENABLED"] = "0"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from speed.model.config import GPTConfig; "
+                "c = GPTConfig(); "
+                "print(f'RESULT:{int(c.fp8_enabled)}:{c.loss_backend}')"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT:")]
+    assert result_lines, f"Missing RESULT line; stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+    _, got_fp8, got_backend = result_lines[-1].split(":", 2)
+    assert got_fp8 == fp8_env
+    assert got_backend == "fused_chunked", (
+        f"Expected GPTConfig.loss_backend == 'fused_chunked' for FP8_ENABLED={fp8_env}, got {got_backend!r}"
+    )
+
+
+@pytest.mark.cpu
+@pytest.mark.unit
+def test_assert_grad_parity_ulp_calibration_and_mutation_kill() -> None:
+    """Verify assert_grad_parity handles 1-2 BF16 ULP summed-grad noise while killing real bugs."""
+    torch.manual_seed(77)
+    # Large unnormalized summed gradient (ref_max ~ 20.0 -> 1 BF16 ULP = 0.125)
+    ref = (torch.randn(256, 256, dtype=torch.float32) * 5.0).to(torch.bfloat16)
+    ref[0, 0] = 20.0
+
+    # 1. Legitimate 1-2 BF16 ULP perturbation on a few entries with cos_sim >= 0.99997 MUST PASS
+    ok_actual = ref.clone()
+    ok_actual[0, 0] = ref[0, 0] + 0.25  # 2 BF16 ULPs at scale 20.0
+    ok_actual[1, 1] = ref[1, 1] + 0.125  # 1 BF16 ULP
+    metrics = assert_grad_parity(
+        ok_actual, ref, atol=6e-2, rtol=6e-2, min_cos=0.998, max_rel_l2=3e-2, ulp_mult=4.0, dtype="bf16", name="ok"
+    )
+    assert metrics["cos_sim"] >= 0.99997 and metrics["rel_l2"] < 0.01
+
+    # 2. Mutation A: 1.05x uniform scaling bug (cos_sim == 1.0, caught by rel_l2!)
+    with pytest.raises(AssertionError, match="rel_l2"):
+        assert_grad_parity(
+            (ref.float() * 1.05).to(torch.bfloat16),
+            ref,
+            atol=6e-2,
+            rtol=6e-2,
+            min_cos=0.998,
+            max_rel_l2=3e-2,
+            ulp_mult=4.0,
+            dtype="bf16",
+            name="mut_scale",
+        )
+
+    # 3. Mutation B: zeroing 10% of rows (caught by cos_sim & rel_l2!)
+    bad_rows = ref.clone()
+    bad_rows[:26] = 0.0
+    with pytest.raises(AssertionError):
+        assert_grad_parity(
+            bad_rows, ref, atol=6e-2, rtol=6e-2, min_cos=0.998, max_rel_l2=3e-2, ulp_mult=4.0, dtype="bf16", name="mut_rows"
+        )
+
+    # 4. Mutation C: single large outlier spike (> 4 BF16 ULPs, caught by ref-anchored elementwise check!)
+    bad_spike = ref.clone()
+    bad_spike[5, 5] = ref[5, 5] + 4.0
+    with pytest.raises(AssertionError, match="elementwise"):
+        assert_grad_parity(
+            bad_spike, ref, atol=6e-2, rtol=6e-2, min_cos=0.998, max_rel_l2=3e-2, ulp_mult=4.0, dtype="bf16", name="mut_spike"
+        )
+
+    # 5. Mutation D: NaN injection
+    bad_nan = ref.float().clone()
+    bad_nan[0, 1] = float("nan")
+    with pytest.raises(AssertionError, match="NaN"):
+        assert_grad_parity(bad_nan, ref, dtype="bf16", name="mut_nan")
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_pinned_triton_version_contract_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify single-source Triton 3.6.0 pin, env registry, and fail-closed version validation."""
+    from pathlib import Path
+
+    from speed.runtime.bootstrap import PINNED_TRITON_VERSION, validate_triton_version
+
+    assert PINNED_TRITON_VERSION == "3.6.0"
+
+    # Both fixed and caller_overrides in bootstrap.py must register all new flags
+    src = Path("speed/runtime/bootstrap.py").read_text(encoding="utf-8")
+    for flag in (
+        "TRITON_REQUIRE_VERSION",
+        "MLA_DKDV_HOIST_DP",
+        "MLA_REQUIRE_DKDV_QT64",
+        "TRAIN_NCU_MLA_DEBUG",
+        "TRAIN_NCU_MLA_TORCH_PROFILE",
+    ):
+        assert src.count(f'"{flag}"') >= 2, f"{flag} must appear in both fixed and caller_overrides"
+
+    assert validate_triton_version("3.6.0", actual_version="3.6.0") == "3.6.0"
+    assert validate_triton_version("3.6.0", actual_version="3.6.0+git123") == "3.6.0+git123"
+    assert validate_triton_version("", actual_version="3.9.0") is None
+
+    for bad_ver in ("3.5.1", "3.6.1", "3.8.0", "3.9.0", ""):
+        with pytest.raises(RuntimeError, match="TRITON_REQUIRE_VERSION"):
+            validate_triton_version("3.6.0", actual_version=bad_ver)
+
+    monkeypatch.setenv("TRITON_REQUIRE_VERSION", "3.6.0")
+    assert validate_triton_version(actual_version="3.6.0") == "3.6.0"
+    with pytest.raises(RuntimeError, match="TRITON_REQUIRE_VERSION"):
+        validate_triton_version(actual_version="3.5.1")
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_mla_dkdv_qt64_default_on_pinned_triton_360_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify dKdV selects QT=64 on SM120 + pinned Triton 3.6.0 and fails closed under REQUIRE."""
+    from speed.landmark.triton_split import _resolve_dkdv_default_cfg, _resolve_dkdv_hoist_dp
+
+    monkeypatch.delenv("MLA_DKDV_CONFIG", raising=False)
+    monkeypatch.delenv("MLA_DKDV_HOIST_DP", raising=False)
+    monkeypatch.delenv("MLA_REQUIRE_DKDV_QT64", raising=False)
+
+    # Pinned Triton 3.6.0 on SM120 / SM80+ MUST pick QT=64 (eliminates 2x phantom HMMA bug on QT=32)
+    assert _resolve_dkdv_default_cfg(None, cc_major=12, triton_version=(3, 6)) == (64, 4, 2)
+    assert _resolve_dkdv_default_cfg(None, cc_major=8, triton_version=(3, 5)) == (64, 4, 2)
+    # Explicit nightly >= 3.7 fallback still selects QT=32
+    assert _resolve_dkdv_default_cfg(None, cc_major=12, triton_version=(3, 9)) == (32, 4, 2)
+
+    # Fail-closed guard: MLA_REQUIRE_DKDV_QT64=1 passes on 3.6.0, raises on 3.9 or forced 32_4_2
+    monkeypatch.setenv("MLA_REQUIRE_DKDV_QT64", "1")
+    assert _resolve_dkdv_default_cfg(None, cc_major=12, triton_version=(3, 6)) == (64, 4, 2)
+    with pytest.raises(RuntimeError, match="MLA_REQUIRE_DKDV_QT64"):
+        _resolve_dkdv_default_cfg(None, cc_major=12, triton_version=(3, 9))
+    monkeypatch.setenv("MLA_DKDV_CONFIG", "32_4_2")
+    with pytest.raises(RuntimeError, match="MLA_REQUIRE_DKDV_QT64"):
+        _resolve_dkdv_default_cfg(None, cc_major=12, triton_version=(3, 6))
+
+    # HOIST_DP auto / 0 / 1 / invalid
+    monkeypatch.delenv("MLA_DKDV_CONFIG", raising=False)
+    monkeypatch.delenv("MLA_REQUIRE_DKDV_QT64", raising=False)
+    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 6)) is False
+    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 5)) is True
+    monkeypatch.setenv("MLA_DKDV_HOIST_DP", "1")
+    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 6)) is True
+    assert _resolve_dkdv_hoist_dp(None, 32, cc_major=12, triton_version=(3, 6)) is False
+    monkeypatch.setenv("MLA_DKDV_HOIST_DP", "0")
+    assert _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 5)) is False
+    monkeypatch.setenv("MLA_DKDV_HOIST_DP", "bogus")
+    with pytest.raises(ValueError, match="MLA_DKDV_HOIST_DP"):
+        _resolve_dkdv_hoist_dp(None, 64, cc_major=12, triton_version=(3, 6))

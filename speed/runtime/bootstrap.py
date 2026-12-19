@@ -19,6 +19,41 @@ from pathlib import Path
 
 LONG_TRAIN: bool = os.environ.get("LONG_TRAIN", "0") == "1"
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
+PINNED_TRITON_VERSION: str = "3.6.0"
+
+
+def validate_triton_version(
+    expected_version: str | None = None,
+    *,
+    actual_version: str | None = None,
+) -> str | None:
+    """Fail closed when TRITON_REQUIRE_VERSION is set and does not match installed Triton."""
+    expected = (
+        os.environ.get("TRITON_REQUIRE_VERSION", "").strip()
+        if expected_version is None
+        else str(expected_version).strip()
+    )
+    if not expected:
+        return None
+    if actual_version is None:
+        try:
+            import triton as _triton  # type: ignore[import-not-found]
+            actual = str(getattr(_triton, "__version__", "")).strip()
+        except Exception as exc:
+            raise RuntimeError(
+                f"TRITON_REQUIRE_VERSION={expected!r}, but triton import failed: {exc!r}. "
+                f"Install triton=={expected} or set TRITON_REQUIRE_VERSION='' to bypass."
+            ) from exc
+    else:
+        actual = str(actual_version).strip()
+    actual_norm = actual.split("+", 1)[0].strip()
+    expected_norm = expected.split("+", 1)[0].strip()
+    if not actual_norm or actual_norm != expected_norm:
+        raise RuntimeError(
+            f"TRITON_REQUIRE_VERSION={expected!r}, but installed triton={actual!r}. "
+            f"Pin triton=={expected} or explicitly pass TRITON_REQUIRE_VERSION='' to bypass."
+        )
+    return actual
 
 
 def _search_roots(repo_root: Path | None = None) -> list[Path]:
@@ -296,6 +331,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
     mla_in_fp8_default = fp8_default_on and fp8_scope_eff in (
         "mla_proj", "mlp_mla", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear"
     )
+    is_gdn2_mixer = os.environ.get("KDA_MIXER", "gdn2").strip().lower() == "gdn2"
 
     fixed: dict[str, str] = {
         "KDA_GPU_IS_EXCLUSIVE": "1",
@@ -429,6 +465,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "GDN2_FUSED_FWD_O_NORM": "1",
         "GDN2_FUSED_O_PROJ_FP8_E4M3": "1",
         "GDN2_FUSED_DQKV_FP8_E5M2": "1",
+        "GDN2_REQUIRE_FUSED_DQKV_FP8_E5M2": "0",
         "GDN2_FUSED_BWD_INTRA_GATE": "1",
         "GDN2_FWD_INTRA_BK": "auto",
         "GDN2_FWD_INTRA_WARPS": "auto",
@@ -468,20 +505,58 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "GDN2_RECOMPUTE_SKIP_CORE": "auto",
         "GDN2_PERSISTENT_BK64": "1",
         "GDN2_FUSED_LOWRANK_UP": "1",
+        "GDN2_FUSED_LOWRANK_OUT_GATE": "1",
+        "GDN2_SAVE_B_GUARDED_H_ONLY": "1",
         "GDN2_FUSED_RMSNORM_FP8_NOG": "1",
         "GDN2_CONV_PACK_QK2": "1",
         "GDN2_TILELANG_WY_INTRA_FUSED": "auto",
         "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED": "0",
         "GDN2_TILELANG_CONV_NORM": "auto",
         "GDN2_REQUIRE_TILELANG_CONV_NORM": "0",
+        "GDN2_CUDA_WY_INTRA_BWD": "auto",
+        "GDN2_REQUIRE_CUDA_WY_INTRA_BWD": "0",
+        "GDN2_CUDA_CONV_NORM_FWD": "auto",
+        "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "0",
+        "GDN2_CUDA_CONV_NORM_BWD": "auto",
+        "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": "0",
+        "GDN2_CUDA_BWD_DHU": "auto",
+        "GDN2_REQUIRE_CUDA_BWD_DHU": "0",
+        "GDN2_CUDA_PTXAS_VERBOSE": "0",
+        "GDN2_CUDA_BUILD_VERBOSE": "0",
+        "GDN2_CUDA_BUILD_DIR": "",
+        "GDN2_CUDA_RMSNORM_GATE_BWD": "auto",
+        "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": "0",
+        "GDN2_CUDA_CONV_LOWRANK_INTRA_WY": "auto",
+        "GDN2_REQUIRE_CUDA_CONV_LOWRANK_INTRA_WY": "0",
+        "GDN2_CUDA_RECOMPUTE_GATE_WY": "auto",
+        "GDN2_REQUIRE_CUDA_RECOMPUTE_GATE_WY": "0",
+        "GDN2_CUDA_FWD_H_O_RMSNORM": "auto",
+        "GDN2_REQUIRE_CUDA_FWD_H_O_RMSNORM": "0",
+        "GDN2_CUDA_BWD_CP_FUSED": "auto",
+        "GDN2_REQUIRE_CUDA_BWD_CP_FUSED": "0",
         "GDN2_FUSED_LOWRANK_GEMM": "auto",
         "GDN2_REQUIRE_FUSED_LOWRANK_GEMM": "0",
+        "GDN2_INTRACARD_CP": "1",
+        "GDN2_REQUIRE_INTRACARD_CP": "0",
+        "GDN2_INTRACARD_CP_BUILD_DIR": "",
+        "GDN2_INTRACARD_CP_PARTITIONS": "auto",
+        "GDN2_INTRACARD_CP_DECAY_TOL_LOG2": "-14.426950",
+        "GDN2_INTRACARD_CP_CACHE": "1",
+        "GDN2_INTRACARD_CP_REUSE_REPLAY": "1",
+        "GDN2_INTRACARD_CP_AUTOCP_MARGIN": "0.05",
+        "GDN2_INTRACARD_CP_FORCE": "0",
+        "GDN2_INTRACARD_CP_STAGE3_WARPS": "4",
+        "GDN2_INTRACARD_CP_STAGE3_STAGES": "2",
+        "GDN2_INTRACARD_CP_PTXAS_VERBOSE": "0",
+        "GDN2_INTRACARD_CP_BUILD_VERBOSE": "0",
         "GDN2_REQUIRE_FUSED": "0",
         "MLA_QKV_A_PRECISION": "bf16",
         "MLA_RECOMPUTE_PREFIX": "auto",
         "MLA_FUSED_PIPELINE": "1",
         "MLA_GATE_O_MODE": "auto",
         "MLA_DKDV_CONFIG": "auto",
+        "MLA_DKDV_HOIST_DP": "auto",
+        "MLA_REQUIRE_DKDV_QT64": "0",
         "MLA_REQUIRE_FUSED": "0",
         "MLA_FUSED_REMOTE_ROUTER": "auto",
         "MLA_REQUIRE_FUSED_REMOTE_ROUTER": "0",
@@ -496,22 +571,22 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "KDA_NORM_GATE_BWD_HIERARCHICAL": "1",
         "KDA_DISABLE_INTERNAL_RECOMPUTE": "1",
         "KDA_REQUIRE_DISABLE_RECOMPUTE": "1",
-        "KDA_DELTA_FORCE_BV": "16",
-        "KDA_REQUIRE_DELTA_BV16": "1",
-        "KDA_RTX5090_STATIC": "1",
-        "KDA_REQUIRE_RTX5090_POLICY": "1",
+        "KDA_DELTA_FORCE_BV": "0" if is_gdn2_mixer else "16",
+        "KDA_REQUIRE_DELTA_BV16": "0" if is_gdn2_mixer else "1",
+        "KDA_RTX5090_STATIC": "0" if is_gdn2_mixer else "1",
+        "KDA_REQUIRE_RTX5090_POLICY": "0" if is_gdn2_mixer else "1",
         "KDA_REQUIRE_RTX5090_STATIC": "0",
-        "KDA_D128_OPERATOR_AB_MODE": "1",
-        "KDA_DELTA_BWD_D128_STAGES": "2",
-        "KDA_GLA_FWD_D128_EMPTY_OUTPUT": "1",
-        "KDA_FUSED_GATE_CUMSUM_BWD_D128": "1",
+        "KDA_D128_OPERATOR_AB_MODE": "0" if is_gdn2_mixer else "1",
+        "KDA_DELTA_BWD_D128_STAGES": "0" if is_gdn2_mixer else "2",
+        "KDA_GLA_FWD_D128_EMPTY_OUTPUT": "0" if is_gdn2_mixer else "1",
+        "KDA_FUSED_GATE_CUMSUM_BWD_D128": "0" if is_gdn2_mixer else "1",
         "KDA_FUSED_GATE_CUMSUM_BWD_D128_BS": "32",
         "KDA_FUSED_GATE_CUMSUM_BWD_D128_WARPS": "4",
-        "KDA_INTRA_BWD_D128_BK": "64",
+        "KDA_INTRA_BWD_D128_BK": "0" if is_gdn2_mixer else "64",
         "KDA_TILELANG_WY_D128_BK": "32",
         "KDA_TILELANG_WY_D128_BV": "64",
         "KDA_TILELANG_WY_D128_WARPS": "8",
-        "KDA_DELTA_FWD_D128_WARPS": "4",
+        "KDA_DELTA_FWD_D128_WARPS": "0" if is_gdn2_mixer else "4",
         "KDA_FUSED_CONV_L2NORM_D128": "1",
         "KDA_REQUIRE_FUSED_CONV_L2NORM_D128": "1",
         "KDA_LOGICAL_FUSED_CONV": "1",
@@ -526,10 +601,12 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "KDA_REQUIRE_FLA": "1",
         "KDA_REQUIRE_GATE_BETA_FUSION": "1",
         "FLA_REQUIRE_VERSION": "0.5.1",
+        "TRITON_REQUIRE_VERSION": PINNED_TRITON_VERSION,
         "CUTCE_BLOCKMAX_AB_MODE": "1",
         "CUTCE_SM120_BLOCKMAX_PREFILTER": "1",
         "CUTCE_FUSION_AB_MODE": "0",
-        "CUTCE_REQUIRE_SM120_STATIC": "1",
+        "CUTCE_REQUIRE_SM120_STATIC": "0",
+        "CUTCE_ALLOW_LEGACY_OVERLAY": "0",
         "CUTCE_REQUIRED_SM120_TUNING_ID": "rtx5090-b16384-v128256-d1280-bf16-v2",
         "CUTCE_FUSE_MAIN_MTP": "1",
         "CUTCE_ZERO_SPILL": "1",
@@ -537,7 +614,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "CUTCE_DENSE_IGNORE": "auto",
         "CUTCE_IMPL": "cce",
         "CUTCE_FILTER_EPS": "auto",
-        "LOSS_BACKEND": "fused_chunked" if fp8_default_on else "cut",
+        "LOSS_BACKEND": "fused_chunked",
         "FUSED_CHUNKED_CE_CHUNK_SIZE": "auto",
         "FUSED_CHUNKED_CE_REQUIRE_TRITON": "1",
         "FUSED_CHUNKED_CE_FP8": "auto",
@@ -608,6 +685,11 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "NSYS_CAPTURE": "0",
         "NSYS_NVTX": "0",
         "TORCH_PROFILE": "0",
+        "TRAIN_NCU_MLA_DEBUG": "0",
+        "TRAIN_NCU_MLA_LAYER": "auto",
+        "TRAIN_NCU_MLA_WARMUP": "2",
+        "TRAIN_NCU_MLA_CAPTURE_ITERS": "1",
+        "TRAIN_NCU_MLA_TORCH_PROFILE": "0",
         "MTP_DEBUG_VALIDATE_IDX": "0",
         "MODEL_DTYPE": "bf16",
         "SEED": "1234",
@@ -632,12 +714,15 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "RAW_DATA_SOURCES", "DATALOADER_NUM_WORKERS", "DATALOADER_PREFETCH_FACTOR",
         "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY", "LOOP_STEPS",
         "NSYS_CAPTURE", "NSYS_NVTX", "TORCH_PROFILE",
+        "TRAIN_NCU_MLA_DEBUG", "TRAIN_NCU_MLA_LAYER", "TRAIN_NCU_MLA_WARMUP", "TRAIN_NCU_MLA_CAPTURE_ITERS",
+        "TRAIN_NCU_MLA_TORCH_PROFILE",
         "LANDMARK_BWD_IMPL", "LANDMARK_REMOTE_ROUTE_TILE", "CUTCE_DENSE_IGNORE", "LOGICAL_CONTEXT_SIZE",
         "LOSS_BACKEND", "FUSED_CHUNKED_CE_CHUNK_SIZE", "FUSED_CHUNKED_CE_REQUIRE_TRITON",
         "FUSED_CHUNKED_CE_FP8", "FUSED_CHUNKED_CE_REQUIRE_FP8", "CUTCE_FUSE_MAIN_MTP",
         "CUTCE_ZERO_SPILL", "CUTCE_REQUIRE_ZERO_SPILL",
         "CUTCE_FILTER_EPS", "CUTCE_REQUIRE_SM120_STATIC", "CUTCE_SM120_BLOCKMAX_PREFILTER",
         "CUTCE_BLOCKMAX_AB_MODE", "CUTCE_DISABLE_OVERLAY", "CUTCE_USE_OVERLAY",
+        "CUTCE_ALLOW_LEGACY_OVERLAY",
         "HISA_ENABLED", "HISA_BLOCK_TOP_M", "HISA_TOKEN_TOP_K",
         "GDN2_SAFE_GATE", "GDN2_GATE_LOWER_BOUND", "GDN2_BETA_GUARD", "GDN2_BETA_GUARD_MARGIN", "GDN2_REQUIRE_FLA",
         "KDA_LOGICAL_FUSED_CONV", "KDA_LOGICAL_A_MEMO",
@@ -645,7 +730,8 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "MUON_TRITON_FUSED", "MUON_REQUIRE_TRITON_FUSED",
         "MUON_NS_ALGO", "MUON_TURBO_STEPS", "MUON_MATRIX_SCHEDULE",
         "GDN2_REQUIRE_NO_INTERNAL_RECOMPUTE", "MTP_CHECKPOINT_BLOCK",
-        "FLA_TILELANG", "FLA_REQUIRE_TILELANG", "FLA_DISABLE_BACKEND_DISPATCH", "FLA_BACKEND_AB_MODE",
+        "FLA_TILELANG", "FLA_REQUIRE_TILELANG", "FLA_REQUIRE_VERSION", "TRITON_REQUIRE_VERSION", "FLA_DISABLE_BACKEND_DISPATCH", "FLA_BACKEND_AB_MODE",
+        "FUSED_MLP",
         "SM120_FP4_PARALLEL_WGRAD", "CUDA_GRAPH_MODEL",
         "FP8_ENABLED", "FP8_SCOPE", "FP8_INCLUDE_MTP", "FP8_MLP_CHECKPOINT",
         "FP8_MLP_COMPRESS_ACT", "FP8_MLP_FUSE_RESIDUAL_ADD", "FP8_MLP_FUSE_RESIDUAL_OUT",
@@ -653,7 +739,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "FP8_WGRAD_ACCUM_INPLACE", "FP8_MLP_BW_V2", "FP8_SKIP_DEAD_CKPT_COLWISE",
         "FP8_FUSED_GDN2_FRONTEND_NORM", "FP8_TE_LINEAR_INPLACE_WGRAD", "FP8_REQUIRE_COMPRESSED_MLP",
         "FP8_REQUIRE_FULL_COVERAGE", "MLA_QKV_A_PRECISION", "MLA_RECOMPUTE_PREFIX",
-        "MLA_FUSED_PIPELINE", "MLA_GATE_O_MODE", "MLA_DKDV_CONFIG", "MLA_REQUIRE_FUSED",
+        "MLA_FUSED_PIPELINE", "MLA_GATE_O_MODE", "MLA_DKDV_CONFIG", "MLA_DKDV_HOIST_DP", "MLA_REQUIRE_DKDV_QT64", "MLA_REQUIRE_FUSED",
         "MLA_FUSED_REMOTE_ROUTER", "MLA_REQUIRE_FUSED_REMOTE_ROUTER",
         "MLA_FP8_FUSED_PIPELINE", "MLA_REQUIRE_FP8_FUSED_PIPELINE",
         "MLA_FUSE_IN_NORM", "MLA_SLIM_SAVED_ACT",
@@ -669,6 +755,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "MLP_RECOMPUTE_FC1", "MLP_RECOMPUTE_FC1_LAYERS", "RECOMPUTE_VRAM_BUDGET_FRAC",
         "GDN2_FUSED_FWD_INTRA", "GDN2_FUSED_FWD_INTRA_WY", "GDN2_FUSED_BW_IN_KERNEL",
         "GDN2_FUSED_FWD_O_NORM", "GDN2_FUSED_O_PROJ_FP8_E4M3", "GDN2_FUSED_DQKV_FP8_E5M2",
+        "GDN2_REQUIRE_FUSED_DQKV_FP8_E5M2",
         "GDN2_FUSED_BWD_INTRA_GATE",
         "GDN2_FWD_INTRA_BK", "GDN2_FWD_INTRA_WARPS", "GDN2_FWD_INTRA_STAGES",
         "GDN2_OUTER_SAVE_O_FOR_REPLAY", "GDN2_O_NORM_DEAD_STORE_ELIM", "GDN2_RECOMPUTE_LOWRANK_GATES",
@@ -684,11 +771,29 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "GDN2_FWD_INTRA_PERSISTENT_G", "GDN2_BWD_INTRA_PERSISTENT_G", "GDN2_REQUIRE_WAVE17_FUSIONS",
         "GDN2_FWD_INTRA_PERS_CTAS_PER_SM", "GDN2_FWD_INTRA_PERS_WARPS", "GDN2_FWD_INTRA_PERS_MAXNREG",
         "GDN2_RECOMPUTE_SKIP_CORE", "GDN2_PERSISTENT_BK64",
-        "GDN2_FUSED_LOWRANK_UP", "GDN2_FUSED_RMSNORM_FP8_NOG",
+        "GDN2_FUSED_LOWRANK_UP", "GDN2_FUSED_LOWRANK_OUT_GATE", "GDN2_SAVE_B_GUARDED_H_ONLY", "GDN2_FUSED_RMSNORM_FP8_NOG",
         "GDN2_CONV_PACK_QK2",
         "GDN2_TILELANG_WY_INTRA_FUSED", "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED",
         "GDN2_TILELANG_CONV_NORM", "GDN2_REQUIRE_TILELANG_CONV_NORM",
+        "GDN2_CUDA_WY_INTRA_BWD", "GDN2_REQUIRE_CUDA_WY_INTRA_BWD",
+        "GDN2_CUDA_CONV_NORM_FWD", "GDN2_REQUIRE_CUDA_CONV_NORM_FWD",
+        "GDN2_CUDA_CONV_NORM_BWD", "GDN2_REQUIRE_CUDA_CONV_NORM_BWD",
+        "GDN2_CUDA_BWD_DHU", "GDN2_REQUIRE_CUDA_BWD_DHU",
+        "GDN2_CUDA_PTXAS_VERBOSE", "GDN2_CUDA_BUILD_VERBOSE",
+        "GDN2_CUDA_BUILD_DIR",
+        "GDN2_CUDA_RMSNORM_GATE_BWD", "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD",
+        "GDN2_CUDA_CONV_LOWRANK_INTRA_WY", "GDN2_REQUIRE_CUDA_CONV_LOWRANK_INTRA_WY",
+        "GDN2_CUDA_RECOMPUTE_GATE_WY", "GDN2_REQUIRE_CUDA_RECOMPUTE_GATE_WY",
+        "GDN2_CUDA_FWD_H_O_RMSNORM", "GDN2_REQUIRE_CUDA_FWD_H_O_RMSNORM",
+        "GDN2_CUDA_BWD_CP_FUSED", "GDN2_REQUIRE_CUDA_BWD_CP_FUSED",
         "GDN2_FUSED_LOWRANK_GEMM", "GDN2_REQUIRE_FUSED_LOWRANK_GEMM",
+        "GDN2_INTRACARD_CP", "GDN2_REQUIRE_INTRACARD_CP",
+        "GDN2_INTRACARD_CP_BUILD_DIR",
+        "GDN2_INTRACARD_CP_PARTITIONS", "GDN2_INTRACARD_CP_DECAY_TOL_LOG2",
+        "GDN2_INTRACARD_CP_CACHE", "GDN2_INTRACARD_CP_REUSE_REPLAY", "GDN2_INTRACARD_CP_AUTOCP_MARGIN",
+        "GDN2_INTRACARD_CP_FORCE", "GDN2_INTRACARD_CP_STAGE3_WARPS",
+        "GDN2_INTRACARD_CP_STAGE3_STAGES", "GDN2_INTRACARD_CP_PTXAS_VERBOSE",
+        "GDN2_INTRACARD_CP_BUILD_VERBOSE",
         "GDN2_REQUIRE_FUSED",
         "KDA_BLOCK_CHECKPOINT", "KDA_BLOCK_CHECKPOINT_STRIDE", "KDA_BLOCK_CHECKPOINT_OFFSET",
         "KDA_PRECISION", "KDA_QKV_PRECISION", "KDA_O_PRECISION", "KDA_GATE_PROJ_PRECISION",
@@ -700,6 +805,16 @@ def apply_production_defaults(root: Path | None = None) -> None:
             os.environ.setdefault(name, str(value))
         else:
             os.environ[name] = str(value)
+
+    if Path("/output/train").is_dir():
+        cur_triton_cache = os.environ.get("TRITON_CACHE_DIR", "").strip()
+        if not cur_triton_cache or cur_triton_cache == "/root/.triton" or cur_triton_cache.startswith("/root/.triton/"):
+            target_triton_cache = "/output/train/.triton_cache"
+            os.environ["TRITON_CACHE_DIR"] = target_triton_cache
+            try:
+                Path(target_triton_cache).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
 
     if LONG_TRAIN:
         os.environ.setdefault("FRESH_RUN", "0")
@@ -744,18 +859,30 @@ def bootstrap_package_paths(root: Path | None = None) -> None:
         except Exception:
             source_site = ""
 
+    prefer_cutce_overlay = (
+        os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1"
+        and (
+            os.environ.get("CUTCE_USE_OVERLAY", "auto").strip().lower() == "1"
+            or os.environ.get("CUTCE_REQUIRE_SM120_STATIC", "0") == "1"
+        )
+    )
     desired = [
         speed / "overlays" / "fla",
-        speed / "overlays" / "cutce",
         speed / "overlays" / "flash",
         speed / "lib",
     ]
+    if prefer_cutce_overlay:
+        desired.insert(1, speed / "overlays" / "cutce")
     if source_site:
         desired.append(Path(source_site))
     for path in reversed(desired):
         raw = str(path)
         if raw not in sys.path:
             sys.path.insert(0, raw)
+    if (not prefer_cutce_overlay) and os.environ.get("CUTCE_DISABLE_OVERLAY", "0") != "1":
+        raw_cutce = str(speed / "overlays" / "cutce")
+        if raw_cutce not in sys.path:
+            sys.path.append(raw_cutce)
 
     os.environ.setdefault(
         "FLASH_ATTN_SM120_REQUIRED_MARKER", str(speed / "overlays" / "flash")

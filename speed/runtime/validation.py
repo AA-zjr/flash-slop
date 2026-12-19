@@ -82,6 +82,7 @@ from speed.rmsnorm import (
     resolve_effective_rmsnorm_backend,
     validate_rmsnorm_backend,
 )
+from speed.runtime.bootstrap import PINNED_TRITON_VERSION, validate_triton_version
 from speed.runtime.profiling import (
     CHECKPOINT_DETERMINISM_CHECK,
     CHECKPOINT_PRESERVE_RNG_STATE,
@@ -224,6 +225,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
                     f"FLA_REQUIRE_VERSION={config.fla_expected_version}, but "
                     f"{distribution_name}={actual_version!r}"
                 )
+    validate_triton_version(getattr(config, "triton_expected_version", ""))
     if not use_gdn2:
         if config.kda_require_fla:
             if not config.kda_use_fla:

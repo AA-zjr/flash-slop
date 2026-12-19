@@ -43,7 +43,7 @@ def _reference_landmark_attention_fp32(
             k_blk = kf[:, :, kb * BLK : (kb + 1) * BLK, :]
             v_blk = vf[:, :, kb * BLK : (kb + 1) * BLK, :]
             qk = torch.matmul(q_blk, k_blk.transpose(-1, -2)) * scale  # [B, H, BLK, BLK]
-            lm_score = qk[..., -1]                                      # [B, H, BLK]
+            lm_score = qk[..., -1:]                                     # [B, H, BLK, 1]
             norm_p = torch.softmax(qk[..., :-1], dim=-1)                # [B, H, BLK, BLK-1]
             blk_val = torch.matmul(norm_p, v_blk[:, :, :-1, :])         # [B, H, BLK, D]
             log_masses.append(lm_score)
@@ -74,14 +74,49 @@ def _reference_landmark_attention_fp32(
     return out_bhtd.permute(0, 2, 1, 3).contiguous(), lse_log2
 
 
+@pytest.mark.cpu
+@pytest.mark.unit
+def test_mla_landmark_fp32_reference_matches_factorized_oracle_cpu() -> None:
+    """Verify local FP32 test reference matches canonical landmark_attention_factorized on multi-block T."""
+    from speed.landmark.reference import landmark_attention_factorized
+
+    torch.manual_seed(2801)
+    B, T, H, D = 2, 128, 4, 64
+    scale = 1.0 / math.sqrt(D)
+    q_bshd = torch.randn((B, T, H, D), dtype=torch.float32) * 0.4
+    k_bhtd = torch.randn((B, H, T, D), dtype=torch.float32) * 0.4
+    v_bshd = torch.randn((B, T, H, D), dtype=torch.float32) * 0.4
+
+    out_local, lse_log2 = _reference_landmark_attention_fp32(q_bshd, k_bhtd, v_bshd, scale=scale)
+    out_oracle = landmark_attention_factorized(
+        q_bshd.permute(0, 2, 1, 3), k_bhtd, v_bshd.permute(0, 2, 1, 3), block_size=64, scale=scale
+    ).permute(0, 2, 1, 3)
+
+    assert tuple(lse_log2.shape) == (B * H, T)
+    assert torch.isfinite(lse_log2).all()
+    assert_parity(out_local, out_oracle, atol=1e-5, rtol=1e-5, min_cos=0.999999, dtype="fp32", name="lm_ref_oracle")
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("seq_len", [128, 256])
-def test_mla_landmark_bshd_fwd_dq_dkdv_parity(seq_len: int) -> None:
+def test_mla_landmark_bshd_fwd_dq_dkdv_parity(seq_len: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify _mla_landmark_bshd_{fwd,dq,dkdv}_kernel against independent FP32 PyTorch autograd reference."""
     device = require_cuda()
     require_triton()
 
-    from speed.mla.fused_pipeline import _run_mla_attention_bwd, _run_mla_attention_fwd
+    from speed.mla.fused_pipeline import (
+        _run_mla_attention_bwd,
+        _run_mla_attention_fwd,
+        get_mla_pipeline_stats,
+    )
+
+    monkeypatch.delenv("MLA_DKDV_CONFIG", raising=False)
+    monkeypatch.setenv("MLA_REQUIRE_DKDV_QT64", "1")
+    get_mla_pipeline_stats(reset=True)
+
+    # Poison CUDA allocator scratch before launching kernels to catch uninitialized memory reads
+    poison = torch.full((4, 1024, 1024), float("nan"), device=device, dtype=torch.float32)
+    del poison
 
     torch.manual_seed(2800 + seq_len)
     B, T, H, R, D = 2, seq_len, 4, 64, 64
@@ -110,6 +145,10 @@ def test_mla_landmark_bshd_fwd_dq_dkdv_parity(seq_len: int) -> None:
         q_bshd, kv_bshd, qkv_latent, k_bhtd, do_bhtd, lse_tl, delta_buf, None, None, None,
         H=H, R=R, L_phys=L_phys, scale=scale, has_remote=False, top_m=0,
     )
+
+    stats = get_mla_pipeline_stats()
+    assert stats["dkdv_qt64_hits"] >= 1, f"Expected QT=64 fast path hit on pinned Triton 3.6.0, got {stats}"
+    assert stats["fallback_hits"] == 0, f"Unexpected MLA fallback: {stats}"
 
     # Independent FP32 PyTorch reference autograd
     q_ref = q_bshd.detach().float().requires_grad_(True)

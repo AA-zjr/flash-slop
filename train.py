@@ -243,6 +243,17 @@ def main():
         repo_root=REPO_ROOT,
     )
 
+    from speed.mla.ncu_debug import is_train_ncu_mla_debug_enabled, run_train_mla_ncu_debug
+
+    if is_train_ncu_mla_debug_enabled():
+        run_train_mla_ncu_debug(
+            model=model,
+            dataloader=dataloader,
+            config=config,
+            opts=opts,
+        )
+        return
+
     # 5. Training loop state, profiling, and upfront slot-graph capture
     logical_geometry = opts.logical_geometry
     step = start_step

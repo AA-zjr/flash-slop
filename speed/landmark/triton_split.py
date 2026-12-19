@@ -318,15 +318,28 @@ def _resolve_dkdv_default_cfg(
 ) -> tuple[int, int, int]:
     override = _parse_dkdv_override(os.environ.get("MLA_DKDV_CONFIG", "auto"))
     if override is not None:
-        return override
-    major = _cuda_major(device) if cc_major is None else int(cc_major)
-    tver = _triton_version_tuple() if triton_version is None else (int(triton_version[0]), int(triton_version[1]))
-    # On Triton < 3.6 (e.g. 3.5.1 on L40S Ada/Hopper), QT=64 W=4 S=2 + hoisted dp
-    # keeps 0 spills (221 regs, 41 KiB SMEM) and delivers ~1.77x faster dKdV.
-    # On Triton >= 3.6 (e.g. 3.9+), QT=32 W=4 S=2 avoids 42-56 register spills.
-    if major >= 8 and tver < (3, 6):
-        return (64, 4, 2)
-    return (32, 4, 2)
+        cfg = override
+    else:
+        major = _cuda_major(device) if cc_major is None else int(cc_major)
+        tver = _triton_version_tuple() if triton_version is None else (int(triton_version[0]), int(triton_version[1]))
+        # On pinned Triton 3.6.0 (and <=3.6), QT=64 W=4 S=2 eliminates the 2x
+        # warp-replicated HMMA bug on QT=32 (warpsPerCTA=[4,1], M=32 < 4*16=64:
+        # 96 vs 64 HMMA/iter -> 1.48x faster dKdV, ~96 ms/step E2E gain on RTX 5090,
+        # STACK=16B / 0 inner-loop spills). Only Triton >= 3.7 (e.g. 3.9 nightly)
+        # regresses to 42-56 spills at QT=64.
+        if major >= 8 and tver <= (3, 6):
+            cfg = (64, 4, 2)
+        else:
+            cfg = (32, 4, 2)
+    req_raw = os.environ.get("MLA_REQUIRE_DKDV_QT64", "0").strip().lower()
+    if req_raw not in ("0", "1"):
+        raise ValueError(f"MLA_REQUIRE_DKDV_QT64 must be 0|1, got {req_raw!r}")
+    if req_raw == "1" and cfg[0] != 64:
+        raise RuntimeError(
+            f"MLA_REQUIRE_DKDV_QT64=1 but resolved dKdV config is QT={cfg[0]} W={cfg[1]} S={cfg[2]} "
+            f"(MLA_DKDV_CONFIG={os.environ.get('MLA_DKDV_CONFIG', 'auto')!r}, triton={triton_version or _triton_version_tuple()})"
+        )
+    return cfg
 
 
 def _resolve_dkdv_hoist_dp(
@@ -336,6 +349,13 @@ def _resolve_dkdv_hoist_dp(
     cc_major: int | None = None,
     triton_version: tuple[int, int] | None = None,
 ) -> bool:
+    raw = os.environ.get("MLA_DKDV_HOIST_DP", "auto").strip().lower()
+    if raw in ("1", "true"):
+        return int(qt) == 64
+    if raw in ("0", "false"):
+        return False
+    if raw != "auto":
+        raise ValueError(f"MLA_DKDV_HOIST_DP must be auto|0|1, got {raw!r}")
     major = _cuda_major(device) if cc_major is None else int(cc_major)
     tver = _triton_version_tuple() if triton_version is None else (int(triton_version[0]), int(triton_version[1]))
     return int(qt) == 64 and major >= 8 and tver < (3, 6)

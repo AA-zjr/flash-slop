@@ -761,11 +761,10 @@ class GPTConfig:
             "choose either TE FP8 or SM120 NVFP4"
         )
 
-    # Large-vocab CE. Default is fused_chunked when TE FP8 is active (hybrid E4M3/E5M2
-    # backward GEMMs with exact BF16 forward loss) or Apple Cut Cross-Entropy in BF16/FP4.
-    loss_backend = os.environ.get(
-        "LOSS_BACKEND", "fused_chunked" if fp8_enabled else "cut"
-    ).lower()
+    # Large-vocab CE. Default is zero-atomic fused_chunked everywhere (cuBLAS BF16 or
+    # TE FP8 hybrid E4M3/E5M2 backward GEMMs with exact BF16 forward loss), avoiding the
+    # 5.9-7.8x FP32-atomic backward trap of legacy vendored CutCE 25.1.1 overlays.
+    loss_backend = os.environ.get("LOSS_BACKEND", "fused_chunked").lower()
     lm_head_chunk_size = int(os.environ.get("LM_HEAD_CHUNK_SIZE", "512"))
     loss_sanity_max = float(os.environ.get("LOSS_SANITY_MAX", "50.0"))
 
@@ -955,6 +954,7 @@ class GPTConfig:
     kda_require_disable_recompute = os.environ.get("KDA_REQUIRE_DISABLE_RECOMPUTE", "0") == "1"
     fla_require_tilelang = os.environ.get("FLA_REQUIRE_TILELANG", "0") == "1"
     fla_expected_version = os.environ.get("FLA_REQUIRE_VERSION", "").strip()
+    triton_expected_version = os.environ.get("TRITON_REQUIRE_VERSION", "").strip()
     # FLA KDA itself recomputes internal intermediates during backward by default.
     # When the outer Transformer block is already activation-checkpointed, disabling
     # this *inner* recompute can improve speed at a local (per-block) memory cost.
