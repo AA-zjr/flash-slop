@@ -156,14 +156,22 @@ def build_checkpoint_config(
         "fim_score_eos": bool(config.fim_score_eos),
         "data_sources": list(sources),
         "curriculum": {
+            "source_sampling": str(getattr(config, "curriculum_source_sampling", "weighted")),
             "boundary_fracs": [
-                float(config.curriculum_boundary1_frac),
-                float(config.curriculum_boundary2_frac),
+                float(x.strip())
+                for x in str(getattr(config, "curriculum_boundary_fracs", "0.33,0.66,0.85")).split(",")
+                if x.strip()
             ],
-            "source_mix": "fixed_sbstruct1_code20_web55_math25",
+            "phase_weights": [
+                str(getattr(config, "curriculum_phase0_weights", "15,75,10")),
+                str(getattr(config, "curriculum_phase1_weights", "75,15,10")),
+                str(getattr(config, "curriculum_phase2_weights", "20,10,70")),
+                str(getattr(config, "curriculum_phase3_weights", "35,33,32")),
+            ],
             "phase0_fim": config.curriculum_phase0_fim,
             "phase1_fim": config.curriculum_phase1_fim,
             "phase2_fim": config.curriculum_phase2_fim,
+            "phase3_fim": str(getattr(config, "curriculum_phase3_fim", "0.80,0.00,0.80")),
         },
         "loss_backend": config.loss_backend,
     }

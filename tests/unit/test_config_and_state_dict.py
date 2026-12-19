@@ -974,3 +974,313 @@ def test_optuna_sweep_presets_env_divergence_pruning_and_supervision(tmp_path: o
     )
     plan_json = json.loads(plan_out)
     assert plan_json["preset"] == "stage1_lr" and plan_json["swanlab_enabled"] is True
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_four_phase_curriculum_conservation_token_quota_resume_and_fail_closed(
+    tmp_path: os.PathLike[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 4-phase NL->Code->Math->Anneal curriculum registry, token conservation, weighted token-quota sampling, exact resume, and fail-closed guards."""
+    import json
+    import re
+    import struct
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    # 1. Fail-closed env registry contract in bootstrap.py
+    bootstrap_src = Path("speed/runtime/bootstrap.py").read_text(encoding="utf-8")
+    for flag in (
+        "CURRICULUM_SOURCE_SAMPLING",
+        "CURRICULUM_BOUNDARY_FRACS",
+        "CURRICULUM_PHASE0_WEIGHTS",
+        "CURRICULUM_PHASE1_WEIGHTS",
+        "CURRICULUM_PHASE2_WEIGHTS",
+        "CURRICULUM_PHASE3_WEIGHTS",
+        "CURRICULUM_PHASE0_FIM",
+        "CURRICULUM_PHASE1_FIM",
+        "CURRICULUM_PHASE2_FIM",
+        "CURRICULUM_PHASE3_FIM",
+    ):
+        assert bootstrap_src.count(f'"{flag}"') >= 2, f"{flag} must appear in both fixed and caller_overrides"
+
+    # Provide a JSON-backed msgpack shim only when msgpack is absent in minimal local CPU Python
+    try:
+        import msgpack as _mp
+    except ImportError:
+        _mp = SimpleNamespace(
+            packb=lambda obj: json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+            unpackb=lambda buf, **kw: json.loads(buf.decode("utf-8")),
+        )
+        monkeypatch.setitem(sys.modules, "msgpack", _mp)
+
+    from speed.sbstruct_worker import SBSTRUCT_MAGIC, SBSTRUCT_SCHEMA, SBSTRUCT_SPECIAL_IDS
+    from speed.data.sbstruct import (
+        DEFAULT_4PHASE_BOUNDARIES,
+        DEFAULT_4PHASE_FIM,
+        DEFAULT_4PHASE_WEIGHTS,
+        StructuredOnlinePacker,
+    )
+
+    # 2. Verify default 4-phase recipe conserves zzzibbr/250b-clean-pretrain (code 38.7%, NL 36.6%, math 24.7%)
+    edges = (0.0, *DEFAULT_4PHASE_BOUNDARIES, 1.0)
+    cum = [0.0, 0.0, 0.0]
+    for p in range(4):
+        dur = edges[p + 1] - edges[p]
+        w = DEFAULT_4PHASE_WEIGHTS[p]
+        s = sum(w)
+        for g in range(3):
+            cum[g] += dur * (w[g] / s)
+    assert abs(cum[0] - 0.387) < 0.002, f"code conservation drifted: {cum[0]}"
+    assert abs(cum[1] - 0.366) < 0.002, f"NL conservation drifted: {cum[1]}"
+    assert abs(cum[2] - 0.247) < 0.002, f"math conservation drifted: {cum[2]}"
+
+    # 3. Build synthetic SBSTRUCT1 dataset with 5x doc-length skew (code=200 tok, general=40 tok, math=40 tok)
+    class _FastMockTokenizer:
+        is_fast = True
+        bos_token_id = SBSTRUCT_SPECIAL_IDS["<|bos|>"]
+        eos_token_id = SBSTRUCT_SPECIAL_IDS["<|eos|>"]
+        pad_token_id = SBSTRUCT_SPECIAL_IDS["<|pad|>"]
+
+        def __init__(self) -> None:
+            self._special = dict(SBSTRUCT_SPECIAL_IDS)
+            self._pat = re.compile("|".join(re.escape(k) for k in sorted(self._special, key=len, reverse=True)))
+
+        def token_to_id(self, token: str) -> int | None:
+            return self._special.get(token)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            _ = add_special_tokens
+            out: list[int] = []
+            pos = 0
+            for m in self._pat.finditer(text):
+                if m.start() > pos:
+                    for ch in text[pos:m.start()].split():
+                        out.append(100 + (sum(ord(c) for c in ch) % 5000))
+                out.append(self._special[m.group(0)])
+                pos = m.end()
+            if pos < len(text):
+                for ch in text[pos:].split():
+                    out.append(100 + (sum(ord(c) for c in ch) % 5000))
+            return out
+
+    def _write_trainpack(root: Path, rel: str, rows: list[dict[str, object]]) -> dict[str, object]:
+        out_path = root / rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tok_total = 0
+        with out_path.open("wb") as fh:
+            fh.write(SBSTRUCT_MAGIC)
+            for row in rows:
+                payload = _mp.packb(row)
+                fh.write(struct.pack("<I", len(payload)))
+                fh.write(payload)
+                tok_total += int(row["tokens"])
+        return {
+            "rel_path": rel,
+            "records": len(rows),
+            "base_tokens": tok_total,
+            "written_bytes": out_path.stat().st_size,
+        }
+
+    def _build_dataset(root: Path, include_sources: tuple[str, ...] = ("code", "general", "math_nemotron")) -> None:
+        shards = []
+        total_rec = 0
+        total_tok = 0
+        sid = 1
+        if "code" in include_sources:
+            code_text = " ".join(f"codeword{i}" for i in range(190))
+            code_rows = []
+            for i in range(30):
+                code_rows.append({
+                    "schema": SBSTRUCT_SCHEMA,
+                    "sample_id": sid,
+                    "source": "code",
+                    "tokens": 200,
+                    "base_tokens": 200,
+                    "capabilities": ["causal", "ordinary_fim"],
+                    "structured": {
+                        "kind": "code",
+                        "repo": {"repo_path": f"repo_{i}", "tree": []},
+                        "target": {"path": f"f{i}.py", "symbol": f"fn_{i}", "text": code_text, "fim_candidates": []},
+                        "context": [],
+                    },
+                })
+                sid += 1
+            shards.append(_write_trainpack(root, "code/Python/code_Python-00000.trainpack", code_rows))
+            total_rec += len(code_rows)
+            total_tok += 30 * 200
+        if "general" in include_sources:
+            nl_text = " ".join(f"nlword{i}" for i in range(38))
+            nl_rows = []
+            for i in range(120):
+                nl_rows.append({
+                    "schema": SBSTRUCT_SCHEMA,
+                    "sample_id": sid,
+                    "source": "general",
+                    "tokens": 40,
+                    "base_tokens": 40,
+                    "capabilities": ["causal"],
+                    "structured": {"kind": "document", "parts": [{"kind": "paragraph", "text": nl_text}], "fim_candidate_indices": []},
+                })
+                sid += 1
+            shards.append(_write_trainpack(root, "general/general-00000.trainpack", nl_rows))
+            total_rec += len(nl_rows)
+            total_tok += 120 * 40
+        if "math_nemotron" in include_sources:
+            math_text = " ".join(f"mathword{i}" for i in range(38))
+            math_rows = []
+            for i in range(120):
+                math_rows.append({
+                    "schema": SBSTRUCT_SCHEMA,
+                    "sample_id": sid,
+                    "source": "math_nemotron",
+                    "tokens": 40,
+                    "base_tokens": 40,
+                    "capabilities": ["causal"],
+                    "structured": {"kind": "document", "parts": [{"kind": "paragraph", "text": math_text}], "fim_candidate_indices": []},
+                })
+                sid += 1
+            shards.append(_write_trainpack(root, "math_nemotron/math_nemotron-00000.trainpack", math_rows))
+            total_rec += len(math_rows)
+            total_tok += 120 * 40
+
+        (root / "processing_report.json").write_text(
+            json.dumps({
+                "complete": True,
+                "schema": SBSTRUCT_SCHEMA,
+                "fim_policy": "online_training",
+                "selected_samples": total_rec,
+                "selected_base_tokens": total_tok,
+                "shards": shards,
+            }),
+            encoding="utf-8",
+        )
+        (root / "structured_validation_report.json").write_text(
+            json.dumps({
+                "complete": True,
+                "full_token_check": True,
+                "schema": SBSTRUCT_SCHEMA,
+                "records": total_rec,
+                "stored_base_tokens": total_tok,
+                "tokenizer_contract": {"vocab_size": 65536, "special_token_ids": SBSTRUCT_SPECIAL_IDS},
+            }),
+            encoding="utf-8",
+        )
+
+    ds_root = Path(tmp_path) / "sbstruct_3dom"
+    _build_dataset(ds_root)
+    tok = _FastMockTokenizer()
+    monkeypatch.setenv("SBSTRUCT_MP_WORKERS", "0")
+
+    # 4. Verify all 4 phases hit their target TOKEN mix despite 5x doc-length skew
+    packer = StructuredOnlinePacker(
+        tok,
+        block_size=256,
+        data_root=ds_root,
+        num_workers=2,
+        prefetch_factor=2,
+        pin_memory=False,
+        start_step=0,
+        data_seed=1234,
+        curriculum_max_steps=100,
+        curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
+        curriculum_phase_weights=DEFAULT_4PHASE_WEIGHTS,
+        curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
+        curriculum_source_sampling="weighted",
+    )
+    try:
+        expected_targets = [
+            (0, 0, (0.15, 0.75, 0.10)),   # P0: NL dominant
+            (33, 1, (0.75, 0.15, 0.10)),  # P1: Code dominant
+            (66, 2, (0.20, 0.10, 0.70)),  # P2: Math dominant
+            (85, 3, (0.35, 0.33, 0.32)),  # P3: Anneal balanced
+        ]
+        for step_num, expected_phase, target_mix in expected_targets:
+            packer.set_train_step(step_num)
+            w, _, phase = packer.current_weights_and_fim_ratios()
+            assert phase == expected_phase
+            assert all(abs(w[g] - target_mix[g]) < 1e-6 for g in range(3))
+            before = list(packer.source_tokens_total)
+            for _ in range(30):
+                next(packer)
+            delta = [packer.source_tokens_total[g] - before[g] for g in range(3)]
+            total_delta = sum(delta)
+            obs_mix = [d / total_delta for d in delta]
+            for g in range(3):
+                assert abs(obs_mix[g] - target_mix[g]) < 0.08, (
+                    f"Phase {expected_phase} group {g} token mix {obs_mix[g]:.3f} drifted from target {target_mix[g]:.3f}"
+                )
+    finally:
+        packer.close()
+
+    # 5. Verify exact bit-for-bit checkpoint resume across phase boundary + worker-count invariance
+    p1 = StructuredOnlinePacker(
+        tok, block_size=128, data_root=ds_root, num_workers=1, prefetch_factor=1,
+        pin_memory=False, start_step=0, data_seed=777, curriculum_max_steps=100,
+        curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
+        curriculum_phase_weights=DEFAULT_4PHASE_WEIGHTS,
+        curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
+        curriculum_source_sampling="weighted",
+    )
+    p2 = StructuredOnlinePacker(
+        tok, block_size=128, data_root=ds_root, num_workers=3, prefetch_factor=2,
+        pin_memory=False, start_step=0, data_seed=777, curriculum_max_steps=100,
+        curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
+        curriculum_phase_weights=DEFAULT_4PHASE_WEIGHTS,
+        curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
+        curriculum_source_sampling="weighted",
+    )
+    try:
+        for _ in range(3):
+            b1 = next(p1)
+            b2 = next(p2)
+            assert torch.equal(b1[0], b2[0]) and torch.equal(b1[1], b2[1])
+        p1.set_train_step(33)  # Cross P0 -> P1 boundary
+        saved = p1.state_dict()
+        expected_after = [next(p1) for _ in range(4)]
+
+        p_resumed = StructuredOnlinePacker(
+            tok, block_size=128, data_root=ds_root, num_workers=2, prefetch_factor=2,
+            pin_memory=False, start_step=0, data_seed=777, curriculum_max_steps=100,
+            curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
+            curriculum_phase_weights=DEFAULT_4PHASE_WEIGHTS,
+            curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
+            curriculum_source_sampling="weighted",
+        )
+        try:
+            p_resumed.load_state_dict(saved)
+            got_after = [next(p_resumed) for _ in range(4)]
+            for exp_b, got_b in zip(expected_after, got_after):
+                assert torch.equal(exp_b[0], got_b[0]) and torch.equal(exp_b[1], got_b[1])
+        finally:
+            p_resumed.close()
+    finally:
+        p1.close()
+        p2.close()
+
+    # 6. Single-source holdout dataset works cleanly even when other domains have weight > 0
+    nl_only_root = Path(tmp_path) / "sbstruct_nl_only"
+    _build_dataset(nl_only_root, include_sources=("general",))
+    p_single = StructuredOnlinePacker(
+        tok, block_size=128, data_root=nl_only_root, num_workers=1, prefetch_factor=1,
+        pin_memory=False, start_step=0, data_seed=42, curriculum_max_steps=100,
+        curriculum_source_sampling="weighted",
+    )
+    try:
+        x, y, valid, _, _ = next(p_single)
+        assert x.shape == (1, 128) and int(valid.sum().item()) > 0
+    finally:
+        p_single.close()
+
+    # 7. Fail-closed errors on invalid boundaries, weights, or sampling mode
+    with pytest.raises(ValueError, match="strictly increasing"):
+        StructuredOnlinePacker(tok, 128, ds_root, pin_memory=False, curriculum_boundary_fracs=(0.5, 0.3, 0.8))
+    with pytest.raises(ValueError, match="curriculum_source_sampling"):
+        StructuredOnlinePacker(tok, 128, ds_root, pin_memory=False, curriculum_source_sampling="bogus")
+    with pytest.raises(ValueError, match="weights must sum to > 0"):
+        StructuredOnlinePacker(
+            tok, 128, ds_root, pin_memory=False,
+            curriculum_phase_weights=((0.0, 0.0, 0.0), (75, 15, 10), (20, 10, 70), (35, 33, 32)),
+        )

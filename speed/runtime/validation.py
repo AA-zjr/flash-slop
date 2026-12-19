@@ -359,6 +359,42 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
             f"MUON_WEIGHT_DECAY and MUON_AUX_WEIGHT_DECAY must be >= 0, got "
             f"({getattr(config, 'muon_weight_decay', None)!r}, {getattr(config, 'muon_aux_weight_decay', None)!r})"
         )
+    curr_sampling = str(getattr(config, "curriculum_source_sampling", "weighted")).strip().lower()
+    if curr_sampling not in ("weighted", "fixed"):
+        raise RuntimeError(
+            f"CURRICULUM_SOURCE_SAMPLING must be 'weighted' or 'fixed', got {curr_sampling!r}"
+        )
+    raw_curr_bounds = str(getattr(config, "curriculum_boundary_fracs", "0.33,0.66,0.85")).strip()
+    try:
+        curr_bounds = [float(x.strip()) for x in raw_curr_bounds.split(",") if x.strip()]
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid CURRICULUM_BOUNDARY_FRACS={raw_curr_bounds!r}") from exc
+    if not curr_bounds or len(curr_bounds) > 3:
+        raise RuntimeError(
+            f"CURRICULUM_BOUNDARY_FRACS must have 1..3 fractions, got {raw_curr_bounds!r}"
+        )
+    prev_bound = 0.0
+    for b in curr_bounds:
+        if not (math.isfinite(b) and prev_bound < b < 1.0):
+            raise RuntimeError(
+                f"CURRICULUM_BOUNDARY_FRACS must be strictly increasing in (0, 1), got {curr_bounds!r}"
+            )
+        prev_bound = b
+    for p_idx in range(len(curr_bounds) + 1):
+        w_vals = parse_csv_floats(
+            getattr(config, f"curriculum_phase{p_idx}_weights"),
+            3,
+            f"CURRICULUM_PHASE{p_idx}_WEIGHTS",
+        )
+        if any((not math.isfinite(v)) or v < 0.0 for v in w_vals) or sum(w_vals) <= 0.0:
+            raise RuntimeError(f"CURRICULUM_PHASE{p_idx}_WEIGHTS must be non-negative with sum > 0, got {w_vals!r}")
+        f_vals = parse_csv_floats(
+            getattr(config, f"curriculum_phase{p_idx}_fim"),
+            3,
+            f"CURRICULUM_PHASE{p_idx}_FIM",
+        )
+        if any((not math.isfinite(v)) or not (0.0 <= v <= 1.0) for v in f_vals):
+            raise RuntimeError(f"CURRICULUM_PHASE{p_idx}_FIM entries must be in [0, 1], got {f_vals!r}")
     use_torch_compile = os.environ.get("USE_TORCH_COMPILE", "1") == "1"
     use_cuda_graph_model = os.environ.get("CUDA_GRAPH_MODEL", "0") == "1"
     kda_slot_graph = os.environ.get("KDA_SLOT_GRAPH", "0") == "1"
@@ -721,11 +757,42 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
         f"Vocab={config.vocab_size_requested}->{config.vocab_size} (multiple={config.vocab_size_multiple}) | "
         f"Loss backend={config.loss_backend} | fallback chunk={config.lm_head_chunk_size}"
     )
+    curr_sampling = str(getattr(config, "curriculum_source_sampling", "weighted")).strip().lower()
+    curr_bounds = [
+        float(x.strip())
+        for x in str(getattr(config, "curriculum_boundary_fracs", "0.33,0.66,0.85")).split(",")
+        if x.strip()
+    ]
+    edges = [0.0, *curr_bounds, 1.0]
+    phase_names = ("NL", "CODE", "MATH", "ANNEAL")
+    phase_strs = []
+    cum_mix = [0.0, 0.0, 0.0]
+    for p_idx in range(len(edges) - 1):
+        dur = edges[p_idx + 1] - edges[p_idx]
+        w_raw = parse_csv_floats(
+            getattr(config, f"curriculum_phase{p_idx}_weights"),
+            3,
+            f"CURRICULUM_PHASE{p_idx}_WEIGHTS",
+        )
+        w_sum = sum(w_raw)
+        w_norm = [v / w_sum for v in w_raw]
+        for g in range(3):
+            cum_mix[g] += dur * w_norm[g]
+        f_raw = parse_csv_floats(
+            getattr(config, f"curriculum_phase{p_idx}_fim"),
+            3,
+            f"CURRICULUM_PHASE{p_idx}_FIM",
+        )
+        pname = phase_names[p_idx] if p_idx < len(phase_names) else f"P{p_idx}"
+        phase_strs.append(
+            f"P{p_idx}({pname}) {int(round(edges[p_idx]*100))}-{int(round(edges[p_idx+1]*100))}% "
+            f"W(c/n/m)={int(round(w_norm[0]*100))}/{int(round(w_norm[1]*100))}/{int(round(w_norm[2]*100))} "
+            f"FIM={f_raw[0]:.2f}/{f_raw[1]:.2f}/{f_raw[2]:.2f}"
+        )
     print(
-        "📚 Curriculum fixed: "
-        "P0 0-20% W=45/35/20 FIM=0.50/0.00/0.25 | "
-        "P1 20-50% W=50/30/20 FIM=0.75/0.00/0.50 | "
-        "P2 50-100% W=50/25/25 FIM=1.00/0.00/1.00"
+        f"📚 Curriculum [{curr_sampling}] (cum code/NL/math="
+        f"{cum_mix[0]*100:.1f}%/{cum_mix[1]*100:.1f}%/{cum_mix[2]*100:.1f}%): "
+        + " | ".join(phase_strs)
     )
     print(
         f"🧩 FIM fixed: enabled=True | loss_mode={config.fim_loss_mode} | score_eos={config.fim_score_eos} | "

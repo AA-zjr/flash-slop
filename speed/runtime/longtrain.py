@@ -294,6 +294,9 @@ class DataSourcesSpec:
     validation_info: dict[str, Any] | None
     validation_groups: int
     validation_seed: int
+    curriculum_source_sampling: str
+    curriculum_boundary_fracs: tuple[float, ...]
+    curriculum_phase_weights: list[list[float]]
     curriculum_fim_ratios: list[list[float]]
 
 
@@ -344,10 +347,37 @@ def resolve_data_and_holdout(config: Any, opts: TrainOptions) -> DataSourcesSpec
             f"path={validation_path}"
         )
 
+    curriculum_source_sampling = str(
+        getattr(config, "curriculum_source_sampling", "weighted")
+    ).strip().lower()
+    raw_boundaries = str(getattr(config, "curriculum_boundary_fracs", "0.33,0.66,0.85")).strip()
+    curriculum_boundary_fracs = tuple(
+        float(x.strip()) for x in raw_boundaries.split(",") if x.strip()
+    )
+    n_phases = len(curriculum_boundary_fracs) + 1
+    weight_attrs = (
+        ("curriculum_phase0_weights", "CURRICULUM_PHASE0_WEIGHTS"),
+        ("curriculum_phase1_weights", "CURRICULUM_PHASE1_WEIGHTS"),
+        ("curriculum_phase2_weights", "CURRICULUM_PHASE2_WEIGHTS"),
+        ("curriculum_phase3_weights", "CURRICULUM_PHASE3_WEIGHTS"),
+    )
+    fim_attrs = (
+        ("curriculum_phase0_fim", "CURRICULUM_PHASE0_FIM"),
+        ("curriculum_phase1_fim", "CURRICULUM_PHASE1_FIM"),
+        ("curriculum_phase2_fim", "CURRICULUM_PHASE2_FIM"),
+        ("curriculum_phase3_fim", "CURRICULUM_PHASE3_FIM"),
+    )
+    if n_phases > len(weight_attrs):
+        raise RuntimeError(
+            f"CURRICULUM_BOUNDARY_FRACS defines {n_phases} phases, max supported is {len(weight_attrs)}"
+        )
+    curriculum_phase_weights = [
+        parse_csv_floats(getattr(config, attr), 3, env_name)
+        for attr, env_name in weight_attrs[:n_phases]
+    ]
     curriculum_fim_ratios = [
-        parse_csv_floats(config.curriculum_phase0_fim, 3, "CURRICULUM_PHASE0_FIM"),
-        parse_csv_floats(config.curriculum_phase1_fim, 3, "CURRICULUM_PHASE1_FIM"),
-        parse_csv_floats(config.curriculum_phase2_fim, 3, "CURRICULUM_PHASE2_FIM"),
+        parse_csv_floats(getattr(config, attr), 3, env_name)
+        for attr, env_name in fim_attrs[:n_phases]
     ]
     if raw_mode:
         curriculum_fim_ratios = [[c, w, m, m, 0.0, 0.0] for c, w, m in curriculum_fim_ratios]
@@ -361,6 +391,9 @@ def resolve_data_and_holdout(config: Any, opts: TrainOptions) -> DataSourcesSpec
         validation_info=validation_info,
         validation_groups=validation_groups,
         validation_seed=validation_seed,
+        curriculum_source_sampling=curriculum_source_sampling,
+        curriculum_boundary_fracs=curriculum_boundary_fracs,
+        curriculum_phase_weights=curriculum_phase_weights,
         curriculum_fim_ratios=curriculum_fim_ratios,
     )
 
@@ -393,7 +426,14 @@ def build_full_checkpoint_config(
         checkpoint_config["structured_data"] = {
             "schema": "SBSTRUCT1",
             "fim_policy": "online_training",
-            "source_mix": "fixed_dataset_code20_web55_math25",
+            "source_mix": (
+                "curriculum_weighted_token_quota"
+                if data_spec.curriculum_source_sampling == "weighted"
+                else "fixed_dataset_code39_nl37_math25"
+            ),
+            "curriculum_source_sampling": data_spec.curriculum_source_sampling,
+            "curriculum_boundary_fracs": list(data_spec.curriculum_boundary_fracs),
+            "curriculum_phase_weights": [list(row) for row in data_spec.curriculum_phase_weights],
             "tokenizer_sha256": tok_info.sha256,
             "special_token_ids": {k: int(v) for k, v in tok_info.special_ids.items()},
         }
@@ -499,6 +539,10 @@ def log_longtrain_run_start(
             "logical_model_positions": int(logical_geometry.total_model_positions),
             "logical_real_tokens": int(logical_geometry.total_real_tokens),
             "logical_chunks": int(logical_geometry.chunks),
+            "curriculum_source_sampling": data_spec.curriculum_source_sampling,
+            "curriculum_boundary_fracs": list(data_spec.curriculum_boundary_fracs),
+            "curriculum_phase_weights": [list(row) for row in data_spec.curriculum_phase_weights],
+            "curriculum_fim_ratios": [list(row) for row in data_spec.curriculum_fim_ratios],
             "hisa_enabled": bool(config.hisa_enabled),
             "hisa_block_top_m": int(config.hisa_block_top_m),
             "hisa_token_top_k": int(config.hisa_token_top_k),
@@ -544,6 +588,8 @@ def run_holdout_validation(
         seed=data_spec.validation_seed,
         max_steps=opts.max_steps,
         curriculum_fim_ratios=data_spec.curriculum_fim_ratios,
+        curriculum_boundary_fracs=data_spec.curriculum_boundary_fracs,
+        curriculum_phase_weights=data_spec.curriculum_phase_weights,
         loss_fn=loss_fn,
     )
     append_longtrain_metric({

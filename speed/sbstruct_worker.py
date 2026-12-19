@@ -133,8 +133,8 @@ class StructuredOnlineTransformer:
         if self.fim_loss_mode not in ("full", "middle_only"):
             raise RuntimeError("FIM_LOSS_MODE must be full|middle_only")
         self.phase_fim_ratios = [tuple(float(x) for x in row) for row in phase_fim_ratios]
-        if len(self.phase_fim_ratios) != 3 or any(len(x) != 3 for x in self.phase_fim_ratios):
-            raise RuntimeError("structured FIM curriculum requires 3 phases x 3 source groups")
+        if len(self.phase_fim_ratios) < 1 or any(len(x) != 3 for x in self.phase_fim_ratios):
+            raise RuntimeError("structured FIM curriculum requires >=1 phases x 3 source groups")
         self.max_tree_paths = int(max_tree_paths)
         self.max_contexts = int(max_contexts)
         self.sid = validate_tokenizer_contract(tokenizer)
@@ -152,6 +152,8 @@ class StructuredOnlineTransformer:
 
     def _gate(self, record, data_epoch: int, phase: int) -> bool:
         group = self.source_group(record)
+        if not (0 <= int(phase) < len(self.phase_fim_ratios)):
+            raise RuntimeError(f"curriculum phase {phase} out of range [0, {len(self.phase_fim_ratios)})")
         p = self.phase_fim_ratios[phase][group]
         if p <= 0:
             return False

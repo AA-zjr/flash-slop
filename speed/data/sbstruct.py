@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import msgpack
 import numpy as np
@@ -34,6 +34,65 @@ def _sha256_file(path: str | Path) -> str:
         for chunk in iter(lambda: handle.read(8 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _infer_file_source_group(rel_path: Path) -> int | None:
+    """Infer SBSTRUCT1 source group (0=code, 1=web/NL, 2=math) from shard path."""
+    parts = [part.lower() for part in rel_path.parts]
+    top = parts[0] if len(parts) > 1 else rel_path.stem.lower()
+    if top == "code" or top.startswith("code_") or top.startswith("code-"):
+        return 0
+    if top == "math" or top.startswith("math_") or top.startswith("math-"):
+        return 2
+    if top in ("general", "academic", "wiki", "web") or top.startswith(
+        ("general-", "general_", "academic-", "academic_", "wiki-", "wiki_", "web-", "web_")
+    ):
+        return 1
+    return None
+
+
+def _normalize_phase_weights(
+    weights: Sequence[Sequence[float]],
+    n_phases: int,
+) -> list[tuple[float, float, float]]:
+    rows = [tuple(float(x) for x in r) for r in weights]
+    if len(rows) != n_phases:
+        raise ValueError(
+            f"curriculum_phase_weights has {len(rows)} phases, expected {n_phases}"
+        )
+    normalized: list[tuple[float, float, float]] = []
+    for p, row in enumerate(rows):
+        if len(row) != 3:
+            raise ValueError(
+                f"curriculum phase {p} weights must have 3 entries (code, web/NL, math), got {row!r}"
+            )
+        if any((not np.isfinite(v)) or v < 0.0 for v in row):
+            raise ValueError(
+                f"curriculum phase {p} weights must be finite and >= 0, got {row!r}"
+            )
+        total = float(sum(row))
+        if total <= 0.0:
+            raise ValueError(
+                f"curriculum phase {p} weights must sum to > 0, got {row!r}"
+            )
+        normalized.append((row[0] / total, row[1] / total, row[2] / total))
+    return normalized
+
+
+DEFAULT_4PHASE_BOUNDARIES: tuple[float, float, float] = (0.33, 0.66, 0.85)
+DEFAULT_4PHASE_WEIGHTS: tuple[tuple[float, float, float], ...] = (
+    (15.0, 75.0, 10.0),  # P0: Natural Language dominant
+    (75.0, 15.0, 10.0),  # P1: Code dominant
+    (20.0, 10.0, 70.0),  # P2: Math dominant
+    (35.0, 33.0, 32.0),  # P3: Annealing balanced
+)
+DEFAULT_4PHASE_FIM: tuple[tuple[float, float, float], ...] = (
+    (0.25, 0.00, 0.15),
+    (0.75, 0.00, 0.50),
+    (0.85, 0.00, 0.90),
+    (0.80, 0.00, 0.80),
+)
+_PHASE_LABELS: tuple[str, ...] = ("NL", "CODE", "MATH", "ANNEAL")
 
 
 def _packed_chunk_advance(chunk_tokens: int, *, continuous_history: bool) -> int:
@@ -141,17 +200,20 @@ class StructuredTrainpackIndex:
 
         self.fds: list[int] = []
         self.ptrs: list[tuple[int, int, int]] = []
+        self._file_record_ranges: list[tuple[int, int, Path]] = []
         digest = hashlib.sha256()
         total_bytes = 0
         try:
             for fi, p in enumerate(self.files):
                 st = p.stat()
                 total_bytes += int(st.st_size)
-                rel = str(p.relative_to(self.root))
+                rel_path = p.relative_to(self.root)
+                rel = str(rel_path)
                 digest.update(rel.encode("utf-8", "surrogateescape"))
                 digest.update(b"\0")
                 digest.update(str(st.st_size).encode())
                 digest.update(b"\n")
+                start_idx = len(self.ptrs)
 
                 with open(p, "rb", buffering=0) as f:
                     magic = f.read(len(SBSTRUCT_MAGIC))
@@ -172,6 +234,7 @@ class StructuredTrainpackIndex:
                         self.ptrs.append((fi, off, n))
                         f.seek(n, os.SEEK_CUR)
                 self.fds.append(os.open(p, os.O_RDONLY))
+                self._file_record_ranges.append((start_idx, len(self.ptrs), rel_path))
 
             expected_records = int(self.validation.get("records", -1))
             proc_records = int(self.processing.get("selected_samples", expected_records))
@@ -187,12 +250,75 @@ class StructuredTrainpackIndex:
                 )
             ):
                 raise RuntimeError("structured base-token accounting mismatch between reports")
+            self.group_indices, self.group_mean_tokens = self._build_source_group_index()
         except BaseException:
             self.close()
             raise
 
         self.manifest_sha256 = digest.hexdigest()
         self.total_bytes = total_bytes
+
+    def _build_source_group_index(
+        self,
+    ) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], tuple[float, float, float]]:
+        """Partition record indices into (0=code, 1=web/NL, 2=math) and estimate mean tokens/doc."""
+        buckets: list[list[int]] = [[], [], []]
+        for start_idx, end_idx, rel_path in self._file_record_ranges:
+            if end_idx <= start_idx:
+                continue
+            inferred = _infer_file_source_group(rel_path)
+            first_row = self.read(start_idx)
+            first_group = StructuredOnlineTransformer.source_group(first_row)
+            if inferred is not None and inferred == first_group:
+                buckets[inferred].extend(range(start_idx, end_idx))
+            else:
+                buckets[first_group].append(start_idx)
+                for idx in range(start_idx + 1, end_idx):
+                    grp = StructuredOnlineTransformer.source_group(self.read(idx))
+                    buckets[grp].append(idx)
+
+        group_indices = (
+            np.asarray(buckets[0], dtype=np.int64),
+            np.asarray(buckets[1], dtype=np.int64),
+            np.asarray(buckets[2], dtype=np.int64),
+        )
+
+        # Estimate deterministic per-group mean tokens/doc: prefer exact processing_report shards,
+        # falling back to an evenly spaced 64-record sample per non-empty group.
+        shard_tok = [0.0, 0.0, 0.0]
+        shard_rec = [0, 0, 0]
+        for shard in self.processing.get("shards") or []:
+            rel_s = shard.get("rel_path")
+            if not rel_s:
+                continue
+            grp = _infer_file_source_group(Path(str(rel_s)))
+            if grp is None:
+                continue
+            recs = int(shard.get("records", 0))
+            toks = int(shard.get("base_tokens", 0))
+            if recs > 0 and toks > 0:
+                shard_rec[grp] += recs
+                shard_tok[grp] += float(toks)
+
+        mean_tokens: list[float] = [1000.0, 1000.0, 1000.0]
+        for grp in range(3):
+            if shard_rec[grp] > 0:
+                mean_tokens[grp] = max(1.0, shard_tok[grp] / float(shard_rec[grp]))
+            elif len(group_indices[grp]) > 0:
+                arr = group_indices[grp]
+                sample_n = min(64, len(arr))
+                sample_pos = np.linspace(0, len(arr) - 1, num=sample_n, dtype=np.int64)
+                tok_sum = 0.0
+                for pos in sample_pos:
+                    idx = int(arr[int(pos)])
+                    row = self.read(idx)
+                    raw_tok = row.get("tokens", row.get("base_tokens"))
+                    if raw_tok is not None and int(raw_tok) > 0:
+                        tok_sum += float(int(raw_tok))
+                    else:
+                        tok_sum += max(64.0, float(self.ptrs[idx][2]) / 4.0)
+                mean_tokens[grp] = max(1.0, tok_sum / float(sample_n))
+        return group_indices, (mean_tokens[0], mean_tokens[1], mean_tokens[2])
 
     def __len__(self) -> int:
         return len(self.ptrs)
@@ -219,7 +345,7 @@ class StructuredTrainpackIndex:
 class StructuredOnlinePacker:
     """Deterministic SBSTRUCT1 online-FIM document packer with exact checkpoint resume."""
 
-    STATE_VERSION = 1
+    STATE_VERSION = 2
     PIPELINE_ID = "sbstruct1-online-fim-main-packer-v1"
 
     def __init__(
@@ -238,8 +364,10 @@ class StructuredOnlinePacker:
         fim_loss_mode="full",
         fim_score_eos=True,
         curriculum_max_steps=500,
-        curriculum_boundary_fracs=(0.2, 0.5),
-        curriculum_fim_ratios=((0.5, 0, 0.25), (0.75, 0, 0.5), (1, 0, 1)),
+        curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
+        curriculum_phase_weights=None,
+        curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
+        curriculum_source_sampling="weighted",
         fim_debug_samples=0,
         logical_continuation=False,
     ):
@@ -253,6 +381,13 @@ class StructuredOnlinePacker:
 
         if not bool(getattr(tokenizer, "is_fast", False)):
             raise RuntimeError("structured online pipeline requires fast tokenizer")
+
+        sampling_mode = str(curriculum_source_sampling or "weighted").strip().lower()
+        if sampling_mode not in ("weighted", "fixed"):
+            raise ValueError(
+                f"curriculum_source_sampling must be 'weighted' or 'fixed', got {curriculum_source_sampling!r}"
+            )
+        self.curriculum_source_sampling = sampling_mode
 
         self.tokenizer = tokenizer
         self.block_size = int(block_size)
@@ -268,9 +403,35 @@ class StructuredOnlinePacker:
             self.train_step = int(start_step)
             self.curriculum_max_steps = max(1, int(curriculum_max_steps))
             self.curriculum_boundary_fracs = tuple(float(x) for x in curriculum_boundary_fracs)
+            prev_b = 0.0
+            for b in self.curriculum_boundary_fracs:
+                if not (np.isfinite(b) and prev_b < b < 1.0):
+                    raise ValueError(
+                        f"curriculum_boundary_fracs must be strictly increasing in (0, 1), got {self.curriculum_boundary_fracs!r}"
+                    )
+                prev_b = b
+            n_phases = len(self.curriculum_boundary_fracs) + 1
             self.curriculum_fim_ratios = [
                 tuple(float(x) for x in r) for r in curriculum_fim_ratios
             ]
+            if len(self.curriculum_fim_ratios) != n_phases or any(
+                len(r) != 3 or any((not np.isfinite(v)) or not (0.0 <= v <= 1.0) for v in r)
+                for r in self.curriculum_fim_ratios
+            ):
+                raise ValueError(
+                    f"curriculum_fim_ratios must have {n_phases} phases x 3 values in [0, 1], "
+                    f"got {self.curriculum_fim_ratios!r}"
+                )
+            if curriculum_phase_weights is None:
+                raw_weights = (
+                    DEFAULT_4PHASE_WEIGHTS
+                    if n_phases == len(DEFAULT_4PHASE_WEIGHTS)
+                    else tuple((20.0, 55.0, 25.0) for _ in range(n_phases))
+                )
+            else:
+                raw_weights = curriculum_phase_weights
+            self.curriculum_phase_weights = _normalize_phase_weights(raw_weights, n_phases)
+
             self.transformer = StructuredOnlineTransformer(
                 tokenizer,
                 block_size=self.block_size,
@@ -284,6 +445,13 @@ class StructuredOnlinePacker:
             self.tasks = array.array("q")
             self._perm_epoch: int | None = None
             self._perm = None
+            self._group_perm_epoch: list[int | None] = [None, None, None]
+            self._group_perms: list[np.ndarray | None] = [None, None, None]
+            self._committed_group_cursors: list[int] = [0, 0, 0]
+            self._committed_sched_phase: int = self._curriculum_phase()
+            self._committed_sched_phase_tokens: list[float] = [0.0, 0.0, 0.0]
+            self._submit_group_cursors: list[int] = [0, 0, 0]
+            self._submit_sched_phase_tokens: list[float] = [0.0, 0.0, 0.0]
             self.worker_count = max(1, int(num_workers))
             self.prefetch_factor = max(1, int(prefetch_factor))
 
@@ -333,8 +501,12 @@ class StructuredOnlinePacker:
             self.close()
             raise
 
+        g_counts = tuple(len(arr) for arr in self.index.group_indices)
+        g_means = tuple(round(x, 1) for x in self.index.group_mean_tokens)
         print(
             f"📦 SBSTRUCT1 online-FIM pipeline | records={len(self.index):,} "
+            f"(code={g_counts[0]:,}, nl={g_counts[1]:,}, math={g_counts[2]:,} | avg_tok={g_means}) | "
+            f"sampling={self.curriculum_source_sampling} phases={len(self.curriculum_phase_weights)} | "
             f"files={len(self.index.files)} workers={self.worker_count} "
             f"backend={worker_backend} prefetch={self.prefetch_factor} exact_resume=1"
         )
@@ -346,13 +518,10 @@ class StructuredOnlinePacker:
         return int(self.train_step)
 
     def _curriculum_phase(self) -> int:
-        b0 = int(self.curriculum_max_steps * self.curriculum_boundary_fracs[0])
-        b1 = int(self.curriculum_max_steps * self.curriculum_boundary_fracs[1])
-        if self.train_step < b0:
-            return 0
-        if self.train_step < b1:
-            return 1
-        return 2
+        for p, frac in enumerate(self.curriculum_boundary_fracs):
+            if self.train_step < int(self.curriculum_max_steps * frac):
+                return p
+        return len(self.curriculum_boundary_fracs)
 
     def set_train_step(self, step: int) -> None:
         old = self._curriculum_phase()
@@ -362,18 +531,23 @@ class StructuredOnlinePacker:
             self._reset_prefetch()
 
     def current_weights_and_fim_ratios(self):
-        # Source mix is frozen by the validated structured dataset; only FIM ratios follow r24 curriculum.
         phase = self._curriculum_phase()
         return (
-            np.array([0.20, 0.55, 0.25], dtype=np.float64),
+            np.array(self.curriculum_phase_weights[phase], dtype=np.float64),
             list(self.curriculum_fim_ratios[phase]),
             phase,
         )
 
     def curriculum_status_string(self) -> str:
         p = self._curriculum_phase()
+        w = self.curriculum_phase_weights[p]
         r = self.curriculum_fim_ratios[p]
-        return f"SBSTRUCT fixed-mix | FIMP {p} code/web/math={r[0]:.2f}/{r[1]:.2f}/{r[2]:.2f}"
+        label = _PHASE_LABELS[p] if p < len(_PHASE_LABELS) else f"P{p}"
+        return (
+            f"Curr[{self.curriculum_source_sampling}] P{p}({label}) "
+            f"W(c/n/m)={w[0]:.2f}/{w[1]:.2f}/{w[2]:.2f} "
+            f"FIM={r[0]:.2f}/{r[1]:.2f}/{r[2]:.2f}"
+        )
 
     def source_token_mix_string(self) -> str:
         total = sum(self.source_tokens_total)
@@ -392,24 +566,71 @@ class StructuredOnlinePacker:
             self._perm_epoch = epoch
         return self._perm
 
+    def _group_permutation(self, group: int, epoch: int) -> np.ndarray:
+        if self._group_perm_epoch[group] != epoch or self._group_perms[group] is None:
+            arr = self.index.group_indices[group].copy()
+            rng = np.random.Generator(
+                np.random.PCG64(_stable_u64(self.data_seed, group, epoch, "group-perm"))
+            )
+            rng.shuffle(arr)
+            self._group_perms[group] = arr
+            self._group_perm_epoch[group] = epoch
+        return self._group_perms[group]
+
     def _logical_ref(self, doc_no: int) -> tuple[int, int]:
         n = len(self.index)
         epoch = int(doc_no // n)
         pos = int(doc_no % n)
         return epoch, int(self._permutation(epoch)[pos])
 
-    def _task(self, doc_no: int, phase: int):
-        epoch, idx = self._logical_ref(doc_no)
+    def _group_logical_ref(self, group: int, cursor: int) -> tuple[int, int]:
+        n = len(self.index.group_indices[group])
+        if n <= 0:
+            raise RuntimeError(f"SBSTRUCT1 source group {group} is empty")
+        epoch = int(cursor // n)
+        pos = int(cursor % n)
+        return epoch, int(self._group_permutation(group, epoch)[pos])
+
+    def _select_next_group(self, phase: int, phase_tokens: Sequence[float]) -> int:
+        weights = self.curriculum_phase_weights[phase]
+        eligible = [
+            g for g in (0, 1, 2)
+            if len(self.index.group_indices[g]) > 0 and weights[g] > 0.0
+        ]
+        if not eligible:
+            eligible = [g for g in (0, 1, 2) if len(self.index.group_indices[g]) > 0]
+            if not eligible:
+                raise RuntimeError("SBSTRUCT1 index contains zero records across all source groups")
+            w_eff = {g: 1.0 / len(eligible) for g in eligible}
+        else:
+            w_sum = sum(weights[g] for g in eligible)
+            w_eff = {g: weights[g] / w_sum for g in eligible}
+
+        total = sum(float(phase_tokens[g]) for g in eligible)
+        if total <= 0.0:
+            return max(eligible, key=lambda g: (w_eff[g], -g))
+        return max(
+            eligible,
+            key=lambda g: (w_eff[g] * total - float(phase_tokens[g]), w_eff[g], -g),
+        )
+
+    def _task_by_ref(self, doc_no: int, epoch: int, idx: int, phase: int):
         row = self.index.read(idx)
         out = self.transformer.transform(row, data_epoch=epoch, phase=phase)
         return doc_no, epoch, idx, out
 
     def _reset_prefetch(self) -> None:
-        for _, f in self._pending:
-            f.cancel()
+        for item in self._pending:
+            item[-1].cancel()
         self._pending.clear()
         self._submit_doc = self.documents_consumed
-        self._pending_phase = self._curriculum_phase()
+        cur_phase = self._curriculum_phase()
+        if cur_phase != self._committed_sched_phase:
+            self._committed_sched_phase = cur_phase
+            self._committed_sched_phase_tokens = [0.0, 0.0, 0.0]
+        self._pending_phase = cur_phase
+        self._submit_group_cursors = list(self._committed_group_cursors)
+        self._submit_sched_phase_tokens = list(self._committed_sched_phase_tokens)
 
     def _fill_prefetch(self) -> None:
         phase = self._curriculum_phase()
@@ -419,26 +640,37 @@ class StructuredOnlinePacker:
         limit = self.worker_count * self.prefetch_factor
         while len(self._pending) < limit:
             doc = self._submit_doc
-            if self._use_mp:
+            if self.curriculum_source_sampling == "weighted":
+                group = self._select_next_group(phase, self._submit_sched_phase_tokens)
+                cursor = self._submit_group_cursors[group]
+                self._submit_group_cursors[group] = cursor + 1
+                self._submit_sched_phase_tokens[group] += self.index.group_mean_tokens[group]
+                epoch, idx = self._group_logical_ref(group, cursor)
+            else:
+                group = -1
                 epoch, idx = self._logical_ref(doc)
+            if self._use_mp:
                 fi, off, n = self.index.ptrs[idx]
                 f = self._executor.submit(sbstruct_worker_task, doc, epoch, idx, fi, off, n, phase)
             else:
-                f = self._executor.submit(self._task, doc, phase)
-            self._pending.append((doc, f))
+                f = self._executor.submit(self._task_by_ref, doc, epoch, idx, phase)
+            self._pending.append((doc, epoch, group, f))
             self._submit_doc += 1
 
     def _next_record(self):
         self._fill_prefetch()
-        doc, f = self._pending.popleft()
-        got_doc, _epoch, idx, out = f.result()
+        doc, _expected_epoch, group, f = self._pending.popleft()
+        got_doc, epoch, idx, out = f.result()
         if got_doc != doc or doc != self.documents_consumed:
             raise RuntimeError("structured prefetch ordering drift")
         self.documents_consumed += 1
+        if self.curriculum_source_sampling == "weighted" and group >= 0:
+            self._committed_group_cursors[group] += 1
+            self._committed_sched_phase_tokens[group] += self.index.group_mean_tokens[group]
         self._fill_prefetch()
-        return idx, out
+        return idx, epoch, out
 
-    def _append_record(self, idx: int, out) -> None:
+    def _append_record(self, idx: int, epoch: int, out) -> None:
         # Never split a FIM objective across a model block. If alignment would split it,
         # deterministically demote this record to causal rather than padding or corrupting FIM.
         if len(self.tokens) >= self.block_size + 1:
@@ -447,8 +679,6 @@ class StructuredOnlinePacker:
             )
         room = (self.block_size + 1) - len(self.tokens)
         if out.mode != "causal" and len(out.ids) > room and len(self.tokens) != 0:
-            n = len(self.index)
-            epoch = (self.documents_consumed - 1) // n
             row = self.index.read(idx)
             out = self.transformer.transform(
                 row,
@@ -481,8 +711,8 @@ class StructuredOnlinePacker:
 
     def _one_sample(self):
         while len(self.tokens) < self.block_size + 1:
-            idx, out = self._next_record()
-            self._append_record(idx, out)
+            idx, epoch, out = self._next_record()
+            self._append_record(idx, epoch, out)
         bs = self.block_size
         with memoryview(self.tokens) as mv_tok:
             x = torch.frombuffer(mv_tok[:bs], dtype=torch.long).clone()
@@ -535,6 +765,10 @@ class StructuredOnlinePacker:
             "train_step": self.train_step,
             "data_seed": self.data_seed,
             "documents_consumed": self.documents_consumed,
+            "curriculum_source_sampling": self.curriculum_source_sampling,
+            "committed_group_cursors": list(self._committed_group_cursors),
+            "committed_sched_phase": int(self._committed_sched_phase),
+            "committed_sched_phase_tokens": [float(x) for x in self._committed_sched_phase_tokens],
             "token_buffer": list(self.tokens),
             "label_buffer": list(self.labels),
             "task_buffer": list(self.tasks),
@@ -554,8 +788,9 @@ class StructuredOnlinePacker:
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        saved_ver = int(state.get("version", -1))
         if (
-            int(state.get("version", -1)) != self.STATE_VERSION
+            saved_ver not in (1, self.STATE_VERSION)
             or state.get("pipeline_id") != self.PIPELINE_ID
         ):
             raise RuntimeError(
@@ -573,8 +808,30 @@ class StructuredOnlinePacker:
         if int(state.get("data_seed", -1)) != self.data_seed:
             raise RuntimeError("structured data seed changed across resume")
 
+        saved_sampling = str(state.get("curriculum_source_sampling", "fixed")).lower()
+        if saved_sampling != self.curriculum_source_sampling:
+            raise RuntimeError(
+                f"structured curriculum_source_sampling changed across resume: "
+                f"saved={saved_sampling!r} current={self.curriculum_source_sampling!r}"
+            )
+
         self.train_step = int(state["train_step"])
         self.documents_consumed = int(state["documents_consumed"])
+        if self.curriculum_source_sampling == "weighted":
+            cursors = state.get("committed_group_cursors")
+            phase_toks = state.get("committed_sched_phase_tokens")
+            if not isinstance(cursors, list) or len(cursors) != 3:
+                raise RuntimeError("weighted curriculum checkpoint missing committed_group_cursors")
+            if not isinstance(phase_toks, list) or len(phase_toks) != 3:
+                raise RuntimeError("weighted curriculum checkpoint missing committed_sched_phase_tokens")
+            self._committed_group_cursors = [int(x) for x in cursors]
+            self._committed_sched_phase = int(state.get("committed_sched_phase", self._curriculum_phase()))
+            self._committed_sched_phase_tokens = [float(x) for x in phase_toks]
+        else:
+            self._committed_group_cursors = [0, 0, 0]
+            self._committed_sched_phase = self._curriculum_phase()
+            self._committed_sched_phase_tokens = [0.0, 0.0, 0.0]
+
         self.tokens = array.array("q", state.get("token_buffer", []))
         self.labels = array.array("q", state.get("label_buffer", []))
         self.tasks = array.array("q", state.get("task_buffer", []))
@@ -596,7 +853,8 @@ class StructuredOnlinePacker:
         self._reset_prefetch()
         print(
             f"✅ SBSTRUCT1 data state restored exactly | "
-            f"docs={self.documents_consumed:,} buffer={len(self.tokens):,}"
+            f"docs={self.documents_consumed:,} sampling={self.curriculum_source_sampling} "
+            f"cursors={self._committed_group_cursors} buffer={len(self.tokens):,}"
         )
 
     def close(self) -> None:
@@ -605,9 +863,9 @@ class StructuredOnlinePacker:
         self._closed = True
         pending = getattr(self, "_pending", None)
         if pending is not None:
-            for _, f in pending:
+            for item in pending:
                 try:
-                    f.cancel()
+                    item[-1].cancel()
                 except Exception:
                     pass
             pending.clear()

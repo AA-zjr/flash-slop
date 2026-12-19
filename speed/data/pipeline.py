@@ -12,7 +12,12 @@ import weakref
 
 import torch
 
-from .sbstruct import StructuredOnlinePacker
+from .sbstruct import (
+    DEFAULT_4PHASE_BOUNDARIES,
+    DEFAULT_4PHASE_FIM,
+    DEFAULT_4PHASE_WEIGHTS,
+    StructuredOnlinePacker,
+)
 
 
 @dataclass
@@ -51,12 +56,10 @@ def open_train_stream(
     fim_score_eos: bool = True,
     fim_debug_samples: int = 0,
     curriculum_max_steps: int = 500,
-    curriculum_boundary_fracs: tuple[float, float] = (0.20, 0.50),
-    curriculum_fim_ratios: Sequence[Sequence[float]] = (
-        (0.50, 0.0, 0.25),
-        (0.75, 0.0, 0.50),
-        (1.00, 0.0, 1.00),
-    ),
+    curriculum_boundary_fracs: Sequence[float] = DEFAULT_4PHASE_BOUNDARIES,
+    curriculum_phase_weights: Sequence[Sequence[float]] | None = DEFAULT_4PHASE_WEIGHTS,
+    curriculum_fim_ratios: Sequence[Sequence[float]] = DEFAULT_4PHASE_FIM,
+    curriculum_source_sampling: str = "weighted",
     logical_continuation: bool = False,
     resume_state: Mapping[str, Any] | None = None,
     require_resume_state: bool = False,
@@ -84,7 +87,9 @@ def open_train_stream(
         fim_score_eos=fim_score_eos,
         curriculum_max_steps=curriculum_max_steps,
         curriculum_boundary_fracs=curriculum_boundary_fracs,
+        curriculum_phase_weights=curriculum_phase_weights,
         curriculum_fim_ratios=curriculum_fim_ratios,
+        curriculum_source_sampling=curriculum_source_sampling,
         fim_debug_samples=fim_debug_samples,
         logical_continuation=logical_continuation,
     )
@@ -136,6 +141,8 @@ def evaluate_holdout(
     seed: int,
     max_steps: int,
     curriculum_fim_ratios,
+    curriculum_boundary_fracs: Sequence[float] | None = None,
+    curriculum_phase_weights: Sequence[Sequence[float]] | None = None,
     loss_fn=None,
     device: str = "cuda",
 ) -> dict[str, Any]:
@@ -144,6 +151,18 @@ def evaluate_holdout(
         from speed.loss import compute_lm_loss_eager as loss_fn
 
     use_cuda = str(device).startswith("cuda")
+    if curriculum_boundary_fracs is None:
+        raw_b = str(getattr(config, "curriculum_boundary_fracs", "")).strip()
+        if raw_b:
+            boundaries = tuple(float(x.strip()) for x in raw_b.split(",") if x.strip())
+        else:
+            boundaries = (
+                float(config.curriculum_boundary1_frac),
+                float(config.curriculum_boundary2_frac),
+                float(getattr(config, "curriculum_boundary3_frac", 0.85)),
+            )
+    else:
+        boundaries = tuple(float(x) for x in curriculum_boundary_fracs)
     holdout = StructuredOnlinePacker(
         tokenizer,
         int(logical_geometry.chunk_real_tokens),
@@ -158,11 +177,10 @@ def evaluate_holdout(
         fim_loss_mode=config.fim_loss_mode,
         fim_score_eos=config.fim_score_eos,
         curriculum_max_steps=max_steps,
-        curriculum_boundary_fracs=(
-            config.curriculum_boundary1_frac,
-            config.curriculum_boundary2_frac,
-        ),
+        curriculum_boundary_fracs=boundaries,
+        curriculum_phase_weights=curriculum_phase_weights,
         curriculum_fim_ratios=curriculum_fim_ratios,
+        curriculum_source_sampling="fixed",
         logical_continuation=logical_geometry.enabled,
     )
     was_training = model.training

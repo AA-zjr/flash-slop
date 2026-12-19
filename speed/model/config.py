@@ -169,16 +169,25 @@ class GPTConfig:
         "MLA_FUSE_GATE_O_PROJ", "0" if _mla_in_fp8 else "1"
     ) == "1"
 
-    # Fixed curriculum recipe.
+    # 4-phase curriculum recipe (NL -> Code -> Math -> Annealing), calibrated to
+    # conserve the zzzibbr/250b-clean-pretrain natural token mix (code 38.7% / NL 36.6% / math 24.7%).
     curriculum_enabled = True
-    curriculum_boundary1_frac = 0.20
-    curriculum_boundary2_frac = 0.50
-    curriculum_phase0_weights = "20,55,25"
-    curriculum_phase1_weights = "20,55,25"
-    curriculum_phase2_weights = "20,55,25"
-    curriculum_phase0_fim = "0.50,0.00,0.25"
-    curriculum_phase1_fim = "0.75,0.00,0.50"
-    curriculum_phase2_fim = "1.00,0.00,1.00"
+    curriculum_source_sampling = os.environ.get("CURRICULUM_SOURCE_SAMPLING", "weighted").strip().lower()
+    curriculum_boundary_fracs = os.environ.get("CURRICULUM_BOUNDARY_FRACS", "0.33,0.66,0.85").strip()
+    _parsed_b = [float(x.strip()) for x in curriculum_boundary_fracs.split(",") if x.strip()]
+    curriculum_boundary1_frac = _parsed_b[0] if len(_parsed_b) >= 1 else 0.33
+    curriculum_boundary2_frac = _parsed_b[1] if len(_parsed_b) >= 2 else 0.66
+    curriculum_boundary3_frac = _parsed_b[2] if len(_parsed_b) >= 3 else 0.85
+    # Weights order per phase: code, web(NL: general+academic+wiki), math(nemotron+finemath)
+    curriculum_phase0_weights = os.environ.get("CURRICULUM_PHASE0_WEIGHTS", "15,75,10").strip()
+    curriculum_phase1_weights = os.environ.get("CURRICULUM_PHASE1_WEIGHTS", "75,15,10").strip()
+    curriculum_phase2_weights = os.environ.get("CURRICULUM_PHASE2_WEIGHTS", "20,10,70").strip()
+    curriculum_phase3_weights = os.environ.get("CURRICULUM_PHASE3_WEIGHTS", "35,33,32").strip()
+    # Progressive online FIM ratios per phase (code, web/NL, math)
+    curriculum_phase0_fim = os.environ.get("CURRICULUM_PHASE0_FIM", "0.25,0.00,0.15").strip()
+    curriculum_phase1_fim = os.environ.get("CURRICULUM_PHASE1_FIM", "0.75,0.00,0.50").strip()
+    curriculum_phase2_fim = os.environ.get("CURRICULUM_PHASE2_FIM", "0.85,0.00,0.90").strip()
+    curriculum_phase3_fim = os.environ.get("CURRICULUM_PHASE3_FIM", "0.80,0.00,0.80").strip()
 
     # Fixed FIM objective. Span sizing/debug can still be adjusted.
     fim_enabled = True
