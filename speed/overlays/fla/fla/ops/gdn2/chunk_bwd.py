@@ -302,7 +302,7 @@ def chunk_gdn2_bwd_kernel_wy_dqkg_fused(
             b_dv = tl.load(dv + base_v + v_off, mask=m_vv, other=0.0)
             b_dw_flow = tl.dot(b_dv.to(b_do.dtype), b_h.to(b_do.dtype), b_dw_flow)
             b_dh = tl.load(dh + base_h + h_off, mask=m_hv, other=0.0)
-            b_dgk += tl.sum(b_h * b_dh, axis=0)
+            b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
             b_v_new = tl.load(v_new + base_v + v_off, mask=m_vv, other=0.0)
             b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
 
@@ -389,7 +389,7 @@ def chunk_gdn2_bwd_wy_dqkg_fused(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     use_bf16_inter = (
-        os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "1") == "1"
+        os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "0") == "1"
         and q.dtype == torch.bfloat16
     )
     inter_dtype = torch.bfloat16 if use_bf16_inter else torch.float32
@@ -671,7 +671,7 @@ def chunk_gdn2_bwd_kernel_wy_kv_dA(
             b_dv = tl.load(dv + base_v + v_off, mask=m_vv, other=0.0)
             b_dw_flow = tl.dot(b_dv.to(b_do.dtype), b_h.to(b_do.dtype), b_dw_flow)
             b_dh = tl.load(dh + base_h + h_off, mask=m_hv, other=0.0)
-            b_dgk += tl.sum(b_h * b_dh, axis=0)
+            b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
             b_v_new = tl.load(v_new + base_v + v_off, mask=m_vv, other=0.0)
             b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
 
@@ -802,7 +802,7 @@ def chunk_gdn2_bwd_wy_kv_dA(
         raise RuntimeError(f"fuse_dAqk=True requires non-varlen even BT>=32, got cu_seqlens={cu_seqlens is not None}, BT={BT}")
 
     use_bf16_inter = (
-        os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "1") == "1"
+        os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "0") == "1"
         and w_wy.dtype == torch.bfloat16
     )
     inter_dtype = torch.bfloat16 if use_bf16_inter else torch.float32
@@ -1118,7 +1118,7 @@ def chunk_gdn2_bwd(
             and cu_seqlens is None
             and chunk_indices is None
             and chunk_size == 64
-            and (_tl_bwd_skips_v_new or need_g)
+            and (_tl_bwd_skips_v_new or need_g or g_is_last_only)
         ):
             from speed.gdn2.cuda_kernels import (
                 can_use_cuda_recompute_gate_wy,
@@ -1413,7 +1413,7 @@ def chunk_gdn2_bwd(
         _GDN2_BWD_STATS["bwd_g_last_only_hits"] += 1
 
     _use_dA_bf16 = (
-        os.environ.get("GDN2_BWD_DA_BF16", "1") == "1"
+        os.environ.get("GDN2_BWD_DA_BF16", "0") == "1"
         and q.dtype == torch.bfloat16
         and _can_factored_wy
     )
@@ -1458,18 +1458,8 @@ def chunk_gdn2_bwd(
             raise RuntimeError(
                 f"GDN2_REQUIRE_CUDA_BWD_CP_FUSED=1 but CUDA bwd_cp_fused is ineligible: {_bypass_reason}"
             )
-        if _cuda_cfg.wy_intra_require:
-            raise RuntimeError(
-                f"GDN2_REQUIRE_CUDA_WY_INTRA_BWD=1 but CUDA wy_intra_gate_bwd is ineligible: {_bypass_reason}"
-            )
         if _cuda_cfg.bwd_cp_fused_mode != "0":
             record_gdn2_cuda_fallback("bwd_cp_fused", _bypass_reason)
-        if _cuda_cfg.wy_intra_mode != "0" and not (
-            _cuda_cfg.wy_intra_mode == "auto"
-            and os.environ.get("GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED", "0").strip() == "1"
-        ):
-            record_gdn2_cuda_fallback("wy_intra_bwd", _bypass_reason)
-            _GDN2_BWD_STATS["wy_intra_cuda_fused_fallbacks"] += 1
 
     if _can_fuse_dav:
         # M1b: Wave-aligned CP-Fused Backward (fuses bwd_dhu + wy_intra_gate_bwd in 1 launch,
@@ -1534,7 +1524,7 @@ def chunk_gdn2_bwd(
                 )
                 # Pre-check base tensor eligibility before launching Stage 0-2 CP prepare so an
                 # ineligible call (e.g., V=256 or non-BF16) never wastes prepare launches or
-                # double-counts CPCache stats before falling back to bwd_dhu + M1a.
+                # double-counts CPCache stats before falling back to Triton bwd_dhu + wy_intra.
                 _m1b_base_ok, _m1b_reason = can_use_cuda_bwd_cp_fused(
                     qg=_qg_m1b,
                     kg=_kg_m1b,
@@ -1742,7 +1732,7 @@ def chunk_gdn2_bwd(
                 elif not _m1b_reason.startswith("disabled_by_env"):
                     record_gdn2_cuda_fallback("bwd_cp_fused", _m1b_reason)
 
-        # Expand H -> HV cleanly for M1a / TileLang / Triton fallback when GQA (HV > H).
+        # Expand H -> HV cleanly for TileLang / Triton fallback when GQA (HV > H).
         _expand_gqa_to_hv()
 
         # Wave 17 Axis 1: Delete chunk_kda_bwd_dAv by folding dv_init = Aqk^T @ do into bwd_dhu
@@ -1766,88 +1756,10 @@ def chunk_gdn2_bwd(
             cp_cache=_eff_cp_cache,
         )
         _use_bf16_inter = (
-            os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "1") == "1"
+            os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "0") == "1"
             and w_wy.dtype == torch.bfloat16
         )
         _inter_dtype = torch.bfloat16 if _use_bf16_inter else torch.float32
-
-        # Phase 1 M1a: Pure CUDA fused WY+Intra backward (8 warps, <=45 KiB SMEM,
-        # 2 CTAs/SM, full FP32 dq/dk/dw_flow in regs, direct L2 atomicAdd dA/dbias).
-        from speed.gdn2.cuda_kernels import (
-            can_use_cuda_wy_intra_bwd,
-            parse_gdn2_cuda_env,
-            record_gdn2_cuda_fallback,
-            record_gdn2_cuda_hit,
-            run_cuda_wy_intra_gate_bwd,
-        )
-
-        _use_cuda_fused, _cuda_fused_reason = can_use_cuda_wy_intra_bwd(
-            q=q,
-            k=k,
-            v=v,
-            b=b,
-            w_gate=w_gate,
-            g_org=g_org,
-            Akk=Akk,
-            h=h,
-            do=do,
-            dh=dh,
-            dv=dv,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            cu_seqlens=cu_seqlens,
-            BT=chunk_size,
-            K=q.shape[-1],
-            V=v.shape[-1],
-            state_v_first=state_v_first,
-            safe_gate=safe_gate,
-            inter_dtype=_inter_dtype,
-            dA_dtype=dA_dtype,
-        )
-        if _use_cuda_fused:
-            try:
-                dv2, dw, dq2, dk2, db2, dg_out, dA_log, dt_bias_grad = run_cuda_wy_intra_gate_bwd(
-                    q=q,
-                    k=k,
-                    v=v,
-                    b=(_get_b_guarded() if _beta_guard else b),
-                    w_gate=w_gate,
-                    g_org=g_org,
-                    Akk=Akk,
-                    h=h,
-                    do=do,
-                    dh=dh,
-                    dv=dv,
-                    A_log=A_log,
-                    dt_bias=dt_bias,
-                    scale=scale,
-                    lower_bound=lower_bound,
-                    b_scale=b_scale,
-                    fuse_bw_sigmoid=_fuse_b_sigmoid,
-                    fuse_w_sigmoid=_fuse_w_sigmoid,
-                )
-                record_gdn2_cuda_hit("wy_intra_bwd")
-                _GDN2_BWD_STATS["wy_intra_cuda_fused_hits"] += 1
-                _GDN2_BWD_STATS["wy_bf16_intermediate_hits"] += 1
-                _GDN2_BWD_STATS["wy_factored_hits"] += 1
-                _GDN2_BWD_STATS["bwd_fuse_dav_hits"] += 1
-                if _fuse_b_sigmoid or _fuse_w_sigmoid:
-                    _GDN2_BWD_STATS["wy_bw_sigmoid_fused_hits"] += 1
-                    _GDN2_INTRA_STATS["bwd_bw_sigmoid_fused_hits"] += 1
-                _GDN2_INTRA_STATS["bwd_intra_gate_fused_hits"] += 1
-                _GDN2_INTRA_STATS["bwd_intra_gate_dqkg_hits"] += 1
-                _GDN2_INTRA_STATS["bwd_bf16_dot_hits"] += 1
-                return _finish_beta_guard_fallback(
-                    dq2, dk2, dv2, db2, dw, dg_out, dh0, dA_log, dt_bias_grad
-                )
-            except Exception as exc:
-                if parse_gdn2_cuda_env().wy_intra_require:
-                    raise
-                record_gdn2_cuda_fallback("wy_intra_bwd", f"cuda_exec_failed:{type(exc).__name__}")
-                _GDN2_BWD_STATS["wy_intra_cuda_fused_fallbacks"] += 1
-        elif _cuda_fused_reason != "disabled":
-            record_gdn2_cuda_fallback("wy_intra_bwd", _cuda_fused_reason)
-            _GDN2_BWD_STATS["wy_intra_cuda_fused_fallbacks"] += 1
 
         _use_tl_fused, _tl_fused_reason = can_use_tilelang_wy_intra_fused(
             q=q,

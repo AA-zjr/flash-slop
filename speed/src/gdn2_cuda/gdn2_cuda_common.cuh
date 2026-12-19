@@ -171,33 +171,6 @@ __device__ __forceinline__ int swz_f32_32x32(int row, int col) {
 #endif  // __CUDACC__
 
 // ============================================================================
-// M3a: Pure CUDA qkv_conv_silu_l2norm_w4_fwd (8 warps, <=31.7 KiB SMEM)
-// ============================================================================
-void launch_conv_silu_l2norm_w4_fwd_bf16(
-    const __nv_bfloat16* x,
-    const __nv_bfloat16* prefix,
-    const void* weight,
-    bool weight_is_fp32,
-    const void* bias,
-    bool bias_is_fp32,
-    __nv_bfloat16* q_out,
-    __nv_bfloat16* k_out,
-    __nv_bfloat16* v_out,
-    int64_t x_stride_b,
-    int64_t x_stride_t,
-    int64_t pre_stride_b,
-    int64_t pre_stride_t,
-    int B,
-    int T,
-    int C,
-    int num_heads,
-    int num_v_heads,
-    int head_k_dim,
-    int head_v_dim,
-    float eps,
-    cudaStream_t stream);
-
-// ============================================================================
 // M3b: Pure CUDA qkv_conv_silu_l2norm_w4_bwd (BF16 + Wave 27 FP8 E5M2 epilogue)
 // ============================================================================
 void launch_conv_silu_l2norm_w4_bwd_bf16(
@@ -255,75 +228,6 @@ void launch_conv_silu_l2norm_w4_bwd_e5m2(
     int K,
     int V,
     float eps,
-    cudaStream_t stream);
-
-// ============================================================================
-// M1a: Pure CUDA wy_intra_gate_bwd (8 warps, <=48 KiB SMEM, 2 CTAs/SM)
-// ============================================================================
-void launch_wy_intra_gate_bwd(
-    const __nv_bfloat16* q,
-    const __nv_bfloat16* k,
-    const __nv_bfloat16* v,
-    const __nv_bfloat16* b,
-    const __nv_bfloat16* w_gate,
-    const __nv_bfloat16* g_org,
-    const __nv_bfloat16* Akk,
-    const __nv_bfloat16* h,
-    const __nv_bfloat16* do_ptr,
-    const __nv_bfloat16* dh,
-    const __nv_bfloat16* dv,
-    const void* A_log,
-    bool a_log_is_fp32,
-    const void* dt_bias,
-    bool dt_bias_is_fp32,
-    __nv_bfloat16* dv2,
-    __nv_bfloat16* dw,
-    __nv_bfloat16* dq2,
-    __nv_bfloat16* dk2,
-    __nv_bfloat16* db2,
-    __nv_bfloat16* dg_out,
-    float* dA_log_f32,
-    float* dt_bias_f32,
-    int B,
-    int T,
-    int NT,
-    int H,
-    int K,
-    int V,
-    float scale,
-    bool use_lower_bound,
-    float lower_bound,
-    float b_scale,
-    bool fuse_bw_sigmoid,
-    bool fuse_w_sigmoid,
-    cudaStream_t stream);
-
-// ============================================================================
-// M2: Pure CUDA chunk_gdn2_bwd_dhu (4-stage cp.async reverse recurrence)
-// ============================================================================
-void launch_bwd_dhu(
-    const __nv_bfloat16* q,
-    const __nv_bfloat16* k,
-    const __nv_bfloat16* w,
-    const void* gk,
-    bool gk_is_fp32,
-    const __nv_bfloat16* do_ptr,
-    const __nv_bfloat16* A,
-    const __nv_bfloat16* dv,
-    const void* dht,
-    bool dht_is_fp32,
-    __nv_bfloat16* dh,
-    float* dh0,
-    __nv_bfloat16* dv2,
-    int B,
-    int T,
-    int NT,
-    int H,
-    int HV,
-    int K,
-    int V,
-    float scale,
-    bool gk_is_last_only,
     cudaStream_t stream);
 
 void launch_rmsnorm_gate_lowrank_bwd(

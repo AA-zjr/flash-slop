@@ -35,8 +35,6 @@ _DELTA_H_WAVE17_STATS: dict[str, int] = {
     "bwd_dhu_fused_dv_hits": 0,
     "bwd_dhu_fused_dv_fallbacks": 0,
     "bwd_dhu_gk_last_only_hits": 0,
-    "bwd_dhu_cuda_hits": 0,
-    "bwd_dhu_cuda_fallbacks": 0,
     "intracard_cp_fwd_hits": 0,
     "intracard_cp_bwd_hits": 0,
     "intracard_cp_fallbacks": 0,
@@ -2833,53 +2831,6 @@ def chunk_gated_delta_rule_bwd_dhu(
     bwd_cp_warps = 4 if (bwd_cp_cfg is None or bwd_cp_cfg.stage3_warps is None) else int(bwd_cp_cfg.stage3_warps)
     bwd_cp_stages = 2 if (bwd_cp_cfg is None or bwd_cp_cfg.stage3_stages is None) else int(bwd_cp_cfg.stage3_stages)
     eff_scale = float(K ** -0.5) if scale is None else float(scale)
-
-    from speed.gdn2.cuda_kernels import (
-        can_use_cuda_bwd_dhu,
-        record_gdn2_cuda_fallback,
-        record_gdn2_cuda_hit,
-        run_cuda_bwd_dhu,
-    )
-    use_cuda_dhu, cuda_dhu_reason = can_use_cuda_bwd_dhu(
-        q=q,
-        k=k,
-        w=w,
-        do=do,
-        dv=dv,
-        A=A,
-        g=g,
-        gk=gk,
-        h0=h0,
-        dht=dht,
-        scale=eff_scale,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        chunk_size=BT,
-        gk_is_last_only=gk_last_only,
-        use_cp=use_cp,
-    )
-    if use_cuda_dhu:
-        dh, dh0, dv2 = run_cuda_bwd_dhu(
-            q=q,
-            k=k,
-            w=w,
-            do=do,
-            dv=dv,
-            A=A,
-            gk=gk,
-            h0=h0,
-            dht=dht,
-            scale=eff_scale,
-            gk_is_last_only=gk_last_only,
-        )
-        record_gdn2_cuda_hit("bwd_dhu")
-        _DELTA_H_WAVE17_STATS["bwd_dhu_cuda_hits"] += 1
-        if dv is None and A is not None:
-            _DELTA_H_WAVE17_STATS["bwd_dhu_fused_dv_hits"] += 1
-        return dh, dh0, dv2
-    if cuda_dhu_reason not in ("disabled", "yielded_to_intracard_cp"):
-        record_gdn2_cuda_fallback("bwd_dhu", cuda_dhu_reason)
-        _DELTA_H_WAVE17_STATS["bwd_dhu_cuda_fallbacks"] += 1
 
     if state_v_first:
         dh = q.new_empty(B, NT, HV, V, K)

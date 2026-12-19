@@ -726,8 +726,8 @@ def check_gdn2_cuda_static_contracts(
             sig = " ".join(m.group(1).split())
             if "__launch_bounds__" not in sig:
                 errors.append(f"{cu_path.name}: __global__ kernel missing __launch_bounds__: {sig[:120]}")
-    if global_count < 9:
-        errors.append(f"Expected >= 9 __global__ kernels in {cuda_src_dir}, found {global_count}")
+    if global_count < 8:
+        errors.append(f"Expected >= 8 __global__ kernels in {cuda_src_dir}, found {global_count}")
 
     # 3b. Any .cu using `extern __shared__` MUST call cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...)
     for cu_path in sorted(cuda_src_dir.glob("*.cu")):
@@ -774,11 +774,8 @@ def check_gdn2_cuda_static_contracts(
         }
 
     expected_exports = {
-        "conv_silu_l2norm_w4_fwd",
         "conv_silu_l2norm_w4_bwd_bf16",
         "conv_silu_l2norm_w4_bwd_e5m2",
-        "wy_intra_gate_bwd",
-        "bwd_dhu",
         "rmsnorm_gate_lowrank_bwd",
         "conv_lowrank_intra_wy_fwd",
         "recompute_gate_wy",
@@ -824,9 +821,9 @@ def check_gdn2_cuda_static_contracts(
                         f"{kw.arg!r} not in py::arg list {sorted(py_args_set)}"
                     )
 
-    if py_calls_found < 10:
+    if py_calls_found < 7:
         errors.append(
-            f"Expected >= 10 ext.<method>() calls in {py_wrapper_path.name}, found {py_calls_found}"
+            f"Expected >= 7 ext.<method>() calls in {py_wrapper_path.name}, found {py_calls_found}"
         )
 
     return errors
@@ -840,14 +837,8 @@ def test_gdn2_cuda_phase1_env_vars_dual_registered_in_bootstrap() -> None:
     bootstrap_path = speed_root / "runtime" / "bootstrap.py"
 
     required_defaults = {
-        "GDN2_CUDA_WY_INTRA_BWD": "auto",
-        "GDN2_REQUIRE_CUDA_WY_INTRA_BWD": "0",
-        "GDN2_CUDA_CONV_NORM_FWD": "auto",
-        "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "0",
         "GDN2_CUDA_CONV_NORM_BWD": "auto",
         "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": "0",
-        "GDN2_CUDA_BWD_DHU": "auto",
-        "GDN2_REQUIRE_CUDA_BWD_DHU": "0",
         "GDN2_CUDA_RMSNORM_GATE_BWD": "auto",
         "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": "0",
         "GDN2_CUDA_CONV_LOWRANK_INTRA_WY": "auto",

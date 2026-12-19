@@ -1,13 +1,8 @@
-"""Phase 1 M3b & Phase 2 M3a Pure CUDA W=4 causal conv1d + SiLU + QK-L2Norm tests.
+"""Phase 1 M3b Pure CUDA W=4 causal conv1d + SiLU + QK-L2Norm backward tests.
 
 Covers:
-  - L0 CPU: `parse_gdn2_cuda_env()` fail-closed validation (Phase 1+2), `get_gdn2_cuda_stats`
+  - L0 CPU: `parse_gdn2_cuda_env()` fail-closed validation, `get_gdn2_cuda_stats`
     reset/increment contract, and `auto` yielding to `GDN2_REQUIRE_TILELANG_CONV_NORM=1`.
-  - L1 GPU (M3a Fwd): `run_cuda_conv_norm_fwd` & `fused_qkv_conv_silu_l2norm` parity against
-    independent PyTorch FP32 `F.conv1d + silu + l2norm` across `K in (64, 128)`, `V=128`,
-    `(H, HV) in {(4,4), (4,8)}`, `T in (1, 3, 64, 65, 197, 256)`, `B in (1, 2)`,
-    `has_prefix`, `has_bias`, `weight/bias in (bf16, fp32)`, zero-copy strided 16B/8B/2B tiers
-    with NaN-poisoned surrounding columns, and fail-closed `stride(2)!=1` / `K=32` / `W!=4`.
   - L1 GPU (M3b BF16 Bwd): `run_cuda_conv_norm_bwd_bf16` parity against an independent PyTorch
     FP32 autograd reference across `K in (64, 128)`, `V=128`, `(H, HV) in {(4,4), (4,8)}`,
     `T in (1, 3, 64, 197, 256, 512)`, `B in (1, 2)`, `has_prefix`, `has_bias`,
@@ -16,10 +11,9 @@ Covers:
     bit-exact `dx_col_e5m2` transpose (`need_wgrad=True` and `need_wgrad=False`),
     unaligned `T=197` byte-store fallback (`B=1` and `B=2`), `fp8_amax`, `dweight`, `dbias`.
   - L2 GPU: end-to-end `fused_qkv_conv_silu_l2norm` forward + backward hit/fallback counters,
-    checkpoint replay strided slicing (`conv_fwd_hits == 2`, `conv_bwd_bf16_hits == 1`,
-    0 fallbacks), fail-closed `REQUIRE=1` on unsupported shapes, optional TE FP8 E5M2
-    `dx_fp8_box` wiring, and `cuobjdump` resource ceilings (`LOCAL=0`, `STACK=0`,
-    `SHARED<=32768`).
+    checkpoint replay strided slicing (`conv_bwd_bf16_hits == 1`, 0 fallbacks), fail-closed
+    `REQUIRE=1` on unsupported shapes, optional TE FP8 E5M2 `dx_fp8_box` wiring, and
+    `cuobjdump` resource ceilings (`LOCAL=0`, `STACK=0`, `SHARED<=32768`).
 """
 
 from __future__ import annotations
@@ -186,14 +180,8 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
     from speed.gdn2 import cuda_kernels as mod
 
     clean_env = {
-        "GDN2_CUDA_WY_INTRA_BWD": None,
-        "GDN2_REQUIRE_CUDA_WY_INTRA_BWD": None,
-        "GDN2_CUDA_CONV_NORM_FWD": None,
-        "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": None,
         "GDN2_CUDA_CONV_NORM_BWD": None,
         "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": None,
-        "GDN2_CUDA_BWD_DHU": None,
-        "GDN2_REQUIRE_CUDA_BWD_DHU": None,
         "GDN2_CUDA_RMSNORM_GATE_BWD": None,
         "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": None,
         "GDN2_CUDA_CONV_LOWRANK_INTRA_WY": None,
@@ -214,14 +202,8 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
     # 1. Defaults & valid overrides
     with _temp_env(clean_env):
         cfg = mod.parse_gdn2_cuda_env()
-        assert cfg.wy_intra_mode == "auto"
-        assert cfg.wy_intra_require is False
-        assert cfg.conv_norm_fwd_mode == "auto"
-        assert cfg.conv_norm_fwd_require is False
         assert cfg.conv_norm_mode == "auto"
         assert cfg.conv_norm_require is False
-        assert cfg.bwd_dhu_mode == "auto"
-        assert cfg.bwd_dhu_require is False
         assert cfg.rmsnorm_gate_bwd_mode == "auto"
         assert cfg.rmsnorm_gate_bwd_require is False
         assert cfg.conv_lowrank_intra_wy_mode == "auto"
@@ -238,31 +220,22 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
     with _temp_env(
         {
             **clean_env,
-            "GDN2_CUDA_WY_INTRA_BWD": "1",
-            "GDN2_REQUIRE_CUDA_WY_INTRA_BWD": "1",
-            "GDN2_CUDA_CONV_NORM_FWD": "1",
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "1",
             "GDN2_CUDA_CONV_NORM_BWD": "AUTO",
             "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": "1",
-            "GDN2_CUDA_BWD_DHU": "1",
-            "GDN2_REQUIRE_CUDA_BWD_DHU": "1",
+            "GDN2_CUDA_RMSNORM_GATE_BWD": "1",
+            "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": "1",
             "GDN2_CUDA_PTXAS_VERBOSE": "1",
             "GDN2_CUDA_BUILD_VERBOSE": "1",
         }
     ):
         cfg = mod.parse_gdn2_cuda_env()
-        assert cfg.wy_intra_mode == "1" and cfg.wy_intra_require is True
-        assert cfg.conv_norm_fwd_mode == "1" and cfg.conv_norm_fwd_require is True
         assert cfg.conv_norm_mode == "auto" and cfg.conv_norm_require is True
-        assert cfg.bwd_dhu_mode == "1" and cfg.bwd_dhu_require is True
+        assert cfg.rmsnorm_gate_bwd_mode == "1" and cfg.rmsnorm_gate_bwd_require is True
         assert cfg.ptxas_verbose is True and cfg.build_verbose is True
 
     # 2. Invalid modes & invalid bools raise RuntimeError
     for flag in (
-        "GDN2_CUDA_WY_INTRA_BWD",
-        "GDN2_CUDA_CONV_NORM_FWD",
         "GDN2_CUDA_CONV_NORM_BWD",
-        "GDN2_CUDA_BWD_DHU",
         "GDN2_CUDA_RMSNORM_GATE_BWD",
         "GDN2_CUDA_CONV_LOWRANK_INTRA_WY",
         "GDN2_CUDA_RECOMPUTE_GATE_WY",
@@ -275,10 +248,7 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
                     mod.parse_gdn2_cuda_env()
 
     for flag in (
-        "GDN2_REQUIRE_CUDA_WY_INTRA_BWD",
-        "GDN2_REQUIRE_CUDA_CONV_NORM_FWD",
         "GDN2_REQUIRE_CUDA_CONV_NORM_BWD",
-        "GDN2_REQUIRE_CUDA_BWD_DHU",
         "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD",
         "GDN2_REQUIRE_CUDA_CONV_LOWRANK_INTRA_WY",
         "GDN2_REQUIRE_CUDA_RECOMPUTE_GATE_WY",
@@ -292,41 +262,9 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
                 with pytest.raises(RuntimeError, match=flag):
                     mod.parse_gdn2_cuda_env()
 
-    # 3. Conflict detection: REQUIRE=1 + mode=0, and REQUIRE_CUDA=1 + REQUIRE_{TILELANG,INTRACARD_CP}=1
-    with _temp_env({**clean_env, "GDN2_CUDA_WY_INTRA_BWD": "0", "GDN2_REQUIRE_CUDA_WY_INTRA_BWD": "1"}):
-        with pytest.raises(RuntimeError, match="conflicts"):
-            mod.parse_gdn2_cuda_env()
-
-    with _temp_env({**clean_env, "GDN2_CUDA_CONV_NORM_FWD": "0", "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "1"}):
-        with pytest.raises(RuntimeError, match="conflicts"):
-            mod.parse_gdn2_cuda_env()
-
+    # 3. Conflict detection: REQUIRE=1 + mode=0, and REQUIRE_CUDA_CONV_NORM_BWD=1 + REQUIRE_TILELANG_CONV_NORM=1
     with _temp_env({**clean_env, "GDN2_CUDA_CONV_NORM_BWD": "0", "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": "1"}):
         with pytest.raises(RuntimeError, match="conflicts"):
-            mod.parse_gdn2_cuda_env()
-
-    with _temp_env({**clean_env, "GDN2_CUDA_BWD_DHU": "0", "GDN2_REQUIRE_CUDA_BWD_DHU": "1"}):
-        with pytest.raises(RuntimeError, match="conflicts"):
-            mod.parse_gdn2_cuda_env()
-
-    with _temp_env(
-        {
-            **clean_env,
-            "GDN2_REQUIRE_CUDA_WY_INTRA_BWD": "1",
-            "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED": "1",
-        }
-    ):
-        with pytest.raises(RuntimeError, match="GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED=1"):
-            mod.parse_gdn2_cuda_env()
-
-    with _temp_env(
-        {
-            **clean_env,
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "1",
-            "GDN2_REQUIRE_TILELANG_CONV_NORM": "1",
-        }
-    ):
-        with pytest.raises(RuntimeError, match="GDN2_REQUIRE_TILELANG_CONV_NORM=1"):
             mod.parse_gdn2_cuda_env()
 
     with _temp_env(
@@ -339,29 +277,13 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
         with pytest.raises(RuntimeError, match="GDN2_REQUIRE_TILELANG_CONV_NORM=1"):
             mod.parse_gdn2_cuda_env()
 
-    with _temp_env(
-        {
-            **clean_env,
-            "GDN2_REQUIRE_CUDA_BWD_DHU": "1",
-            "GDN2_REQUIRE_INTRACARD_CP": "1",
-        }
-    ):
-        with pytest.raises(RuntimeError, match="GDN2_REQUIRE_INTRACARD_CP=1"):
-            mod.parse_gdn2_cuda_env()
-
-    # 4. Stats schema (all 23 keys), hit/fallback recording, and reset
+    # 4. Stats schema (all 17 keys), hit/fallback recording, and reset
     mod.get_gdn2_cuda_stats(reset=True)
     st0 = mod.get_gdn2_cuda_stats()
     assert set(st0.keys()) == {
-        "conv_fwd_hits",
-        "conv_fwd_fallback_hits",
         "conv_bwd_bf16_hits",
         "conv_bwd_e5m2_hits",
         "conv_bwd_fallback_hits",
-        "wy_intra_bwd_hits",
-        "wy_intra_bwd_fallback_hits",
-        "bwd_dhu_hits",
-        "bwd_dhu_fallback_hits",
         "rmsnorm_gate_bwd_hits",
         "rmsnorm_gate_bwd_fallback_hits",
         "conv_lowrank_intra_wy_orig_hits",
@@ -377,16 +299,13 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
         "bwd_cp_fused_fallback_hits",
         "last_fallback_reason",
     }
-    assert len(st0) == 23
+    assert len(st0) == 17
     assert all(v == 0 for k, v in st0.items() if k != "last_fallback_reason")
     assert st0["last_fallback_reason"] is None
 
     for hit_kind in (
-        "conv_fwd",
         "conv_bwd_bf16",
         "conv_bwd_e5m2",
-        "wy_intra_bwd",
-        "bwd_dhu",
         "rmsnorm_gate_bwd",
         "conv_lowrank_intra_wy_orig",
         "conv_lowrank_intra_wy_retain",
@@ -397,19 +316,16 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
         "bwd_cp_fused",
     ):
         mod.record_gdn2_cuda_hit(hit_kind)
-    mod.record_gdn2_cuda_fallback("conv_fwd", "conv_fwd_test_reason")
     mod.record_gdn2_cuda_fallback("conv_bwd", "conv_test_reason")
-    mod.record_gdn2_cuda_fallback("wy_intra_bwd", "wy_test_reason")
     mod.record_gdn2_cuda_fallback("rmsnorm_gate_bwd", "rms_test_reason")
     mod.record_gdn2_cuda_fallback("conv_lowrank_intra_wy", "conv_lr_test_reason")
     mod.record_gdn2_cuda_fallback("recompute_gate_wy", "rec_test_reason")
     mod.record_gdn2_cuda_fallback("fwd_h_o_rmsnorm", "fwd_ho_test_reason")
     mod.record_gdn2_cuda_fallback("bwd_cp_fused", "bwd_cp_test_reason")
-    mod.record_gdn2_cuda_fallback("bwd_dhu", "bwd_dhu_test_reason")
     st1 = mod.get_gdn2_cuda_stats(reset=True)
     for k, v in st1.items():
         if k == "last_fallback_reason":
-            assert v == "bwd_dhu_test_reason"
+            assert v == "bwd_cp_test_reason"
         else:
             assert v == 1, f"Expected {k} == 1, got {v}"
     st2 = mod.get_gdn2_cuda_stats()
@@ -421,7 +337,7 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
     with pytest.raises(ValueError):
         mod.record_gdn2_cuda_fallback("unknown_kind", "r")
 
-    # 5. Yielding contract & CPU fail-closed on can_use_cuda_conv_norm_{fwd,bwd}
+    # 5. Yielding contract & CPU fail-closed on can_use_cuda_conv_norm_bwd
     B, T, H, HV, K, V = 1, 64, 4, 4, 64, 128
     C = 2 * H * K + HV * V
     x_cpu = torch.randn((B, T, C), dtype=torch.bfloat16)
@@ -431,7 +347,7 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
     dq_cpu = torch.randn((B, T, H, K), dtype=torch.bfloat16)
     dk_cpu = torch.randn((B, T, H, K), dtype=torch.bfloat16)
     dv_cpu = torch.randn((B, T, HV, V), dtype=torch.bfloat16)
-    conv_fwd_kwargs = dict(
+    conv_kwargs = dict(
         x=x_cpu,
         weight=w_cpu,
         bias=b_cpu,
@@ -440,37 +356,10 @@ def test_gdn2_cuda_env_stats_and_conv_yielding_cpu() -> None:
         num_v_heads=HV,
         head_k_dim=K,
         head_v_dim=V,
-    )
-    conv_kwargs = dict(
-        **conv_fwd_kwargs,
         dq=dq_cpu,
         dk=dk_cpu,
         dv=dv_cpu,
     )
-
-    with _temp_env({**clean_env, "GDN2_CUDA_CONV_NORM_FWD": "0"}):
-        ok, reason = mod.can_use_cuda_conv_norm_fwd(**conv_fwd_kwargs)
-        assert not ok and reason == "disabled"
-
-    with _temp_env(
-        {
-            **clean_env,
-            "GDN2_CUDA_CONV_NORM_FWD": "auto",
-            "GDN2_REQUIRE_TILELANG_CONV_NORM": "1",
-        }
-    ):
-        ok, reason = mod.can_use_cuda_conv_norm_fwd(**conv_fwd_kwargs)
-        assert not ok and reason == "yielded_to_require_tilelang"
-
-    with _temp_env(
-        {
-            **clean_env,
-            "GDN2_CUDA_CONV_NORM_FWD": "1",
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "1",
-        }
-    ):
-        with pytest.raises(RuntimeError, match="GDN2_REQUIRE_CUDA_CONV_NORM_FWD=1"):
-            mod.can_use_cuda_conv_norm_fwd(**conv_fwd_kwargs)
 
     with _temp_env({**clean_env, "GDN2_CUDA_CONV_NORM_BWD": "0"}):
         ok, reason = mod.can_use_cuda_conv_norm_bwd(**conv_kwargs)
@@ -1338,23 +1227,9 @@ def test_fused_qkv_conv_silu_l2norm_checkpoint_replay_strided_gpu(extra_cols: in
     w_cu = w0.detach().clone().requires_grad_(True)
     b_cu = b0.detach().clone().requires_grad_(True)
 
-    # Spy on can_use_cuda_conv_norm_{fwd,bwd} to prove orig_fwd, replay_fwd, and bwd all receive strided x
-    orig_can_use_fwd = cuda_kernels_mod.can_use_cuda_conv_norm_fwd
+    # Spy on can_use_cuda_conv_norm_bwd to prove replay bwd receives strided x directly (zero copy)
     orig_can_use_bwd = cuda_kernels_mod.can_use_cuda_conv_norm_bwd
-    observed_fwd: list[dict[str, object]] = []
     observed_bwd: list[dict[str, object]] = []
-
-    def _spy_can_use_fwd(*args, **kwargs):
-        x_arg = kwargs.get("x")
-        pre_arg = kwargs.get("prefix")
-        observed_fwd.append(
-            {
-                "x_contig": x_arg.is_contiguous() if x_arg is not None else None,
-                "x_stride": tuple(x_arg.stride()) if x_arg is not None else None,
-                "pre_contig": pre_arg.is_contiguous() if pre_arg is not None else None,
-            }
-        )
-        return orig_can_use_fwd(*args, **kwargs)
 
     def _spy_can_use_bwd(*args, **kwargs):
         x_arg = kwargs.get("x")
@@ -1368,7 +1243,6 @@ def test_fused_qkv_conv_silu_l2norm_checkpoint_replay_strided_gpu(extra_cols: in
         )
         return orig_can_use_bwd(*args, **kwargs)
 
-    monkeypatch.setattr(cuda_kernels_mod, "can_use_cuda_conv_norm_fwd", _spy_can_use_fwd)
     monkeypatch.setattr(cuda_kernels_mod, "can_use_cuda_conv_norm_bwd", _spy_can_use_bwd)
 
     def _ckpt_block(inp: torch.Tensor, w: torch.Tensor, b: torch.Tensor):
@@ -1390,8 +1264,6 @@ def test_fused_qkv_conv_silu_l2norm_checkpoint_replay_strided_gpu(extra_cols: in
         {
             "KDA_REPLAY_REUSE": "1",
             "GDN2_FUSED_CONV_BWD": "1",
-            "GDN2_CUDA_CONV_NORM_FWD": "1",
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "1",
             "GDN2_CUDA_CONV_NORM_BWD": "1",
             "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": "1",
             "GDN2_TILELANG_CONV_NORM": "0",
@@ -1410,15 +1282,8 @@ def test_fused_qkv_conv_silu_l2norm_checkpoint_replay_strided_gpu(extra_cols: in
         torch.autograd.backward((q_out, k_out, v_out), (dq0, dk0, dv0))
         cu_st = get_gdn2_cuda_stats()
 
-    assert cu_st["conv_fwd_hits"] == 2, f"extra={extra_cols}: expected conv_fwd_hits==2 (orig+replay), got {cu_st}"
-    assert cu_st["conv_fwd_fallback_hits"] == 0, f"extra={extra_cols}: unexpected fwd fallback: {cu_st}"
     assert cu_st["conv_bwd_bf16_hits"] == 1, f"extra={extra_cols}: expected conv_bwd_bf16_hits==1, got {cu_st}"
     assert cu_st["conv_bwd_fallback_hits"] == 0, f"extra={extra_cols}: unexpected bwd fallback: {cu_st}"
-    assert len(observed_fwd) == 2, f"Expected 2 forward eligibility calls (orig+replay), got {observed_fwd}"
-    for idx, obs in enumerate(observed_fwd):
-        assert obs["x_contig"] is False, f"Expected strided x in fwd[{idx}], got {obs}"
-        assert obs["x_stride"] == (T * C_total, C_total, 1), obs
-        assert obs["pre_contig"] is False, f"Expected strided prefix in fwd[{idx}], got {obs}"
     assert len(observed_bwd) == 1, f"Expected 1 backward eligibility call, got {observed_bwd}"
     assert observed_bwd[0]["x_contig"] is False, f"Expected strided x in replay bwd, got {observed_bwd}"
     assert observed_bwd[0]["x_stride"] == (T * C_total, C_total, 1), observed_bwd
@@ -1542,332 +1407,3 @@ def test_cuda_conv_norm_bwd_cubin_resources_gpu() -> None:
     assert int(res["max_LOCAL"]) == 0, f"M3b CUDA kernel spilled to LOCAL: {res}"
     assert int(res["max_STACK"]) == 0, f"M3b CUDA kernel used STACK: {res}"
     assert int(res["max_SHARED"]) <= 32768, f"M3b CUDA kernel exceeded 32 KiB SMEM: {res}"
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize(
-    "tag,B,T,H,HV,K,V,has_prefix,has_bias,wb_dtype",
-    [
-        ("K64_H4_HV4_T1", 1, 1, 4, 4, 64, 128, False, False, torch.bfloat16),
-        ("K64_H4_HV4_T3_pre_bias", 2, 3, 4, 4, 64, 128, True, True, torch.bfloat16),
-        ("K64_H4_HV4_T64_fp32wb", 1, 64, 4, 4, 64, 128, True, False, torch.float32),
-        ("K64_H4_HV8_T65_gva_pre", 2, 65, 4, 8, 64, 128, True, True, torch.bfloat16),
-        ("K64_H4_HV8_T197_gva_nopre", 2, 197, 4, 8, 64, 128, False, True, torch.float32),
-        ("K64_H4_HV4_T256_pre_fp32wb", 1, 256, 4, 4, 64, 128, True, True, torch.float32),
-        ("K128_H4_HV4_T65_pre_bf16wb", 1, 65, 4, 4, 128, 128, True, False, torch.bfloat16),
-        ("K128_H4_HV8_T197_fp32wb", 2, 197, 4, 8, 128, 128, True, True, torch.float32),
-        ("K128_H4_HV8_T256_nopre_nobias", 2, 256, 4, 8, 128, 128, False, False, torch.bfloat16),
-    ],
-)
-def test_cuda_conv_norm_fwd_parity_gpu(
-    tag: str,
-    B: int,
-    T: int,
-    H: int,
-    HV: int,
-    K: int,
-    V: int,
-    has_prefix: bool,
-    has_bias: bool,
-    wb_dtype: torch.dtype,
-) -> None:
-    """L1 parity of pure CUDA M3a conv+SiLU+L2Norm forward & fused_qkv_conv_silu_l2norm vs FP32 oracle."""
-    device = require_cuda()
-    require_triton()
-
-    from speed.gdn2.cuda_kernels import (
-        can_use_cuda_conv_norm_fwd,
-        get_gdn2_cuda_stats,
-        run_cuda_conv_norm_fwd,
-    )
-    from speed.gdn2.triton.fused_conv_norm import fused_qkv_conv_silu_l2norm, get_fused_conv_norm_stats
-
-    poison_cuda_allocator(device)
-    x, weight, bias, prefix, _, _, _ = _make_realistic_conv_inputs(
-        B,
-        T,
-        H,
-        HV,
-        K,
-        V,
-        device=device,
-        has_prefix=has_prefix,
-        has_bias=has_bias,
-        wb_dtype=wb_dtype,
-        seed=5100 + B * 19 + T * 5 + K + HV * 13,
-    )
-
-    with _temp_env({"GDN2_CUDA_CONV_NORM_FWD": "1", "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "1"}):
-        ok, reason = can_use_cuda_conv_norm_fwd(
-            x=x,
-            weight=weight,
-            bias=bias,
-            prefix=prefix,
-            num_heads=H,
-            num_v_heads=HV,
-            head_k_dim=K,
-            head_v_dim=V,
-        )
-        assert ok and reason == "ok", (ok, reason)
-
-    q_ref, k_ref, v_ref = _golden_conv_silu_l2norm_fp32(
-        x, weight, bias, prefix, H=H, HV=HV, K=K, V=V, eps=1e-6
-    )
-
-    # 1. Direct CUDA M3a kernel call
-    q_dir, k_dir, v_dir = run_cuda_conv_norm_fwd(
-        x=x,
-        weight=weight,
-        bias=bias,
-        prefix=prefix,
-        num_heads=H,
-        num_v_heads=HV,
-        head_k_dim=K,
-        head_v_dim=V,
-        eps=1e-6,
-    )
-    assert q_dir.dtype == torch.bfloat16 and q_dir.shape == (B, T, H, K) and q_dir.is_contiguous()
-    assert k_dir.dtype == torch.bfloat16 and k_dir.shape == (B, T, H, K) and k_dir.is_contiguous()
-    assert v_dir.dtype == torch.bfloat16 and v_dir.shape == (B, T, HV, V) and v_dir.is_contiguous()
-
-    # 2. End-to-end fused_qkv_conv_silu_l2norm dispatch with fail-closed counters
-    with _temp_env(
-        {
-            "GDN2_CUDA_CONV_NORM_FWD": "1",
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "1",
-            "GDN2_TILELANG_CONV_NORM": "0",
-            "GDN2_REQUIRE_TILELANG_CONV_NORM": "0",
-        }
-    ):
-        get_gdn2_cuda_stats(reset=True)
-        get_fused_conv_norm_stats(reset=True)
-        q_e2e, k_e2e, v_e2e = fused_qkv_conv_silu_l2norm(
-            x,
-            weight,
-            bias,
-            num_heads=H,
-            num_v_heads=HV,
-            head_k_dim=K,
-            head_v_dim=V,
-            prefix=prefix,
-            eps=1e-6,
-        )
-        cu_st = get_gdn2_cuda_stats()
-        fn_st = get_fused_conv_norm_stats()
-
-    assert cu_st["conv_fwd_hits"] == 1, f"{tag}: expected conv_fwd_hits==1, got {cu_st}"
-    assert cu_st["conv_fwd_fallback_hits"] == 0, f"{tag}: unexpected fwd fallback: {cu_st}"
-    assert fn_st["fwd_hits"] == 1, fn_st
-
-    assert torch.equal(q_dir, q_e2e), f"{tag}: direct q != e2e q"
-    assert torch.equal(k_dir, k_e2e), f"{tag}: direct k != e2e k"
-    assert torch.equal(v_dir, v_e2e), f"{tag}: direct v != e2e v"
-
-    assert_parity(q_e2e, q_ref, atol=2e-2, rtol=2e-2, min_cos=0.999, name=f"{tag}.fwd.q")
-    assert_parity(k_e2e, k_ref, atol=2e-2, rtol=2e-2, min_cos=0.999, name=f"{tag}.fwd.k")
-    assert_parity(v_e2e, v_ref, atol=2e-2, rtol=2e-2, min_cos=0.999, name=f"{tag}.fwd.v")
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize(
-    "tag,col_offset,extra_cols,T",
-    [
-        ("align16_extra160_T65", 0, 160, 65),
-        ("align16_extra160_T197", 0, 160, 197),
-        ("align8_extra20_T65", 0, 20, 65),
-        ("align8_extra20_T197", 0, 20, 197),
-        ("align2_offset1_extra5_T65", 1, 5, 65),
-        ("align2_offset1_extra5_T197", 1, 5, 197),
-    ],
-)
-def test_cuda_conv_norm_fwd_strided_alignment_tiers_gpu(
-    tag: str,
-    col_offset: int,
-    extra_cols: int,
-    T: int,
-) -> None:
-    """L1 zero-copy strided x & prefix forward parity across 16B, 8B, and 2B tiers with NaN-poisoned neighbors."""
-    device = require_cuda()
-    from speed.gdn2.cuda_kernels import can_use_cuda_conv_norm_fwd, run_cuda_conv_norm_fwd
-
-    B, H, HV, K, V = 2, 4, 4, 64, 128
-    C = 2 * H * K + HV * V
-    assert extra_cols >= col_offset
-    C_total = C + extra_cols
-    poison_cuda_allocator(device)
-
-    x_contig, weight, bias, pre_contig, _, _, _ = _make_realistic_conv_inputs(
-        B,
-        T,
-        H,
-        HV,
-        K,
-        V,
-        device=device,
-        has_prefix=True,
-        has_bias=True,
-        wb_dtype=torch.bfloat16,
-        seed=5200 + col_offset * 31 + extra_cols + T,
-    )
-    assert bias is not None and pre_contig is not None
-
-    # Fill surrounding columns with NaN so any out-of-bounds or wrong-stride read immediately triggers NaN.
-    x_big = torch.full((B, T, C_total), float("nan"), device=device, dtype=torch.bfloat16)
-    x_big[:, :, col_offset : col_offset + C] = x_contig
-    x_strided = x_big[:, :, col_offset : col_offset + C]
-
-    pre_big = torch.full((B, 3, C_total), float("nan"), device=device, dtype=torch.bfloat16)
-    pre_big[:, :, col_offset : col_offset + C] = pre_contig
-    pre_strided = pre_big[:, :, col_offset : col_offset + C]
-
-    assert not x_strided.is_contiguous() and x_strided.stride(2) == 1
-    assert not pre_strided.is_contiguous() and pre_strided.stride(2) == 1
-    if tag.startswith("align16"):
-        assert (x_strided.data_ptr() % 16) == 0 and (x_strided.stride(1) % 8) == 0 and (x_strided.stride(0) % 8) == 0
-    elif tag.startswith("align8"):
-        assert (x_strided.data_ptr() % 8) == 0 and (x_strided.stride(1) % 4) == 0 and (x_strided.stride(1) % 8) != 0
-    else:
-        assert (x_strided.data_ptr() % 8) != 0 and (x_strided.stride(1) % 2) == 1
-
-    with _temp_env({"GDN2_CUDA_CONV_NORM_FWD": "1", "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "1"}):
-        ok, reason = can_use_cuda_conv_norm_fwd(
-            x=x_strided,
-            weight=weight,
-            bias=bias,
-            prefix=pre_strided,
-            num_heads=H,
-            num_v_heads=HV,
-            head_k_dim=K,
-            head_v_dim=V,
-        )
-        assert ok and reason == "ok", f"{tag}: expected eligible, got {(ok, reason)}"
-
-    q_ref, k_ref, v_ref = _golden_conv_silu_l2norm_fp32(
-        x_contig, weight, bias, pre_contig, H=H, HV=HV, K=K, V=V, eps=1e-6
-    )
-
-    q_c, k_c, v_c = run_cuda_conv_norm_fwd(
-        x=x_contig,
-        weight=weight,
-        bias=bias,
-        prefix=pre_contig,
-        num_heads=H,
-        num_v_heads=HV,
-        head_k_dim=K,
-        head_v_dim=V,
-        eps=1e-6,
-    )
-    q_s, k_s, v_s = run_cuda_conv_norm_fwd(
-        x=x_strided,
-        weight=weight,
-        bias=bias,
-        prefix=pre_strided,
-        num_heads=H,
-        num_v_heads=HV,
-        head_k_dim=K,
-        head_v_dim=V,
-        eps=1e-6,
-    )
-
-    assert torch.equal(q_s, q_c), f"{tag}: strided q != contiguous q"
-    assert torch.equal(k_s, k_c), f"{tag}: strided k != contiguous k"
-    assert torch.equal(v_s, v_c), f"{tag}: strided v != contiguous v"
-    assert_parity(q_s, q_ref, atol=2e-2, rtol=2e-2, min_cos=0.999, name=f"{tag}.q")
-    assert_parity(k_s, k_ref, atol=2e-2, rtol=2e-2, min_cos=0.999, name=f"{tag}.k")
-    assert_parity(v_s, v_ref, atol=2e-2, rtol=2e-2, min_cos=0.999, name=f"{tag}.v")
-
-
-@pytest.mark.gpu
-def test_cuda_conv_norm_fwd_fail_closed_gpu() -> None:
-    """L1 fail-closed: stride(2)!=1 on x/prefix, K=32, and W!=4 raise under REQUIRE=1; auto yields to TileLang."""
-    device = require_cuda()
-    require_triton()
-    from speed.gdn2.cuda_kernels import can_use_cuda_conv_norm_fwd
-    from speed.gdn2.triton.fused_conv_norm import fused_qkv_conv_silu_l2norm
-
-    B, T, H, HV, K, V = 2, 64, 4, 4, 64, 128
-    x0, w0, b0, pre0, _, _, _ = _make_realistic_conv_inputs(
-        B, T, H, HV, K, V, device=device, has_prefix=True, has_bias=True, wb_dtype=torch.bfloat16, seed=5301
-    )
-    assert pre0 is not None
-
-    x_bad = x0.transpose(1, 2).contiguous().transpose(1, 2)
-    pre_bad = pre0.transpose(1, 2).contiguous().transpose(1, 2)
-    assert x_bad.shape == x0.shape and x_bad.stride(2) != 1
-    assert pre_bad.shape == pre0.shape and pre_bad.stride(2) != 1
-
-    with _temp_env(
-        {
-            "GDN2_CUDA_CONV_NORM_FWD": "auto",
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "0",
-            "GDN2_REQUIRE_TILELANG_CONV_NORM": "1",
-        }
-    ):
-        ok_y, reason_y = can_use_cuda_conv_norm_fwd(
-            x=x0, weight=w0, bias=b0, prefix=pre0, num_heads=H, num_v_heads=HV, head_k_dim=K, head_v_dim=V
-        )
-        assert not ok_y and reason_y == "yielded_to_require_tilelang", (ok_y, reason_y)
-
-    with _temp_env(
-        {
-            "GDN2_CUDA_CONV_NORM_FWD": "1",
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "0",
-            "GDN2_REQUIRE_TILELANG_CONV_NORM": "0",
-        }
-    ):
-        ok_x, reason_x = can_use_cuda_conv_norm_fwd(
-            x=x_bad, weight=w0, bias=b0, prefix=pre0, num_heads=H, num_v_heads=HV, head_k_dim=K, head_v_dim=V
-        )
-        assert not ok_x and reason_x, (ok_x, reason_x)
-
-        ok_p, reason_p = can_use_cuda_conv_norm_fwd(
-            x=x0, weight=w0, bias=b0, prefix=pre_bad, num_heads=H, num_v_heads=HV, head_k_dim=K, head_v_dim=V
-        )
-        assert not ok_p and reason_p, (ok_p, reason_p)
-
-    with _temp_env(
-        {
-            "GDN2_CUDA_CONV_NORM_FWD": "1",
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "1",
-            "GDN2_TILELANG_CONV_NORM": "0",
-            "GDN2_REQUIRE_TILELANG_CONV_NORM": "0",
-        }
-    ):
-        with pytest.raises(RuntimeError):
-            can_use_cuda_conv_norm_fwd(
-                x=x_bad, weight=w0, bias=b0, prefix=pre0, num_heads=H, num_v_heads=HV, head_k_dim=K, head_v_dim=V
-            )
-        with pytest.raises(RuntimeError):
-            can_use_cuda_conv_norm_fwd(
-                x=x0, weight=w0, bias=b0, prefix=pre_bad, num_heads=H, num_v_heads=HV, head_k_dim=K, head_v_dim=V
-            )
-
-        # Unsupported K=32 fails closed through fused_qkv_conv_silu_l2norm
-        x32, w32, b32, pre32, _, _, _ = _make_realistic_conv_inputs(
-            1, 64, 4, 4, 32, 128, device=device, has_prefix=False, has_bias=True, wb_dtype=torch.bfloat16, seed=5302
-        )
-        with pytest.raises(RuntimeError):
-            fused_qkv_conv_silu_l2norm(
-                x32, w32, b32, num_heads=4, num_v_heads=4, head_k_dim=32, head_v_dim=128, prefix=pre32, eps=1e-6
-            )
-
-        # Unsupported W=3 != 4 fails closed through fused_qkv_conv_silu_l2norm
-        C = 2 * H * K + HV * V
-        w3 = torch.randn((C, 3), device=device, dtype=torch.bfloat16)
-        with pytest.raises(RuntimeError):
-            fused_qkv_conv_silu_l2norm(
-                x0, w3, b0, num_heads=H, num_v_heads=HV, head_k_dim=K, head_v_dim=V, prefix=None, eps=1e-6
-            )
-
-
-@pytest.mark.gpu
-def test_cuda_conv_norm_fwd_cubin_resources_gpu() -> None:
-    """Audit M3a compiled CUDA kernel resources via cuobjdump: LOCAL==0, STACK==0, SHARED<=32 KiB."""
-    require_cuda()
-    from speed.gdn2.cuda_kernels import inspect_gdn2_cuda_kernel_resources
-
-    res = inspect_gdn2_cuda_kernel_resources("gdn2_conv_silu_l2norm_w4_fwd_kernel")
-    assert int(res["count"]) >= 2, f"Expected >= 2 M3a template instantiations (K=64/128), got {res}"
-    assert int(res["max_LOCAL"]) == 0, f"M3a CUDA kernel spilled to LOCAL: {res}"
-    assert int(res["max_STACK"]) == 0, f"M3a CUDA kernel used STACK: {res}"
-    assert int(res["max_SHARED"]) <= 32768, f"M3a CUDA kernel exceeded 32 KiB SMEM: {res}"

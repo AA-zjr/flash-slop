@@ -490,14 +490,8 @@ def test_gdn2_block_phase2_cuda_checkpoint_block_parity(seq_len: int) -> None:
             "GDN2_FWD_INTRA_PERSISTENT_G": "1",
             "GDN2_BWD_INTRA_PERSISTENT_G": "1",
             "GDN2_BWD_FUSE_DAV": "1",
-            "GDN2_CUDA_CONV_NORM_FWD": flag,
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": flag,
             "GDN2_CUDA_CONV_NORM_BWD": flag,
             "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": flag,
-            "GDN2_CUDA_WY_INTRA_BWD": flag,
-            "GDN2_REQUIRE_CUDA_WY_INTRA_BWD": flag,
-            "GDN2_CUDA_BWD_DHU": flag,
-            "GDN2_REQUIRE_CUDA_BWD_DHU": flag,
             "GDN2_TILELANG_WY_INTRA_FUSED": "0",
             "GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED": "0",
             "GDN2_TILELANG_CONV_NORM": "0",
@@ -558,21 +552,10 @@ def test_gdn2_block_phase2_cuda_checkpoint_block_parity(seq_len: int) -> None:
     grads_fp32 = {n: p.grad.detach().clone() for n, p in blk_fp32.named_parameters() if p.grad is not None}
 
     tag = f"gdn2_blk_phase2_ckpt.T{seq_len}"
-    assert all(
-        cu_off[k] == 0
-        for k in ("conv_fwd_hits", "conv_bwd_bf16_hits", "wy_intra_bwd_hits", "bwd_dhu_hits")
-    ), cu_off
-    assert w17_off["bwd_dhu_cuda_hits"] == 0
-
-    assert cu_on["conv_fwd_hits"] >= 4, f"{tag}: expected >=4 conv_fwd_hits (2 chunks x orig+replay), got {cu_on}"
-    assert cu_on["conv_fwd_fallback_hits"] == 0, f"{tag}: unexpected conv_fwd fallback: {cu_on}"
+    assert cu_off["conv_bwd_bf16_hits"] == 0, cu_off
     assert cu_on["conv_bwd_bf16_hits"] >= 2, f"{tag}: expected >=2 conv_bwd_bf16_hits, got {cu_on}"
     assert cu_on["conv_bwd_fallback_hits"] == 0, f"{tag}: unexpected conv_bwd fallback: {cu_on}"
-    assert cu_on["wy_intra_bwd_hits"] >= 2, f"{tag}: expected >=2 wy_intra_bwd_hits, got {cu_on}"
-    assert cu_on["wy_intra_bwd_fallback_hits"] == 0, f"{tag}: unexpected wy_intra fallback: {cu_on}"
-    assert cu_on["bwd_dhu_hits"] >= 2, f"{tag}: expected >=2 bwd_dhu_hits, got {cu_on}"
-    assert cu_on["bwd_dhu_fallback_hits"] == 0, f"{tag}: unexpected bwd_dhu fallback: {cu_on}"
-    assert w17_on["bwd_dhu_cuda_hits"] >= 2 and w17_on["bwd_dhu_cuda_fallbacks"] == 0, w17_on
+    assert w17_on["bwd_dhu_fused_dv_hits"] >= 2, w17_on
 
     assert_parity(y0_on, y0_off, atol=3e-2, rtol=3e-2, min_cos=0.999, name=f"{tag}.y0")
     assert_parity(y1_on, y1_off, atol=3e-2, rtol=3e-2, min_cos=0.999, name=f"{tag}.y1")
@@ -695,14 +678,8 @@ def test_gdn2_block_phase3_all_cuda_multistep_parity(
             "GDN2_FWD_INTRA_PERSISTENT_G": "1",
             "GDN2_BWD_INTRA_PERSISTENT_G": "1",
             "GDN2_BWD_FUSE_DAV": "1",
-            "GDN2_CUDA_CONV_NORM_FWD": flag,
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": flag,
             "GDN2_CUDA_CONV_NORM_BWD": flag,
             "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": flag,
-            "GDN2_CUDA_WY_INTRA_BWD": flag,
-            "GDN2_REQUIRE_CUDA_WY_INTRA_BWD": "0",
-            "GDN2_CUDA_BWD_DHU": flag,
-            "GDN2_REQUIRE_CUDA_BWD_DHU": "0",
             "GDN2_CUDA_RMSNORM_GATE_BWD": flag,
             "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": flag,
             "GDN2_CUDA_CONV_LOWRANK_INTRA_WY": flag,
@@ -787,7 +764,6 @@ def test_gdn2_block_phase3_all_cuda_multistep_parity(
     assert all(
         cu_off[k] == 0
         for k in (
-            "conv_fwd_hits",
             "conv_bwd_bf16_hits",
             "rmsnorm_gate_bwd_hits",
             "conv_lowrank_intra_wy_orig_hits",

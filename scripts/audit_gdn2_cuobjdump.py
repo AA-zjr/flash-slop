@@ -26,7 +26,6 @@ from speed.gdn2.cuda_kernels import run_cuobjdump_res_usage
 DEFAULT_PHASE3_TARGET_KERNELS: tuple[str, ...] = (
     "gdn2_fwd_h_o_rmsnorm_kernel",
     "gdn2_rmsnorm_gate_bwd_pers_kernel",
-    "gdn2_rmsnorm_gate_bwd_main_kernel",
     "gdn2_bwd_cp_fused_kernel",
 )
 

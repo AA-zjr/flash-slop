@@ -4,17 +4,17 @@ Covers:
   - L0 CPU: `can_use_cuda_rmsnorm_gate_lowrank_bwd` disabled / fail-closed `REQUIRE=1`.
   - L1 GPU: `run_cuda_rmsnorm_gate_lowrank_bwd` parity against an independent PyTorch
     FP32 autograd reference (using `torch.sigmoid` gating per `native.py`) across:
-      * Opt-2 zero-atomic persistent Split-M path (`R <= 128`: `R in (64, 128)`, `V in (64, 96, 128)`)
-        AND legacy `R > 128` fallback (`R in (192, 256)`, `V in (64, 96, 128)`)
-      * Non-multiple-of-16 `M in (1, 15, 17, 33, 257, 1025)` (`BM=16` & `BM=32` boundaries)
+      * Opt-2 zero-atomic persistent Split-M path (`R <= 128`: `R in (64, 128)`, `V in (64, 96, 128)`);
+        `R > 128` fails closed / declines to Triton fallback
+      * Non-multiple-of-16 `M in (1, 15, 17, 33, 257, 1025)` (`BM=16` boundaries)
       * Non-contiguous strided `g0` (`fgbw_down`-style slice with NaN-poisoned neighbors)
       * Unaligned strided `dg0_out` (`sdg0_m` misaligned 2B/4B/8B with canary guards)
       * Allocator AND explicit output buffer NaN-poisoning (`dg0_out`, `dg_w`, `dg_b`, `do_core`,
         `d_norm_weight`) proving zero uninitialized reads with no `partial_dgw`/`partial_dgb` memset
-      * Exhaustive all 16 `(need_dg0, need_nw, need_dgw, need_dgb)` combinations on both paths
+      * Exhaustive all 16 `(need_dg0, need_nw, need_dgw, need_dgb)` combinations (`R=64, 128`)
       * `accum_wgrad_inplace=True/False`, `accum_bgrad_inplace=True/False`, FP32/BF16 weights/outputs
       * Production `HV=20, V=128, R=128, M=2048` multi-head cross-head `dg0` L2 accumulation parity
-      * `cuobjdump` audit of persistent, main, and reduce kernels (`LOCAL==0, STACK==0, SHARED<=48128`)
+      * `cuobjdump` audit of persistent and reduce kernels (`LOCAL==0, STACK==0, SHARED<=48128`)
   - L2 GPU: `GDN2Attention` (`gdn2_recompute_lowrank_gates=True`) forward+backward with
     `GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD=1`, verifying `rmsnorm_gate_bwd_hits > 0`,
     `rmsnorm_gate_bwd_fallback_hits == 0`, and CUDA ON vs OFF + FP32 parity.
@@ -356,13 +356,12 @@ def test_cuda_rmsnorm_gate_lowrank_bwd_need_flags_gpu(
 
 @pytest.mark.gpu
 def test_cuda_rmsnorm_gate_bwd_cubin_resources_gpu() -> None:
-    """Audit M2 CUDA kernels (persistent + main + reduce): LOCAL==0, STACK==0, SHARED<=48128 B."""
+    """Audit M2 CUDA kernels (persistent + reduce): LOCAL==0, STACK==0, SHARED<=48128 B."""
     require_cuda()
     from speed.gdn2.cuda_kernels import inspect_gdn2_cuda_kernel_resources
 
     for sym in (
         "gdn2_rmsnorm_gate_bwd_pers_kernel",
-        "gdn2_rmsnorm_gate_bwd_main_kernel",
         "gdn2_rmsnorm_gate_bwd_reduce_kernel",
     ):
         res = inspect_gdn2_cuda_kernel_resources(sym)
@@ -370,6 +369,33 @@ def test_cuda_rmsnorm_gate_bwd_cubin_resources_gpu() -> None:
         assert int(res["max_LOCAL"]) == 0, f"{sym} spilled to LOCAL: {res}"
         assert int(res["max_STACK"]) == 0, f"{sym} used STACK: {res}"
         assert int(res["max_SHARED"]) <= 48128, f"{sym} exceeded 48,128 B SMEM: {res}"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("bad_R", [192, 256])
+def test_cuda_rmsnorm_gate_bwd_r_gt_128_declines_and_fails_closed_gpu(bad_R: int) -> None:
+    """L1 GPU: R > 128 declines cleanly in auto/1 mode and fails closed under REQUIRE=1."""
+    device = require_cuda()
+    from speed.gdn2.cuda_kernels import can_use_cuda_rmsnorm_gate_lowrank_bwd
+
+    B, T, HV, V = 1, 33, 4, 96
+    M = B * T
+    kw = dict(
+        do_tensor=torch.randn((B, T, HV, V), device=device, dtype=torch.bfloat16),
+        o_pre=torch.randn((B, T, HV, V), device=device, dtype=torch.bfloat16),
+        g0=torch.randn((M, bad_R), device=device, dtype=torch.bfloat16),
+        gw=torch.randn((HV * V, bad_R), device=device, dtype=torch.bfloat16),
+        gb=torch.randn((HV * V,), device=device, dtype=torch.bfloat16),
+        norm_weight=torch.ones((V,), device=device, dtype=torch.bfloat16),
+        rstd=torch.ones((M, HV), device=device, dtype=torch.float32),
+    )
+    with _temp_env({"GDN2_CUDA_RMSNORM_GATE_BWD": "1", "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": "0"}):
+        ok, reason = can_use_cuda_rmsnorm_gate_lowrank_bwd(**kw)
+        assert not ok and reason == f"unsupported_R({bad_R})", (ok, reason)
+
+    with _temp_env({"GDN2_CUDA_RMSNORM_GATE_BWD": "1", "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": "1"}):
+        with pytest.raises(RuntimeError, match=f"unsupported_R\\({bad_R}\\)"):
+            can_use_cuda_rmsnorm_gate_lowrank_bwd(**kw)
 
 
 @pytest.mark.gpu
@@ -384,13 +410,6 @@ def test_cuda_rmsnorm_gate_bwd_cubin_resources_gpu() -> None:
         ("pers_M33_V128_R128_accum_w", 33, 6, 128, 128, True, torch.float32, torch.bfloat16, True, False, "unaligned_1"),
         ("pers_M257_V128_R64_accum_b", 257, 4, 128, 64, True, torch.bfloat16, torch.bfloat16, False, True, "unaligned_2"),
         ("pers_M1025_V64_R128_fp32_fresh", 1025, 4, 64, 128, True, torch.float32, torch.float32, False, False, "contig"),
-        # Legacy R > 128 fallback path (R=192, 256): BM=32 boundaries, V in (64, 96, 128), unaligned sdg0_m.
-        ("legacy_M1_V64_R192_nan_out", 1, 4, 64, 192, True, torch.bfloat16, torch.bfloat16, False, False, "unaligned_1"),
-        ("legacy_M15_V96_R192_fp32_accum", 15, 4, 96, 192, True, torch.float32, torch.float32, True, True, "unaligned_2"),
-        ("legacy_M17_V96_R256_nan_out", 17, 4, 96, 256, True, torch.bfloat16, torch.float32, False, False, "unaligned_4"),
-        ("legacy_M33_V128_R256_accum_w", 33, 4, 128, 256, True, torch.float32, torch.bfloat16, True, False, "unaligned_1"),
-        ("legacy_M257_V128_R256_accum_wb", 257, 4, 128, 256, True, torch.float32, torch.bfloat16, True, True, "unaligned_2"),
-        ("legacy_M1025_V96_R192_nobias", 1025, 4, 96, 192, False, torch.bfloat16, torch.bfloat16, False, False, "contig"),
     ],
 )
 def test_cuda_rmsnorm_gate_bwd_persistent_and_fallback_boundaries_gpu(
@@ -406,7 +425,7 @@ def test_cuda_rmsnorm_gate_bwd_persistent_and_fallback_boundaries_gpu(
     accum_b: bool,
     dg0_align: str,
 ) -> None:
-    """L1 GPU (Opt-2): persistent (R<=128) & fallback (R>128) across BM=16/32 boundaries & NaN poisoning."""
+    """L1 GPU (Opt-2): persistent (R<=128) across BM=16 boundaries & NaN poisoning."""
     device = require_cuda()
     from speed.gdn2.cuda_kernels import (
         can_use_cuda_rmsnorm_gate_lowrank_bwd,
@@ -555,9 +574,9 @@ def test_cuda_rmsnorm_gate_bwd_persistent_and_fallback_boundaries_gpu(
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("R", [128, 192])
+@pytest.mark.parametrize("R", [64, 128])
 def test_cuda_rmsnorm_gate_bwd_all_need_flag_combinations_both_paths_gpu(R: int) -> None:
-    """L1 GPU (Opt-2): exhaustive all 16 (need_dg0, need_nw, need_dgw, need_dgb) combos on persistent & fallback."""
+    """L1 GPU (Opt-2): exhaustive all 16 (need_dg0, need_nw, need_dgw, need_dgb) combos across R=64, 128."""
     device = require_cuda()
     from speed.gdn2.cuda_kernels import run_cuda_rmsnorm_gate_lowrank_bwd
 
@@ -751,10 +770,7 @@ def test_cuda_rmsnorm_gate_bwd_gdn2_attention_l2_gpu() -> None:
             "GDN2_CUDA_RMSNORM_GATE_BWD": "1" if cuda_on else "0",
             "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": "1" if cuda_on else "0",
             "GDN2_CUDA_CONV_LOWRANK_INTRA_WY": "0",
-            "GDN2_CUDA_CONV_NORM_FWD": "0",
             "GDN2_CUDA_CONV_NORM_BWD": "0",
-            "GDN2_CUDA_WY_INTRA_BWD": "0",
-            "GDN2_CUDA_BWD_DHU": "0",
             "GDN2_CUDA_FWD_H_O_RMSNORM": "0",
             "GDN2_CUDA_BWD_CP_FUSED": "0",
             "GDN2_INTRACARD_CP": "0",

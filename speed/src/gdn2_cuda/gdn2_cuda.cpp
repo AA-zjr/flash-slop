@@ -46,89 +46,6 @@ bool check_f32_or_bf16_contig(const torch::Tensor& t, const torch::Device& dev, 
 
 }  // namespace
 
-std::vector<torch::Tensor> gdn2_conv_silu_l2norm_w4_fwd_cuda(
-    const torch::Tensor& x,
-    const c10::optional<torch::Tensor>& prefix,
-    const torch::Tensor& weight,
-    const c10::optional<torch::Tensor>& bias,
-    int64_t num_heads,
-    int64_t num_v_heads,
-    int64_t head_k_dim,
-    int64_t head_v_dim,
-    double eps) {
-  check_bf16_3d_last_contig(x, "x");
-  const auto dev = x.device();
-  const int64_t B = x.size(0);
-  const int64_t T = x.size(1);
-  const int64_t C = x.size(2);
-  const int64_t qk_dim = num_heads * head_k_dim;
-  const int64_t v_dim = num_v_heads * head_v_dim;
-
-  TORCH_CHECK(B > 0 && T > 0, "B and T must be > 0");
-  TORCH_CHECK(num_heads > 0 && num_v_heads > 0, "num_heads and num_v_heads must be > 0");
-  TORCH_CHECK(head_k_dim == 64 || head_k_dim == 128, "head_k_dim must be 64 or 128");
-  TORCH_CHECK(head_v_dim > 0, "head_v_dim must be > 0");
-  TORCH_CHECK(qk_dim % 128 == 0 && v_dim % 128 == 0, "qk_dim and v_dim must be multiples of 128");
-  TORCH_CHECK(C == 2 * qk_dim + v_dim, "C must equal 2*H*K + HV*V");
-  TORCH_CHECK(std::isfinite(eps), "eps must be finite");
-
-  const bool weight_is_fp32 = check_f32_or_bf16_contig(weight, dev, "weight");
-  TORCH_CHECK(weight.sizes() == torch::IntArrayRef({C, 4}), "weight must have shape [C, 4]");
-
-  const __nv_bfloat16* pre_ptr = nullptr;
-  int64_t pre_stride_b = 0;
-  int64_t pre_stride_t = 0;
-  if (prefix.has_value() && prefix->defined()) {
-    check_bf16_3d_last_contig(*prefix, "prefix");
-    check_same_device(*prefix, dev, "prefix");
-    TORCH_CHECK(prefix->sizes() == torch::IntArrayRef({B, 3, C}), "prefix must have shape [B, 3, C]");
-    pre_ptr = reinterpret_cast<const __nv_bfloat16*>(prefix->data_ptr<at::BFloat16>());
-    pre_stride_b = prefix->stride(0);
-    pre_stride_t = prefix->stride(1);
-  }
-
-  const void* bias_ptr = nullptr;
-  bool bias_is_fp32 = true;
-  if (bias.has_value() && bias->defined()) {
-    bias_is_fp32 = check_f32_or_bf16_contig(*bias, dev, "bias");
-    TORCH_CHECK(bias->dim() == 1 && bias->numel() == C, "bias must have shape [C]");
-    bias_ptr = bias->data_ptr();
-  }
-
-  const c10::cuda::CUDAGuard device_guard(dev);
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device()).stream();
-
-  torch::Tensor q_out = torch::empty({B, T, num_heads, head_k_dim}, x.options());
-  torch::Tensor k_out = torch::empty({B, T, num_heads, head_k_dim}, x.options());
-  torch::Tensor v_out = torch::empty({B, T, num_v_heads, head_v_dim}, x.options());
-
-  gdn2_cuda::launch_conv_silu_l2norm_w4_fwd_bf16(
-      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
-      pre_ptr,
-      weight.data_ptr(),
-      weight_is_fp32,
-      bias_ptr,
-      bias_is_fp32,
-      reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr<at::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(k_out.data_ptr<at::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(v_out.data_ptr<at::BFloat16>()),
-      x.stride(0),
-      x.stride(1),
-      pre_stride_b,
-      pre_stride_t,
-      static_cast<int>(B),
-      static_cast<int>(T),
-      static_cast<int>(C),
-      static_cast<int>(num_heads),
-      static_cast<int>(num_v_heads),
-      static_cast<int>(head_k_dim),
-      static_cast<int>(head_v_dim),
-      static_cast<float>(eps),
-      stream);
-
-  return {q_out, k_out, v_out};
-}
-
 std::vector<torch::Tensor> gdn2_conv_silu_l2norm_w4_bwd_bf16_cuda(
     const torch::Tensor& x,
     const c10::optional<torch::Tensor>& prefix,
@@ -367,246 +284,6 @@ std::vector<torch::Tensor> gdn2_conv_silu_l2norm_w4_bwd_e5m2_cuda(
   return {dw_f32, db_f32};
 }
 
-std::vector<torch::Tensor> gdn2_wy_intra_gate_bwd_cuda(
-    const torch::Tensor& q,
-    const torch::Tensor& k,
-    const torch::Tensor& v,
-    const torch::Tensor& b,
-    const torch::Tensor& w_gate,
-    const torch::Tensor& g_org,
-    const torch::Tensor& Akk,
-    const torch::Tensor& h,
-    const torch::Tensor& do_tensor,
-    const torch::Tensor& dh,
-    const torch::Tensor& dv,
-    const torch::Tensor& A_log,
-    const c10::optional<torch::Tensor>& dt_bias,
-    double scale,
-    bool use_lower_bound,
-    double lower_bound,
-    double b_scale,
-    bool fuse_bw_sigmoid,
-    bool fuse_w_sigmoid) {
-  check_bf16_nd(q, 4, "q");
-  const auto dev = q.device();
-  const int64_t B = q.size(0);
-  const int64_t T = q.size(1);
-  const int64_t H = q.size(2);
-  const int64_t K = q.size(3);
-  const int64_t V = v.size(3);
-  const int64_t NT = (T + 63) / 64;
-
-  TORCH_CHECK(B > 0 && T > 0 && H > 0, "B, T, H must be > 0");
-  TORCH_CHECK(K == 64 || K == 32, "K must be 64 or 32, got ", K);
-  TORCH_CHECK(V >= 32 && (V % 32 == 0), "V must be a positive multiple of 32, got ", V);
-
-  check_bf16_nd(k, 4, "k");
-  check_bf16_nd(v, 4, "v");
-  check_bf16_nd(b, 4, "b");
-  check_bf16_nd(w_gate, 4, "w_gate");
-  check_bf16_nd(g_org, 4, "g_org");
-  check_bf16_nd(Akk, 4, "Akk");
-  check_bf16_nd(do_tensor, 4, "do");
-  check_bf16_nd(dv, 4, "dv");
-  check_cuda_contiguous(h, "h");
-  check_cuda_contiguous(dh, "dh");
-  TORCH_CHECK(h.scalar_type() == torch::kBFloat16 && dh.scalar_type() == torch::kBFloat16, "h/dh must be bf16");
-
-  for (const auto& t : {k, v, b, w_gate, g_org, Akk, h, do_tensor, dh, dv}) {
-    check_same_device(t, dev, "input");
-  }
-  TORCH_CHECK(k.sizes() == torch::IntArrayRef({B, T, H, K}), "k shape mismatch");
-  TORCH_CHECK(b.sizes() == torch::IntArrayRef({B, T, H, K}), "b shape mismatch");
-  TORCH_CHECK(g_org.sizes() == torch::IntArrayRef({B, T, H, K}), "g_org shape mismatch");
-  TORCH_CHECK(Akk.sizes() == torch::IntArrayRef({B, T, H, 64}), "Akk shape mismatch");
-  TORCH_CHECK(v.sizes() == torch::IntArrayRef({B, T, H, V}), "v shape mismatch");
-  TORCH_CHECK(w_gate.sizes() == torch::IntArrayRef({B, T, H, V}), "w_gate shape mismatch");
-  TORCH_CHECK(do_tensor.sizes() == torch::IntArrayRef({B, T, H, V}), "do shape mismatch");
-  TORCH_CHECK(dv.sizes() == torch::IntArrayRef({B, T, H, V}), "dv shape mismatch");
-  TORCH_CHECK(h.numel() == B * NT * H * K * V && dh.numel() == B * NT * H * K * V, "h/dh numel mismatch");
-
-  const bool a_log_is_fp32 = check_f32_or_bf16_contig(A_log, dev, "A_log");
-  TORCH_CHECK(A_log.numel() == H, "A_log numel mismatch");
-
-  const void* bias_ptr = nullptr;
-  bool dt_bias_is_fp32 = true;
-  const bool has_bias = dt_bias.has_value() && dt_bias->defined();
-  if (has_bias) {
-    dt_bias_is_fp32 = check_f32_or_bf16_contig(*dt_bias, dev, "dt_bias");
-    TORCH_CHECK(dt_bias->numel() == H * K, "dt_bias numel mismatch");
-    bias_ptr = dt_bias->data_ptr();
-  }
-
-  const c10::cuda::CUDAGuard device_guard(dev);
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device()).stream();
-
-  auto dv2 = torch::empty_like(v);
-  auto dw = torch::empty_like(w_gate);
-  auto dq2 = torch::empty_like(q);
-  auto dk2 = torch::empty_like(k);
-  auto db2 = torch::empty_like(b);
-  auto dg_out = torch::empty_like(g_org);
-  auto dA_log_f32 = torch::zeros({H}, q.options().dtype(torch::kFloat32));
-  auto dt_bias_f32 =
-      has_bias ? torch::zeros({H * K}, q.options().dtype(torch::kFloat32))
-               : torch::empty({0}, q.options().dtype(torch::kFloat32));
-
-  gdn2_cuda::launch_wy_intra_gate_bwd(
-      reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(k.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(v.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(b.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(w_gate.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(g_org.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(Akk.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(h.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(do_tensor.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(dh.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(dv.data_ptr<at::BFloat16>()),
-      A_log.data_ptr(),
-      a_log_is_fp32,
-      bias_ptr,
-      dt_bias_is_fp32,
-      reinterpret_cast<__nv_bfloat16*>(dv2.data_ptr<at::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(dw.data_ptr<at::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(dq2.data_ptr<at::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(dk2.data_ptr<at::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(db2.data_ptr<at::BFloat16>()),
-      reinterpret_cast<__nv_bfloat16*>(dg_out.data_ptr<at::BFloat16>()),
-      dA_log_f32.data_ptr<float>(),
-      has_bias ? dt_bias_f32.data_ptr<float>() : nullptr,
-      static_cast<int>(B),
-      static_cast<int>(T),
-      static_cast<int>(NT),
-      static_cast<int>(H),
-      static_cast<int>(K),
-      static_cast<int>(V),
-      static_cast<float>(scale),
-      use_lower_bound,
-      static_cast<float>(lower_bound),
-      static_cast<float>(b_scale),
-      fuse_bw_sigmoid,
-      fuse_w_sigmoid,
-      stream);
-
-  return {dv2, dw, dq2, dk2, db2, dg_out, dA_log_f32, dt_bias_f32};
-}
-
-std::vector<torch::Tensor> gdn2_bwd_dhu_cuda(
-    const torch::Tensor& q,
-    const torch::Tensor& k,
-    const torch::Tensor& w,
-    const torch::Tensor& gk,
-    const torch::Tensor& do_tensor,
-    const c10::optional<torch::Tensor>& A,
-    const c10::optional<torch::Tensor>& dv,
-    const c10::optional<torch::Tensor>& h0,
-    const c10::optional<torch::Tensor>& dht,
-    double scale,
-    bool gk_is_last_only) {
-  check_bf16_nd(q, 4, "q");
-  const auto dev = q.device();
-  const int64_t B = q.size(0);
-  const int64_t T = q.size(1);
-  const int64_t H = q.size(2);
-  const int64_t K = q.size(3);
-
-  check_bf16_nd(w, 4, "w");
-  check_same_device(w, dev, "w");
-  check_bf16_nd(do_tensor, 4, "do");
-  check_same_device(do_tensor, dev, "do");
-  const int64_t HV = w.size(2);
-  const int64_t V = do_tensor.size(3);
-  const int64_t NT = (T + 63) / 64;
-
-  TORCH_CHECK(B > 0 && T > 0 && H > 0 && HV > 0, "B, T, H, HV must be > 0");
-  TORCH_CHECK(HV >= H && (HV % H == 0), "HV must be a positive multiple of H");
-  TORCH_CHECK(K == 64 || K == 32, "K must be 64 or 32, got ", K);
-  TORCH_CHECK(V >= 16 && (V % 16 == 0), "V must be a positive multiple of 16, got ", V);
-  TORCH_CHECK(std::isfinite(scale), "scale must be finite");
-
-  check_bf16_nd(k, 4, "k");
-  check_same_device(k, dev, "k");
-  TORCH_CHECK(k.sizes() == torch::IntArrayRef({B, T, H, K}), "k shape mismatch");
-  TORCH_CHECK(w.sizes() == torch::IntArrayRef({B, T, HV, K}), "w shape mismatch");
-  TORCH_CHECK(do_tensor.sizes() == torch::IntArrayRef({B, T, HV, V}), "do shape mismatch");
-
-  const bool gk_is_fp32 = check_f32_or_bf16_contig(gk, dev, "gk");
-  TORCH_CHECK(gk.dim() == 4, "gk must be 4D");
-  if (gk_is_last_only) {
-    TORCH_CHECK(gk.sizes() == torch::IntArrayRef({B, NT, HV, K}), "gk (last_only) shape mismatch");
-  } else {
-    TORCH_CHECK(gk.sizes() == torch::IntArrayRef({B, T, HV, K}), "gk shape mismatch");
-  }
-
-  const bool has_A = A.has_value() && A->defined();
-  const bool has_dv = dv.has_value() && dv->defined();
-  TORCH_CHECK(has_A != has_dv, "bwd_dhu requires exactly one of A (with dv=None) or dv (with A=None)");
-  const __nv_bfloat16* A_ptr = nullptr;
-  const __nv_bfloat16* dv_ptr = nullptr;
-  if (has_A) {
-    check_bf16_nd(*A, 4, "A");
-    check_same_device(*A, dev, "A");
-    TORCH_CHECK(A->sizes() == torch::IntArrayRef({B, T, HV, 64}), "A shape mismatch");
-    A_ptr = reinterpret_cast<const __nv_bfloat16*>(A->data_ptr<at::BFloat16>());
-  } else {
-    check_bf16_nd(*dv, 4, "dv");
-    check_same_device(*dv, dev, "dv");
-    TORCH_CHECK(dv->sizes() == torch::IntArrayRef({B, T, HV, V}), "dv shape mismatch");
-    dv_ptr = reinterpret_cast<const __nv_bfloat16*>(dv->data_ptr<at::BFloat16>());
-  }
-
-  const void* dht_ptr = nullptr;
-  bool dht_is_fp32 = true;
-  if (dht.has_value() && dht->defined()) {
-    dht_is_fp32 = check_f32_or_bf16_contig(*dht, dev, "dht");
-    TORCH_CHECK(dht->sizes() == torch::IntArrayRef({B, HV, K, V}), "dht shape mismatch");
-    dht_ptr = dht->data_ptr();
-  }
-
-  const bool has_h0 = h0.has_value() && h0->defined();
-  if (has_h0) {
-    check_f32_or_bf16_contig(*h0, dev, "h0");
-    TORCH_CHECK(h0->sizes() == torch::IntArrayRef({B, HV, K, V}), "h0 shape mismatch");
-  }
-
-  const c10::cuda::CUDAGuard device_guard(dev);
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device()).stream();
-
-  auto dh = torch::empty({B, NT, HV, K, V}, q.options());
-  auto dv2 = torch::empty({B, T, HV, V}, q.options());
-  auto dh0 = has_h0
-      ? torch::empty({B, HV, K, V}, q.options().dtype(torch::kFloat32))
-      : torch::empty({0}, q.options().dtype(torch::kFloat32));
-
-  gdn2_cuda::launch_bwd_dhu(
-      reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(k.data_ptr<at::BFloat16>()),
-      reinterpret_cast<const __nv_bfloat16*>(w.data_ptr<at::BFloat16>()),
-      gk.data_ptr(),
-      gk_is_fp32,
-      reinterpret_cast<const __nv_bfloat16*>(do_tensor.data_ptr<at::BFloat16>()),
-      A_ptr,
-      dv_ptr,
-      dht_ptr,
-      dht_is_fp32,
-      reinterpret_cast<__nv_bfloat16*>(dh.data_ptr<at::BFloat16>()),
-      has_h0 ? dh0.data_ptr<float>() : nullptr,
-      reinterpret_cast<__nv_bfloat16*>(dv2.data_ptr<at::BFloat16>()),
-      static_cast<int>(B),
-      static_cast<int>(T),
-      static_cast<int>(NT),
-      static_cast<int>(H),
-      static_cast<int>(HV),
-      static_cast<int>(K),
-      static_cast<int>(V),
-      static_cast<float>(scale),
-      gk_is_last_only,
-      stream);
-
-  return {dh, dh0, dv2};
-}
-
 namespace {
 
 void parse_3d_or_4d_hv_v(
@@ -703,7 +380,7 @@ std::vector<torch::Tensor> gdn2_rmsnorm_gate_lowrank_bwd_cuda(
   int64_t R = 0, sg0_m = 0;
   parse_2d_or_3d_m_r(g0, "g0", M, R, sg0_m);
   check_same_device(g0, dev, "g0");
-  TORCH_CHECK(R > 0 && R <= 256 && (R % 16) == 0, "R must be in (0, 256] and divisible by 16");
+  TORCH_CHECK(R > 0 && R <= 128 && (R % 16) == 0, "R must be in (0, 128] and divisible by 16");
 
   TORCH_CHECK(gw.is_cuda(), "gw must be CUDA");
   check_same_device(gw, dev, "gw");
@@ -852,9 +529,8 @@ std::vector<torch::Tensor> gdn2_rmsnorm_gate_lowrank_bwd_cuda(
     dg_b_res = torch::empty({0}, do_tensor.options());
   }
 
-  const int64_t NT_m = (M + 31) / 32;
   const int eff_g_split = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(16, (g_split > 0) ? g_split : 16)));
-  const int64_t nw_partial_rows = std::max<int64_t>(NT_m, static_cast<int64_t>(eff_g_split) * HV);
+  const int64_t nw_partial_rows = static_cast<int64_t>(eff_g_split) * HV;
   torch::Tensor partial_nw = need_nw
       ? torch::empty({nw_partial_rows, V}, do_tensor.options().dtype(torch::kFloat32))
       : torch::empty({0}, do_tensor.options().dtype(torch::kFloat32));
@@ -1753,19 +1429,6 @@ std::vector<torch::Tensor> gdn2_bwd_cp_fused_cuda(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def(
-      "conv_silu_l2norm_w4_fwd",
-      &gdn2_conv_silu_l2norm_w4_fwd_cuda,
-      "Pure CUDA QKV ShortConv1d(W=4) + SiLU + QK-L2Norm forward (8 warps, <=31.7 KiB SMEM, strided zero-copy)",
-      py::arg("x"),
-      py::arg("prefix"),
-      py::arg("weight"),
-      py::arg("bias"),
-      py::arg("num_heads"),
-      py::arg("num_v_heads"),
-      py::arg("head_k_dim"),
-      py::arg("head_v_dim"),
-      py::arg("eps"));
-  m.def(
       "conv_silu_l2norm_w4_bwd_bf16",
       &gdn2_conv_silu_l2norm_w4_bwd_bf16_cuda,
       "Pure CUDA QKV ShortConv1d(W=4) + SiLU + QK-L2Norm backward (BF16 dx, direct L2 dw/db)",
@@ -1806,44 +1469,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("eps"),
       py::arg("need_dw"),
       py::arg("need_db"));
-  m.def(
-      "wy_intra_gate_bwd",
-      &gdn2_wy_intra_gate_bwd_cuda,
-      "Pure CUDA fused WY + Intra-Gate backward (8 warps, <=45 KiB SMEM, 2 CTAs/SM, fused dA/dbias)",
-      py::arg("q"),
-      py::arg("k"),
-      py::arg("v"),
-      py::arg("b"),
-      py::arg("w_gate"),
-      py::arg("g_org"),
-      py::arg("Akk"),
-      py::arg("h"),
-      py::arg("do_tensor"),
-      py::arg("dh"),
-      py::arg("dv"),
-      py::arg("A_log"),
-      py::arg("dt_bias"),
-      py::arg("scale"),
-      py::arg("use_lower_bound"),
-      py::arg("lower_bound"),
-      py::arg("b_scale"),
-      py::arg("fuse_bw_sigmoid"),
-      py::arg("fuse_w_sigmoid"));
-  m.def(
-      "bwd_dhu",
-      &gdn2_bwd_dhu_cuda,
-      "Pure CUDA chunk_gdn2_bwd_dhu (4-stage cp.async reverse recurrence, register dh, fused dv)",
-      py::arg("q"),
-      py::arg("k"),
-      py::arg("w"),
-      py::arg("gk"),
-      py::arg("do_tensor"),
-      py::arg("A"),
-      py::arg("dv"),
-      py::arg("h0"),
-      py::arg("dht"),
-      py::arg("scale"),
-      py::arg("gk_is_last_only"));
   m.def(
       "rmsnorm_gate_lowrank_bwd",
       &gdn2_rmsnorm_gate_lowrank_bwd_cuda,

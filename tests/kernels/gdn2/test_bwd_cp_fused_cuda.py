@@ -21,8 +21,8 @@ Covers:
         `PARTITIONS=auto` (`T=4096`, outer-ckpt), asserting `cp_cache_bwd_hits > 0`,
         `cp_cache_misses == 0`, `fwd_h_o_rmsnorm_cp_hits > 0`, `bwd_cp_fused_hits > 0`,
         `rmsnorm_gate_bwd_hits > 0`, and tight ON vs OFF output + all-param grad parity.
-      * Seamless fallback to M1a when `NT < 32` (`T=512, NT=8`):
-        `bwd_cp_fused_fallback_hits > 0`, `wy_intra_bwd_hits > 0`, `bwd_dhu_hits > 0`.
+      * Seamless fallback to Triton when `NT < 32` (`T=512, NT=8`):
+        `bwd_cp_fused_fallback_hits > 0`, `last_fallback_reason == "nt_lt_32"`.
 """
 
 from __future__ import annotations
@@ -38,10 +38,58 @@ import torch.nn.functional as F
 from tests.helpers import (
     assert_grad_parity,
     assert_parity,
+    compute_parity_metrics,
     poison_cuda_allocator,
     require_cuda,
     require_triton,
 )
+
+
+def _assert_bwd_cp_fused_vs_triton_and_fp32(
+    *,
+    tag: str,
+    grads_m1b: tuple[torch.Tensor | None, ...],
+    grads_triton: tuple[torch.Tensor | None, ...],
+    ref_list: tuple[torch.Tensor | None, ...],
+    fp32_atol: float = 7e-2,
+    fp32_cos: float = 0.997,
+    fp32_l2: float = 3.5e-2,
+) -> None:
+    """Compare CUDA M1b against Triton fallback AND independent FP32 recurrent autograd.
+
+    Enforces strict M1b-vs-Triton parity on (dq, dk, dv, db, dw, dg, dh0) and strict
+    FP32-oracle + accuracy-monotonic triangle checks on (dA, dbias) so CUDA M1b is
+    never penalized for Triton's BF16 dh roundtrip drift while proving zero regression.
+    """
+    names = ("dq", "dk", "dv", "db", "dw", "dg", "dh0", "dA", "dbias")
+    for nm, g_b, g_t, g_r in zip(names, grads_m1b, grads_triton, ref_list):
+        assert g_b is not None and g_t is not None and g_r is not None, (tag, nm)
+        assert g_b.dtype == g_t.dtype and tuple(g_b.shape) == tuple(g_t.shape), (
+            tag, nm, g_b.dtype, g_t.dtype, g_b.shape, g_t.shape
+        )
+        prec = "fp32" if g_b.dtype == torch.float32 else "bf16"
+        assert_grad_parity(
+            g_b, g_r, atol=fp32_atol, rtol=fp32_atol, min_cos=fp32_cos, max_rel_l2=fp32_l2,
+            dtype=prec, name=f"{tag}.fp32.{nm}",
+        )
+        if nm in ("dA", "dbias"):
+            m_cu = compute_parity_metrics(g_b, g_r)
+            m_tr = compute_parity_metrics(g_t, g_r)
+            m_ct = compute_parity_metrics(g_b, g_t)
+            assert m_cu["rel_l2"] <= max(m_tr["rel_l2"] + 1.5e-2, 3e-2), (
+                f"{tag}.{nm}: CUDA M1b regressed vs Triton against FP32 "
+                f"(m_cu={m_cu['rel_l2']:.6g} > m_tr={m_tr['rel_l2']:.6g}, m_ct={m_ct['rel_l2']:.6g})"
+            )
+            min_ct_cos = 0.995 if fp32_cos >= 0.997 else 0.99
+            assert m_ct["cos_sim"] >= min_ct_cos, (
+                f"{tag}.{nm}: CUDA M1b vs Triton cos_sim={m_ct['cos_sim']:.6f} < {min_ct_cos} "
+                f"(m_cu={m_cu['rel_l2']:.6g}, m_tr={m_tr['rel_l2']:.6g})"
+            )
+        else:
+            assert_grad_parity(
+                g_b, g_t, atol=6e-2, rtol=6e-2, min_cos=0.998, max_rel_l2=3e-2,
+                dtype=prec, name=f"{tag}.triton.{nm}",
+            )
 
 
 @contextmanager
@@ -431,12 +479,10 @@ def test_cuda_bwd_cp_fused_vs_m1a_and_fp32_e2e_gpu(T: int, P_cp: int, cp_flag: s
         disable_recompute=True, use_bw_sigmoid_in_kernel=True, use_w_sigmoid_in_kernel=True, b_scale=1.0,
     )
 
-    # M1a reference
+    # Triton reference (M1b OFF)
     with _temp_env({
         "GDN2_CUDA_BWD_CP_FUSED": "0",
         "GDN2_REQUIRE_CUDA_BWD_CP_FUSED": "0",
-        "GDN2_CUDA_BWD_DHU": "1",
-        "GDN2_CUDA_WY_INTRA_BWD": "1",
         "GDN2_INTRACARD_CP": "0",
         "GDN2_REQUIRE_INTRACARD_CP": "0",
     }):
@@ -455,30 +501,23 @@ def test_cuda_bwd_cp_fused_vs_m1a_and_fp32_e2e_gpu(T: int, P_cp: int, cp_flag: s
     st = get_gdn2_cuda_stats()
     assert st["bwd_cp_fused_hits"] == 1, st
     assert st["bwd_cp_fused_fallback_hits"] == 0, st
-    assert st["bwd_dhu_hits"] == 0 and st["wy_intra_bwd_hits"] == 0, st
 
-    names = ("dq", "dk", "dv", "db", "dw", "dg", "dh0", "dA", "dbias")
-    for nm, g_b, g_a in zip(names, grads_m1b, grads_m1a):
-        assert g_b is not None and g_a is not None
-        assert g_b.dtype == g_a.dtype and tuple(g_b.shape) == tuple(g_a.shape), (nm, g_b.dtype, g_a.dtype, g_b.shape, g_a.shape)
-        prec = "fp32" if g_b.dtype == torch.float32 else "bf16"
-        assert_grad_parity(g_b, g_a, atol=6e-2, rtol=6e-2, min_cos=0.998, max_rel_l2=3e-2, dtype=prec, name=f"T{T}.cp{cp_flag}.{nm}")
-
-    # Verify independent FP32 golden oracle parity at NT=32 (T=2048) so shared M1a/M1b bugs cannot hide.
-    if T == 2048:
-        ref = _golden_gdn2_gqa_recurrent_autograd_fp32(
-            q=q, k=k, v=v, b=b, w_gate=w_gate, g_org=g_org, A_log=A_log, dt_bias=dt_bias,
-            initial_state=h0, do=do, dht=dht, scale=scale, lower_bound=-5.0,
-            b_scale=1.0, fuse_b=True, fuse_w=True,
-        )
-        ref_map = (
-            ref["dq"], ref["dk"], ref["dv"], ref["db"], ref["dw"], ref["dg"],
-            ref["dh0"], ref["dA_log"], ref["dt_bias"],
-        )
-        for nm, g_b, g_ref in zip(names, grads_m1b, ref_map):
-            assert g_ref is not None
-            prec = "fp32" if g_b.dtype == torch.float32 else "bf16"
-            assert_grad_parity(g_b, g_ref, atol=7e-2, rtol=7e-2, min_cos=0.997, max_rel_l2=3.5e-2, dtype=prec, name=f"T{T}.cp{cp_flag}.fp32.{nm}")
+    # Verify against BOTH Triton fallback and independent FP32 golden oracle across T=2048 & T=4096.
+    ref = _golden_gdn2_gqa_recurrent_autograd_fp32(
+        q=q, k=k, v=v, b=b, w_gate=w_gate, g_org=g_org, A_log=A_log, dt_bias=dt_bias,
+        initial_state=h0, do=do, dht=dht, scale=scale, lower_bound=-5.0,
+        b_scale=1.0, fuse_b=True, fuse_w=True,
+    )
+    ref_map = (
+        ref["dq"], ref["dk"], ref["dv"], ref["db"], ref["dw"], ref["dg"],
+        ref["dh0"], ref["dA_log"], ref["dt_bias"],
+    )
+    _assert_bwd_cp_fused_vs_triton_and_fp32(
+        tag=f"T{T}.cp{cp_flag}",
+        grads_m1b=grads_m1b,
+        grads_triton=grads_m1a,
+        ref_list=ref_map,
+    )
 
 
 @pytest.mark.gpu
@@ -512,12 +551,10 @@ def test_cuda_bwd_cp_fused_beta_guard_and_nt_lt_32_fallback_gpu() -> None:
     with _temp_env({
         "GDN2_CUDA_BWD_CP_FUSED": "auto",
         "GDN2_REQUIRE_CUDA_BWD_CP_FUSED": "0",
-        "GDN2_CUDA_BWD_DHU": "1",
-        "GDN2_CUDA_WY_INTRA_BWD": "1",
         "GDN2_INTRACARD_CP": "0",
         "GDN2_REQUIRE_INTRACARD_CP": "0",
     }):
-        chunk_gdn2_bwd(
+        g_small = chunk_gdn2_bwd(
             q=inp_small["q"], k=inp_small["k"], v=inp_small["v"], b=inp_small["b"], w_gate=inp_small["w_gate"],
             Aqk=Aqk_s, Akk=Akk_s, scale=scale, initial_state=init_s, do=inp_small["do"], dht=inp_small["dht"],
             g=g_s, g_org=inp_small["g_org"], chunk_size=64, safe_gate=True, lower_bound=-5.0,
@@ -529,7 +566,7 @@ def test_cuda_bwd_cp_fused_beta_guard_and_nt_lt_32_fallback_gpu() -> None:
     assert st_fb["bwd_cp_fused_hits"] == 0, st_fb
     assert st_fb["bwd_cp_fused_fallback_hits"] > 0, st_fb
     assert st_fb["last_fallback_reason"] == "nt_lt_32", st_fb
-    assert st_fb["bwd_dhu_hits"] == 1 and st_fb["wy_intra_bwd_hits"] == 1, st_fb
+    assert all(g_t is not None and torch.isfinite(g_t).all() for g_t in g_small), "NT<32 fallback produced non-finite grads"
 
     # 2. beta_guard=True under M1b (T=2048 -> NT=32) vs M1a
     inp_bg = _make_gdn2_inputs(B=B, T=2048, H=H, HV=HV, K=K, V=V, device=device, seed=7402)
@@ -559,10 +596,25 @@ def test_cuda_bwd_cp_fused_beta_guard_and_nt_lt_32_fallback_gpu() -> None:
     st_bg = get_gdn2_cuda_stats()
     assert st_bg["bwd_cp_fused_hits"] == 1, st_bg
     assert st_bg["bwd_cp_fused_fallback_hits"] == 0, st_bg
-    assert st_bg["bwd_dhu_hits"] == 0 and st_bg["wy_intra_bwd_hits"] == 0, st_bg
-    for nm, ga, gb in zip(("dq", "dk", "dv", "db", "dw", "dg", "dh0", "dA", "dbias"), g_bg_m1a, g_bg_m1b):
-        prec = "fp32" if gb.dtype == torch.float32 else "bf16"
-        assert_grad_parity(gb, ga, atol=6e-2, rtol=6e-2, min_cos=0.998, max_rel_l2=3e-2, dtype=prec, name=f"bg.{nm}")
+    ref_bg = _golden_gdn2_gqa_recurrent_autograd_fp32(
+        q=inp_bg["q"], k=inp_bg["k"], v=inp_bg["v"], b=inp_bg["b"], w_gate=inp_bg["w_gate"],
+        g_org=inp_bg["g_org"], A_log=inp_bg["A_log"], dt_bias=inp_bg["dt_bias"],
+        initial_state=inp_bg["h0"], do=inp_bg["do"], dht=inp_bg["dht"], scale=scale,
+        lower_bound=-5.0, b_scale=1.0, fuse_b=False, fuse_w=True,
+        beta_guard=True, beta_guard_margin=0.9, beta_guard_b_is_logits=True,
+    )
+    _assert_bwd_cp_fused_vs_triton_and_fp32(
+        tag="bg",
+        grads_m1b=g_bg_m1b,
+        grads_triton=g_bg_m1a,
+        ref_list=(
+            ref_bg["dq"], ref_bg["dk"], ref_bg["dv"], ref_bg["db"], ref_bg["dw"], ref_bg["dg"],
+            ref_bg["dh0"], ref_bg["dA_log"], ref_bg["dt_bias"],
+        ),
+        fp32_atol=8e-2,
+        fp32_cos=0.996,
+        fp32_l2=4e-2,
+    )
 
 
 @pytest.mark.gpu
@@ -661,7 +713,6 @@ def test_cuda_bwd_cp_fused_da_dbias_shape_dtype_and_gqa_e2e_gpu(cp_flag: str) ->
         g_m1b = chunk_gdn2_bwd(**bwd_kw)
     st = get_gdn2_cuda_stats()
     assert st["bwd_cp_fused_hits"] == 1 and st["bwd_cp_fused_fallback_hits"] == 0, st
-    assert st["bwd_dhu_hits"] == 0 and st["wy_intra_bwd_hits"] == 0, st
 
     ref = _golden_gdn2_gqa_recurrent_autograd_fp32(
         q=q, k=k, v=v, b=b, w_gate=w_gate, g_org=g_org, A_log=A_log_bf16.view(H),
@@ -688,10 +739,12 @@ def test_cuda_bwd_cp_fused_da_dbias_shape_dtype_and_gqa_e2e_gpu(cp_flag: str) ->
         ref["dq"], ref["dk"], ref["dv"], ref["db"], ref["dw"], ref["dg"],
         ref["dh0"], ref["dA_log"].view(1, 1, H, 1), ref["dt_bias"].view(H, K),
     )
-    for nm, gb, ga, gr in zip(("dq", "dk", "dv", "db", "dw", "dg", "dh0", "dA", "dbias"), g_m1b, g_m1a, ref_list):
-        prec = "fp32" if gb.dtype == torch.float32 else "bf16"
-        assert_grad_parity(gb, ga, atol=6e-2, rtol=6e-2, min_cos=0.998, max_rel_l2=3e-2, dtype=prec, name=f"gqa_l2.m1a.{nm}")
-        assert_grad_parity(gb, gr, atol=7e-2, rtol=7e-2, min_cos=0.997, max_rel_l2=3.5e-2, dtype=prec, name=f"gqa_l2.fp32.{nm}")
+    _assert_bwd_cp_fused_vs_triton_and_fp32(
+        tag="gqa_l2",
+        grads_m1b=g_m1b,
+        grads_triton=g_m1a,
+        ref_list=ref_list,
+    )
 
 
 @pytest.mark.gpu
@@ -797,12 +850,10 @@ def test_cuda_bwd_cp_fused_tail_gqa_sigmoid_betaguard_parity_gpu(
         beta_guard_b_is_logits=beta_guard,
     )
 
-    # M1a baseline (M1b OFF, CP OFF)
+    # Triton baseline (M1b OFF, CP OFF)
     with _temp_env({
         "GDN2_CUDA_BWD_CP_FUSED": "0",
         "GDN2_REQUIRE_CUDA_BWD_CP_FUSED": "0",
-        "GDN2_CUDA_BWD_DHU": "1",
-        "GDN2_CUDA_WY_INTRA_BWD": "1",
         "GDN2_INTRACARD_CP": "0",
         "GDN2_REQUIRE_INTRACARD_CP": "0",
     }):
@@ -822,7 +873,6 @@ def test_cuda_bwd_cp_fused_tail_gqa_sigmoid_betaguard_parity_gpu(
     cp_st = get_intracard_cp_stats()
     assert st["bwd_cp_fused_hits"] == 1, (tag, st)
     assert st["bwd_cp_fused_fallback_hits"] == 0, (tag, st)
-    assert st["bwd_dhu_hits"] == 0 and st["wy_intra_bwd_hits"] == 0, (tag, st)
     assert cp_st["cp_cache_bwd_hits"] == 1, (tag, cp_st)
     assert cp_st["cp_cache_misses"] == 0 and cp_st["fallback_hits"] == 0, (tag, cp_st)
 
@@ -833,7 +883,6 @@ def test_cuda_bwd_cp_fused_tail_gqa_sigmoid_betaguard_parity_gpu(
         b_scale=1.0, fuse_b=eff_use_bw_sig, fuse_w=eff_use_w_sig,
         beta_guard=beta_guard, beta_guard_margin=0.9, beta_guard_b_is_logits=beta_guard,
     )
-    names = ("dq", "dk", "dv", "db", "dw", "dg", "dh0", "dA", "dbias")
     ref_list = (
         ref["dq"], ref["dk"], ref["dv"], ref["db"], ref["dw"], ref["dg"],
         ref["dh0"], ref["dA_log"], ref["dt_bias"],
@@ -841,18 +890,15 @@ def test_cuda_bwd_cp_fused_tail_gqa_sigmoid_betaguard_parity_gpu(
     fp32_atol = 8e-2 if beta_guard else 7e-2
     fp32_cos = 0.996 if beta_guard else 0.997
     fp32_l2 = 4e-2 if beta_guard else 3.5e-2
-    for nm, g_b, g_a, g_r in zip(names, grads_m1b, grads_m1a, ref_list):
-        assert g_b is not None and g_a is not None and g_r is not None, (tag, nm)
-        assert g_b.dtype == g_a.dtype and tuple(g_b.shape) == tuple(g_a.shape), (tag, nm)
-        prec = "fp32" if g_b.dtype == torch.float32 else "bf16"
-        assert_grad_parity(
-            g_b, g_a, atol=6e-2, rtol=6e-2, min_cos=0.998, max_rel_l2=3e-2,
-            dtype=prec, name=f"{tag}.m1a.{nm}",
-        )
-        assert_grad_parity(
-            g_b, g_r, atol=fp32_atol, rtol=fp32_atol, min_cos=fp32_cos, max_rel_l2=fp32_l2,
-            dtype=prec, name=f"{tag}.fp32.{nm}",
-        )
+    _assert_bwd_cp_fused_vs_triton_and_fp32(
+        tag=tag,
+        grads_m1b=grads_m1b,
+        grads_triton=grads_m1a,
+        ref_list=ref_list,
+        fp32_atol=fp32_atol,
+        fp32_cos=fp32_cos,
+        fp32_l2=fp32_l2,
+    )
 
 
 @pytest.mark.gpu
@@ -972,8 +1018,6 @@ def test_gdn2_layer_full_lifecycle_cp_m4b_m2_m1b_cp_cache_gpu(
                 "GDN2_REQUIRE_CUDA_CONV_LOWRANK_INTRA_WY": "1",
                 "GDN2_CUDA_CONV_NORM_BWD": "1",
                 "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": "1",
-                "GDN2_CUDA_WY_INTRA_BWD": "auto",
-                "GDN2_CUDA_BWD_DHU": "auto",
                 "GDN2_TILELANG_WY_INTRA_FUSED": "0",
                 "GDN2_TILELANG_CONV_NORM": "0",
                 "KDA_REPLAY_REUSE": "1",
@@ -991,16 +1035,10 @@ def test_gdn2_layer_full_lifecycle_cp_m4b_m2_m1b_cp_cache_gpu(
                 "GDN2_REQUIRE_CUDA_BWD_CP_FUSED": "0",
                 "GDN2_CUDA_CONV_LOWRANK_INTRA_WY": "0",
                 "GDN2_REQUIRE_CUDA_CONV_LOWRANK_INTRA_WY": "0",
-                "GDN2_CUDA_CONV_NORM_FWD": "0",
-                "GDN2_REQUIRE_CUDA_CONV_NORM_FWD": "0",
                 "GDN2_CUDA_CONV_NORM_BWD": "0",
                 "GDN2_REQUIRE_CUDA_CONV_NORM_BWD": "0",
                 "GDN2_CUDA_RECOMPUTE_GATE_WY": "0",
                 "GDN2_REQUIRE_CUDA_RECOMPUTE_GATE_WY": "0",
-                "GDN2_CUDA_WY_INTRA_BWD": "0",
-                "GDN2_REQUIRE_CUDA_WY_INTRA_BWD": "0",
-                "GDN2_CUDA_BWD_DHU": "0",
-                "GDN2_REQUIRE_CUDA_BWD_DHU": "0",
                 "GDN2_TILELANG_WY_INTRA_FUSED": "0",
                 "GDN2_TILELANG_CONV_NORM": "0",
                 "KDA_REPLAY_REUSE": "1",
@@ -1057,7 +1095,6 @@ def test_gdn2_layer_full_lifecycle_cp_m4b_m2_m1b_cp_cache_gpu(
     assert cu_on["fwd_h_o_rmsnorm_fallback_hits"] == 0, (tag, cu_on)
     assert cu_on["rmsnorm_gate_bwd_hits"] >= 1 and cu_on["rmsnorm_gate_bwd_fallback_hits"] == 0, (tag, cu_on)
     assert cu_on["bwd_cp_fused_hits"] >= 1 and cu_on["bwd_cp_fused_fallback_hits"] == 0, (tag, cu_on)
-    assert cu_on["bwd_dhu_hits"] == 0 and cu_on["wy_intra_bwd_hits"] == 0, (tag, cu_on)
 
     assert_parity(y_on, y_off, atol=4e-2, rtol=4e-2, min_cos=0.999, name=f"{tag}.y")
     assert_grad_parity(dx_on, dx_off, atol=6e-2, rtol=6e-2, min_cos=0.997, max_rel_l2=3e-2, dtype="bf16", name=f"{tag}.dx")

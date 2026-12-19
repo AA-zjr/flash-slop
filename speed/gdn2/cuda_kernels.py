@@ -1,17 +1,8 @@
-"""Pure CUDA GDN-2 Phase 1 kernels (M3b conv-silu-l2norm bwd + M1a wy-intra-gate bwd).
+"""Pure CUDA GDN-2 kernels (conv-norm bwd, RMSNorm-gate bwd, conv+lowrank+intra+WY fwd,
+gate+WY recompute, fused fwd_h+o+RMSNorm, and CP-fused backward).
 
 Provides single-registry fail-closed env validation, arch-specialized JIT build/load,
-capability checks, hit/fallback counters, and resource inspection helpers:
-  - M3b ``conv_silu_l2norm_w4_bwd_{bf16,e5m2}``:
-      256 threads (8 warps), <=31.0 KiB SMEM (3 CTAs/SM = 50% occ on sm_89/sm_120),
-      warp-shuffle L2Norm (0 SMEM/barriers), native PTX ``cvt.rn.satfinite.e5m2x2.f32``,
-      0-bank-conflict XOR transpose for colwise E5M2, direct L2 ``atomicAdd`` for ``dw/db``.
-  - M1a ``wy_intra_gate_bwd``:
-      256 threads (8 warps, 2x4 warp grid), <=45.0 KiB SMEM (2 CTAs/SM on sm_89/sm_120,
-      4 CTAs/SM on sm_90), 0 SMEM bank conflicts (XOR swizzles), full FP32 register
-      ``dq_raw/dk_raw/dw_flow`` across Phase 1->2, skips upper-right dead ``32x32`` ``dA``
-      quadrant (-25% Phase 1 MMAs), coalesced 128-bit stores, warp-shuffle forward &
-      reverse cumsum, direct L2 ``atomicAdd`` for ``dA_log`` and ``dt_bias``.
+capability checks, hit/fallback counters, and resource inspection helpers.
 """
 
 from __future__ import annotations
@@ -29,15 +20,9 @@ _VALID_MODES = frozenset({"auto", "0", "1"})
 _VALID_BOOLS = frozenset({"0", "1"})
 
 _GDN2_CUDA_STATS: dict[str, Any] = {
-    "conv_fwd_hits": 0,
-    "conv_fwd_fallback_hits": 0,
     "conv_bwd_bf16_hits": 0,
     "conv_bwd_e5m2_hits": 0,
     "conv_bwd_fallback_hits": 0,
-    "wy_intra_bwd_hits": 0,
-    "wy_intra_bwd_fallback_hits": 0,
-    "bwd_dhu_hits": 0,
-    "bwd_dhu_fallback_hits": 0,
     "rmsnorm_gate_bwd_hits": 0,
     "rmsnorm_gate_bwd_fallback_hits": 0,
     "conv_lowrank_intra_wy_orig_hits": 0,
@@ -56,10 +41,7 @@ _GDN2_CUDA_STATS: dict[str, Any] = {
 
 _CUDA_SOURCES: tuple[str, ...] = (
     "gdn2_cuda.cpp",
-    "gdn2_conv_norm_fwd.cu",
     "gdn2_conv_norm_bwd.cu",
-    "gdn2_wy_intra_bwd.cu",
-    "gdn2_bwd_dhu.cu",
     "gdn2_rmsnorm_gate_bwd.cu",
     "gdn2_conv_lowrank_intra_wy.cu",
     "gdn2_recompute_gate_wy.cu",
@@ -77,14 +59,8 @@ _EXT_LIB_PATH: str | None = None
 class GDN2CudaConfig:
     """Validated pure CUDA GDN-2 kernel configuration."""
 
-    wy_intra_mode: str
-    wy_intra_require: bool
-    conv_norm_fwd_mode: str
-    conv_norm_fwd_require: bool
     conv_norm_mode: str
     conv_norm_require: bool
-    bwd_dhu_mode: str
-    bwd_dhu_require: bool
     rmsnorm_gate_bwd_mode: str
     rmsnorm_gate_bwd_require: bool
     conv_lowrank_intra_wy_mode: str
@@ -109,16 +85,10 @@ def get_gdn2_cuda_stats(reset: bool = False) -> dict[str, Any]:
 
 
 def record_gdn2_cuda_hit(kind: str) -> None:
-    if kind == "conv_fwd":
-        _GDN2_CUDA_STATS["conv_fwd_hits"] += 1
-    elif kind == "conv_bwd_bf16":
+    if kind == "conv_bwd_bf16":
         _GDN2_CUDA_STATS["conv_bwd_bf16_hits"] += 1
     elif kind == "conv_bwd_e5m2":
         _GDN2_CUDA_STATS["conv_bwd_e5m2_hits"] += 1
-    elif kind == "wy_intra_bwd":
-        _GDN2_CUDA_STATS["wy_intra_bwd_hits"] += 1
-    elif kind == "bwd_dhu":
-        _GDN2_CUDA_STATS["bwd_dhu_hits"] += 1
     elif kind == "rmsnorm_gate_bwd":
         _GDN2_CUDA_STATS["rmsnorm_gate_bwd_hits"] += 1
     elif kind == "conv_lowrank_intra_wy_orig":
@@ -140,14 +110,8 @@ def record_gdn2_cuda_hit(kind: str) -> None:
 
 
 def record_gdn2_cuda_fallback(kind: str, reason: str) -> None:
-    if kind == "conv_fwd":
-        _GDN2_CUDA_STATS["conv_fwd_fallback_hits"] += 1
-    elif kind == "conv_bwd":
+    if kind == "conv_bwd":
         _GDN2_CUDA_STATS["conv_bwd_fallback_hits"] += 1
-    elif kind == "wy_intra_bwd":
-        _GDN2_CUDA_STATS["wy_intra_bwd_fallback_hits"] += 1
-    elif kind == "bwd_dhu":
-        _GDN2_CUDA_STATS["bwd_dhu_fallback_hits"] += 1
     elif kind == "rmsnorm_gate_bwd":
         _GDN2_CUDA_STATS["rmsnorm_gate_bwd_fallback_hits"] += 1
     elif kind == "conv_lowrank_intra_wy":
@@ -164,47 +128,7 @@ def record_gdn2_cuda_fallback(kind: str, reason: str) -> None:
 
 
 def parse_gdn2_cuda_env() -> GDN2CudaConfig:
-    """Parse and fail-closed validate all Phase 1 GDN-2 CUDA kernel env vars."""
-    wy_mode = os.environ.get("GDN2_CUDA_WY_INTRA_BWD", "auto").strip().lower()
-    if wy_mode not in _VALID_MODES:
-        raise RuntimeError(
-            f"GDN2_CUDA_WY_INTRA_BWD must be one of {sorted(_VALID_MODES)}, got {wy_mode!r}"
-        )
-    wy_req_raw = os.environ.get("GDN2_REQUIRE_CUDA_WY_INTRA_BWD", "0").strip()
-    if wy_req_raw not in _VALID_BOOLS:
-        raise RuntimeError(
-            f"GDN2_REQUIRE_CUDA_WY_INTRA_BWD must be '0' or '1', got {wy_req_raw!r}"
-        )
-    wy_req = wy_req_raw == "1"
-    if wy_req and wy_mode == "0":
-        raise RuntimeError(
-            "GDN2_REQUIRE_CUDA_WY_INTRA_BWD=1 conflicts with GDN2_CUDA_WY_INTRA_BWD=0"
-        )
-    if wy_req and os.environ.get("GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED", "0").strip() == "1":
-        raise RuntimeError(
-            "GDN2_REQUIRE_CUDA_WY_INTRA_BWD=1 conflicts with GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED=1"
-        )
-
-    conv_fwd_mode = os.environ.get("GDN2_CUDA_CONV_NORM_FWD", "auto").strip().lower()
-    if conv_fwd_mode not in _VALID_MODES:
-        raise RuntimeError(
-            f"GDN2_CUDA_CONV_NORM_FWD must be one of {sorted(_VALID_MODES)}, got {conv_fwd_mode!r}"
-        )
-    conv_fwd_req_raw = os.environ.get("GDN2_REQUIRE_CUDA_CONV_NORM_FWD", "0").strip()
-    if conv_fwd_req_raw not in _VALID_BOOLS:
-        raise RuntimeError(
-            f"GDN2_REQUIRE_CUDA_CONV_NORM_FWD must be '0' or '1', got {conv_fwd_req_raw!r}"
-        )
-    conv_fwd_req = conv_fwd_req_raw == "1"
-    if conv_fwd_req and conv_fwd_mode == "0":
-        raise RuntimeError(
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD=1 conflicts with GDN2_CUDA_CONV_NORM_FWD=0"
-        )
-    if conv_fwd_req and os.environ.get("GDN2_REQUIRE_TILELANG_CONV_NORM", "0").strip() == "1":
-        raise RuntimeError(
-            "GDN2_REQUIRE_CUDA_CONV_NORM_FWD=1 conflicts with GDN2_REQUIRE_TILELANG_CONV_NORM=1"
-        )
-
+    """Parse and fail-closed validate all active GDN-2 CUDA kernel env vars."""
     conv_mode = os.environ.get("GDN2_CUDA_CONV_NORM_BWD", "auto").strip().lower()
     if conv_mode not in _VALID_MODES:
         raise RuntimeError(
@@ -223,26 +147,6 @@ def parse_gdn2_cuda_env() -> GDN2CudaConfig:
     if conv_req and os.environ.get("GDN2_REQUIRE_TILELANG_CONV_NORM", "0").strip() == "1":
         raise RuntimeError(
             "GDN2_REQUIRE_CUDA_CONV_NORM_BWD=1 conflicts with GDN2_REQUIRE_TILELANG_CONV_NORM=1"
-        )
-
-    bwd_dhu_mode = os.environ.get("GDN2_CUDA_BWD_DHU", "auto").strip().lower()
-    if bwd_dhu_mode not in _VALID_MODES:
-        raise RuntimeError(
-            f"GDN2_CUDA_BWD_DHU must be one of {sorted(_VALID_MODES)}, got {bwd_dhu_mode!r}"
-        )
-    bwd_dhu_req_raw = os.environ.get("GDN2_REQUIRE_CUDA_BWD_DHU", "0").strip()
-    if bwd_dhu_req_raw not in _VALID_BOOLS:
-        raise RuntimeError(
-            f"GDN2_REQUIRE_CUDA_BWD_DHU must be '0' or '1', got {bwd_dhu_req_raw!r}"
-        )
-    bwd_dhu_req = bwd_dhu_req_raw == "1"
-    if bwd_dhu_req and bwd_dhu_mode == "0":
-        raise RuntimeError(
-            "GDN2_REQUIRE_CUDA_BWD_DHU=1 conflicts with GDN2_CUDA_BWD_DHU=0"
-        )
-    if bwd_dhu_req and os.environ.get("GDN2_REQUIRE_INTRACARD_CP", "0").strip() == "1":
-        raise RuntimeError(
-            "GDN2_REQUIRE_CUDA_BWD_DHU=1 conflicts with GDN2_REQUIRE_INTRACARD_CP=1"
         )
 
     ptxas_raw = os.environ.get("GDN2_CUDA_PTXAS_VERBOSE", "0").strip()
@@ -287,14 +191,8 @@ def parse_gdn2_cuda_env() -> GDN2CudaConfig:
     )
 
     return GDN2CudaConfig(
-        wy_intra_mode=wy_mode,
-        wy_intra_require=wy_req,
-        conv_norm_fwd_mode=conv_fwd_mode,
-        conv_norm_fwd_require=conv_fwd_req,
         conv_norm_mode=conv_mode,
         conv_norm_require=conv_req,
-        bwd_dhu_mode=bwd_dhu_mode,
-        bwd_dhu_require=bwd_dhu_req,
         rmsnorm_gate_bwd_mode=rms_mode,
         rmsnorm_gate_bwd_require=rms_req,
         conv_lowrank_intra_wy_mode=conv_lr_mode,
@@ -622,140 +520,6 @@ def _cuda_sm_version(device: Any) -> int:
 
 
 # =============================================================================
-# M3a: Pure CUDA QKV ShortConv1d(W=4) + SiLU + QK-L2Norm Forward
-# =============================================================================
-
-
-def can_use_cuda_conv_norm_fwd(
-    *,
-    x: Any,
-    weight: Any,
-    bias: Optional[Any],
-    prefix: Optional[Any],
-    num_heads: int,
-    num_v_heads: int,
-    head_k_dim: int,
-    head_v_dim: int,
-    eps: float = 1e-6,
-) -> Tuple[bool, str]:
-    """Check whether pure CUDA M3a ``conv_silu_l2norm_w4_fwd`` can service this call."""
-    import torch
-
-    cfg = parse_gdn2_cuda_env()
-    if cfg.conv_norm_fwd_mode == "0":
-        return False, "disabled"
-    # Yield in auto mode when caller explicitly requires TileLang conv_norm.
-    if (
-        cfg.conv_norm_fwd_mode == "auto"
-        and os.environ.get("GDN2_REQUIRE_TILELANG_CONV_NORM", "0").strip() == "1"
-    ):
-        return False, "yielded_to_require_tilelang"
-
-    reason: str | None = None
-    if not x.is_cuda:
-        reason = "non_cuda"
-    elif _cuda_sm_version(x.device) < 80:
-        reason = f"unsupported_sm={_cuda_sm_version(x.device)}"
-    elif x.ndim != 3:
-        reason = f"unsupported_x_ndim={x.ndim}"
-    elif x.dtype != torch.bfloat16:
-        reason = f"unsupported_x_dtype={x.dtype}"
-    elif x.stride(2) != 1 or x.stride(1) < 0 or x.stride(0) < 0:
-        reason = f"x_unsupported_stride({tuple(x.stride())})"
-    elif not math.isfinite(float(eps)):
-        reason = f"non_finite_eps={eps}"
-    else:
-        B_sz, T_len, C = x.shape
-        qk_dim = int(num_heads) * int(head_k_dim)
-        v_dim = int(num_v_heads) * int(head_v_dim)
-        expected_c = 2 * qk_dim + v_dim
-        if B_sz <= 0 or T_len <= 0:
-            reason = f"empty_BT=(B={B_sz},T={T_len})"
-        elif int(num_heads) <= 0 or int(num_v_heads) <= 0:
-            reason = f"unsupported_heads(H={num_heads},HV={num_v_heads})"
-        elif int(head_k_dim) not in (64, 128):
-            reason = f"unsupported_K={head_k_dim}"
-        elif int(head_v_dim) <= 0:
-            reason = f"unsupported_V={head_v_dim}"
-        elif (qk_dim % 128) != 0:
-            reason = f"unaligned_qk_dim={qk_dim}"
-        elif (v_dim % 128) != 0:
-            reason = f"unaligned_v_dim={v_dim}"
-        elif C != expected_c:
-            reason = f"channel_mismatch(C={C},expected={expected_c})"
-        elif (
-            weight.ndim != 2
-            or tuple(weight.shape) != (C, 4)
-            or not weight.is_cuda
-            or weight.device != x.device
-            or not weight.is_contiguous()
-            or weight.dtype not in (torch.bfloat16, torch.float32)
-        ):
-            reason = f"unsupported_weight(shape={tuple(weight.shape)},dtype={weight.dtype})"
-        elif bias is not None and (
-            not bias.is_cuda
-            or bias.device != x.device
-            or not bias.is_contiguous()
-            or bias.ndim != 1
-            or bias.numel() != C
-            or bias.dtype not in (torch.bfloat16, torch.float32)
-        ):
-            reason = f"unsupported_bias(shape={tuple(bias.shape)},dtype={bias.dtype})"
-        elif prefix is not None and (
-            prefix.requires_grad
-            or not prefix.is_cuda
-            or prefix.device != x.device
-            or prefix.ndim != 3
-            or prefix.stride(2) != 1
-            or prefix.stride(1) < 0
-            or prefix.stride(0) < 0
-            or prefix.dtype != torch.bfloat16
-            or tuple(prefix.shape) != (B_sz, 3, C)
-        ):
-            reason = (
-                f"unsupported_prefix(shape={tuple(prefix.shape)},"
-                f"stride={tuple(prefix.stride())},dtype={prefix.dtype})"
-            )
-
-    if reason is not None:
-        if cfg.conv_norm_fwd_require:
-            raise RuntimeError(
-                f"GDN2_REQUIRE_CUDA_CONV_NORM_FWD=1 but CUDA conv_norm_fwd is ineligible: {reason}"
-            )
-        return False, reason
-
-    return True, "ok"
-
-
-def run_cuda_conv_norm_fwd(
-    *,
-    x: Any,
-    weight: Any,
-    bias: Optional[Any],
-    prefix: Optional[Any],
-    num_heads: int,
-    num_v_heads: int,
-    head_k_dim: int,
-    head_v_dim: int,
-    eps: float = 1e-6,
-) -> Tuple[Any, Any, Any]:
-    """Run pure CUDA M3a ``conv_silu_l2norm_w4_fwd``, returning ``(q, k, v)``."""
-    ext = load_gdn2_cuda_ext()
-    q_out, k_out, v_out = ext.conv_silu_l2norm_w4_fwd(
-        x,
-        prefix,
-        weight,
-        bias,
-        int(num_heads),
-        int(num_v_heads),
-        int(head_k_dim),
-        int(head_v_dim),
-        float(eps),
-    )
-    return q_out, k_out, v_out
-
-
-# =============================================================================
 # M3b: Pure CUDA QKV ShortConv1d(W=4) + SiLU + QK-L2Norm Backward
 # =============================================================================
 
@@ -1016,7 +780,7 @@ def run_cuda_conv_norm_bwd_e5m2(
 
 
 # =============================================================================
-# M1a: Pure CUDA Fused WY + Intra-Gate Backward
+# M1b Helper: Skip v_new Materialization when Pure CUDA bwd_cp_fused Runs
 # =============================================================================
 
 
@@ -1039,26 +803,17 @@ def can_skip_v_new_for_cuda_wy_intra(
     use_gate_in_kernel: bool,
     cp_context: Any = None,
 ) -> bool:
-    """Return True iff backward is guaranteed to run pure CUDA M1a (recomputes ``v_new`` on-chip)."""
+    """Return True iff backward is guaranteed to run pure CUDA M1b ``bwd_cp_fused`` (recomputes ``v_new`` on-chip)."""
     import torch
 
     cfg = parse_gdn2_cuda_env()
-    if cfg.wy_intra_mode == "0":
-        return False
-    if (
-        cfg.wy_intra_mode == "auto"
-        and os.environ.get("GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED", "0").strip() == "1"
-    ):
+    if cfg.bwd_cp_fused_mode == "0" and not cfg.bwd_cp_fused_require:
         return False
     if os.environ.get("GDN2_BWD_FACTORED_WY", "1") != "1":
         return False
     if os.environ.get("GDN2_FUSED_BWD_INTRA_GATE", "1") != "1":
         return False
     if os.environ.get("GDN2_BWD_FUSE_DAV", "1") != "1":
-        return False
-    if os.environ.get("GDN2_BWD_INTERMEDIATE_BF16", "1") != "1":
-        return False
-    if os.environ.get("GDN2_BWD_DA_BF16", "1") != "1":
         return False
     if (
         not q.is_cuda
@@ -1067,14 +822,19 @@ def can_skip_v_new_for_cuda_wy_intra(
         or cu_seqlens is not None
         or BT != 64
         or K not in (32, 64)
-        or V < 32
-        or (V % 32) != 0
+        or V not in (32, 64, 96, 128)
         or state_v_first
         or not safe_gate
         or not use_gate_in_kernel
         or g_org is None
         or A_log is None
     ):
+        return False
+    B_sz, T_len = int(q.shape[0]), int(q.shape[1])
+    HV = int(v.shape[2])
+    NT = (T_len + 63) // 64
+    sm_count = int(torch.cuda.get_device_properties(q.device).multi_processor_count)
+    if not ((NT >= 32 and (B_sz * HV) < sm_count) or cfg.bwd_cp_fused_mode == "1" or cfg.bwd_cp_fused_require):
         return False
     if (
         A_log.dtype not in (torch.float32, torch.bfloat16)
@@ -1096,364 +856,6 @@ def can_skip_v_new_for_cuda_wy_intra(
         if t.dtype != torch.bfloat16 or not t.is_cuda or t.device != q.device or not t.is_contiguous():
             return False
     return True
-
-
-def can_use_cuda_wy_intra_bwd(
-    *,
-    q: Any,
-    k: Any,
-    v: Any,
-    b: Any,
-    w_gate: Any,
-    g_org: Optional[Any],
-    Akk: Any,
-    h: Any,
-    do: Any,
-    dh: Any,
-    dv: Any,
-    A_log: Optional[Any],
-    dt_bias: Optional[Any],
-    cu_seqlens: Optional[Any],
-    BT: int,
-    K: int,
-    V: int,
-    state_v_first: bool,
-    safe_gate: bool,
-    inter_dtype: Any,
-    dA_dtype: Any,
-) -> Tuple[bool, str]:
-    """Check whether pure CUDA M1a ``wy_intra_gate_bwd`` can service this call."""
-    import torch
-
-    cfg = parse_gdn2_cuda_env()
-    if cfg.wy_intra_mode == "0":
-        return False, "disabled"
-    if (
-        cfg.wy_intra_mode == "auto"
-        and os.environ.get("GDN2_REQUIRE_TILELANG_WY_INTRA_FUSED", "0").strip() == "1"
-    ):
-        return False, "yielded_to_require_tilelang"
-
-    reason: str | None = None
-    if not q.is_cuda:
-        reason = "non_cuda"
-    elif _cuda_sm_version(q.device) < 80:
-        reason = f"unsupported_sm={_cuda_sm_version(q.device)}"
-    elif cu_seqlens is not None:
-        reason = "varlen_unsupported"
-    elif BT != 64:
-        reason = f"unsupported_BT={BT}"
-    elif K not in (32, 64):
-        reason = f"unsupported_K={K}"
-    elif V < 32 or (V % 32) != 0:
-        reason = f"unsupported_V={V}"
-    elif state_v_first:
-        reason = "state_v_first_unsupported"
-    elif not safe_gate:
-        reason = "safe_gate_false"
-    elif inter_dtype != torch.bfloat16:
-        reason = f"unsupported_inter_dtype={inter_dtype}"
-    elif dA_dtype != torch.bfloat16:
-        reason = f"unsupported_dA_dtype={dA_dtype}"
-    elif g_org is None or A_log is None:
-        reason = "missing_g_org_or_A_log"
-    elif (
-        A_log.dtype not in (torch.float32, torch.bfloat16)
-        or not A_log.is_cuda
-        or A_log.device != q.device
-        or not A_log.is_contiguous()
-        or A_log.numel() != q.shape[2]
-    ):
-        reason = f"unsupported_A_log={A_log.dtype}_contig={A_log.is_contiguous()}_numel={A_log.numel()}"
-    elif dt_bias is not None and (
-        dt_bias.dtype not in (torch.float32, torch.bfloat16)
-        or not dt_bias.is_cuda
-        or dt_bias.device != q.device
-        or not dt_bias.is_contiguous()
-        or dt_bias.numel() != q.shape[2] * K
-    ):
-        reason = (
-            f"unsupported_dt_bias={dt_bias.dtype}_contig={dt_bias.is_contiguous()}_numel={dt_bias.numel()}"
-        )
-    else:
-        bf16_inputs = (q, k, v, b, w_gate, g_org, Akk, h, do, dh, dv)
-        for idx, t in enumerate(bf16_inputs):
-            if t.dtype != torch.bfloat16:
-                reason = f"input_{idx}_dtype={t.dtype}"
-                break
-            if not t.is_cuda or t.device != q.device:
-                reason = f"input_{idx}_device_mismatch"
-                break
-            if not t.is_contiguous():
-                reason = f"input_{idx}_non_contiguous"
-                break
-
-    if reason is not None:
-        if cfg.wy_intra_require:
-            raise RuntimeError(
-                f"GDN2_REQUIRE_CUDA_WY_INTRA_BWD=1 but CUDA wy_intra_gate_bwd is ineligible: {reason}"
-            )
-        return False, reason
-
-    return True, "ok"
-
-
-def run_cuda_wy_intra_gate_bwd(
-    *,
-    q: Any,
-    k: Any,
-    v: Any,
-    b: Any,
-    w_gate: Any,
-    g_org: Any,
-    Akk: Any,
-    h: Any,
-    do: Any,
-    dh: Any,
-    dv: Any,
-    A_log: Any,
-    dt_bias: Optional[Any],
-    scale: float,
-    lower_bound: Optional[float],
-    b_scale: float = 2.0,
-    fuse_bw_sigmoid: bool = True,
-    fuse_w_sigmoid: Optional[bool] = None,
-) -> Tuple[Any, Any, Any, Any, Any, Any, Any, Optional[Any]]:
-    """Run pure CUDA M1a ``wy_intra_gate_bwd``, returning
-    ``(dv2, dw, dq2, dk2, db2, dg_out, dA_log, dt_bias_grad)``.
-    """
-    ext = load_gdn2_cuda_ext()
-    use_lb = lower_bound is not None
-    lb_f = float(lower_bound) if use_lb else 0.0
-    eff_fuse_w = bool(fuse_bw_sigmoid if fuse_w_sigmoid is None else fuse_w_sigmoid)
-    dv2, dw, dq2, dk2, db2, dg_out, dA_log_f32, dt_bias_f32 = ext.wy_intra_gate_bwd(
-        q,
-        k,
-        v,
-        b,
-        w_gate,
-        g_org,
-        Akk,
-        h,
-        do,
-        dh,
-        dv,
-        A_log,
-        dt_bias,
-        float(scale),
-        bool(use_lb),
-        float(lb_f),
-        float(b_scale),
-        bool(fuse_bw_sigmoid),
-        eff_fuse_w,
-    )
-    dA_log = dA_log_f32.to(A_log.dtype).view_as(A_log)
-    dt_bias_grad = None if dt_bias is None else dt_bias_f32.to(dt_bias.dtype).view_as(dt_bias)
-    return dv2, dw, dq2, dk2, db2, dg_out, dA_log, dt_bias_grad
-
-
-# =============================================================================
-# M2: Pure CUDA chunk_gdn2_bwd_dhu (4-stage cp.async reverse recurrence)
-# =============================================================================
-
-
-def can_use_cuda_bwd_dhu(
-    *,
-    q: Any,
-    k: Any,
-    w: Any,
-    do: Any,
-    dv: Optional[Any] = None,
-    A: Optional[Any] = None,
-    g: Optional[Any] = None,
-    gk: Optional[Any] = None,
-    h0: Optional[Any] = None,
-    dht: Optional[Any] = None,
-    scale: Optional[float] = None,
-    state_v_first: bool = False,
-    cu_seqlens: Optional[Any] = None,
-    chunk_size: int = 64,
-    gk_is_last_only: bool = False,
-    use_cp: bool = False,
-) -> Tuple[bool, str]:
-    """Check whether pure CUDA M2 ``bwd_dhu`` can service this call."""
-    import torch
-
-    cfg = parse_gdn2_cuda_env()
-    if cfg.bwd_dhu_mode == "0":
-        return False, "disabled"
-    if use_cp:
-        if cfg.bwd_dhu_require:
-            raise RuntimeError(
-                "GDN2_REQUIRE_CUDA_BWD_DHU=1 conflicts with active Intra-Card CP path"
-            )
-        return False, "yielded_to_intracard_cp"
-
-    reason: str | None = None
-    if not q.is_cuda:
-        reason = "non_cuda"
-    elif _cuda_sm_version(q.device) < 80:
-        reason = f"unsupported_sm={_cuda_sm_version(q.device)}"
-    elif cu_seqlens is not None:
-        reason = "varlen_unsupported"
-    elif state_v_first:
-        reason = "state_v_first_unsupported"
-    elif g is not None:
-        reason = "scalar_g_unsupported"
-    elif gk is None:
-        reason = "missing_gk"
-    elif int(chunk_size) != 64:
-        reason = f"unsupported_BT={chunk_size}"
-    elif q.ndim != 4 or k.ndim != 4 or w.ndim != 4 or do.ndim != 4:
-        reason = (
-            f"unsupported_ndim(q={q.ndim},k={k.ndim},w={w.ndim},do={do.ndim})"
-        )
-    else:
-        B_sz, T_len, H, K = int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3])
-        HV = int(w.shape[2])
-        V = int(do.shape[3])
-        NT = (T_len + 63) // 64
-        if B_sz <= 0 or T_len <= 0 or H <= 0 or HV <= 0:
-            reason = f"empty_dims(B={B_sz},T={T_len},H={H},HV={HV})"
-        elif K not in (32, 64):
-            reason = f"unsupported_K={K}"
-        elif V < 16 or (V % 16) != 0:
-            reason = f"unsupported_V={V}"
-        elif HV < H or (HV % H) != 0:
-            reason = f"unsupported_GQA(H={H},HV={HV})"
-        elif scale is not None and not math.isfinite(float(scale)):
-            reason = f"non_finite_scale={scale}"
-        else:
-            for nm, t, exp_shape in (
-                ("q", q, (B_sz, T_len, H, K)),
-                ("k", k, (B_sz, T_len, H, K)),
-                ("w", w, (B_sz, T_len, HV, K)),
-                ("do", do, (B_sz, T_len, HV, V)),
-            ):
-                if (
-                    t.dtype != torch.bfloat16
-                    or not t.is_cuda
-                    or t.device != q.device
-                    or not t.is_contiguous()
-                    or tuple(t.shape) != exp_shape
-                ):
-                    reason = (
-                        f"unsupported_{nm}(shape={tuple(t.shape)},expected={exp_shape},"
-                        f"dtype={t.dtype},contig={t.is_contiguous()},device={t.device})"
-                    )
-                    break
-
-            if reason is None:
-                if dv is None:
-                    if A is None:
-                        reason = "missing_dv_and_A"
-                    elif (
-                        A.dtype != torch.bfloat16
-                        or not A.is_cuda
-                        or A.device != q.device
-                        or not A.is_contiguous()
-                        or tuple(A.shape) != (B_sz, T_len, HV, 64)
-                    ):
-                        reason = (
-                            f"unsupported_A(shape={tuple(A.shape)},dtype={A.dtype},"
-                            f"contig={A.is_contiguous()},device={A.device})"
-                        )
-                else:
-                    if (
-                        dv.dtype != torch.bfloat16
-                        or not dv.is_cuda
-                        or dv.device != q.device
-                        or not dv.is_contiguous()
-                        or tuple(dv.shape) != (B_sz, T_len, HV, V)
-                    ):
-                        reason = (
-                            f"unsupported_dv(shape={tuple(dv.shape)},dtype={dv.dtype},"
-                            f"contig={dv.is_contiguous()},device={dv.device})"
-                        )
-
-            if reason is None:
-                exp_gk_shape = (B_sz, NT, HV, K) if gk_is_last_only else (B_sz, T_len, HV, K)
-                if (
-                    gk.dtype not in (torch.float32, torch.bfloat16)
-                    or not gk.is_cuda
-                    or gk.device != q.device
-                    or not gk.is_contiguous()
-                    or tuple(gk.shape) != exp_gk_shape
-                ):
-                    reason = (
-                        f"unsupported_gk(shape={tuple(gk.shape)},expected={exp_gk_shape},"
-                        f"dtype={gk.dtype},contig={gk.is_contiguous()},device={gk.device})"
-                    )
-
-            if reason is None and dht is not None:
-                if (
-                    dht.dtype not in (torch.float32, torch.bfloat16)
-                    or not dht.is_cuda
-                    or dht.device != q.device
-                    or not dht.is_contiguous()
-                    or tuple(dht.shape) != (B_sz, HV, K, V)
-                ):
-                    reason = (
-                        f"unsupported_dht(shape={tuple(dht.shape)},dtype={dht.dtype},"
-                        f"contig={dht.is_contiguous()},device={dht.device})"
-                    )
-
-            if reason is None and h0 is not None:
-                if (
-                    h0.dtype not in (torch.float32, torch.bfloat16)
-                    or not h0.is_cuda
-                    or h0.device != q.device
-                    or not h0.is_contiguous()
-                    or tuple(h0.shape) != (B_sz, HV, K, V)
-                ):
-                    reason = (
-                        f"unsupported_h0(shape={tuple(h0.shape)},dtype={h0.dtype},"
-                        f"contig={h0.is_contiguous()},device={h0.device})"
-                    )
-
-    if reason is not None:
-        if cfg.bwd_dhu_require:
-            raise RuntimeError(
-                f"GDN2_REQUIRE_CUDA_BWD_DHU=1 but CUDA bwd_dhu is ineligible: {reason}"
-            )
-        return False, reason
-
-    return True, "ok"
-
-
-def run_cuda_bwd_dhu(
-    *,
-    q: Any,
-    k: Any,
-    w: Any,
-    do: Any,
-    gk: Any,
-    dv: Optional[Any] = None,
-    A: Optional[Any] = None,
-    h0: Optional[Any] = None,
-    dht: Optional[Any] = None,
-    scale: Optional[float] = None,
-    gk_is_last_only: bool = False,
-) -> Tuple[Any, Optional[Any], Any]:
-    """Run pure CUDA M2 ``bwd_dhu``, returning ``(dh, dh0, dv2)``."""
-    ext = load_gdn2_cuda_ext()
-    K = int(q.shape[-1])
-    eff_scale = float(K**-0.5) if scale is None else float(scale)
-    A_arg = A if dv is None else None
-    dh, dh0, dv2 = ext.bwd_dhu(
-        q,
-        k,
-        w,
-        gk,
-        do,
-        A_arg,
-        dv,
-        h0,
-        dht,
-        eff_scale,
-        bool(gk_is_last_only),
-    )
-    return dh, (dh0 if h0 is not None else None), dv2
 
 
 def _has_uniform_bt_stride(t: Any) -> bool:
@@ -1539,7 +941,7 @@ def can_use_cuda_rmsnorm_gate_lowrank_bwd(
                 reason = "unsupported_g0"
             else:
                 R = int(g0.shape[-1])
-                if R <= 0 or R > 256 or (R % 16) != 0:
+                if R <= 0 or R > 128 or (R % 16) != 0:
                     reason = f"unsupported_R({R})"
                 elif (
                     gw.dtype != torch.bfloat16

@@ -541,15 +541,18 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
             prefix = None
 
         if B > 0 and T > 0:
-            from speed.gdn2.cuda_kernels import (
-                can_use_cuda_conv_norm_fwd,
-                parse_gdn2_cuda_env,
-                record_gdn2_cuda_fallback,
-                record_gdn2_cuda_hit,
-                run_cuda_conv_norm_fwd,
+            q = torch.empty((B, T, num_heads, head_k_dim), device=x.device, dtype=x.dtype)
+            k = torch.empty_like(q)
+            v = torch.empty((B, T, num_v_heads, head_v_dim), device=x.device, dtype=x.dtype)
+            pack_qk2_enabled = _gdn2_conv_pack_qk2_enabled()
+            bd = max(16, triton.next_power_of_2(max(head_k_dim, head_v_dim)))
+            pack_qk2 = (
+                pack_qk2_enabled
+                and (num_heads % 2 == 0)
+                and (2 * head_k_dim == bd)
+                and (head_v_dim == bd)
             )
-
-            use_cuda_fwd, cuda_fwd_reason = can_use_cuda_conv_norm_fwd(
+            use_tl, tl_reason = can_use_tilelang_conv_norm(
                 x=x,
                 weight=weight,
                 bias=bias,
@@ -558,93 +561,45 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                 num_v_heads=num_v_heads,
                 head_k_dim=head_k_dim,
                 head_v_dim=head_v_dim,
-                eps=eps,
+                pack_qk2_enabled=pack_qk2_enabled,
+                is_backward=False,
             )
-            used_cuda_fwd = False
-            if use_cuda_fwd:
-                try:
-                    with torch.cuda.device(x.device):
-                        q, k, v = run_cuda_conv_norm_fwd(
-                            x=x,
-                            weight=weight,
-                            bias=bias,
-                            prefix=prefix,
-                            num_heads=num_heads,
-                            num_v_heads=num_v_heads,
-                            head_k_dim=head_k_dim,
-                            head_v_dim=head_v_dim,
-                            eps=eps,
-                        )
-                    record_gdn2_cuda_hit("conv_fwd")
-                    _FUSED_CONV_NORM_STATS["fwd_hits"] += 1
-                    used_cuda_fwd = True
-                except Exception as exc:
-                    if parse_gdn2_cuda_env().conv_norm_fwd_require:
-                        raise
-                    record_gdn2_cuda_fallback("conv_fwd", f"cuda_exec_failed:{type(exc).__name__}")
-            elif cuda_fwd_reason not in ("disabled", "yielded_to_require_tilelang"):
-                record_gdn2_cuda_fallback("conv_fwd", cuda_fwd_reason)
-
-            if not used_cuda_fwd:
-                q = torch.empty((B, T, num_heads, head_k_dim), device=x.device, dtype=x.dtype)
-                k = torch.empty_like(q)
-                v = torch.empty((B, T, num_v_heads, head_v_dim), device=x.device, dtype=x.dtype)
-                pack_qk2_enabled = _gdn2_conv_pack_qk2_enabled()
-                bd = max(16, triton.next_power_of_2(max(head_k_dim, head_v_dim)))
-                pack_qk2 = (
-                    pack_qk2_enabled
-                    and (num_heads % 2 == 0)
-                    and (2 * head_k_dim == bd)
-                    and (head_v_dim == bd)
-                )
-                use_tl, tl_reason = can_use_tilelang_conv_norm(
-                    x=x,
-                    weight=weight,
-                    bias=bias,
-                    prefix=prefix,
-                    num_heads=num_heads,
-                    num_v_heads=num_v_heads,
-                    head_k_dim=head_k_dim,
-                    head_v_dim=head_v_dim,
-                    pack_qk2_enabled=pack_qk2_enabled,
-                    is_backward=False,
-                )
-                if use_tl:
-                    with torch.cuda.device(x.device):
-                        run_tilelang_conv_norm_fwd_into(
-                            x=x,
-                            weight=weight,
-                            bias=bias,
-                            prefix=prefix,
-                            q=q,
-                            k=k,
-                            v=v,
-                            num_heads=num_heads,
-                            head_k_dim=head_k_dim,
-                            head_v_dim=head_v_dim,
-                            eps=eps,
-                        )
-                    record_tilelang_conv_norm_hit("fwd")
-                else:
-                    record_tilelang_conv_norm_fallback("fwd", tl_reason)
-                    bt = 1 if T == 1 else 16
-                    nt = triton.cdiv(T, bt)
-                    pre_arg = x if prefix is None else prefix
-                    grid_heads = (num_heads + num_v_heads) if pack_qk2 else (2 * num_heads + num_v_heads)
-                    with torch.cuda.device(x.device):
-                        _qkv_conv_silu_l2norm_fwd_kernel[(B * nt, grid_heads)](
-                            x, pre_arg, weight, weight if bias is None else bias, q, k, v,
-                            x.stride(0), x.stride(1), pre_arg.stride(0), pre_arg.stride(1),
-                            T, nt,
-                            H=num_heads, HV=num_v_heads, K=head_k_dim, V=head_v_dim,
-                            W=W, BT=bt, BD=bd, EPS=eps,
-                            HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
-                            PACK_QK2=pack_qk2,
-                            num_warps=4,
-                        )
-                _FUSED_CONV_NORM_STATS["fwd_hits"] += 1
-                if pack_qk2:
-                    record_wave20_hit("conv_pack_qk2_fwd_hits")
+            if use_tl:
+                with torch.cuda.device(x.device):
+                    run_tilelang_conv_norm_fwd_into(
+                        x=x,
+                        weight=weight,
+                        bias=bias,
+                        prefix=prefix,
+                        q=q,
+                        k=k,
+                        v=v,
+                        num_heads=num_heads,
+                        head_k_dim=head_k_dim,
+                        head_v_dim=head_v_dim,
+                        eps=eps,
+                    )
+                record_tilelang_conv_norm_hit("fwd")
+            else:
+                record_tilelang_conv_norm_fallback("fwd", tl_reason)
+                bt = 1 if T == 1 else 16
+                nt = triton.cdiv(T, bt)
+                pre_arg = x if prefix is None else prefix
+                grid_heads = (num_heads + num_v_heads) if pack_qk2 else (2 * num_heads + num_v_heads)
+                with torch.cuda.device(x.device):
+                    _qkv_conv_silu_l2norm_fwd_kernel[(B * nt, grid_heads)](
+                        x, pre_arg, weight, weight if bias is None else bias, q, k, v,
+                        x.stride(0), x.stride(1), pre_arg.stride(0), pre_arg.stride(1),
+                        T, nt,
+                        H=num_heads, HV=num_v_heads, K=head_k_dim, V=head_v_dim,
+                        W=W, BT=bt, BD=bd, EPS=eps,
+                        HAS_PREFIX=has_prefix, HAS_BIAS=bias is not None,
+                        PACK_QK2=pack_qk2,
+                        num_warps=4,
+                    )
+            _FUSED_CONV_NORM_STATS["fwd_hits"] += 1
+            if pack_qk2:
+                record_wave20_hit("conv_pack_qk2_fwd_hits")
         else:
             q = torch.empty((B, T, num_heads, head_k_dim), device=x.device, dtype=x.dtype)
             k = torch.empty_like(q)

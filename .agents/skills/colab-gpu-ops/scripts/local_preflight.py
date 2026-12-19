@@ -539,7 +539,6 @@ _CUDA_TYPE_SIZES: dict[str, int] = {
 # `reinterpret_cast<const __nv_bfloat16*>(&*_raw)`; all other/new files must have 0.
 _LEGACY_RAW_REINTERPRET_FILES: frozenset[str] = frozenset({
     "speed/src/gdn2_cuda/gdn2_conv_norm_bwd.cu",
-    "speed/src/gdn2_cuda/gdn2_wy_intra_bwd.cu",
 })
 
 

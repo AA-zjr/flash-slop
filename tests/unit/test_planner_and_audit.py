@@ -333,9 +333,9 @@ Resource usage:
   GLOBAL:64 CONSTANT[3]:16
  Function _Z32gdn2_rmsnorm_gate_bwd_pers_kernelILi128ELi4EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii:
   REG:80 STACK:0 SHARED:32768 LOCAL:0 CONSTANT[0]:528 TEXTURE:0 SURFACE:0 SAMPLER:0
- Function _Z32gdn2_rmsnorm_gate_bwd_main_kernelILi128ELi4EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii:
+ Function _Z34gdn2_rmsnorm_gate_bwd_reduce_kernelILi128ELi4EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii:
   REG:72 STACK:0 SHARED:28672 LOCAL:0 CONSTANT[0]:528 TEXTURE:0 SURFACE:0 SAMPLER:0
- Function _Z32gdn2_rmsnorm_gate_bwd_main_kernelILi64ELi2EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii:
+ Function _Z34gdn2_rmsnorm_gate_bwd_reduce_kernelILi64ELi2EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii:
   REG:64 LOCAL:0 CONSTANT[0]:384
 
 Fatbin elf code:
@@ -544,9 +544,9 @@ def test_cuobjdump_multi_fatbin_sm120a_parsing_and_no_bleed(
     }
     # Zero backward bleed from Fatbin 3 Common: (SHARED:98304 LOCAL:64 STACK:32) into Fatbin 2's tail kernel.
     assert cuda_by_sym[
-        "_Z32gdn2_rmsnorm_gate_bwd_main_kernelILi64ELi2EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii"
+        "_Z34gdn2_rmsnorm_gate_bwd_reduce_kernelILi64ELi2EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii"
     ] == {
-        "symbol": "_Z32gdn2_rmsnorm_gate_bwd_main_kernelILi64ELi2EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii",
+        "symbol": "_Z34gdn2_rmsnorm_gate_bwd_reduce_kernelILi64ELi2EEvPK13__nv_bfloat16S2_PKfS2_PS0_S5_Pfiiiii",
         "REG": 64,
         "SHARED": 0,
         "LOCAL": 0,
@@ -604,7 +604,7 @@ Resource usage:
     expected_cuda_targets = {
         "gdn2_fwd_h_o_rmsnorm_kernel": (2, 128, 65536, 0, 0),
         "gdn2_rmsnorm_gate_bwd_pers_kernel": (1, 80, 32768, 0, 0),
-        "gdn2_rmsnorm_gate_bwd_main_kernel": (2, 72, 28672, 0, 0),
+        "gdn2_rmsnorm_gate_bwd_reduce_kernel": (2, 72, 28672, 0, 0),
         "gdn2_bwd_cp_fused_kernel": (2, 112, 45056, 0, 0),
     }
     for sym, (cnt, reg, smem, loc, stk) in expected_cuda_targets.items():
@@ -647,13 +647,6 @@ Resource usage:
             "count": 1,
             "max_REG": 80,
             "max_SHARED": 32768,
-            "max_LOCAL": 0,
-            "max_STACK": 0,
-        },
-        "gdn2_rmsnorm_gate_bwd_main_kernel": {
-            "count": 2,
-            "max_REG": 72,
-            "max_SHARED": 28672,
             "max_LOCAL": 0,
             "max_STACK": 0,
         },
@@ -972,7 +965,6 @@ def test_cuobjdump_cli_main_end_to_end(
     assert agc.DEFAULT_PHASE3_TARGET_KERNELS == (
         "gdn2_fwd_h_o_rmsnorm_kernel",
         "gdn2_rmsnorm_gate_bwd_pers_kernel",
-        "gdn2_rmsnorm_gate_bwd_main_kernel",
         "gdn2_bwd_cp_fused_kernel",
     )
 

@@ -163,7 +163,7 @@ def run_remote_pytest(
                 "load_gdn2_intracard_cp_ext(); "
                 "load_gdn2_cuda_ext(force_rebuild=True); "
                 "print('[prebuild] gdn2_cuda_ext resources conv:', inspect_gdn2_cuda_kernel_resources('gdn2_conv_silu_l2norm_w4_bwd_kernel')); "
-                "print('[prebuild] gdn2_cuda_ext resources wy:', inspect_gdn2_cuda_kernel_resources('gdn2_wy_intra_gate_bwd_kernel'))",
+                "print('[prebuild] gdn2_cuda_ext resources bwd_cp:', inspect_gdn2_cuda_kernel_resources('gdn2_bwd_cp_fused_kernel'))",
             ],
             cwd=str(root),
             env=pre_env,
