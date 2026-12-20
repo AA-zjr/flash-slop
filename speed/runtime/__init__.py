@@ -12,6 +12,7 @@ from .bootstrap import (
     LOCKED_MTP_ENV,
     LOCKED_OPTIMIZER_ENV,
     REPO_ROOT,
+    TRAIN_PRESETS,
     acquire_gpu_lock,
     apply_production_defaults,
     bootstrap_package_paths,
@@ -27,6 +28,7 @@ from .bootstrap import (
 RUNTIME_SOURCE_FILES: tuple[str, ...] = (
     "speed/runtime/__init__.py",
     "speed/runtime/bootstrap.py",
+    "speed/runtime/grad_accum.py",
     "speed/runtime/longtrain.py",
     "speed/runtime/profiling.py",
     "speed/runtime/step_ops.py",
@@ -40,6 +42,7 @@ __all__ = [
     "LOCKED_OPTIMIZER_ENV",
     "REPO_ROOT",
     "RUNTIME_SOURCE_FILES",
+    "TRAIN_PRESETS",
     "acquire_gpu_lock",
     "apply_production_defaults",
     "bootstrap_package_paths",

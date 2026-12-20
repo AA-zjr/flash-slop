@@ -205,6 +205,43 @@ LOCKED_MTP_ENV: dict[str, str] = {
     "MTP_PAD_TO_MULTIPLE": "16384",
 }
 
+# Verified 250B-token production training presets (applied via TRAIN_PRESET / --preset).
+# Explicit caller env vars or CLI flags always take precedence over preset values.
+TRAIN_PRESETS: dict[str, dict[str, str]] = {
+    "250b_2m": {
+        "GRAD_ACCUM_STEPS": "128",
+        "MAX_STEPS": "121100",
+        "LONG_TRAIN_TOTAL_STEPS": "121100",
+        "MUON_LR": "0.015",
+        "LEARNING_RATE": "1.5e-4",
+        "MIN_LR": "1.5e-5",
+        "MUON_WEIGHT_DECAY": "0.05",
+        "MUON_AUX_WEIGHT_DECAY": "0.02",
+        "WARMUP_STEPS": "1000",
+        "LR_SCHEDULE": "wsd",
+        "LR_DECAY_FRAC": "0.15",
+        "LR_DECAY_SHAPE": "cosine",
+        "GRAD_CLIP_NORM": "1.0",
+        "FP32_GRAD_FLUSH_INTERVAL": "16",
+    },
+    "250b_4m": {
+        "GRAD_ACCUM_STEPS": "256",
+        "MAX_STEPS": "60550",
+        "LONG_TRAIN_TOTAL_STEPS": "60550",
+        "MUON_LR": "0.020",
+        "LEARNING_RATE": "2.0e-4",
+        "MIN_LR": "2.0e-5",
+        "MUON_WEIGHT_DECAY": "0.05",
+        "MUON_AUX_WEIGHT_DECAY": "0.02",
+        "WARMUP_STEPS": "500",
+        "LR_SCHEDULE": "wsd",
+        "LR_DECAY_FRAC": "0.15",
+        "LR_DECAY_SHAPE": "cosine",
+        "GRAD_CLIP_NORM": "1.0",
+        "FP32_GRAD_FLUSH_INTERVAL": "16",
+    },
+}
+
 FORBIDDEN_RUNTIME_ENV: set[str] = {
     "PYTORCH_NO_CUDA_MEMORY_CACHING",
     "CUDA_LAUNCH_BLOCKING",
@@ -236,6 +273,16 @@ def apply_production_defaults(root: Path | None = None) -> None:
     """Apply fixed production recipe defaults before any GPU/operator package imports."""
     resolved_root = Path(root).resolve() if root is not None else REPO_ROOT
     speed = resolved_root / "speed"
+
+    preset_name = os.environ.get("TRAIN_PRESET", "").strip().lower()
+    if preset_name:
+        if preset_name not in TRAIN_PRESETS:
+            raise RuntimeError(
+                f"Invalid TRAIN_PRESET={preset_name!r}; expected one of {tuple(TRAIN_PRESETS)}"
+            )
+        for p_key, p_val in TRAIN_PRESETS[preset_name].items():
+            os.environ.setdefault(p_key, p_val)
+        print(f"🎛️  Applied TRAIN_PRESET={preset_name} (caller overrides preserved)")
 
     mode = os.environ.get("KDA_MODE", "r29_fused")
     os.environ["KDA_MODE"] = mode
@@ -607,6 +654,8 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "LONG_TRAIN_SAVE_FINAL_CHECKPOINT": "1",
         "LONG_TRAIN_SAVE_ON_STOP": "1",
         "SAVE_ON_STOP": "0",
+        "TRAIN_PRESET": "",
+        "FP32_GRAD_FLUSH_INTERVAL": "auto",
         "EXTERNAL_VAL_DIR": "",
         "EVAL_INTERVAL": "0",
         "EVAL_MAX_GROUPS": "0",
@@ -640,12 +689,13 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "LEARNING_RATE", "MIN_LR", "WARMUP_STEPS",
         "LR_SCHEDULE", "LR_DECAY_FRAC", "LR_DECAY_STEPS", "LR_DECAY_SHAPE",
         "GRAD_CLIP_NORM", "LION_BETA1", "LION_BETA2", "BNB_MIN_8BIT_SIZE",
-        "GRAD_ACCUM_STEPS", "MTP_LOSS_WEIGHT", "INIT_STD", "SEED",
+        "MICRO_BATCH_SIZE", "GRAD_ACCUM_STEPS", "MTP_LOSS_WEIGHT", "INIT_STD", "SEED",
         "SWANLAB_ENABLED", "SWANLAB_PROJECT", "SWANLAB_EXPERIMENT_NAME",
         "SWANLAB_MODE", "SWANLAB_LOGDIR", "SWANLAB_GROUP",
         "SWANLAB_TAGS", "SWANLAB_WORKSPACE", "SWANLAB_LOG_INTERVAL",
         "LONG_TRAIN_SAVE_FINAL_CHECKPOINT", "LONG_TRAIN_SAVE_ON_STOP",
         "SAVE_ON_STOP",
+        "TRAIN_PRESET", "FP32_GRAD_FLUSH_INTERVAL",
         "EXTERNAL_VAL_DIR", "EVAL_INTERVAL", "EVAL_MAX_GROUPS",
         "SAVE_BEST_CHECKPOINT", "BEST_CHECKPOINT_PATH",
         "CURRICULUM_SOURCE_SAMPLING", "CURRICULUM_BOUNDARY_FRACS",

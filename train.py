@@ -18,8 +18,13 @@ def _apply_cli_overrides() -> None:
         prog="train.py",
         description="Turnkey RTX 5090 Loop2 (GDN-2 + MLA Landmark + TE FP8 SM120) trainer.",
     )
+    parser.add_argument("--preset", type=str, default=None, choices=("250b_2m", "250b_4m"), help="Apply verified 250B long-train preset (sets TRAIN_PRESET)")
     parser.add_argument("--steps", type=int, default=None, help="Optimizer steps (sets MAX_STEPS / LONG_TRAIN_TOTAL_STEPS)")
+    parser.add_argument("--micro-batch", type=int, default=None, help="Micro-batch size per forward pass (sets MICRO_BATCH_SIZE)")
     parser.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation micro-steps (multiple of 4 for 64K logical ctx)")
+    parser.add_argument("--workers", type=int, default=None, help="DataLoader online-FIM worker processes (sets DATALOADER_NUM_WORKERS)")
+    parser.add_argument("--warmup-steps", type=int, default=None, help="LR warmup steps (sets WARMUP_STEPS)")
+    parser.add_argument("--fp32-grad-flush", type=str, default=None, help="Hierarchical FP32 grad flush interval ('auto', '0', or int)")
     parser.add_argument("--log-interval", type=int, default=None, help="Console log interval in optimizer steps")
     parser.add_argument("--checkpoint-interval", type=int, default=None, help="Checkpoint interval in optimizer steps")
     parser.add_argument("--checkpoint", type=str, default=None, help="Checkpoint path")
@@ -31,15 +36,27 @@ def _apply_cli_overrides() -> None:
     parser.add_argument("--seed", type=int, default=None, help="Fix random seed")
     parser.add_argument("--lr", type=float, default=None, help="Aux (Lion8bit) learning rate")
     parser.add_argument("--muon-lr", type=float, default=None, help="Muon 2D matrix learning rate")
+    parser.add_argument("--muon-wd", type=float, default=None, help="Muon decoupled weight decay")
+    parser.add_argument("--aux-wd", type=float, default=None, help="Aux Lion8bit 2D weight decay")
     args = parser.parse_args()
 
+    if args.preset is not None:
+        _os.environ["TRAIN_PRESET"] = args.preset
     if args.long_train:
         _os.environ["LONG_TRAIN"] = "1"
     is_lt = _os.environ.get("LONG_TRAIN", "0") == "1"
     if args.steps is not None:
         _os.environ["LONG_TRAIN_TOTAL_STEPS" if is_lt else "MAX_STEPS"] = str(args.steps)
+    if args.micro_batch is not None:
+        _os.environ["MICRO_BATCH_SIZE"] = str(args.micro_batch)
     if args.grad_accum is not None:
         _os.environ["GRAD_ACCUM_STEPS"] = str(args.grad_accum)
+    if args.workers is not None:
+        _os.environ["DATALOADER_NUM_WORKERS"] = str(args.workers)
+    if args.warmup_steps is not None:
+        _os.environ["WARMUP_STEPS"] = str(args.warmup_steps)
+    if args.fp32_grad_flush is not None:
+        _os.environ["FP32_GRAD_FLUSH_INTERVAL"] = str(args.fp32_grad_flush)
     if args.log_interval is not None:
         _os.environ["LOG_INTERVAL"] = str(args.log_interval)
     if args.checkpoint_interval is not None:
@@ -60,6 +77,10 @@ def _apply_cli_overrides() -> None:
         _os.environ["LEARNING_RATE"] = str(args.lr)
     if args.muon_lr is not None:
         _os.environ["MUON_LR"] = str(args.muon_lr)
+    if args.muon_wd is not None:
+        _os.environ["MUON_WEIGHT_DECAY"] = str(args.muon_wd)
+    if args.aux_wd is not None:
+        _os.environ["MUON_AUX_WEIGHT_DECAY"] = str(args.aux_wd)
 
 
 if __name__ == "__main__":
@@ -101,6 +122,7 @@ from speed.loss import (
 from speed.model import Block, GPT, GPTConfig
 from speed.optim import build_optimizer, get_lr, verify_r17_optimizer_topology
 from speed.optimize import install_model_optimizations
+from speed.runtime.grad_accum import HierarchicalFP32GradAccumulator
 from speed.runtime.longtrain import (
     append_longtrain_metric,
     build_full_checkpoint_config,
@@ -254,6 +276,7 @@ def main():
         curriculum_fim_ratios=data_spec.curriculum_fim_ratios,
         curriculum_source_sampling=data_spec.curriculum_source_sampling,
         logical_continuation=opts.logical_context_enabled,
+        logical_chunks=opts.logical_geometry.chunks,
         resume_state=resume_ckpt.get("dataset") if resume_ckpt is not None else None,
         require_resume_state=bool(resume_ckpt is not None and use_stateless_data_pipeline),
         register_atexit=use_stateless_data_pipeline,
@@ -320,6 +343,16 @@ def main():
         torch.cuda.reset_peak_memory_stats()
 
     optimizer.zero_grad(set_to_none=True)
+    fp32_grad_accum = HierarchicalFP32GradAccumulator(
+        model,
+        flush_interval=opts.fp32_grad_flush_interval,
+        device=opts.device,
+    )
+    if fp32_grad_accum.enabled:
+        print(
+            f"🧮 Hierarchical FP32 grad flush enabled | interval={fp32_grad_accum.flush_interval} "
+            f"| host_ram={fp32_grad_accum.host_bytes / 1024**3:.2f}GiB | extra_gpu_vram=0.00GiB"
+        )
     timing = StepTimingTracker(enabled=(os.environ.get("STEP_TIMING", "0") == "1"), device=opts.device)
     profiler = StepProfiler(opts.gradient_accumulation_steps)
     print_training_start_banner(config, opts, use_mtp_compile=False)
@@ -544,16 +577,19 @@ def main():
             timing.add("backward", timing_t7 - timing_t6)
 
             micro_step += 1
+            is_opt_boundary = (micro_step % opts.gradient_accumulation_steps == 0)
+            fp32_grad_accum.on_microbatch_end(is_optimizer_boundary=is_opt_boundary)
 
-            if micro_step % opts.gradient_accumulation_steps == 0:
+            if is_opt_boundary:
                 timing_t8 = timing.now()
                 audit_loop_optimizer_boundary(model, opts.gradient_accumulation_steps)
 
                 grad_denom = max(1, valid_loss_tokens_accum)
                 will_log_this_step = ((step + 1) % opts.log_interval == 0)
+                pre_scaled_fp32 = fp32_grad_accum.finalize_to_model_grads(grad_denom=grad_denom)
                 grad_norm, native_mla_grad_norm = clip_and_scale_gradients(
                     model,
-                    grad_denom=grad_denom,
+                    grad_denom=(1 if pre_scaled_fp32 else grad_denom),
                     device=opts.device,
                     will_log_this_step=will_log_this_step,
                     max_grad_norm=opts.grad_clip_norm,

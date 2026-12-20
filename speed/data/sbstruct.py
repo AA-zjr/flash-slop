@@ -370,9 +370,11 @@ class StructuredOnlinePacker:
         curriculum_source_sampling="weighted",
         fim_debug_samples=0,
         logical_continuation=False,
+        logical_chunks=1,
     ):
         self._closed = False
         self._pending: deque = deque()
+        self._logical_batch_queue: deque = deque()
         self._executor = None
         self.index = None
         self.documents_consumed = 0
@@ -394,6 +396,7 @@ class StructuredOnlinePacker:
         self.micro_batch_size = int(micro_batch_size)
         self.pin_memory = bool(pin_memory)
         self.logical_continuation = bool(logical_continuation)
+        self.logical_chunks = max(1, int(logical_chunks))
         self.data_root = str(Path(data_root).expanduser().resolve())
         self.index = StructuredTrainpackIndex(
             self.data_root, expected_tokenizer_sha256=tokenizer_sha256
@@ -740,7 +743,25 @@ class StructuredOnlinePacker:
 
     def __next__(self):
         t0 = time.perf_counter()
-        rows = [self._one_sample() for _ in range(self.micro_batch_size)]
+        if (
+            self.logical_continuation
+            and self.micro_batch_size > 1
+            and self.logical_chunks > 1
+        ):
+            if not self._logical_batch_queue:
+                # Build B independent logical-context lanes of C contiguous chunks each,
+                # then transpose into C microbatches so lane b continues lane b across chunks.
+                lanes = [
+                    [self._one_sample() for _ in range(self.logical_chunks)]
+                    for _ in range(self.micro_batch_size)
+                ]
+                for chunk_idx in range(self.logical_chunks):
+                    self._logical_batch_queue.append(
+                        [lanes[b][chunk_idx] for b in range(self.micro_batch_size)]
+                    )
+            rows = self._logical_batch_queue.popleft()
+        else:
+            rows = [self._one_sample() for _ in range(self.micro_batch_size)]
         x = torch.stack([r[0] for r in rows])
         y = torch.stack([r[1] for r in rows])
         valid = torch.tensor([r[2] for r in rows], dtype=torch.long)
@@ -754,6 +775,12 @@ class StructuredOnlinePacker:
         return x, y, valid, fim, normal
 
     def state_dict(self) -> dict[str, Any]:
+        if len(self._logical_batch_queue) != 0:
+            raise RuntimeError(
+                "cannot serialize SBSTRUCT1 dataset state mid-logical-group while "
+                f"multi-lane queue has {len(self._logical_batch_queue)} pending chunk(s); "
+                "checkpoint only at optimizer-step boundaries (grad_accum % logical_chunks == 0)"
+            )
         return {
             "version": self.STATE_VERSION,
             "pipeline_id": self.PIPELINE_ID,
@@ -762,6 +789,7 @@ class StructuredOnlinePacker:
             "manifest_sha256": self.index.manifest_sha256,
             "block_size": self.block_size,
             "logical_continuation": self.logical_continuation,
+            "logical_chunks": self.logical_chunks,
             "train_step": self.train_step,
             "data_seed": self.data_seed,
             "documents_consumed": self.documents_consumed,
@@ -850,6 +878,7 @@ class StructuredOnlinePacker:
         self.fim_valid_tokens_total = int(c.get("fim_valid_tokens_total", 0))
         self.normal_valid_tokens_total = int(c.get("normal_valid_tokens_total", 0))
         self.mode_docs = Counter(c.get("mode_docs", {}))
+        self._logical_batch_queue.clear()
         self._reset_prefetch()
         print(
             f"✅ SBSTRUCT1 data state restored exactly | "

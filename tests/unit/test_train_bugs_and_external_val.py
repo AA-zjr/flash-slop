@@ -451,3 +451,141 @@ def test_build_external_val_packers_mask_prompts_fim_and_longctx():
     assert int((ly != -1).sum().item()) == 2 * 4 * 32
     assert int(lb.sum().item()) == 2 * 4 * 32
     assert lsrc == ["pg19"]
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical FP32 grad accumulator (BF16 swamping fix) & 250B presets
+# ---------------------------------------------------------------------------
+def test_hierarchical_fp32_grad_accumulator_prevents_bf16_swamping():
+    from speed.runtime.grad_accum import (
+        HierarchicalFP32GradAccumulator,
+        resolve_fp32_grad_flush_interval,
+    )
+
+    assert resolve_fp32_grad_flush_interval("auto", grad_accum_steps=128, model_dtype_label="bf16") == 16
+    assert resolve_fp32_grad_flush_interval("auto", grad_accum_steps=4, model_dtype_label="bf16") == 0
+    assert resolve_fp32_grad_flush_interval("auto", grad_accum_steps=128, model_dtype_label="fp32") == 0
+    assert resolve_fp32_grad_flush_interval("0", grad_accum_steps=128, model_dtype_label="bf16") == 0
+
+    # Demonstrate raw BF16 swamping at 512 coherent additions (256 microbatches x Loop2=2)
+    raw_bf16 = torch.zeros(16, dtype=torch.bfloat16)
+    inc = torch.ones(16, dtype=torch.bfloat16)
+    for _ in range(512):
+        raw_bf16.add_(inc)
+    # In BF16, 256.0 + 1.0 rounds back to 256.0 (ULP=2.0 -> 50% gradient lost!)
+    assert float(raw_bf16[0].item()) == pytest.approx(256.0)
+
+    # Now verify HierarchicalFP32GradAccumulator recovers exact 512.0 / 512 = 1.0 even with tied params
+    class _TiedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w1 = nn.Parameter(torch.zeros(16, dtype=torch.bfloat16))
+            self.w_tied = self.w1  # tied reference (must not be double-counted)
+            self.w_f32 = nn.Parameter(torch.zeros(8, dtype=torch.float32))
+
+    m = _TiedModel()
+    acc = HierarchicalFP32GradAccumulator(m, flush_interval=16, device="cpu")
+    assert acc.enabled is True
+    for step_idx in range(2):
+        for mb in range(256):
+            if m.w1.grad is None:
+                m.w1.grad = torch.zeros_like(m.w1)
+            if m.w_f32.grad is None:
+                m.w_f32.grad = torch.zeros_like(m.w_f32)
+            # Simulate Loop2=2 adds per microbatch
+            m.w1.grad.add_(inc)
+            m.w1.grad.add_(inc)
+            m.w_f32.grad.add_(2.0)
+            is_end = (mb == 255)
+            acc.on_microbatch_end(is_optimizer_boundary=is_end)
+        ok = acc.finalize_to_model_grads(grad_denom=512)
+        assert ok is True
+        assert torch.allclose(m.w1.grad.float(), torch.ones(16), atol=1e-2)
+        assert torch.allclose(m.w_f32.grad, torch.ones(8), atol=1e-5)
+        m.w1.grad = None
+        m.w_f32.grad = None
+    assert acc.step_finalize_count == 2
+    assert acc.flush_count == 2 * 16  # 15 intermediate + 1 final per step
+
+
+def test_250b_train_presets_and_override_precedence(monkeypatch):
+    import os
+    from speed.runtime.bootstrap import TRAIN_PRESETS, apply_production_defaults
+
+    assert "250b_2m" in TRAIN_PRESETS and "250b_4m" in TRAIN_PRESETS
+    saved = dict(os.environ)
+    try:
+        for k in list(TRAIN_PRESETS["250b_2m"]) + ["TRAIN_PRESET"]:
+            os.environ.pop(k, None)
+        os.environ["TRAIN_PRESET"] = "250b_2m"
+        os.environ["MAX_STEPS"] = "100"  # explicit override must win!
+        os.environ["MICRO_BATCH_SIZE"] = "2"
+        os.environ["DATALOADER_NUM_WORKERS"] = "8"
+        apply_production_defaults()
+        assert os.environ["GRAD_ACCUM_STEPS"] == "128"
+        assert os.environ["MICRO_BATCH_SIZE"] == "2"
+        assert os.environ["DATALOADER_NUM_WORKERS"] == "8"
+        assert os.environ["MUON_LR"] == "0.015"
+        assert os.environ["MUON_WEIGHT_DECAY"] == "0.05"
+        assert os.environ["MUON_AUX_WEIGHT_DECAY"] == "0.02"
+        assert os.environ["LR_SCHEDULE"] == "wsd"
+        assert os.environ["LR_DECAY_FRAC"] == "0.15"
+        assert os.environ["FP32_GRAD_FLUSH_INTERVAL"] == "16"
+        assert os.environ["MAX_STEPS"] == "100"
+
+        os.environ["TRAIN_PRESET"] = "bogus_preset"
+        with pytest.raises(RuntimeError, match="Invalid TRAIN_PRESET"):
+            apply_production_defaults()
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def test_multi_lane_logical_context_batching_preserves_per_lane_continuity():
+    """MICRO_BATCH_SIZE > 1 with logical_continuation must keep each batch lane contiguous across chunks."""
+    from collections import deque
+    from speed.data.sbstruct import StructuredOnlinePacker
+
+    packer = object.__new__(StructuredOnlinePacker)
+    packer.micro_batch_size = 2
+    packer.logical_continuation = True
+    packer.logical_chunks = 4
+    packer.pin_memory = False
+    packer.batches_emitted = 0
+    packer.last_batch_build_seconds = 0.0
+    packer._logical_batch_queue = deque()
+
+    # Synthetic monotonically increasing token stream: chunk k has tokens [k*8 .. k*8+7]
+    cursor = [0]
+
+    def _fake_one_sample():
+        base = cursor[0] * 8
+        cursor[0] += 1
+        x = torch.arange(base, base + 8, dtype=torch.long)
+        y = torch.arange(base + 1, base + 9, dtype=torch.long)
+        return x, y, 8, 2, 6
+
+    packer._one_sample = _fake_one_sample
+
+    # Draw one full 4-chunk logical group for B=2 lanes
+    batches = [next(packer) for _ in range(4)]
+    assert len(packer._logical_batch_queue) == 0
+    assert cursor[0] == 8  # 2 lanes * 4 chunks
+
+    # Lane 0 must receive chunks 0, 1, 2, 3 (tokens 0..31); Lane 1 receives chunks 4, 5, 6, 7 (tokens 32..63)
+    for c in range(4):
+        x, y, valid, fim, normal = batches[c]
+        assert tuple(x.shape) == (2, 8)
+        assert tuple(y.shape) == (2, 8)
+        assert x[0].tolist() == list(range(c * 8, (c + 1) * 8))
+        assert x[1].tolist() == list(range((4 + c) * 8, (5 + c) * 8))
+        if c > 0:
+            # Verify exact cross-chunk continuation within each lane (y_prev[-1] == x_cur[0])
+            assert int(batches[c - 1][1][0, -1]) == int(x[0, 0])
+            assert int(batches[c - 1][1][1, -1]) == int(x[1, 0])
+
+    # Mid-group checkpoint must fail closed
+    _ = next(packer)
+    assert len(packer._logical_batch_queue) == 3
+    with pytest.raises(RuntimeError, match="mid-logical-group"):
+        packer.state_dict()

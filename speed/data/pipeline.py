@@ -61,6 +61,7 @@ def open_train_stream(
     curriculum_fim_ratios: Sequence[Sequence[float]] = DEFAULT_4PHASE_FIM,
     curriculum_source_sampling: str = "weighted",
     logical_continuation: bool = False,
+    logical_chunks: int = 1,
     resume_state: Mapping[str, Any] | None = None,
     require_resume_state: bool = False,
     register_atexit: bool = True,
@@ -92,6 +93,7 @@ def open_train_stream(
         curriculum_source_sampling=curriculum_source_sampling,
         fim_debug_samples=fim_debug_samples,
         logical_continuation=logical_continuation,
+        logical_chunks=logical_chunks,
     )
     dataloader: Any = dataset
     manifest_sha256: str | None = dataset.index.manifest_sha256

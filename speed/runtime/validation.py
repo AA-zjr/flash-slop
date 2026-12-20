@@ -125,6 +125,7 @@ class TrainOptions:
     eval_max_groups: int
     save_best_checkpoint: bool
     best_checkpoint_path: str
+    fp32_grad_flush_interval: int
     logical_geometry: LogicalContextGeometry
     logical_context_enabled: bool
     use_gdn2: bool
@@ -412,8 +413,8 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
     logical_geometry.validate_gradient_accumulation(gradient_accumulation_steps)
     logical_context_enabled = logical_geometry.enabled
     if logical_context_enabled:
-        if micro_batch_size != 1:
-            raise RuntimeError("Logical-context training is qualified only for MICRO_BATCH_SIZE=1")
+        if micro_batch_size < 1:
+            raise RuntimeError(f"MICRO_BATCH_SIZE must be >= 1, got {micro_batch_size}")
         if not bool(config.landmark_enabled) or config.landmark_backend != "triton":
             raise RuntimeError("Logical-context training requires exact Triton Landmark Attention")
         if not bool(config.mla_use_nope):
@@ -566,8 +567,8 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
     non_blocking_transfer = device == "cuda" and os.environ.get("NON_BLOCKING_TRANSFER", "1") == "1"
     dataloader_num_workers = int(os.environ.get("DATALOADER_NUM_WORKERS", "4"))
     dataloader_prefetch_factor = max(1, int(os.environ.get("DATALOADER_PREFETCH_FACTOR", "2")))
-    if not long_train and (dataloader_num_workers, dataloader_prefetch_factor) != (4, 4):
-        raise RuntimeError("R17 requires dataloader workers/prefetch=4/4")
+    if not long_train and (dataloader_num_workers < 1 or dataloader_prefetch_factor < 1):
+        raise RuntimeError("DATALOADER_NUM_WORKERS and DATALOADER_PREFETCH_FACTOR must be >= 1")
     if long_train and os.environ.get("LONG_TRAIN_EXACT_DATA", "1") == "1":
         if dataloader_num_workers < 1:
             raise RuntimeError("LONG_TRAIN_EXACT_DATA=1 requires at least one stateless data worker")
@@ -627,6 +628,13 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
     if not best_checkpoint_path:
         ckpt_base, ckpt_ext = os.path.splitext(checkpoint_path)
         best_checkpoint_path = f"{ckpt_base}_best{ckpt_ext or '.pt'}"
+    from speed.runtime.grad_accum import resolve_fp32_grad_flush_interval
+
+    fp32_grad_flush_interval = resolve_fp32_grad_flush_interval(
+        os.environ.get("FP32_GRAD_FLUSH_INTERVAL", "auto"),
+        grad_accum_steps=gradient_accumulation_steps,
+        model_dtype_label=model_dtype_label,
+    )
     tokens_per_step = micro_batch_size * gradient_accumulation_steps * int(
         getattr(config, "training_real_context_size", config.block_size)
     )
@@ -713,6 +721,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         eval_max_groups=eval_max_groups,
         save_best_checkpoint=save_best_checkpoint,
         best_checkpoint_path=best_checkpoint_path,
+        fp32_grad_flush_interval=fp32_grad_flush_interval,
         logical_geometry=logical_geometry,
         logical_context_enabled=logical_context_enabled,
         use_gdn2=use_gdn2,
@@ -738,6 +747,7 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
     print(
         f"🔧 Config: MicroBatch={opts.micro_batch_size}, "
         f"GradAccum={opts.gradient_accumulation_steps}, "
+        f"FP32GradFlush={opts.fp32_grad_flush_interval}, "
         f"LR={opts.learning_rate}, MinLR={opts.min_lr}, "
         f"Schedule={opts.lr_schedule}"
         + (
