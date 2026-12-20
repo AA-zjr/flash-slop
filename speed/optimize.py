@@ -24,7 +24,7 @@ from speed.fp8 import (
     install_fp8_optimizations,
 )
 from speed.gdn2 import install_gdn2_optimizations
-from speed.loop2 import _loop_install_runtime, ensure_logical_kda_checkpoint_hooks
+from speed.loop2 import ensure_logical_kda_checkpoint_hooks, install_loop_runtime
 from speed.mla import install_mla_optimizations
 from speed.rmsnorm import install_rmsnorm_optimizations
 
@@ -122,7 +122,7 @@ def install_model_optimizations(
     fp8_summary = install_fp8_optimizations(model, config)
 
     # 6. Loop2 runtime installation (no-op when loop_steps == 1).
-    _loop_install_runtime(model)
+    install_loop_runtime(model)
 
     return {
         "rmsnorm_upgraded": rmsnorm_upgraded,

@@ -31,11 +31,11 @@ from speed.common import nvtx_range
 from speed.data import load_tokenizer, open_train_stream
 from speed.fp8 import set_te_first_microbatch, te_fp8_autocast_context
 from speed.loop2 import (
-    _loop_audit_optimizer_boundary,
-    _loop_validate_fp4_cuda_once,
     activation_checkpoint,
+    audit_loop_optimizer_boundary,
     print_loop_graph_probe_verdict,
     record_loop_graph_probe_step,
+    validate_loop_fp4_cuda_once,
 )
 from speed.loss import (
     CUTCE_FUSE_MAIN_MTP,
@@ -117,7 +117,7 @@ def main():
     print_startup_summary(config, opts)
 
     if int(config.loop_steps) > 1:
-        _loop_validate_fp4_cuda_once(config, activation_checkpoint_fn=activation_checkpoint)
+        validate_loop_fp4_cuda_once(config, activation_checkpoint_fn=activation_checkpoint)
         if os.environ.get("LOOP_SELFTEST_ONLY", "0") == "1":
             print("Loop2 self-test-only run finished; no dataset or training checkpoint touched.")
             return
@@ -441,7 +441,7 @@ def main():
 
         if micro_step % opts.gradient_accumulation_steps == 0:
             timing_t8 = timing.now()
-            _loop_audit_optimizer_boundary(model, opts.gradient_accumulation_steps)
+            audit_loop_optimizer_boundary(model, opts.gradient_accumulation_steps)
 
             grad_denom = max(1, valid_loss_tokens_accum)
             will_log_this_step = ((step + 1) % opts.log_interval == 0)

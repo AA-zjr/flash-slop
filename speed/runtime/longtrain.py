@@ -39,8 +39,8 @@ from speed.gdn2 import GDN2_SOURCE_FILES
 from speed.gdn2.triton.chunk_gdn2 import FLA_PACKAGE_VERSIONS
 from speed.loop2 import (
     LOOP2_SOURCE_FILES,
-    _loop_validate_resume_architecture,
     loop_checkpoint_metadata,
+    loop_validate_resume_architecture,
 )
 from speed.loss import CUT_CE_VERSION, LOSS_SOURCE_FILES
 from speed.mla import MLA_SOURCE_FILES
@@ -239,7 +239,7 @@ def resume_or_warmstart(
         resume_ckpt = load_checkpoint(
             checkpoint_path, map_location="cpu", long_train=long_train
         )
-        _loop_validate_resume_architecture(resume_ckpt.get("config"), config)
+        loop_validate_resume_architecture(resume_ckpt.get("config"), config)
         schema = int(resume_ckpt.get("checkpoint_schema", 1))
         load_model_state_for_resume(
             model,

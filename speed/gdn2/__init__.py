@@ -7,6 +7,19 @@ Pure PyTorch canonical parameters & function pool live in ``speed.gdn2.native``
 
 from __future__ import annotations
 
+from .cuda_intracard_cp import (
+    GDN2IntraCPCache,
+    GDN2IntraCPConfig,
+    get_intracard_cp_stats,
+    load_gdn2_intracard_cp_ext,
+    parse_intracard_cp_env,
+)
+from .cuda_kernels import (
+    GDN2CudaConfig,
+    get_gdn2_cuda_stats,
+    load_gdn2_cuda_ext,
+    parse_gdn2_cuda_env,
+)
 from .native import (
     GDN2_BRANCHES,
     GDN2Attention,
@@ -22,8 +35,10 @@ from .optimize import get_gdn2_runtime_stats, install_gdn2_optimizations
 GDN2_SOURCE_FILES: tuple[str, ...] = (
     "speed/gdn2/__init__.py",
     "speed/gdn2/autocp.py",
+    "speed/gdn2/cuda_build.py",
     "speed/gdn2/cuda_intracard_cp.py",
     "speed/gdn2/cuda_kernels.py",
+    "speed/gdn2/cuobjdump.py",
     "speed/gdn2/native.py",
     "speed/gdn2/short_conv.py",
     "speed/gdn2/optimize.py",
@@ -56,12 +71,21 @@ __all__ = [
     "GDN2_BRANCHES",
     "GDN2_SOURCE_FILES",
     "GDN2Attention",
+    "GDN2CudaConfig",
+    "GDN2IntraCPCache",
+    "GDN2IntraCPConfig",
     "HeadwiseRMSNormGated",
     "gdn2_activate_gates",
     "gdn2_conv_prefix",
     "gdn2_conv_tail_cache",
     "gdn2_log_gate",
     "gdn2_recurrent_reference",
+    "get_gdn2_cuda_stats",
     "get_gdn2_runtime_stats",
+    "get_intracard_cp_stats",
     "install_gdn2_optimizations",
+    "load_gdn2_cuda_ext",
+    "load_gdn2_intracard_cp_ext",
+    "parse_gdn2_cuda_env",
+    "parse_intracard_cp_env",
 ]

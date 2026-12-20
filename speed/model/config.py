@@ -392,6 +392,7 @@ class GPTConfig:
             gdn2_exclude_o_proj=gdn2_checkpoint_exclude_o_proj,
             gdn2_recompute_lowrank_gates=gdn2_recompute_lowrank_gates,
             gdn2_outer_save_o=gdn2_outer_save_o_for_replay,
+            muon_offload_cpu=True,
             expand_v=gdn2_expand_v,
             gdn2_bw_rank=gdn2_bw_rank,
             fp8_mlp_compress_act=_eff_fp8_mlp_compress,

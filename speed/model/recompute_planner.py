@@ -357,19 +357,20 @@ def plan_fine_grained_recompute_schedule(
     eff_mla = n_mla * loops
     if bool(fp8_mlp_compress_act):
         # Empirically calibrated from RTX 5090 TE v2.10 FP8 16Lx2 (W+G=1.71G, Saved=16.82G, Peak=23.30G)
-        # and 32Lx2 (W+G=3.05G, Saved=12.95G, Peak=21.42G, Drv=22.77G):
-        #   - static W+G with pinned-host Muon: ~0.084 GiB/L + 0.36 GiB
+        # and 32Lx2 (24 outer_full: Peak=21.42G/Drv=22.77G; 24 outer_no_o+4 save_o: Peak=23.62G/Drv=24.72G;
+        # 22 outer_no_o+2 h_only: Drv=27.09G):
+        #   - static W+G with pinned-host Muon: ~0.088 GiB/L + 0.36 GiB (3.18 GiB on 32L; measured 3.2 GiB)
         #   - compressed FP8 MLP: 7.125 * C * B * T (142.5 MiB/eff @16K); outer ckpt frees 5.125 * C * B * T
         #   - Wave 24 slim MLA: ~230 MiB/eff @16K (118 MiB @8K)
-        #   - Transient peak above SavedAct+W+G (CE + backward scratch ~5.4 GiB) + ~1.05 GiB
-        #     expandable_segments anti-thrash cushion (RTX 5090 thrashes cuMemUnmap when DriverUsed > ~29 GiB).
+        #   - Transient peak above SavedAct+W+G (CE + backward scratch ~5.30 GiB @16K, matching 27.14G vs 27.09G
+        #     measured DriverUsed on 22 outer_no_o + 2 h_only while staying safely below the ~29 GiB cuMemUnmap cliff).
         static_per_layer_gib = 0.088 if bool(muon_offload_cpu) else 0.148
         static_b = int((static_per_layer_gib * int(n_layer) + 0.36) * (1 << 30))
         mlp_per_eff_mib = 7.125 * int(n_embd) * 8192.0 / float(1 << 20)
         fp8_mlp_outer_save_b = int(5.125 * b * s_len * int(n_embd))
         mla_per_eff_mib = 118.0 if bool(mla_fp8_slim_act) else 215.0
         non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 120) * scale * (1 << 20))
-        ws_b = int(3.00 * scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
+        ws_b = int(2.65 * scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
     else:
         static_per_layer_gib = 0.115 if bool(muon_offload_cpu) else 0.175
         static_b = int((static_per_layer_gib * int(n_layer) + 0.50) * (1 << 30))

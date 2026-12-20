@@ -10,11 +10,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import os
-from pathlib import Path
-import re
 import subprocess
-import threading
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, NamedTuple, Optional, Tuple
+
+from .cuda_build import CudaExtensionLoader, arch_nvcc_flags
+from .cuobjdump import (
+    _format_raw_cuobjdump_excerpt,
+    inspect_cuda_kernel_resources,
+    parse_cuobjdump_res_usage,
+    run_cuobjdump_res_usage,
+)
 
 _VALID_MODES = frozenset({"auto", "0", "1"})
 _VALID_BOOLS = frozenset({"0", "1"})
@@ -49,10 +54,96 @@ _CUDA_SOURCES: tuple[str, ...] = (
     "gdn2_bwd_cp_fused.cu",
 )
 
-_EXT_LOCK = threading.Lock()
-_EXT_MODULE: Any = None
-_EXT_LOAD_ERROR: str | None = None
-_EXT_LIB_PATH: str | None = None
+_EXT_LOADER = CudaExtensionLoader(
+    label="gdn2_cuda",
+    ext_prefix="gdn2_cuda",
+    src_subdir="gdn2_cuda",
+    sources=_CUDA_SOURCES,
+    required_headers=("gdn2_cuda_common.cuh",),
+    build_dir_env="GDN2_CUDA_BUILD_DIR",
+    extra_sm_flags=("-DGDN2_CUDA_SM={sm}",),
+    min_sm=80,
+    min_sm_label="GDN-2 CUDA kernels",
+)
+
+
+class ConvNormBwdBf16Result(NamedTuple):
+    """Typed result of ``run_cuda_conv_norm_bwd_bf16`` (tuple-unpack compatible)."""
+
+    dx: Optional[Any]
+    dweight: Optional[Any]
+    dbias: Optional[Any]
+
+
+class ConvNormBwdE5m2Result(NamedTuple):
+    """Typed result of ``run_cuda_conv_norm_bwd_e5m2`` (tuple-unpack compatible)."""
+
+    dweight: Optional[Any]
+    dbias: Optional[Any]
+
+
+class RmsnormGateLowrankBwdResult(NamedTuple):
+    """Typed result of ``run_cuda_rmsnorm_gate_lowrank_bwd`` (tuple-unpack compatible)."""
+
+    do_core: Any
+    dg0: Optional[Any]
+    d_norm_weight: Optional[Any]
+    dg_w: Optional[Any]
+    dg_b: Optional[Any]
+
+
+class ConvLowrankIntraWyFwdResult(NamedTuple):
+    """Typed result of ``run_cuda_conv_lowrank_intra_wy_fwd`` (tuple-unpack compatible)."""
+
+    Aqk: Any
+    Akk: Optional[Any]
+    w_wy: Any
+    u_wy: Any
+    qg: Any
+    kg: Any
+    g_last: Any
+    q: Optional[Any]
+    k: Optional[Any]
+    v: Optional[Any]
+    b_guarded: Optional[Any]
+
+
+class RecomputeGateWyResult(NamedTuple):
+    """Typed result of ``run_cuda_recompute_gate_wy`` (tuple-unpack compatible)."""
+
+    w_wy: Any
+    u_wy: Any
+    qg: Any
+    kg: Any
+    g_last: Any
+
+
+class FwdHORmsnormResult(NamedTuple):
+    """Typed result of ``run_cuda_fwd_h_o_rmsnorm`` (tuple-unpack compatible)."""
+
+    h: Optional[Any]
+    v_new: Optional[Any]
+    ht: Optional[Any]
+    o_pre: Optional[Any]
+    rstd: Optional[Any]
+    bf16_y: Optional[Any]
+    fp8_row: Optional[Any]
+    fp8_col: Optional[Any]
+    fp8_amax: Optional[Any]
+
+
+class BwdCpFusedResult(NamedTuple):
+    """Typed result of ``run_cuda_bwd_cp_fused`` (tuple-unpack compatible)."""
+
+    dq: Any
+    dk: Any
+    dv: Any
+    db: Any
+    dw_gate: Any
+    dg_org: Any
+    dA_log: Any
+    dt_bias: Optional[Any]
+    dh0: Optional[Any]
 
 
 @dataclass(frozen=True)
@@ -209,305 +300,35 @@ def parse_gdn2_cuda_env() -> GDN2CudaConfig:
 
 
 def _arch_nvcc_flags(major: int, minor: int) -> list[str]:
-    sm = major * 10 + minor
-    if sm >= 120:
-        code = f"sm_{sm}a"
-        arch = f"compute_{sm}a"
-    elif sm == 90:
-        code = "sm_90a"
-        arch = "compute_90a"
-    else:
-        code = f"sm_{sm}"
-        arch = f"compute_{sm}"
-    return [
-        "-O3",
-        "-lineinfo",
-        "--expt-relaxed-constexpr",
-        f"-DGDN2_CUDA_SM={sm}",
-        f"-gencode=arch={arch},code={code}",
-    ]
+    return arch_nvcc_flags(major, minor, extra_sm_flags=("-DGDN2_CUDA_SM={sm}",))
 
 
 def get_gdn2_cuda_load_error() -> str | None:
-    return _EXT_LOAD_ERROR
+    return _EXT_LOADER.load_error
 
 
 def load_gdn2_cuda_ext(*, force_rebuild: bool = False) -> Any:
     """Compile (once per arch) and load the Phase 1 pure CUDA GDN-2 extension."""
-    global _EXT_MODULE, _EXT_LOAD_ERROR, _EXT_LIB_PATH
-    if _EXT_MODULE is not None and not force_rebuild:
-        return _EXT_MODULE
-
-    with _EXT_LOCK:
-        if _EXT_MODULE is not None and not force_rebuild:
-            return _EXT_MODULE
-        import torch
-        from torch.utils.cpp_extension import load
-
-        if not torch.cuda.is_available():
-            _EXT_LOAD_ERROR = "CUDA device unavailable"
-            raise RuntimeError(_EXT_LOAD_ERROR)
-
-        major, minor = torch.cuda.get_device_capability()
-        if (major * 10 + minor) < 80:
-            _EXT_LOAD_ERROR = f"GDN-2 CUDA kernels require sm_80+, got sm_{major}{minor}"
-            raise RuntimeError(_EXT_LOAD_ERROR)
-
-        repo_root = Path(__file__).resolve().parents[2]
-        src_dir = repo_root / "speed" / "src" / "gdn2_cuda"
-        header = src_dir / "gdn2_cuda_common.cuh"
-        if not header.is_file():
-            _EXT_LOAD_ERROR = f"Missing CUDA header file: {header}"
-            raise RuntimeError(_EXT_LOAD_ERROR)
-
-        sources = [str(src_dir / fname) for fname in _CUDA_SOURCES]
-        for s in sources:
-            if not Path(s).is_file():
-                _EXT_LOAD_ERROR = f"Missing CUDA source file: {s}"
-                raise RuntimeError(_EXT_LOAD_ERROR)
-
-        cfg = parse_gdn2_cuda_env()
-        ext_name = f"gdn2_cuda_sm{major}{minor}_ext"
-        base_build_dir = os.environ.get("GDN2_CUDA_BUILD_DIR", "").strip() or str(repo_root / "speed" / "build")
-        build_dir = Path(base_build_dir) / f"gdn2_cuda_sm{major}{minor}"
-        build_dir.mkdir(parents=True, exist_ok=True)
-        extra_cuda_cflags = _arch_nvcc_flags(major, minor)
-        if cfg.ptxas_verbose:
-            extra_cuda_cflags.append("--ptxas-options=-v")
-
-        try:
-            _EXT_MODULE = load(
-                name=ext_name,
-                sources=sources,
-                extra_cflags=["-O3"],
-                extra_cuda_cflags=extra_cuda_cflags,
-                build_directory=str(build_dir),
-                verbose=cfg.build_verbose,
-            )
-            _EXT_LOAD_ERROR = None
-            _EXT_LIB_PATH = getattr(_EXT_MODULE, "__file__", str(build_dir / f"{ext_name}.so"))
-            return _EXT_MODULE
-        except Exception as exc:
-            _EXT_LOAD_ERROR = f"Failed to build/load gdn2_cuda extension: {exc}"
-            raise RuntimeError(_EXT_LOAD_ERROR) from exc
-
-
-def parse_cuobjdump_res_usage(
-    raw_text: str,
-    *,
-    lib_path: str | None = None,
-) -> list[dict[str, Any]]:
-    """Parse CUDA ``cuobjdump -res-usage`` text across one or more fatbin sections.
-
-    Handles standard CUDA 11/12/13 ``Resource usage:`` blocks (including multiple
-    ``Fatbin elf code:`` sections linked into a single ``.so``) without bleeding
-    metrics across sections.
-    """
-    entries: list[dict[str, Any]] = []
-    cur_sym: str | None = None
-    cur_buf: list[str] = []
-
-    def _flush() -> None:
-        nonlocal cur_sym, cur_buf
-        if cur_sym is None:
-            return
-        sec = "\n".join(cur_buf)
-        m_reg = re.search(r"\bREG:\s*(\d+)", sec)
-        m_smem = re.search(r"\bSHARED:\s*(\d+)", sec)
-        m_loc = re.search(r"\bLOCAL:\s*(\d+)", sec)
-        m_stk = re.search(r"\bSTACK:\s*(\d+)", sec)
-        if m_reg and m_loc:
-            entry: dict[str, Any] = {
-                "symbol": cur_sym,
-                "REG": int(m_reg.group(1)),
-                "SHARED": int(m_smem.group(1)) if m_smem else 0,
-                "LOCAL": int(m_loc.group(1)),
-                "STACK": int(m_stk.group(1)) if m_stk else 0,
-            }
-            if lib_path is not None:
-                entry["libpath"] = lib_path
-            entries.append(entry)
-        cur_sym = None
-        cur_buf = []
-
-    for line in raw_text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if (
-            stripped.startswith("Fatbin ")
-            or stripped.startswith("Resource usage:")
-            or stripped.startswith("Common:")
-        ):
-            _flush()
-            continue
-        m_fn = re.match(r"Function\s+([^\s:]+)\s*:(.*)$", stripped)
-        if m_fn:
-            _flush()
-            cur_sym = m_fn.group(1)
-            tail = m_fn.group(2).strip()
-            if tail:
-                cur_buf.append(tail)
-            continue
-        if cur_sym is not None:
-            cur_buf.append(stripped)
-
-    _flush()
-    return entries
-
-
-def _format_raw_cuobjdump_excerpt(stdout: str, stderr: str, *, max_chars: int = 2000) -> str:
-    combined = ""
-    if stdout.strip():
-        combined += f"[stdout]\n{stdout.strip()}\n"
-    if stderr.strip():
-        combined += f"[stderr]\n{stderr.strip()}\n"
-    if not combined:
-        return "<empty output>"
-    if len(combined) > max_chars:
-        return combined[:max_chars] + f"\n... <truncated {len(combined) - max_chars} chars>"
-    return combined.rstrip()
-
-
-def run_cuobjdump_res_usage(
-    lib_paths: Sequence[str | os.PathLike[str]],
-) -> dict[str, Any]:
-    """Run ``cuobjdump -res-usage`` once per ``.so``/``.cubin`` path and aggregate results.
-
-    ``cuobjdump`` accepts only a single input binary per invocation; calling it with
-    multiple ``.so`` files in one command fails and yields 0 parsed functions. This
-    helper always invokes ``["cuobjdump", "-res-usage", single_path]`` per file and
-    retains per-file ``returncode`` and raw stdout/stderr for fail-closed diagnostics.
-    """
-    if isinstance(lib_paths, (str, os.PathLike)):
-        resolved_paths = [os.fspath(lib_paths)]
-    else:
-        resolved_paths = [os.fspath(p) for p in lib_paths]
-
-    if not resolved_paths:
-        raise ValueError("run_cuobjdump_res_usage requires at least one .so/.cubin path")
-
-    all_entries: list[dict[str, Any]] = []
-    per_file: list[dict[str, Any]] = []
-    errors: list[str] = []
-
-    for path_str in resolved_paths:
-        if not path_str or not os.path.isfile(path_str):
-            msg = f"Binary not found for cuobjdump: {path_str!r}"
-            errors.append(msg)
-            per_file.append(
-                {
-                    "libpath": path_str,
-                    "returncode": -1,
-                    "count": 0,
-                    "stdout": "",
-                    "stderr": msg,
-                    "error": msg,
-                }
-            )
-            continue
-
-        try:
-            proc = subprocess.run(
-                ["cuobjdump", "-res-usage", path_str],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            rc = int(proc.returncode)
-            stdout = proc.stdout or ""
-            stderr = proc.stderr or ""
-        except FileNotFoundError as exc:
-            rc = 127
-            stdout = ""
-            stderr = str(exc)
-
-        parsed = parse_cuobjdump_res_usage(stdout + "\n" + stderr, lib_path=path_str)
-        file_err: str | None = None
-        if rc != 0:
-            file_err = f"cuobjdump -res-usage {path_str} exited with rc={rc}"
-            errors.append(file_err)
-        elif not parsed:
-            file_err = f"Parsed 0 CUDA kernel functions from cuobjdump -res-usage {path_str}"
-            errors.append(file_err)
-
-        all_entries.extend(parsed)
-        per_file.append(
-            {
-                "libpath": path_str,
-                "returncode": rc,
-                "count": len(parsed),
-                "stdout": stdout,
-                "stderr": stderr,
-                "error": file_err,
-            }
-        )
-
-    total = len(all_entries)
-    return {
-        "libpaths": resolved_paths,
-        "total_kernels": total,
-        "global_max_REG": max((e["REG"] for e in all_entries), default=-1),
-        "global_max_SHARED": max((e["SHARED"] for e in all_entries), default=-1),
-        "global_max_LOCAL": max((e["LOCAL"] for e in all_entries), default=-1),
-        "global_max_STACK": max((e["STACK"] for e in all_entries), default=-1),
-        "entries": all_entries,
-        "per_file": per_file,
-        "errors": errors,
-    }
+    cached = _EXT_LOADER.cached_module
+    if cached is not None and not force_rebuild:
+        return cached
+    cfg = parse_gdn2_cuda_env()
+    return _EXT_LOADER.load(
+        force_rebuild=force_rebuild,
+        ptxas_verbose=cfg.ptxas_verbose,
+        build_verbose=cfg.build_verbose,
+    )
 
 
 def inspect_gdn2_cuda_kernel_resources(symbol_substr: str) -> dict[str, Any]:
     """Fail-closed ``cuobjdump -res-usage`` inspection of a compiled GDN-2 CUDA kernel."""
     ext = load_gdn2_cuda_ext()
-    lib_path = getattr(ext, "__file__", _EXT_LIB_PATH)
-    if not lib_path or not os.path.isfile(lib_path):
-        raise RuntimeError(f"Fail-closed: compiled gdn2_cuda extension .so not found ({lib_path!r})")
-
-    report = run_cuobjdump_res_usage([lib_path])
-    file_info = report["per_file"][0]
-    raw_excerpt = _format_raw_cuobjdump_excerpt(file_info["stdout"], file_info["stderr"])
-
-    if file_info["returncode"] != 0:
-        raise RuntimeError(
-            f"Fail-closed: cuobjdump -res-usage {lib_path} failed (rc={file_info['returncode']}):\n"
-            f"{raw_excerpt}"
-        )
-
-    all_entries = report["entries"]
-    if not all_entries:
-        raise RuntimeError(
-            f"Fail-closed: parsed 0 CUDA kernel functions from cuobjdump -res-usage {lib_path}:\n"
-            f"{raw_excerpt}"
-        )
-
-    entries = [
-        {
-            "symbol": e["symbol"],
-            "REG": e["REG"],
-            "SHARED": e["SHARED"],
-            "LOCAL": e["LOCAL"],
-            "STACK": e["STACK"],
-        }
-        for e in all_entries
-        if symbol_substr in e["symbol"]
-    ]
-    if not entries:
-        raise RuntimeError(
-            f"Fail-closed: symbol matching {symbol_substr!r} not found in cuobjdump -res-usage {lib_path} "
-            f"(parsed {len(all_entries)} kernels):\n{raw_excerpt}"
-        )
-
-    return {
-        "libpath": lib_path,
-        "symbol_substr": symbol_substr,
-        "count": len(entries),
-        "max_REG": max(e["REG"] for e in entries),
-        "max_SHARED": max(e["SHARED"] for e in entries),
-        "max_LOCAL": max(e["LOCAL"] for e in entries),
-        "max_STACK": max(e["STACK"] for e in entries),
-        "entries": entries,
-    }
+    lib_path = getattr(ext, "__file__", _EXT_LOADER.lib_path)
+    return inspect_cuda_kernel_resources(
+        lib_path,
+        symbol_substr,
+        label="gdn2_cuda extension",
+    )
 
 
 def _cuda_sm_version(device: Any) -> int:
@@ -699,31 +520,31 @@ def run_cuda_conv_norm_bwd_bf16(
     need_dx: bool = True,
     need_dw: bool = True,
     need_db: bool = True,
-) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
+) -> ConvNormBwdBf16Result:
     """Run pure CUDA M3b BF16 conv+SiLU+L2Norm backward, returning ``(dx, dweight, dbias)``."""
     ext = load_gdn2_cuda_ext()
     eff_need_db = bool(need_db and bias is not None)
     dx_t, dw_f32, db_f32 = ext.conv_silu_l2norm_w4_bwd_bf16(
-        x,
-        prefix,
-        weight,
-        bias,
-        dq,
-        dk,
-        dv,
-        int(num_heads),
-        int(num_v_heads),
-        int(head_k_dim),
-        int(head_v_dim),
-        float(eps),
-        bool(need_dx),
-        bool(need_dw),
-        eff_need_db,
+        x=x,
+        prefix=prefix,
+        weight=weight,
+        bias=bias,
+        dq=dq,
+        dk=dk,
+        dv=dv,
+        num_heads=int(num_heads),
+        num_v_heads=int(num_v_heads),
+        head_k_dim=int(head_k_dim),
+        head_v_dim=int(head_v_dim),
+        eps=float(eps),
+        need_dx=bool(need_dx),
+        need_dw=bool(need_dw),
+        need_db=eff_need_db,
     )
     dx = dx_t if need_dx else None
     dweight = dw_f32.to(weight.dtype) if need_dw else None
     dbias = db_f32.to(bias.dtype) if eff_need_db else None
-    return dx, dweight, dbias
+    return ConvNormBwdBf16Result(dx=dx, dweight=dweight, dbias=dbias)
 
 
 def run_cuda_conv_norm_bwd_e5m2(
@@ -746,7 +567,7 @@ def run_cuda_conv_norm_bwd_e5m2(
     eps: float,
     need_dw: bool = True,
     need_db: bool = True,
-) -> Tuple[Optional[Any], Optional[Any]]:
+) -> ConvNormBwdE5m2Result:
     """Run pure CUDA M3b FP8 E5M2 conv+SiLU+L2Norm backward, returning ``(dweight, dbias)``."""
     import torch
 
@@ -755,28 +576,28 @@ def run_cuda_conv_norm_bwd_e5m2(
     dx_row_u8 = dx_row_e5m2.view(torch.uint8)
     dx_col_u8 = None if dx_col_e5m2 is None else dx_col_e5m2.view(torch.uint8)
     dw_f32, db_f32 = ext.conv_silu_l2norm_w4_bwd_e5m2(
-        x,
-        prefix,
-        weight,
-        bias,
-        dq,
-        dk,
-        dv,
-        dx_row_u8,
-        dx_col_u8,
-        fp8_scale,
-        fp8_amax,
-        int(num_heads),
-        int(num_v_heads),
-        int(head_k_dim),
-        int(head_v_dim),
-        float(eps),
-        bool(need_dw),
-        eff_need_db,
+        x=x,
+        prefix=prefix,
+        weight=weight,
+        bias=bias,
+        dq=dq,
+        dk=dk,
+        dv=dv,
+        dx_row_u8=dx_row_u8,
+        dx_col_u8=dx_col_u8,
+        fp8_scale=fp8_scale,
+        fp8_amax=fp8_amax,
+        num_heads=int(num_heads),
+        num_v_heads=int(num_v_heads),
+        head_k_dim=int(head_k_dim),
+        head_v_dim=int(head_v_dim),
+        eps=float(eps),
+        need_dw=bool(need_dw),
+        need_db=eff_need_db,
     )
     dweight = dw_f32.to(weight.dtype) if need_dw else None
     dbias = db_f32.to(bias.dtype) if eff_need_db else None
-    return dweight, dbias
+    return ConvNormBwdE5m2Result(dweight=dweight, dbias=dbias)
 
 
 # =============================================================================
@@ -1054,35 +875,35 @@ def run_cuda_rmsnorm_gate_lowrank_bwd(
     accum_wgrad_inplace: bool = False,
     accum_bgrad_inplace: bool = False,
     g_split: int = 16,
-) -> Tuple[Any, Optional[Any], Optional[Any], Optional[Any], Optional[Any]]:
+) -> RmsnormGateLowrankBwdResult:
     """Run pure CUDA M2 5-in-1 ``rmsnorm_gate_lowrank_bwd``."""
     ext = load_gdn2_cuda_ext()
     do_core, dg0_res, d_nw_res, dg_w_res, dg_b_res = ext.rmsnorm_gate_lowrank_bwd(
-        do_tensor,
-        o_pre,
-        g0,
-        gw,
-        gb,
-        norm_weight,
-        rstd,
-        dg0_out,
-        d_norm_weight_out,
-        dg_w_out,
-        dg_b_out,
-        bool(need_dg0),
-        bool(need_nw),
-        bool(need_dgw),
-        bool(need_dgb),
-        bool(accum_wgrad_inplace),
-        bool(accum_bgrad_inplace),
-        int(g_split),
+        do_tensor=do_tensor,
+        o_pre=o_pre,
+        g0=g0,
+        gw=gw,
+        gb=gb,
+        norm_weight=norm_weight,
+        rstd=rstd,
+        dg0_out=dg0_out,
+        d_norm_weight_out=d_norm_weight_out,
+        dg_w_out=dg_w_out,
+        dg_b_out=dg_b_out,
+        need_dg0=bool(need_dg0),
+        need_nw=bool(need_nw),
+        need_dgw=bool(need_dgw),
+        need_dgb=bool(need_dgb),
+        accum_wgrad_inplace=bool(accum_wgrad_inplace),
+        accum_bgrad_inplace=bool(accum_bgrad_inplace),
+        g_split=int(g_split),
     )
-    return (
-        do_core,
-        dg0_res if need_dg0 else None,
-        d_nw_res if need_nw else None,
-        dg_w_res if need_dgw else None,
-        dg_b_res if need_dgb else None,
+    return RmsnormGateLowrankBwdResult(
+        do_core=do_core,
+        dg0=dg0_res if need_dg0 else None,
+        d_norm_weight=d_nw_res if need_nw else None,
+        dg_w=dg_w_res if need_dgw else None,
+        dg_b=dg_b_res if need_dgb else None,
     )
 
 
@@ -1255,7 +1076,7 @@ def run_cuda_conv_lowrank_intra_wy_fwd(
     save_qkv: bool = False,
     store_akk: bool = False,
     save_b_guarded: bool = False,
-) -> tuple[Any, Optional[Any], Any, Any, Any, Any, Any, Optional[Any], Optional[Any], Optional[Any], Optional[Any]]:
+) -> ConvLowrankIntraWyFwdResult:
     """Run pure CUDA M3a 4-in-1 ``conv_lowrank_intra_wy_fwd``."""
     ext = load_gdn2_cuda_ext()
     K = int(head_k_dim)
@@ -1273,48 +1094,48 @@ def run_cuda_conv_lowrank_intra_wy_fwd(
         v_out,
         b_guarded_out,
     ) = ext.conv_lowrank_intra_wy_fwd(
-        qkv_raw,
-        conv_prefix,
-        conv_weight,
-        conv_bias,
-        f0,
-        fw,
-        b0,
-        bw,
-        w0,
-        ww,
-        A_log,
-        dt_bias,
-        int(num_heads),
-        int(num_v_heads),
-        K,
-        int(head_v_dim),
-        float(eps),
-        eff_scale,
-        bool(use_lower_bound),
-        float(lower_bound),
-        float(b_scale),
-        bool(use_bw_sigmoid),
-        bool(use_w_sigmoid),
-        bool(beta_guard),
-        float(beta_guard_margin),
-        bool(beta_guard_b_is_logits),
-        bool(save_qkv),
-        bool(store_akk),
-        bool(save_b_guarded),
+        qkv_raw=qkv_raw,
+        conv_prefix=conv_prefix,
+        conv_weight=conv_weight,
+        conv_bias=conv_bias,
+        f0=f0,
+        fw=fw,
+        b0=b0,
+        bw=bw,
+        w0=w0,
+        ww=ww,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        num_heads=int(num_heads),
+        num_v_heads=int(num_v_heads),
+        head_k_dim=K,
+        head_v_dim=int(head_v_dim),
+        eps=float(eps),
+        scale=eff_scale,
+        use_lower_bound=bool(use_lower_bound),
+        lower_bound=float(lower_bound),
+        b_scale=float(b_scale),
+        use_bw_sigmoid=bool(use_bw_sigmoid),
+        use_w_sigmoid=bool(use_w_sigmoid),
+        beta_guard=bool(beta_guard),
+        beta_guard_margin=float(beta_guard_margin),
+        beta_guard_b_is_logits=bool(beta_guard_b_is_logits),
+        save_qkv=bool(save_qkv),
+        store_akk=bool(store_akk),
+        save_b_guarded=bool(save_b_guarded),
     )
-    return (
-        Aqk_out,
-        Akk_out if store_akk else None,
-        w_wy_out,
-        u_wy_out,
-        qg_out,
-        kg_out,
-        g_last_out,
-        q_out if save_qkv else None,
-        k_out if save_qkv else None,
-        v_out if save_qkv else None,
-        b_guarded_out if (beta_guard and save_b_guarded) else None,
+    return ConvLowrankIntraWyFwdResult(
+        Aqk=Aqk_out,
+        Akk=Akk_out if store_akk else None,
+        w_wy=w_wy_out,
+        u_wy=u_wy_out,
+        qg=qg_out,
+        kg=kg_out,
+        g_last=g_last_out,
+        q=q_out if save_qkv else None,
+        k=k_out if save_qkv else None,
+        v=v_out if save_qkv else None,
+        b_guarded=b_guarded_out if (beta_guard and save_b_guarded) else None,
     )
 
 
@@ -1400,26 +1221,31 @@ def run_cuda_recompute_gate_wy(
     b_scale: float = 1.0,
     use_bw_sigmoid: bool = True,
     use_w_sigmoid: bool = True,
-) -> tuple[Any, Any, Any, Any, Any]:
+) -> RecomputeGateWyResult:
     """Run pure CUDA ``recompute_gate_wy`` returning ``(w_wy, u_wy, qg, kg, g_last)``."""
     ext = load_gdn2_cuda_ext()
-    return tuple(
-        ext.recompute_gate_wy(
-            q,
-            k,
-            v,
-            b,
-            w_gate,
-            Akk,
-            g_org,
-            A_log,
-            dt_bias,
-            bool(use_lower_bound),
-            float(lower_bound),
-            float(b_scale),
-            bool(use_bw_sigmoid),
-            bool(use_w_sigmoid),
-        )
+    w_wy, u_wy, qg, kg, g_last = ext.recompute_gate_wy(
+        q=q,
+        k=k,
+        v=v,
+        b=b,
+        w_gate=w_gate,
+        Akk=Akk,
+        g_org=g_org,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        use_lower_bound=bool(use_lower_bound),
+        lower_bound=float(lower_bound),
+        b_scale=float(b_scale),
+        use_bw_sigmoid=bool(use_bw_sigmoid),
+        use_w_sigmoid=bool(use_w_sigmoid),
+    )
+    return RecomputeGateWyResult(
+        w_wy=w_wy,
+        u_wy=u_wy,
+        qg=qg,
+        kg=kg,
+        g_last=g_last,
     )
 
 
@@ -1629,7 +1455,7 @@ def run_cuda_fwd_h_o_rmsnorm(
     store_bf16_y: bool = False,
     store_fp8: bool = False,
     store_fp8_col: bool = False,
-) -> tuple[Optional[Any], Optional[Any], Optional[Any], Optional[Any], Optional[Any], Optional[Any], Optional[Any], Optional[Any], Optional[Any]]:
+) -> FwdHORmsnormResult:
     """Run pure CUDA M4b ``fwd_h_o_rmsnorm``."""
     ext = load_gdn2_cuda_ext()
     K = int(q.shape[-1])
@@ -1645,49 +1471,49 @@ def run_cuda_fwd_h_o_rmsnorm(
         fp8_col_res,
         fp8_amax_res,
     ) = ext.fwd_h_o_rmsnorm(
-        q,
-        k,
-        w,
-        u,
-        gk,
-        bool(gk_is_last_only),
-        A,
-        h0,
-        h_init_cp,
-        fwd_win_len,
-        head_has_weak_fwd,
-        norm_weight,
-        float(norm_eps),
-        out_gate_full,
-        g0,
-        gw,
-        gb,
-        fp8_scale,
-        fp8_amax_in,
-        fp8_out_row_in,
-        fp8_out_col_in,
-        int(num_partitions),
-        eff_scale,
-        bool(save_h),
-        bool(save_v_new),
-        bool(store_ht),
-        bool(ht_is_fp32),
-        bool(save_o_pre),
-        bool(store_rstd),
-        bool(store_bf16_y),
-        bool(store_fp8),
-        bool(store_fp8_col),
+        q=q,
+        k=k,
+        w=w,
+        u=u,
+        gk=gk,
+        gk_is_last_only=bool(gk_is_last_only),
+        A=A,
+        h0=h0,
+        h_init_cp=h_init_cp,
+        fwd_win_len=fwd_win_len,
+        head_has_weak_fwd=head_has_weak_fwd,
+        norm_weight=norm_weight,
+        norm_eps=float(norm_eps),
+        out_gate_full=out_gate_full,
+        g0=g0,
+        gw=gw,
+        gb=gb,
+        fp8_scale=fp8_scale,
+        fp8_amax_in=fp8_amax_in,
+        fp8_out_row_in=fp8_out_row_in,
+        fp8_out_col_in=fp8_out_col_in,
+        num_partitions=int(num_partitions),
+        scale=eff_scale,
+        save_h=bool(save_h),
+        save_v_new=bool(save_v_new),
+        store_ht=bool(store_ht),
+        ht_is_fp32=bool(ht_is_fp32),
+        save_o_pre=bool(save_o_pre),
+        store_rstd=bool(store_rstd),
+        store_bf16_y=bool(store_bf16_y),
+        store_fp8=bool(store_fp8),
+        store_fp8_col=bool(store_fp8_col),
     )
-    return (
-        h_out if save_h else None,
-        v_new_out if save_v_new else None,
-        ht_out if store_ht else None,
-        o_pre_out if save_o_pre else None,
-        rstd_out if store_rstd else None,
-        bf16_y_out if store_bf16_y else None,
-        fp8_row_res if store_fp8 else None,
-        fp8_col_res if (store_fp8 and store_fp8_col) else None,
-        fp8_amax_res if store_fp8 else None,
+    return FwdHORmsnormResult(
+        h=h_out if save_h else None,
+        v_new=v_new_out if save_v_new else None,
+        ht=ht_out if store_ht else None,
+        o_pre=o_pre_out if save_o_pre else None,
+        rstd=rstd_out if store_rstd else None,
+        bf16_y=bf16_y_out if store_bf16_y else None,
+        fp8_row=fp8_row_res if store_fp8 else None,
+        fp8_col=fp8_col_res if (store_fp8 and store_fp8_col) else None,
+        fp8_amax=fp8_amax_res if store_fp8 else None,
     )
 
 
@@ -1846,51 +1672,51 @@ def run_cuda_bwd_cp_fused(
     fuse_bw_sigmoid: bool = True,
     fuse_w_sigmoid: bool = True,
     need_dh0: bool = False,
-) -> tuple[Any, Any, Any, Any, Any, Any, Any, Optional[Any], Optional[Any]]:
+) -> BwdCpFusedResult:
     """Run pure CUDA M1b ``bwd_cp_fused``."""
     ext = load_gdn2_cuda_ext()
     K = int(q.shape[-1])
     eff_scale = float(K**-0.5) if scale is None else float(scale)
     dq, dk, dv_out, db, dw_gate, dg_org, dA_log_f32, dt_bias_f32, dh0 = ext.bwd_cp_fused(
-        qg,
-        kg,
-        w_wy,
-        g_last,
-        bool(gk_is_last_only),
-        Aqk,
-        q,
-        k,
-        v,
-        b,
-        w_gate,
-        g_org,
-        Akk,
-        h,
-        do_tensor,
-        A_log,
-        dt_bias,
-        dh_init_cp,
-        bwd_win_len,
-        head_has_weak_bwd,
-        int(num_partitions),
-        eff_scale,
-        bool(use_lower_bound),
-        float(lower_bound),
-        float(b_scale),
-        bool(fuse_bw_sigmoid),
-        bool(fuse_w_sigmoid),
-        bool(need_dh0),
+        qg=qg,
+        kg=kg,
+        w_wy=w_wy,
+        g_last=g_last,
+        gk_is_last_only=bool(gk_is_last_only),
+        Aqk=Aqk,
+        q=q,
+        k=k,
+        v=v,
+        b=b,
+        w_gate=w_gate,
+        g_org=g_org,
+        Akk=Akk,
+        h=h,
+        do_tensor=do_tensor,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        dh_init_cp=dh_init_cp,
+        bwd_win_len=bwd_win_len,
+        head_has_weak_bwd=head_has_weak_bwd,
+        num_partitions=int(num_partitions),
+        scale=eff_scale,
+        use_lower_bound=bool(use_lower_bound),
+        lower_bound=float(lower_bound),
+        b_scale=float(b_scale),
+        fuse_bw_sigmoid=bool(fuse_bw_sigmoid),
+        fuse_w_sigmoid=bool(fuse_w_sigmoid),
+        need_dh0=bool(need_dh0),
     )
     dA_log = dA_log_f32.to(A_log.dtype).view_as(A_log)
     dt_bias_grad = None if dt_bias is None else dt_bias_f32.to(dt_bias.dtype).view_as(dt_bias)
-    return (
-        dq,
-        dk,
-        dv_out,
-        db,
-        dw_gate,
-        dg_org,
-        dA_log,
-        dt_bias_grad,
-        dh0 if need_dh0 else None,
+    return BwdCpFusedResult(
+        dq=dq,
+        dk=dk,
+        dv=dv_out,
+        db=db,
+        dw_gate=dw_gate,
+        dg_org=dg_org,
+        dA_log=dA_log,
+        dt_bias=dt_bias_grad,
+        dh0=dh0 if need_dh0 else None,
     )

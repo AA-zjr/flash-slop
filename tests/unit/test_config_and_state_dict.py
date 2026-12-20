@@ -1284,3 +1284,208 @@ def test_four_phase_curriculum_conservation_token_quota_resume_and_fail_closed(
             tok, 128, ds_root, pin_memory=False,
             curriculum_phase_weights=((0.0, 0.0, 0.0), (75, 15, 10), (20, 10, 70), (35, 33, 32)),
         )
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_public_api_facade_and_clean_package_exports() -> None:
+    """Verify lazy `speed` top-level facade, zero eager torch import, and clean package `__all__`."""
+    import ast
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    speed_root = repo_root / "speed"
+
+    # 1. `import speed` must be pure-stdlib lazy (never eagerly imports torch).
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "\n".join(
+                [
+                    "import sys, speed",
+                    "assert 'torch' not in sys.modules, 'import speed eagerly imported torch'",
+                    "assert 'GPTConfig' in speed.__all__ and 'GPT' in speed.__all__",
+                    "assert 'create_experiment_tracker' in speed.__all__",
+                    "assert callable(speed.create_experiment_tracker)",
+                    "assert 'torch' not in sys.modules, 'create_experiment_tracker eagerly imported torch'",
+                ]
+            ),
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"Lazy `import speed` check failed:\n{probe.stdout}\n{probe.stderr}"
+
+    import speed
+
+    for name in speed.__all__:
+        assert not name.startswith("_"), f"Private symbol leaked into speed.__all__: {name!r}"
+        assert hasattr(speed, name), f"speed.__all__ symbol {name!r} failed to resolve via __getattr__"
+    with pytest.raises(AttributeError):
+        getattr(speed, "_nonexistent_facade_symbol_xyz")
+
+    # 2. Every non-overlay subpackage `speed/**/__init__.py` `__all__` must contain ZERO `_`-prefixed symbols.
+    checked_inits = 0
+    for init_path in sorted(speed_root.rglob("__init__.py")):
+        rel = init_path.relative_to(speed_root).as_posix()
+        if rel == "__init__.py" or rel.startswith("overlays/"):
+            continue
+        tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "__all__":
+                        checked_inits += 1
+                        assert isinstance(node.value, (ast.List, ast.Tuple))
+                        private_exports = [
+                            elt.value
+                            for elt in node.value.elts
+                            if isinstance(elt, ast.Constant)
+                            and isinstance(elt.value, str)
+                            and elt.value.startswith("_")
+                        ]
+                        assert not private_exports, (
+                            f"Private symbols leaked in speed/{rel} __all__: {private_exports}"
+                        )
+    assert checked_inits >= 8, f"Expected >= 8 subpackage __init__.py __all__ lists, checked {checked_inits}"
+    assert not (speed_root / "src" / ".DS_Store").exists(), "Unexpected macOS .DS_Store under speed/src/"
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_gdn2_cuda_wrapper_architecture_and_named_kwargs_contract() -> None:
+    """Verify shared CUDA loader flags, torch-free helpers, NamedTuple schemas, and 100% named py::arg calls."""
+    import ast
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    from speed.gdn2 import GDN2_SOURCE_FILES
+    from speed.gdn2 import cuda_build, cuda_intracard_cp, cuda_kernels
+
+    repo_root = Path(__file__).resolve().parents[2]
+
+    # 1. Exact NVCC arch flag compatibility (preserves existing build.ninja / .so cache on SM89/90/120).
+    assert cuda_build.arch_nvcc_flags(8, 9) == [
+        "-O3",
+        "-lineinfo",
+        "--expt-relaxed-constexpr",
+        "-gencode=arch=compute_89,code=sm_89",
+    ]
+    assert cuda_build.arch_nvcc_flags(9, 0, extra_sm_flags=("-DGDN2_CUDA_SM={sm}",)) == [
+        "-O3",
+        "-lineinfo",
+        "--expt-relaxed-constexpr",
+        "-DGDN2_CUDA_SM=90",
+        "-gencode=arch=compute_90a,code=sm_90a",
+    ]
+    assert cuda_build.arch_nvcc_flags(12, 0, extra_sm_flags=("-DGDN2_CUDA_SM={sm}",)) == [
+        "-O3",
+        "-lineinfo",
+        "--expt-relaxed-constexpr",
+        "-DGDN2_CUDA_SM=120",
+        "-gencode=arch=compute_120a,code=sm_120a",
+    ]
+    assert cuda_kernels._arch_nvcc_flags(12, 0) == cuda_build.arch_nvcc_flags(
+        12, 0, extra_sm_flags=("-DGDN2_CUDA_SM={sm}",)
+    )
+    assert cuda_intracard_cp._arch_nvcc_flags(12, 0) == cuda_build.arch_nvcc_flags(12, 0)
+
+    # 2. Pure-stdlib import check for cuda_build and cuobjdump (no eager torch import).
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "\n".join(
+                [
+                    "import importlib.util, sys",
+                    "from pathlib import Path",
+                    "for fname in ('cuda_build.py', 'cuobjdump.py'):",
+                    "    p = Path('speed/gdn2') / fname",
+                    "    spec = importlib.util.spec_from_file_location(f'_t_{p.stem}', p)",
+                    "    mod = importlib.util.module_from_spec(spec)",
+                    "    spec.loader.exec_module(mod)",
+                    "assert 'torch' not in sys.modules, 'cuda_build/cuobjdump eagerly imported torch'",
+                ]
+            ),
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"Pure-stdlib check failed:\n{probe.stdout}\n{probe.stderr}"
+
+    # 3. Every `ext.<method>(...)` call across both CUDA wrappers MUST pass 0 positional args (all named kwargs).
+    for rel_path, min_calls in (
+        ("speed/gdn2/cuda_kernels.py", 7),
+        ("speed/gdn2/cuda_intracard_cp.py", 3),
+    ):
+        wrapper_path = repo_root / rel_path
+        tree = ast.parse(wrapper_path.read_text(encoding="utf-8"), filename=str(wrapper_path))
+        ext_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "ext"
+        ]
+        assert len(ext_calls) >= min_calls, f"Expected >= {min_calls} ext calls in {rel_path}, found {len(ext_calls)}"
+        for call in ext_calls:
+            assert len(call.args) == 0, (
+                f"{rel_path}:{call.lineno} ext.{call.func.attr}() uses {len(call.args)} positional arg(s); "
+                "must pass explicit named py::arg kwargs"
+            )
+            assert len(call.keywords) > 0 and all(kw.arg is not None for kw in call.keywords)
+
+    # 4. Typed NamedTuple result classes remain tuple subclasses with expected field schemas.
+    expected_result_types = (
+        (cuda_kernels.ConvNormBwdBf16Result, ("dx", "dweight", "dbias")),
+        (cuda_kernels.ConvNormBwdE5m2Result, ("dweight", "dbias")),
+        (cuda_kernels.RmsnormGateLowrankBwdResult, ("do_core", "dg0", "d_norm_weight", "dg_w", "dg_b")),
+        (
+            cuda_kernels.ConvLowrankIntraWyFwdResult,
+            ("Aqk", "Akk", "w_wy", "u_wy", "qg", "kg", "g_last", "q", "k", "v", "b_guarded"),
+        ),
+        (cuda_kernels.RecomputeGateWyResult, ("w_wy", "u_wy", "qg", "kg", "g_last")),
+        (
+            cuda_kernels.FwdHORmsnormResult,
+            ("h", "v_new", "ht", "o_pre", "rstd", "bf16_y", "fp8_row", "fp8_col", "fp8_amax"),
+        ),
+        (
+            cuda_kernels.BwdCpFusedResult,
+            ("dq", "dk", "dv", "db", "dw_gate", "dg_org", "dA_log", "dt_bias", "dh0"),
+        ),
+        (cuda_intracard_cp.FwdBoundaryStatesResult, ("h_init", "fwd_win", "weak_fwd")),
+        (cuda_intracard_cp.FwdBoundaryStatesWithCacheResult, ("h_init", "fwd_win", "weak_fwd", "cache")),
+        (cuda_intracard_cp.BwdBoundaryStatesResult, ("dh_init", "bwd_win", "weak_bwd")),
+    )
+    for cls, fields in expected_result_types:
+        assert issubclass(cls, tuple), f"{cls.__name__} must be a tuple subclass"
+        assert cls._fields == fields
+
+    # 5. GDN2_SOURCE_FILES manifest & speed.gdn2 public CUDA exports stay in sync with disk.
+    import speed.gdn2 as gdn2_pkg
+
+    for sym in (
+        "GDN2CudaConfig",
+        "GDN2IntraCPCache",
+        "GDN2IntraCPConfig",
+        "get_gdn2_cuda_stats",
+        "get_intracard_cp_stats",
+        "load_gdn2_cuda_ext",
+        "load_gdn2_intracard_cp_ext",
+        "parse_gdn2_cuda_env",
+        "parse_intracard_cp_env",
+    ):
+        assert sym in gdn2_pkg.__all__ and hasattr(gdn2_pkg, sym)
+    assert "speed/gdn2/cuda_build.py" in GDN2_SOURCE_FILES
+    assert "speed/gdn2/cuobjdump.py" in GDN2_SOURCE_FILES
+    for rel_file in GDN2_SOURCE_FILES:
+        assert (repo_root / rel_file).is_file(), f"Missing GDN2_SOURCE_FILES entry on disk: {rel_file}"

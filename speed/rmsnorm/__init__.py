@@ -38,7 +38,6 @@ __all__ = [
     "TE_RMSNORM_BACKEND",
     "TE_RMSNORM_IMPORT_ERROR",
     "USE_TE_RMSNORM",
-    "_RMSNORM_BWD_GROUP_M",
     "can_fuse_add_rmsnorm",
     "fused_add_rmsnorm",
     "fused_rmsnorm",

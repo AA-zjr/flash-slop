@@ -16,8 +16,39 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
-import threading
-from typing import Any
+from typing import Any, NamedTuple
+
+
+def _import_cuda_build() -> Any:
+    """Import ``speed.gdn2.cuda_build`` with standalone fallback on torch-free CPU hosts."""
+    try:
+        from . import cuda_build as _cb
+
+        return _cb
+    except ImportError:
+        import importlib.util
+        import sys
+
+        mod_name = "_speed_gdn2_cuda_build_standalone"
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            cb_path = Path(__file__).resolve().parent / "cuda_build.py"
+            spec = importlib.util.spec_from_file_location(mod_name, cb_path)
+            if spec is None or spec.loader is None:
+                raise
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+        return mod
+
+
+_CUDA_BUILD = _import_cuda_build()
+_INTRACARD_CP_SOURCES: tuple[str, ...] = (
+    "gdn2_intracard_cp.cpp",
+    "gdn2_cp_plan.cu",
+    "gdn2_cp_prepare.cu",
+    "gdn2_cp_merge.cu",
+)
 
 DEFAULT_DECAY_TOL_LOG2: float = -10.0 / math.log(2.0)  # -14.426950408889635 (TOL = e^-10)
 DEFAULT_AUTOCP_MARGIN: float = 0.05
@@ -38,9 +69,40 @@ _STATS: dict[str, int] = {
     "fallback_hits": 0,
 }
 
-_EXT_LOCK = threading.Lock()
-_EXT_MODULE: Any = None
-_EXT_LOAD_ERROR: str | None = None
+_EXT_LOADER = _CUDA_BUILD.CudaExtensionLoader(
+    label="gdn2_intracard_cp CUDA",
+    ext_prefix="gdn2_intracard_cp",
+    src_subdir="gdn2_intracard_cp",
+    sources=_INTRACARD_CP_SOURCES,
+    build_dir_env="GDN2_INTRACARD_CP_BUILD_DIR",
+    min_sm=80,
+    min_sm_label="Intra-Card CP CUDA",
+)
+
+
+class FwdBoundaryStatesResult(NamedTuple):
+    """Typed result of ``prepare_fwd_boundary_states(..., return_cache=False)``."""
+
+    h_init: Any
+    fwd_win: Any
+    weak_fwd: Any
+
+
+class FwdBoundaryStatesWithCacheResult(NamedTuple):
+    """Typed result of ``prepare_fwd_boundary_states(..., return_cache=True)``."""
+
+    h_init: Any
+    fwd_win: Any
+    weak_fwd: Any
+    cache: Any
+
+
+class BwdBoundaryStatesResult(NamedTuple):
+    """Typed result of ``prepare_bwd_boundary_states``."""
+
+    dh_init: Any
+    bwd_win: Any
+    weak_bwd: Any
 
 
 def _tau_matches(a: float, b: float) -> bool:
@@ -494,80 +556,24 @@ def resolve_num_partitions(
 
 
 def _arch_nvcc_flags(major: int, minor: int) -> list[str]:
-    sm = major * 10 + minor
-    if sm >= 120:
-        code = f"sm_{sm}a"
-        arch = f"compute_{sm}a"
-    elif sm == 90:
-        code = "sm_90a"
-        arch = "compute_90a"
-    else:
-        code = f"sm_{sm}"
-        arch = f"compute_{sm}"
-    return [
-        "-O3",
-        "-lineinfo",
-        "--expt-relaxed-constexpr",
-        f"-gencode=arch={arch},code={code}",
-    ]
+    return _CUDA_BUILD.arch_nvcc_flags(major, minor)
+
+
+def get_gdn2_intracard_cp_load_error() -> str | None:
+    return _EXT_LOADER.load_error
 
 
 def load_gdn2_intracard_cp_ext(*, force_rebuild: bool = False) -> Any:
     """Compile (once per arch) and load the CUDA Intra-Card CP extension."""
-    global _EXT_MODULE, _EXT_LOAD_ERROR
-    if _EXT_MODULE is not None and not force_rebuild:
-        return _EXT_MODULE
-
-    with _EXT_LOCK:
-        if _EXT_MODULE is not None and not force_rebuild:
-            return _EXT_MODULE
-        import torch
-        from torch.utils.cpp_extension import load
-
-        if not torch.cuda.is_available():
-            _EXT_LOAD_ERROR = "CUDA device unavailable"
-            raise RuntimeError(_EXT_LOAD_ERROR)
-
-        major, minor = torch.cuda.get_device_capability()
-        if (major * 10 + minor) < 80:
-            _EXT_LOAD_ERROR = f"Intra-Card CP CUDA requires sm_80+, got sm_{major}{minor}"
-            raise RuntimeError(_EXT_LOAD_ERROR)
-
-        repo_root = Path(__file__).resolve().parents[2]
-        src_dir = repo_root / "speed" / "src" / "gdn2_intracard_cp"
-        sources = [
-            str(src_dir / "gdn2_intracard_cp.cpp"),
-            str(src_dir / "gdn2_cp_plan.cu"),
-            str(src_dir / "gdn2_cp_prepare.cu"),
-            str(src_dir / "gdn2_cp_merge.cu"),
-        ]
-        for s in sources:
-            if not Path(s).is_file():
-                _EXT_LOAD_ERROR = f"Missing CUDA source file: {s}"
-                raise RuntimeError(_EXT_LOAD_ERROR)
-
-        cfg_env = parse_intracard_cp_env()
-        base_build_dir = os.environ.get("GDN2_INTRACARD_CP_BUILD_DIR", "").strip() or str(repo_root / "speed" / "build")
-        build_dir = Path(base_build_dir) / f"gdn2_intracard_cp_sm{major}{minor}"
-        build_dir.mkdir(parents=True, exist_ok=True)
-        extra_cuda_cflags = _arch_nvcc_flags(major, minor)
-        if cfg_env.ptxas_verbose:
-            extra_cuda_cflags.append("--ptxas-options=-v")
-
-        try:
-            _EXT_MODULE = load(
-                name=f"gdn2_intracard_cp_sm{major}{minor}_ext",
-                sources=sources,
-                extra_cflags=["-O3"],
-                extra_cuda_cflags=extra_cuda_cflags,
-                build_directory=str(build_dir),
-                verbose=cfg_env.build_verbose,
-            )
-            _EXT_LOAD_ERROR = None
-            return _EXT_MODULE
-        except Exception as exc:
-            _EXT_LOAD_ERROR = f"Failed to build/load gdn2_intracard_cp CUDA extension: {exc}"
-            raise RuntimeError(_EXT_LOAD_ERROR) from exc
+    cached = _EXT_LOADER.cached_module
+    if cached is not None and not force_rebuild:
+        return cached
+    cfg_env = parse_intracard_cp_env()
+    return _EXT_LOADER.load(
+        force_rebuild=force_rebuild,
+        ptxas_verbose=cfg_env.ptxas_verbose,
+        build_verbose=cfg_env.build_verbose,
+    )
 
 
 def evaluate_intracard_cp(
@@ -751,7 +757,7 @@ def prepare_fwd_boundary_states(
     keep_fwd_h_init_in_cache: bool = True,
     initial_state_id: int | None = None,
     use_v2: bool = True,
-) -> tuple[Any, Any, Any] | tuple[Any, Any, Any, GDN2IntraCPCache]:
+) -> FwdBoundaryStatesResult | FwdBoundaryStatesWithCacheResult:
     """Run CUDA Stage 0-2 forward boundary state preparation (+ optional P0 CPCache)."""
     import torch
 
@@ -771,16 +777,16 @@ def prepare_fwd_boundary_states(
         else initial_state.to(torch.float32).contiguous()
     )
     out = ext.prepare_fwd(
-        k_c,
-        w_c,
-        u_c,
-        gk_c,
-        h0_c,
-        int(P),
-        float(tau_log2),
-        bool(gk_is_last_only),
-        bool(skip_strong_in_prepare),
-        bool(compute_bwd_cache),
+        k=k_c,
+        w=w_c,
+        u=u_c,
+        gk=gk_c,
+        initial_state=h0_c,
+        P=int(P),
+        tau_log2=float(tau_log2),
+        gk_is_last_only=bool(gk_is_last_only),
+        skip_strong_in_prepare=bool(skip_strong_in_prepare),
+        compute_bwd_cache=bool(compute_bwd_cache),
         use_v2=bool(use_v2),
     )
     h_init, fwd_win, weak_fwd, m_fwd, bwd_win, weak_bwd = out
@@ -809,8 +815,17 @@ def prepare_fwd_boundary_states(
             has_initial_state=(initial_state is not None),
             initial_state_ptr=h0_ptr,
         )
-        return h_init, fwd_win, weak_fwd, cache
-    return h_init, fwd_win, weak_fwd
+        return FwdBoundaryStatesWithCacheResult(
+            h_init=h_init,
+            fwd_win=fwd_win,
+            weak_fwd=weak_fwd,
+            cache=cache,
+        )
+    return FwdBoundaryStatesResult(
+        h_init=h_init,
+        fwd_win=fwd_win,
+        weak_fwd=weak_fwd,
+    )
 
 
 def prepare_bwd_boundary_states(
@@ -829,7 +844,7 @@ def prepare_bwd_boundary_states(
     skip_strong_in_prepare: bool = False,
     cp_cache: GDN2IntraCPCache | None = None,
     use_v2: bool = True,
-) -> tuple[Any, Any, Any]:
+) -> BwdBoundaryStatesResult:
     """Run CUDA Stage 0-2 backward boundary gradient preparation (+ optional CPCache M_fwd^T reuse)."""
     import torch
 
@@ -881,19 +896,19 @@ def prepare_bwd_boundary_states(
             else cp_cache.weak_bwd.to(torch.uint8).contiguous()
         )
         dh_init, bwd_win, weak_bwd = ext.prepare_bwd(
-            q_c,
-            k_c,
-            w_c,
-            do_c,
-            dv_c,
-            a_c,
-            gk_c,
-            dht_c,
-            float(scale),
-            int(P),
-            float(tau_log2),
-            bool(gk_is_last_only),
-            bool(skip_strong_in_prepare),
+            q=q_c,
+            k=k_c,
+            w=w_c,
+            do_tensor=do_c,
+            dv_tensor=dv_c,
+            a_tensor=a_c,
+            gk=gk_c,
+            dht=dht_c,
+            scale=float(scale),
+            P=int(P),
+            tau_log2=float(tau_log2),
+            gk_is_last_only=bool(gk_is_last_only),
+            skip_strong_in_prepare=bool(skip_strong_in_prepare),
             cached_m_fwd=m_fwd_c,
             cached_bwd_win=bwd_win_c,
             cached_weak_bwd=weak_bwd_c,
@@ -902,19 +917,19 @@ def prepare_bwd_boundary_states(
         record_intracard_cp_stat("cp_cache_bwd_hits")
     else:
         dh_init, bwd_win, weak_bwd = ext.prepare_bwd(
-            q_c,
-            k_c,
-            w_c,
-            do_c,
-            dv_c,
-            a_c,
-            gk_c,
-            dht_c,
-            float(scale),
-            int(P),
-            float(tau_log2),
-            bool(gk_is_last_only),
-            bool(skip_strong_in_prepare),
+            q=q_c,
+            k=k_c,
+            w=w_c,
+            do_tensor=do_c,
+            dv_tensor=dv_c,
+            a_tensor=a_c,
+            gk=gk_c,
+            dht=dht_c,
+            scale=float(scale),
+            P=int(P),
+            tau_log2=float(tau_log2),
+            gk_is_last_only=bool(gk_is_last_only),
+            skip_strong_in_prepare=bool(skip_strong_in_prepare),
             cached_m_fwd=None,
             cached_bwd_win=None,
             cached_weak_bwd=None,
@@ -923,7 +938,11 @@ def prepare_bwd_boundary_states(
         record_intracard_cp_stat("cp_cache_misses")
 
     record_intracard_cp_stat("bwd_hits")
-    return dh_init, bwd_win, weak_bwd
+    return BwdBoundaryStatesResult(
+        dh_init=dh_init,
+        bwd_win=bwd_win,
+        weak_bwd=weak_bwd,
+    )
 
 
 def plan_decay_windows_reference(

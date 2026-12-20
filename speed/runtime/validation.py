@@ -13,7 +13,7 @@ from speed.common import is_kimi_kda_layer
 from speed.fp8 import TE_IMPORT_ERROR, TE_VERSION, USE_TE
 from speed.gdn2.triton.chunk_gdn2 import FLA_PACKAGE_VERSIONS
 from speed.logical_context import LogicalContextGeometry
-from speed.loop2 import _loop_validate_config, format_loop_architecture_summary
+from speed.loop2 import format_loop_architecture_summary, loop_validate_config
 from speed.loss import (
     CUTCE_DENSE_IGNORE,
     CUTCE_FILTER_EPS,
@@ -31,8 +31,8 @@ from speed.loss import (
     validate_loss_backend_config,
 )
 from speed.mla import (
-    _effective_remote_top_m,
-    _hisa_token_prune_active,
+    effective_remote_top_m,
+    hisa_token_prune_active,
     normalize_gated_attention_config,
 )
 from speed.mla.config import validate_hisa_config
@@ -153,7 +153,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         raise RuntimeError(
             "SM120 NVFP4 is removed from main (preserved on git branch 'archive' under archive/nvfp4/; run with TE_FP8=1 or BF16."
         )
-    _loop_validate_config(config, uses_sm120_fp4=False)
+    loop_validate_config(config, uses_sm120_fp4=False)
 
     production_locked_config = (
         int(config.vocab_size_multiple), int(config.vocab_size_requested),
@@ -447,7 +447,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
                 raise RuntimeError("Sparse remote Landmark requires packed Q/K and V head dimensions of 64")
             if bool(config.hisa_enabled):
                 validate_hisa_config(config)
-            effective_top_m = _effective_remote_top_m(
+            effective_top_m = effective_remote_top_m(
                 config.hisa_enabled, config.hisa_block_top_m, remote_top_m
             )
             first_remote_blocks = int(config.block_size) // int(config.landmark_block_size)
@@ -635,7 +635,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         backend=TE_RMSNORM_BACKEND,
         use_te=USE_TE,
     )
-    hisa_prune_active = _hisa_token_prune_active(
+    hisa_prune_active = hisa_token_prune_active(
         config.hisa_enabled,
         config.hisa_block_top_m,
         config.hisa_token_top_k,
@@ -809,6 +809,18 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
         f"🧱 MLA checkpoint: block={bool(getattr(config, 'mla_block_checkpoint', True))} | "
         f"MLA layers={opts.mla_layers}"
     )
+    _rp_summary = getattr(config, "recompute_plan_summary", None)
+    if isinstance(_rp_summary, dict):
+        print(
+            "🧮 Recompute planner: "
+            f"budget={_rp_summary.get('budget_gib')}GiB (frac={_rp_summary.get('budget_frac')}) | "
+            f"est_peak={_rp_summary.get('est_peak_gib')}GiB | "
+            f"gdn2_tiers={_rp_summary.get('trunk_gdn2_tiers')} | "
+            f"outer_save_o={_rp_summary.get('outer_save_o_count')} | "
+            f"mtp={_rp_summary.get('mtp_tier')} | "
+            f"fp8_mlp_outer_ckpt={_rp_summary.get('fp8_mlp_outer_ckpt_count')} | "
+            f"mla_recomp_prefix={_rp_summary.get('mla_recompute_prefix')}"
+        )
     print("🧲 Optimizer fixed: Muon + Lion8bit aux")
     print(f"🧮 Model main weight dtype: {opts.model_dtype_label}")
     print(
