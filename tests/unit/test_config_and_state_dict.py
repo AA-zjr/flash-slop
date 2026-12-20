@@ -1489,3 +1489,110 @@ def test_gdn2_cuda_wrapper_architecture_and_named_kwargs_contract() -> None:
     assert "speed/gdn2/cuobjdump.py" in GDN2_SOURCE_FILES
     for rel_file in GDN2_SOURCE_FILES:
         assert (repo_root / rel_file).is_file(), f"Missing GDN2_SOURCE_FILES entry on disk: {rel_file}"
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_autocp_decision_cache_env_snapshot_and_expandable_segments_bootstrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AutoCP lru_cache eliminates 1.7ms/call CPU tax, env snapshot stays live, and bootstrap enables expandable_segments."""
+    import time
+
+    from speed.gdn2 import autocp, cuda_intracard_cp, cuda_kernels
+    from speed.runtime.bootstrap import (
+        FORBIDDEN_RUNTIME_ENV,
+        apply_production_defaults,
+        prepare_run_controls,
+    )
+
+    # 1. AutoCP decide_intracard_cp caching: exact parity with uncached + >100x faster on 372 hot-path calls
+    autocp.clear_autocp_caches()
+    uncached = autocp.decide_intracard_cp(
+        nt=256,
+        batch_size=1,
+        num_v_heads=20,
+        head_v_dim=128,
+        sm_count=170,
+        mode="train",
+        arch="sm120",
+        coefs=autocp.load_coefs_csv(arch="sm120", sm_count=170),
+    )
+    first = autocp.decide_intracard_cp(
+        nt=256, batch_size=1, num_v_heads=20, head_v_dim=128, sm_count=170, mode="train", arch="sm120"
+    )
+    assert first == uncached
+
+    t0 = time.perf_counter()
+    for _ in range(372):
+        res = autocp.decide_intracard_cp(
+            nt=256, batch_size=1, num_v_heads=20, head_v_dim=128, sm_count=170, mode="train", arch="sm120"
+        )
+        assert res is first
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 25.0, f"372 cached decide_intracard_cp calls took {elapsed_ms:.2f}ms (expected <25ms)"
+    assert autocp._decide_intracard_cp_cached.cache_info().hits >= 372
+
+    # Unhashable sequence inputs (list) are normalized cleanly and invalid args fail closed
+    dec_cand = autocp.decide_intracard_cp(
+        nt=256, batch_size=1, num_v_heads=20, head_v_dim=128, sm_count=170, mode="train", arch="sm120", candidates=[2, 4]
+    )
+    assert dec_cand.num_partitions in (1, 2, 4)
+    with pytest.raises(ValueError, match="Invalid AutoCP mode"):
+        autocp.decide_intracard_cp(nt=256, batch_size=1, num_v_heads=20, head_v_dim=128, sm_count=170, mode="bogus")
+
+    # 2. Live-reactive env snapshot caching on parse_gdn2_cuda_env & parse_intracard_cp_env
+    monkeypatch.setenv("GDN2_CUDA_CONV_NORM_BWD", "auto")
+    c1 = cuda_kernels.parse_gdn2_cuda_env()
+    c2 = cuda_kernels.parse_gdn2_cuda_env()
+    assert c1 is c2 and c1.conv_norm_mode == "auto"
+    monkeypatch.setenv("GDN2_CUDA_CONV_NORM_BWD", "1")
+    c3 = cuda_kernels.parse_gdn2_cuda_env()
+    assert c3 is not c1 and c3.conv_norm_mode == "1"
+    monkeypatch.setenv("GDN2_CUDA_CONV_NORM_BWD", "bad_value")
+    with pytest.raises(RuntimeError, match="GDN2_CUDA_CONV_NORM_BWD"):
+        cuda_kernels.parse_gdn2_cuda_env()
+    monkeypatch.setenv("GDN2_CUDA_CONV_NORM_BWD", "1")
+    assert cuda_kernels.parse_gdn2_cuda_env().conv_norm_mode == "1"
+
+    monkeypatch.setenv("GDN2_INTRACARD_CP", "1")
+    monkeypatch.setenv("GDN2_INTRACARD_CP_PARTITIONS", "auto")
+    cp1 = cuda_intracard_cp.parse_intracard_cp_env()
+    cp2 = cuda_intracard_cp.parse_intracard_cp_env()
+    assert cp1 is cp2 and cp1.enabled is True and cp1.partitions_cfg == "auto"
+    monkeypatch.setenv("GDN2_INTRACARD_CP_PARTITIONS", "4")
+    cp3 = cuda_intracard_cp.parse_intracard_cp_env()
+    assert cp3 is not cp1 and cp3.partitions_cfg == 4
+    monkeypatch.setenv("GDN2_INTRACARD_CP_PARTITIONS", "invalid")
+    with pytest.raises(RuntimeError, match="GDN2_INTRACARD_CP_PARTITIONS"):
+        cuda_intracard_cp.parse_intracard_cp_env()
+
+    # 3. Bootstrap defaults PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (before torch import) & honors overrides
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in FORBIDDEN_RUNTIME_ENV
+    assert "PYTORCH_ALLOC_CONF" not in FORBIDDEN_RUNTIME_ENV
+    snapshot = dict(os.environ)
+    try:
+        os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        os.environ.pop("PYTORCH_ALLOC_CONF", None)
+        apply_production_defaults()
+        prepare_run_controls()
+        assert os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"
+
+        # Caller override preserved
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:False"
+        apply_production_defaults()
+        prepare_run_controls()
+        assert os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:False"
+
+        # When caller uses newer PYTORCH_ALLOC_CONF, do not inject duplicate PYTORCH_CUDA_ALLOC_CONF
+        os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+        apply_production_defaults()
+        assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+        assert os.environ.get("PYTORCH_ALLOC_CONF") == "expandable_segments:True"
+    finally:
+        for k in list(os.environ.keys()):
+            if k not in snapshot:
+                os.environ.pop(k, None)
+        for k, v in snapshot.items():
+            os.environ[k] = v

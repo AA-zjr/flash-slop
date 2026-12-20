@@ -206,8 +206,6 @@ LOCKED_MTP_ENV: dict[str, str] = {
 }
 
 FORBIDDEN_RUNTIME_ENV: set[str] = {
-    "PYTORCH_CUDA_ALLOC_CONF",
-    "PYTORCH_ALLOC_CONF",
     "PYTORCH_NO_CUDA_MEMORY_CACHING",
     "CUDA_LAUNCH_BLOCKING",
     "CUDA_DEVICE_MAX_CONNECTIONS",
@@ -278,6 +276,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
 
     fixed: dict[str, str] = {
         "CUDA_VISIBLE_DEVICES": "0",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "CUDA_GRAPH_MODEL": "0",
         "MICRO_BATCH_SIZE": "1",
         "GRAD_ACCUM_STEPS": "64",
@@ -606,6 +605,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
     fixed.setdefault("STRUCTURED_DATA_PATH", resolve_default_structured_data_path(resolved_root))
 
     caller_overrides = {
+        "PYTORCH_CUDA_ALLOC_CONF",
         "STRUCTURED_DATA_PATH", "TOKENIZER",
         "RAW_DATA_SOURCES", "DATALOADER_NUM_WORKERS", "DATALOADER_PREFETCH_FACTOR",
         "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY", "N_LAYER", "LOOP_STEPS", "LOG_INTERVAL",
@@ -705,6 +705,8 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "KDA_COMPUTE_DTYPE", "KDA_GATE_DTYPE", "KDA_STATE_DTYPE", "KDA_NORM_DTYPE",
     }
     for name, value in fixed.items():
+        if name == "PYTORCH_CUDA_ALLOC_CONF" and os.environ.get("PYTORCH_ALLOC_CONF"):
+            continue
         if name in caller_overrides:
             os.environ.setdefault(name, str(value))
         else:

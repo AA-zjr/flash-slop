@@ -122,6 +122,11 @@ def diagnose_bottlenecks(report: dict[str, Any]) -> list[dict[str, str]]:
         if frag >= 18.0:
             _add("P2", "VRAM_FRAG", f"High PyTorch allocator fragmentation ({frag:.1f}% / {vram.get('allocator_frag_mib')} MiB)",
                  "Consider PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.")
+        astats = vram.get("allocator_stats") or {}
+        retries = int(astats.get("num_alloc_retries_delta", 0) or 0)
+        if retries > 0:
+            _add("P0", "ALLOC_RETRY", f"CUDA allocator triggered {retries} synchronous retry/reclaim storm(s) during timed steps",
+                 f"per_step={astats.get('alloc_retries_per_step')}, seg_alloc={astats.get('segment_alloc_per_step')}, seg_free={astats.get('segment_free_per_step')}, alloc_conf={astats.get('alloc_conf')}.")
 
     # 5) Triton Over-Fusion flags
     tk = report.get("triton_kernels", [])
@@ -404,6 +409,43 @@ def format_report(report: dict[str, Any]) -> str:
             for t in sv.get("top_storages", [])[:6]:
                 lines.append(f"      - shape={str(t['shape']):<28} dtype={t['dtype']:<10} {t['mib']:>8.2f} MiB")
 
+        astats = (vram.get("allocator_stats") or {}) if vram else {}
+        hh = e2e.get("host_health") or {}
+        cuda_apis = cupti.get("cuda_api_summary") or [] if cupti else []
+        idle_gaps = cupti.get("idle_gaps") or {} if cupti else {}
+        if astats or hh or cuda_apis or idle_gaps.get("count_gt_1ms", 0):
+            lines.append("\n  [2D] ALLOCATOR CHURN, CUPTI CPU RUNTIME API, GPU IDLE GAPS & HOST HEALTH:")
+            if astats:
+                lines.append(
+                    f"    Allocator  : conf={astats.get('alloc_conf')} | retries_delta={astats.get('num_alloc_retries_delta')} "
+                    f"(per_step={astats.get('alloc_retries_per_step')}, total={astats.get('num_alloc_retries_total')}) | "
+                    f"seg_alloc={astats.get('segment_alloc_per_step')} seg_free={astats.get('segment_free_per_step')} | "
+                    f"inactive_split_peak={astats.get('inactive_split_bytes_peak_mib')} MiB ({astats.get('inactive_split_count_peak')})"
+                )
+            if hh:
+                mi = hh.get("meminfo_mib") or {}
+                lines.append(
+                    f"    Host/GC    : cpu_bench={hh.get('cpu_microbench_ms')} ms | "
+                    f"cgroup_throttled={hh.get('cgroup_nr_throttled_delta', 'n/a')} ({hh.get('cgroup_throttled_ms_delta', 'n/a')} ms) | "
+                    f"host_cpu_busy={hh.get('host_cpu_busy_pct', 'n/a')}% steal={hh.get('host_cpu_steal_pct', 'n/a')}% | "
+                    f"gc_delta={hh.get('gc_collections_delta')} ({hh.get('gc_pause_ms')} ms) | "
+                    f"ram_avail={mi.get('mem_avail_mib', 'n/a')} MiB mlocked={mi.get('mlocked_mib', 'n/a')} MiB"
+                )
+            if idle_gaps.get("count_gt_1ms", 0) > 0:
+                lines.append(
+                    f"    Idle Gaps  : >1ms={idle_gaps.get('count_gt_1ms')} (>10ms={idle_gaps.get('count_gt_10ms')}), "
+                    f"sum={idle_gaps.get('total_gt_1ms_ms')} ms | Top gaps:"
+                )
+                for g in (idle_gaps.get("top_gaps") or [])[:6]:
+                    lines.append(
+                        f"      - t={g['offset_ms']:>7.1f}ms gap={g['gap_ms']:>7.2f}ms | {g['before_kernel'][:36]} -> {g['after_kernel'][:36]}"
+                    )
+            if cuda_apis:
+                lines.append("    CUDA APIs  : " + " | ".join(
+                    f"{a['name']}={a['total_ms']:.1f}ms({a['calls']}x,max={a['max_us']:.0f}us)"
+                    for a in cuda_apis[:6]
+                ))
+
         if e2e.get("runtime_counters"):
             lines.append(f"  Runtime Counters (Fail-Closed Check): {json.dumps(e2e['runtime_counters'])}")
         for e in e2e.get("errors", []):
@@ -530,6 +572,8 @@ def run_dry_run_check(repo_root: Path) -> int:
     assert abs(parsed["gpu_merged_busy_ms"] - 35.0) < 1e-3  # [10,40]=30ms + [50,55]=5ms = 35ms
     assert abs(parsed["stream_overlap_ratio"] - (45.0 / 35.0)) < 1e-2
     assert parsed["gpu_active_pct"] == 70.0 and parsed["cpu_bubble_pct"] == 30.0
+    assert parsed["cuda_api_summary"] and parsed["cuda_api_summary"][0]["name"] == "cudaLaunchKernel"
+    assert parsed["idle_gaps"]["count_gt_1ms"] == 1 and abs(parsed["idle_gaps"]["top_gaps"][0]["gap_ms"] - 10.0) < 1e-2
 
     # 3) Roofline classifier & kernel categorizer
     assert classify_roofline(eff_tflops=150.0, eff_bw_gbs=500.0, peak_tflops=200.0, peak_bw_gbs=1800.0, ai_flops_per_byte=300.0, med_ms=2.0) == "COMPUTE"

@@ -578,12 +578,167 @@ def _build_e2e_config(
     return cfg, meta
 
 
+def _read_cgroup_cpu_stat() -> dict[str, int]:
+    """Read Linux cgroup v2/v1 CPU throttle counters (best-effort, empty on non-Linux)."""
+    out: dict[str, int] = {}
+    for p in (Path("/sys/fs/cgroup/cpu.stat"), Path("/sys/fs/cgroup/cpu/cpu.stat")):
+        try:
+            if not p.is_file():
+                continue
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1].isdigit():
+                    out[parts[0]] = int(parts[1])
+            if out:
+                return out
+        except Exception:
+            continue
+    return out
+
+
+def _read_proc_cpu_ticks() -> dict[str, int]:
+    """Read Linux /proc/stat aggregate CPU ticks (incl. steal/iowait for shared-host detection)."""
+    try:
+        with open("/proc/stat", "r", encoding="utf-8", errors="ignore") as f:
+            first = f.readline().split()
+        if not first or first[0] != "cpu" or len(first) < 5:
+            return {}
+        names = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
+        return {k: int(first[i + 1]) for i, k in enumerate(names) if i + 1 < len(first)}
+    except Exception:
+        return {}
+
+
+def _read_proc_meminfo_mib() -> dict[str, float]:
+    """Read Linux /proc/meminfo RAM, Swap, and Mlocked (pinned host memory) in MiB."""
+    wanted = {
+        "MemTotal": "mem_total_mib",
+        "MemAvailable": "mem_avail_mib",
+        "SwapTotal": "swap_total_mib",
+        "SwapFree": "swap_free_mib",
+        "Mlocked": "mlocked_mib",
+    }
+    out: dict[str, float] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    key = parts[0].rstrip(":")
+                    if key in wanted and parts[1].isdigit():
+                        out[wanted[key]] = round(int(parts[1]) / 1024.0, 1)
+    except Exception:
+        pass
+    return out
+
+
+def _run_python_cpu_microbench() -> float:
+    """Deterministic ~10-15ms pure-Python CPU loop to detect host CPU throttling/starvation."""
+    t0 = time.perf_counter()
+    acc = 0
+    for i in range(150_000):
+        acc ^= (i * 31) ^ (i >> 3)
+    _ = acc
+    return round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+def _snapshot_cuda_alloc_stats(torch_mod: Any) -> dict[str, Any]:
+    """Read PyTorch CUDA Caching Allocator counters (host-side atomic read, zero GPU sync)."""
+    try:
+        st = torch_mod.cuda.memory_stats()
+    except Exception:
+        return {}
+    return {
+        "num_alloc_retries": int(st.get("num_alloc_retries", 0)),
+        "num_ooms": int(st.get("num_ooms", 0)),
+        "segment_alloc": int(st.get("segment.all.allocated", 0)),
+        "segment_free": int(st.get("segment.all.freed", 0)),
+        "segment_current": int(st.get("segment.all.current", 0)),
+        "alloc_calls": int(st.get("allocation.all.allocated", 0)),
+        "free_calls": int(st.get("allocation.all.freed", 0)),
+        "inactive_split_bytes_peak_mib": round(
+            float(st.get("inactive_split_bytes.all.peak", 0)) / (1024.0 ** 2), 1
+        ),
+        "inactive_split_count_peak": int(st.get("inactive_split.all.peak", 0)),
+        "oversize_allocations_peak": int(st.get("oversize_allocations.peak", 0)),
+        "active_bytes_peak_mib": round(
+            float(st.get("active_bytes.all.peak", 0)) / (1024.0 ** 2), 1
+        ),
+    }
+
+
+def _compute_gpu_idle_gaps(
+    named_intervals: list[tuple[float, float, str]],
+    *,
+    top_n: int = 10,
+) -> dict[str, Any]:
+    """Find largest inter-kernel GPU idle gaps from exact Kineto device timestamps (us)."""
+    if len(named_intervals) < 2:
+        return {
+            "count_gt_1ms": 0,
+            "count_gt_10ms": 0,
+            "total_gt_1ms_ms": 0.0,
+            "top_gaps": [],
+        }
+    ordered = sorted(named_intervals, key=lambda x: (x[0], x[1]))
+    t0 = ordered[0][0]
+    cur_end = ordered[0][1]
+    cur_end_name = ordered[0][2]
+    gaps: list[dict[str, Any]] = []
+    cnt_1ms = 0
+    cnt_10ms = 0
+    tot_1ms_us = 0.0
+    for s_us, e_us, kname in ordered[1:]:
+        if s_us > cur_end:
+            gap_us = s_us - cur_end
+            if gap_us >= 1000.0:
+                cnt_1ms += 1
+                tot_1ms_us += gap_us
+                if gap_us >= 10_000.0:
+                    cnt_10ms += 1
+                gaps.append(
+                    {
+                        "offset_ms": round((cur_end - t0) / 1000.0, 2),
+                        "gap_ms": round(gap_us / 1000.0, 3),
+                        "before_kernel": cur_end_name[:72],
+                        "after_kernel": kname[:72],
+                    }
+                )
+            cur_end = e_us
+            cur_end_name = kname
+        elif e_us > cur_end:
+            cur_end = e_us
+            cur_end_name = kname
+    gaps.sort(key=lambda g: -g["gap_ms"])
+    return {
+        "count_gt_1ms": cnt_1ms,
+        "count_gt_10ms": cnt_10ms,
+        "total_gt_1ms_ms": round(tot_1ms_us / 1000.0, 2),
+        "top_gaps": gaps[:top_n],
+    }
+
+
+def _is_cuda_runtime_api_name(name: str) -> bool:
+    n = name.strip()
+    return (
+        n.startswith("cuda")
+        or n.startswith("cuMem")
+        or n.startswith("cuLaunch")
+        or n.startswith("cuStream")
+        or n.startswith("cuEvent")
+        or n.startswith("cuCtx")
+        or "c10::cuda::CUDACachingAllocator" in n
+    )
+
+
 def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
-    """Extract true GPU busy %, CPU bubble %, overlap gain, category shares & Top-20 kernels."""
+    """Extract true GPU busy %, CPU bubble %, idle gaps, CUDA runtime APIs & Top-20 kernels."""
     intervals: list[tuple[float, float]] = []
+    named_intervals: list[tuple[float, float, str]] = []
     cat_us: dict[str, float] = {}
     cat_calls: dict[str, int] = {}
     kernel_agg: dict[str, dict[str, Any]] = {}
+    cpu_api_agg: dict[str, dict[str, Any]] = {}
     micro_launches = 0
     total_launches = 0
 
@@ -593,6 +748,7 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
         if ev_dur <= 0.0:
             return
         intervals.append((s_us, e_us))
+        named_intervals.append((s_us, e_us, name))
         total_launches += 1
         if ev_dur < 10.0:
             micro_launches += 1
@@ -636,8 +792,7 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
     for ev in kineto_events:
         try:
             dt_obj = ev.device_type() if callable(getattr(ev, "device_type", None)) else getattr(ev, "device_type", "")
-            if "CUDA" not in str(dt_obj).upper():
-                continue
+            dt_str = str(dt_obj).upper()
             if callable(getattr(ev, "start_ns", None)) and callable(getattr(ev, "duration_ns", None)):
                 s_us = float(ev.start_ns()) / 1000.0
                 dur_us = float(ev.duration_ns()) / 1000.0
@@ -650,6 +805,17 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
                 continue
             name_attr = getattr(ev, "name", "<unknown>")
             name = str(name_attr() if callable(name_attr) else name_attr)
+            if "CUDA" not in dt_str:
+                if _is_cuda_runtime_api_name(name):
+                    arec = cpu_api_agg.get(name)
+                    if arec is None:
+                        arec = {"name": name, "calls": 0, "total_us": 0.0, "max_us": 0.0}
+                        cpu_api_agg[name] = arec
+                    arec["calls"] += 1
+                    arec["total_us"] += dur_us
+                    if dur_us > arec["max_us"]:
+                        arec["max_us"] = dur_us
+                continue
             # Skip synthetic PyTorch CPU/multi-stream annotation ranges mis-tagged as CUDA
             if name.startswith("Optimizer.step#"):
                 continue
@@ -755,6 +921,50 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
             "sub50us_calls": int(rec.get("sub50us_calls", 0)),
         })
 
+    # 4) CPU self-time Top-15 + CUDA Runtime/Driver API summary (catches cudaMalloc/cudaFree/sync/launch stalls)
+    cpu_runtime_top: list[dict[str, Any]] = []
+    try:
+        if hasattr(prof, "key_averages"):
+            ka_list = list(prof.key_averages())
+            cpu_rows: list[dict[str, Any]] = []
+            for ka in ka_list:
+                self_cpu_us = float(getattr(ka, "self_cpu_time_total", 0.0) or 0.0)
+                if self_cpu_us <= 0.0:
+                    continue
+                kname = str(getattr(ka, "key", "<unknown>"))
+                calls = int(getattr(ka, "count", 1) or 1)
+                cpu_rows.append(
+                    {
+                        "name": kname[:96],
+                        "calls": calls,
+                        "self_cpu_ms": round(self_cpu_us / 1000.0, 3),
+                        "avg_self_us": round(self_cpu_us / max(1, calls), 1),
+                    }
+                )
+                if not cpu_api_agg and _is_cuda_runtime_api_name(kname):
+                    cpu_api_agg[kname] = {
+                        "name": kname,
+                        "calls": calls,
+                        "total_us": self_cpu_us,
+                        "max_us": self_cpu_us / max(1, calls),
+                    }
+            cpu_rows.sort(key=lambda r: -r["self_cpu_ms"])
+            cpu_runtime_top = cpu_rows[:15]
+    except Exception:
+        cpu_runtime_top = []
+
+    cuda_api_summary = [
+        {
+            "name": rec["name"][:96],
+            "calls": int(rec["calls"]),
+            "total_ms": round(rec["total_us"] / 1000.0, 3),
+            "avg_us": round(rec["total_us"] / max(1, rec["calls"]), 1),
+            "max_us": round(rec["max_us"], 1),
+        }
+        for rec in sorted(cpu_api_agg.values(), key=lambda r: -r["total_us"])[:15]
+    ]
+    idle_gaps = _compute_gpu_idle_gaps(named_intervals, top_n=10)
+
     return {
         "exact_interval_union": exact_intervals,
         "wall_ms": round(wall_us / 1000.0, 3),
@@ -769,6 +979,9 @@ def _parse_cupti_profiler(prof, wall_ms: float) -> dict[str, Any]:
         "categories": categories,
         "top_kernels": top_kernels,
         "all_kernels": all_kernels,
+        "cuda_api_summary": cuda_api_summary,
+        "cpu_runtime_top": cpu_runtime_top,
+        "idle_gaps": idle_gaps,
     }
 
 
@@ -1489,8 +1702,29 @@ def run_e2e_anatomy(
         step_totals_ms: list[float] = []
         bucket_per_step: dict[str, list[float]] = {}
         chunks_per_step: list[list[float]] = []
+        alloc_retries_per_step: list[int] = []
+        segment_alloc_per_step: list[int] = []
+        segment_free_per_step: list[int] = []
+
+        # Host health + allocator churn baseline before timed steps
+        cpu_microbench_ms = _run_python_cpu_microbench()
+        cg_before = _read_cgroup_cpu_stat()
+        proc_before = _read_proc_cpu_ticks()
+        gc_before = [int(g.get("collections", 0)) for g in gc.get_stats()]
+        gc_pause_sec = [0.0]
+        gc_start_t = [0.0]
+
+        def _gc_cb(phase: str, _info: dict[str, Any]) -> None:
+            if phase == "start":
+                gc_start_t[0] = time.perf_counter()
+            elif phase == "stop" and gc_start_t[0] > 0.0:
+                gc_pause_sec[0] += max(0.0, time.perf_counter() - gc_start_t[0])
+                gc_start_t[0] = 0.0
 
         torch_mod.cuda.reset_peak_memory_stats()
+        alloc_before = _snapshot_cuda_alloc_stats(torch_mod)
+        prev_alloc = dict(alloc_before)
+        gc.callbacks.append(_gc_cb)
         nvml.start()
         try:
             for _ in range(max(1, timed_steps)):
@@ -1508,14 +1742,53 @@ def run_e2e_anatomy(
                 for bname, pairs in active_ev_log.items():
                     total_b = sum(float(s.elapsed_time(e)) for s, e in pairs)
                     bucket_per_step.setdefault(bname, []).append(total_b)
+                cur_alloc = _snapshot_cuda_alloc_stats(torch_mod)
+                if cur_alloc and prev_alloc:
+                    alloc_retries_per_step.append(cur_alloc["num_alloc_retries"] - prev_alloc["num_alloc_retries"])
+                    segment_alloc_per_step.append(cur_alloc["segment_alloc"] - prev_alloc["segment_alloc"])
+                    segment_free_per_step.append(cur_alloc["segment_free"] - prev_alloc["segment_free"])
+                prev_alloc = cur_alloc
         finally:
             nvml_summary = nvml.stop()
+            if _gc_cb in gc.callbacks:
+                gc.callbacks.remove(_gc_cb)
             # Restore original methods cleanly before CUPTI so zero Python/Event overhead enters CUPTI!
             for obj, mname, had_attr, orig_val in orig_methods:
                 if had_attr:
                     setattr(obj, mname, orig_val)
                 elif mname in obj.__dict__:
                     delattr(obj, mname)
+
+        alloc_after = _snapshot_cuda_alloc_stats(torch_mod)
+        cg_after = _read_cgroup_cpu_stat()
+        proc_after = _read_proc_cpu_ticks()
+        gc_after = [int(g.get("collections", 0)) for g in gc.get_stats()]
+        meminfo_mib = _read_proc_meminfo_mib()
+
+        host_health: dict[str, Any] = {
+            "cpu_microbench_ms": cpu_microbench_ms,
+            "gc_collections_delta": [a - b for a, b in zip(gc_after, gc_before)],
+            "gc_pause_ms": round(gc_pause_sec[0] * 1000.0, 2),
+            "meminfo_mib": meminfo_mib,
+        }
+        if cg_before and cg_after:
+            host_health["cgroup_nr_throttled_delta"] = cg_after.get("nr_throttled", 0) - cg_before.get("nr_throttled", 0)
+            th_key = "throttled_usec" if "throttled_usec" in cg_after else "throttled_time"
+            th_div = 1000.0 if th_key == "throttled_usec" else 1_000_000.0
+            host_health["cgroup_throttled_ms_delta"] = round(
+                (cg_after.get(th_key, 0) - cg_before.get(th_key, 0)) / th_div, 2
+            )
+            if "usage_usec" in cg_after:
+                host_health["cgroup_cpu_usage_ms_delta"] = round(
+                    (cg_after["usage_usec"] - cg_before.get("usage_usec", 0)) / 1000.0, 2
+                )
+        if proc_before and proc_after:
+            d_ticks = {k: max(0, proc_after.get(k, 0) - proc_before.get(k, 0)) for k in proc_after}
+            tot_t = max(1, sum(d_ticks.values()))
+            host_health["host_cpu_busy_pct"] = round(100.0 * (tot_t - d_ticks.get("idle", 0)) / tot_t, 1)
+            host_health["host_cpu_iowait_pct"] = round(100.0 * d_ticks.get("iowait", 0) / tot_t, 1)
+            host_health["host_cpu_steal_pct"] = round(100.0 * d_ticks.get("steal", 0) / tot_t, 1)
+        res["host_health"] = host_health
 
         peak_alloc_step = torch_mod.cuda.max_memory_allocated()
         peak_reserved_step = torch_mod.cuda.max_memory_reserved()
@@ -1677,6 +1950,46 @@ def run_e2e_anatomy(
             "driver_used_mib": round(float(driver_used_mib), 1) if driver_used_mib is not None else None,
             "driver_overhead_mib": round(driver_overhead_mib, 1) if driver_overhead_mib is not None else None,
             "headroom_mib": round(headroom_mib, 1),
+            "allocator_stats": {
+                "alloc_conf": (
+                    os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+                    or os.environ.get("PYTORCH_ALLOC_CONF")
+                    or "<default>"
+                ),
+                "num_alloc_retries_delta": (
+                    alloc_after["num_alloc_retries"] - alloc_before["num_alloc_retries"]
+                    if alloc_after and alloc_before
+                    else 0
+                ),
+                "num_alloc_retries_total": alloc_after.get("num_alloc_retries", 0),
+                "num_ooms_delta": (
+                    alloc_after["num_ooms"] - alloc_before["num_ooms"]
+                    if alloc_after and alloc_before
+                    else 0
+                ),
+                "segment_alloc_delta": (
+                    alloc_after["segment_alloc"] - alloc_before["segment_alloc"]
+                    if alloc_after and alloc_before
+                    else 0
+                ),
+                "segment_free_delta": (
+                    alloc_after["segment_free"] - alloc_before["segment_free"]
+                    if alloc_after and alloc_before
+                    else 0
+                ),
+                "segment_current": alloc_after.get("segment_current", 0),
+                "alloc_calls_delta": (
+                    alloc_after["alloc_calls"] - alloc_before["alloc_calls"]
+                    if alloc_after and alloc_before
+                    else 0
+                ),
+                "inactive_split_bytes_peak_mib": alloc_after.get("inactive_split_bytes_peak_mib", 0.0),
+                "inactive_split_count_peak": alloc_after.get("inactive_split_count_peak", 0),
+                "oversize_allocations_peak": alloc_after.get("oversize_allocations_peak", 0),
+                "alloc_retries_per_step": alloc_retries_per_step,
+                "segment_alloc_per_step": segment_alloc_per_step,
+                "segment_free_per_step": segment_free_per_step,
+            },
         }
 
         # --- Phase D: Clean Steady-State CUPTI Hardware Anatomy ---
@@ -1685,6 +1998,7 @@ def run_e2e_anatomy(
                 from torch.profiler import ProfilerActivity, profile
 
                 torch_mod.cuda.synchronize()
+                cupti_alloc_before = _snapshot_cuda_alloc_stats(torch_mod)
                 with profile(
                     activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
                     record_shapes=False,
@@ -1695,7 +2009,18 @@ def run_e2e_anatomy(
                     _run_one_step(None, None)
                     torch_mod.cuda.synchronize()
                     wall_ms = (time.perf_counter() - t0) * 1000.0
+                cupti_alloc_after = _snapshot_cuda_alloc_stats(torch_mod)
                 res["cupti"] = _parse_cupti_profiler(prof, wall_ms=wall_ms)
+                if cupti_alloc_before and cupti_alloc_after:
+                    res["cupti"]["alloc_retries_delta"] = (
+                        cupti_alloc_after["num_alloc_retries"] - cupti_alloc_before["num_alloc_retries"]
+                    )
+                    res["cupti"]["segment_alloc_delta"] = (
+                        cupti_alloc_after["segment_alloc"] - cupti_alloc_before["segment_alloc"]
+                    )
+                    res["cupti"]["segment_free_delta"] = (
+                        cupti_alloc_after["segment_free"] - cupti_alloc_before["segment_free"]
+                    )
                 res["projected_32l"] = _compute_projected_32l(res["cupti"])
                 if trace_out:
                     prof.export_chrome_trace(trace_out)

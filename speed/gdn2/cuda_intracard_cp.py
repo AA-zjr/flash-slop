@@ -314,14 +314,38 @@ def record_intracard_cp_stat(key: str, delta: int = 1) -> None:
         _STATS[key] += int(delta)
 
 
+_INTRACARD_CP_ENV_KEYS: tuple[str, ...] = (
+    "GDN2_INTRACARD_CP",
+    "GDN2_REQUIRE_INTRACARD_CP",
+    "GDN2_INTRACARD_CP_PARTITIONS",
+    "GDN2_INTRACARD_CP_DECAY_TOL_LOG2",
+    "GDN2_INTRACARD_CP_CACHE",
+    "GDN2_INTRACARD_CP_REUSE_REPLAY",
+    "GDN2_INTRACARD_CP_AUTOCP_MARGIN",
+    "GDN2_INTRACARD_CP_FORCE",
+    "GDN2_INTRACARD_CP_STAGE3_WARPS",
+    "GDN2_INTRACARD_CP_STAGE3_STAGES",
+    "GDN2_INTRACARD_CP_PTXAS_VERBOSE",
+    "GDN2_INTRACARD_CP_BUILD_VERBOSE",
+)
+_INTRACARD_CP_ENV_CACHE_KEY: tuple[str | None, ...] | None = None
+_INTRACARD_CP_ENV_CACHE_CFG: GDN2IntraCPConfig | None = None
+
+
 def parse_intracard_cp_env() -> GDN2IntraCPConfig:
     """Parse and validate all GDN-2 Intra-Card CP env vars with fail-closed semantics."""
-    raw_en = os.environ.get("GDN2_INTRACARD_CP", "0").strip().lower()
+    global _INTRACARD_CP_ENV_CACHE_KEY, _INTRACARD_CP_ENV_CACHE_CFG
+    env = os.environ
+    cache_key = tuple(env.get(k) for k in _INTRACARD_CP_ENV_KEYS)
+    if cache_key == _INTRACARD_CP_ENV_CACHE_KEY and _INTRACARD_CP_ENV_CACHE_CFG is not None:
+        return _INTRACARD_CP_ENV_CACHE_CFG
+
+    raw_en = (cache_key[0] if cache_key[0] is not None else "0").strip().lower()
     if raw_en not in ("0", "1"):
         raise RuntimeError(f"GDN2_INTRACARD_CP must be 0|1, got {raw_en!r}")
     enabled = raw_en == "1"
 
-    raw_req = os.environ.get("GDN2_REQUIRE_INTRACARD_CP", "0").strip().lower()
+    raw_req = (cache_key[1] if cache_key[1] is not None else "0").strip().lower()
     if raw_req not in ("0", "1"):
         raise RuntimeError(f"GDN2_REQUIRE_INTRACARD_CP must be 0|1, got {raw_req!r}")
     required = raw_req == "1"
@@ -331,7 +355,7 @@ def parse_intracard_cp_env() -> GDN2IntraCPConfig:
             "GDN2_REQUIRE_INTRACARD_CP=1 is incompatible with GDN2_INTRACARD_CP=0"
         )
 
-    raw_p = os.environ.get("GDN2_INTRACARD_CP_PARTITIONS", "auto").strip().lower()
+    raw_p = (cache_key[2] if cache_key[2] is not None else "auto").strip().lower()
     partitions_cfg: str | int
     if raw_p == "auto":
         partitions_cfg = "auto"
@@ -348,8 +372,8 @@ def parse_intracard_cp_env() -> GDN2IntraCPConfig:
             )
         partitions_cfg = p_int
 
-    raw_tol = os.environ.get(
-        "GDN2_INTRACARD_CP_DECAY_TOL_LOG2", f"{DEFAULT_DECAY_TOL_LOG2:.6f}"
+    raw_tol = (
+        cache_key[3] if cache_key[3] is not None else f"{DEFAULT_DECAY_TOL_LOG2:.6f}"
     ).strip().lower()
     try:
         tau_log2 = float(raw_tol)
@@ -362,20 +386,20 @@ def parse_intracard_cp_env() -> GDN2IntraCPConfig:
             f"GDN2_INTRACARD_CP_DECAY_TOL_LOG2 must be <= 0.0 or -inf, got {tau_log2!r}"
         )
 
-    raw_cache = os.environ.get("GDN2_INTRACARD_CP_CACHE", "1").strip().lower()
+    raw_cache = (cache_key[4] if cache_key[4] is not None else "1").strip().lower()
     if raw_cache not in ("0", "1"):
         raise RuntimeError(f"GDN2_INTRACARD_CP_CACHE must be 0|1, got {raw_cache!r}")
     cache_enabled = raw_cache == "1"
 
-    raw_reuse_replay = os.environ.get("GDN2_INTRACARD_CP_REUSE_REPLAY", "1").strip().lower()
+    raw_reuse_replay = (cache_key[5] if cache_key[5] is not None else "1").strip().lower()
     if raw_reuse_replay not in ("0", "1"):
         raise RuntimeError(
             f"GDN2_INTRACARD_CP_REUSE_REPLAY must be 0|1, got {raw_reuse_replay!r}"
         )
     reuse_replay = raw_reuse_replay == "1"
 
-    raw_margin = os.environ.get(
-        "GDN2_INTRACARD_CP_AUTOCP_MARGIN", f"{DEFAULT_AUTOCP_MARGIN:.2f}"
+    raw_margin = (
+        cache_key[6] if cache_key[6] is not None else f"{DEFAULT_AUTOCP_MARGIN:.2f}"
     ).strip().lower()
     try:
         autocp_margin = float(raw_margin)
@@ -388,13 +412,13 @@ def parse_intracard_cp_env() -> GDN2IntraCPConfig:
             f"GDN2_INTRACARD_CP_AUTOCP_MARGIN must be a finite float >= 0.0, got {autocp_margin!r}"
         )
 
-    raw_force = os.environ.get("GDN2_INTRACARD_CP_FORCE", "0").strip().lower()
+    raw_force = (cache_key[7] if cache_key[7] is not None else "0").strip().lower()
     if raw_force not in ("0", "1"):
         raise RuntimeError(f"GDN2_INTRACARD_CP_FORCE must be 0|1, got {raw_force!r}")
     force_cp = raw_force == "1"
 
     stage3_warps: int | None = None
-    raw_warps = os.environ.get("GDN2_INTRACARD_CP_STAGE3_WARPS")
+    raw_warps = cache_key[8]
     if raw_warps is not None:
         raw_warps_s = raw_warps.strip()
         try:
@@ -410,7 +434,7 @@ def parse_intracard_cp_env() -> GDN2IntraCPConfig:
         stage3_warps = w_int
 
     stage3_stages: int | None = None
-    raw_stages = os.environ.get("GDN2_INTRACARD_CP_STAGE3_STAGES")
+    raw_stages = cache_key[9]
     if raw_stages is not None:
         raw_stages_s = raw_stages.strip()
         try:
@@ -425,17 +449,17 @@ def parse_intracard_cp_env() -> GDN2IntraCPConfig:
             )
         stage3_stages = s_int
 
-    raw_ptxas = os.environ.get("GDN2_INTRACARD_CP_PTXAS_VERBOSE", "0").strip().lower()
+    raw_ptxas = (cache_key[10] if cache_key[10] is not None else "0").strip().lower()
     if raw_ptxas not in ("0", "1"):
         raise RuntimeError(f"GDN2_INTRACARD_CP_PTXAS_VERBOSE must be 0|1, got {raw_ptxas!r}")
     ptxas_verbose = raw_ptxas == "1"
 
-    raw_bverb = os.environ.get("GDN2_INTRACARD_CP_BUILD_VERBOSE", "0").strip().lower()
+    raw_bverb = (cache_key[11] if cache_key[11] is not None else "0").strip().lower()
     if raw_bverb not in ("0", "1"):
         raise RuntimeError(f"GDN2_INTRACARD_CP_BUILD_VERBOSE must be 0|1, got {raw_bverb!r}")
     build_verbose = raw_bverb == "1"
 
-    return GDN2IntraCPConfig(
+    cfg = GDN2IntraCPConfig(
         enabled=enabled,
         required=required,
         partitions_cfg=partitions_cfg,
@@ -449,6 +473,9 @@ def parse_intracard_cp_env() -> GDN2IntraCPConfig:
         ptxas_verbose=ptxas_verbose,
         build_verbose=build_verbose,
     )
+    _INTRACARD_CP_ENV_CACHE_KEY = cache_key
+    _INTRACARD_CP_ENV_CACHE_CFG = cfg
+    return cfg
 
 
 def validate_intracard_cp_env() -> tuple[bool, bool, str | int, float]:

@@ -1031,6 +1031,63 @@ def predict_latency(
     return total_ms, breakdown, all_measured
 
 
+def clear_autocp_caches() -> None:
+    """Clear memoized AutoCP CSV coefficient and decision caches."""
+    _load_default_coefs_cached.cache_clear()
+    _decide_intracard_cp_cached.cache_clear()
+
+
+@functools.lru_cache(maxsize=256)
+def _decide_intracard_cp_cached(
+    nt: int,
+    batch_size: int,
+    num_v_heads: int,
+    head_v_dim: int,
+    sm_count: int,
+    mode: str,
+    arch: str | None,
+    tile_v_fwd: int,
+    tile_v_recomp: int,
+    tile_v_bwd: int,
+    use_cp_cache: bool,
+    include_recompute_h: bool,
+    skip_strong_in_prepare: bool,
+    warmup_per_head_key: tuple[float, ...] | None,
+    weak_head_frac: float | None,
+    strong_warmup_chunks: int,
+    min_chunks: int,
+    max_partitions: int,
+    margin: float,
+    force_cp: bool,
+    candidates_key: tuple[int, ...] | None,
+) -> GDN2AutoCPDecision:
+    return _decide_intracard_cp_impl(
+        nt=nt,
+        batch_size=batch_size,
+        num_v_heads=num_v_heads,
+        head_v_dim=head_v_dim,
+        sm_count=sm_count,
+        mode=mode,
+        arch=arch,
+        tile_v_fwd=tile_v_fwd,
+        tile_v_recomp=tile_v_recomp,
+        tile_v_bwd=tile_v_bwd,
+        use_cp_cache=use_cp_cache,
+        include_recompute_h=include_recompute_h,
+        skip_strong_in_prepare=skip_strong_in_prepare,
+        warmup_per_head=warmup_per_head_key,
+        weak_head_frac=weak_head_frac,
+        strong_warmup_chunks=strong_warmup_chunks,
+        min_chunks=min_chunks,
+        max_partitions=max_partitions,
+        margin=margin,
+        force_cp=force_cp,
+        candidates=candidates_key,
+        coefs=None,
+        coefs_path=None,
+    )
+
+
 def decide_intracard_cp(
     nt: int,
     batch_size: int,
@@ -1060,24 +1117,106 @@ def decide_intracard_cp(
     """Decide whether to enable GDN-2 Intra-Card CP and select the optimal partition count P."""
     if mode not in VALID_MODES:
         raise ValueError(f"Invalid AutoCP mode {mode!r}; expected one of {VALID_MODES}")
-    margin = float(margin)
-    if math.isnan(margin) or margin < 0.0:
-        raise ValueError(f"margin must be finite and >= 0.0, got {margin!r}")
+    margin_f = float(margin)
+    if math.isnan(margin_f) or margin_f < 0.0:
+        raise ValueError(f"margin must be finite and >= 0.0, got {margin_f!r}")
 
-    nt = int(nt)
-    batch_size = int(batch_size)
-    num_v_heads = int(num_v_heads)
-    head_v_dim = int(head_v_dim)
-    sm_count = int(sm_count)
-    min_chunks = int(min_chunks)
-    max_partitions = int(max_partitions)
+    nt_i = int(nt)
+    bs_i = int(batch_size)
+    hv_i = int(num_v_heads)
+    v_i = int(head_v_dim)
+    sm_i = int(sm_count)
+    min_c_i = int(min_chunks)
+    max_p_i = int(max_partitions)
 
-    if nt < 0:
-        raise ValueError(f"nt must be >= 0, got {nt}")
-    if batch_size < 1 or num_v_heads < 1 or head_v_dim < 1:
+    if nt_i < 0:
+        raise ValueError(f"nt must be >= 0, got {nt_i}")
+    if bs_i < 1 or hv_i < 1 or v_i < 1:
         raise ValueError(
-            f"batch_size, num_v_heads, head_v_dim must be >= 1; got {(batch_size, num_v_heads, head_v_dim)}"
+            f"batch_size, num_v_heads, head_v_dim must be >= 1; got {(bs_i, hv_i, v_i)}"
         )
+
+    if coefs is None and coefs_path is None:
+        warmup_key = None if warmup_per_head is None else tuple(float(x) for x in warmup_per_head)
+        cand_key = None if candidates is None else tuple(int(p) for p in candidates)
+        weak_key = None if weak_head_frac is None else float(weak_head_frac)
+        return _decide_intracard_cp_cached(
+            nt_i,
+            bs_i,
+            hv_i,
+            v_i,
+            sm_i,
+            mode,
+            arch,
+            int(tile_v_fwd),
+            int(tile_v_recomp),
+            int(tile_v_bwd),
+            bool(use_cp_cache),
+            bool(include_recompute_h),
+            bool(skip_strong_in_prepare),
+            warmup_key,
+            weak_key,
+            int(strong_warmup_chunks),
+            min_c_i,
+            max_p_i,
+            margin_f,
+            bool(force_cp),
+            cand_key,
+        )
+
+    return _decide_intracard_cp_impl(
+        nt=nt_i,
+        batch_size=bs_i,
+        num_v_heads=hv_i,
+        head_v_dim=v_i,
+        sm_count=sm_i,
+        mode=mode,
+        arch=arch,
+        tile_v_fwd=int(tile_v_fwd),
+        tile_v_recomp=int(tile_v_recomp),
+        tile_v_bwd=int(tile_v_bwd),
+        use_cp_cache=bool(use_cp_cache),
+        include_recompute_h=bool(include_recompute_h),
+        skip_strong_in_prepare=bool(skip_strong_in_prepare),
+        warmup_per_head=warmup_per_head,
+        weak_head_frac=weak_head_frac,
+        strong_warmup_chunks=int(strong_warmup_chunks),
+        min_chunks=min_c_i,
+        max_partitions=max_p_i,
+        margin=margin_f,
+        force_cp=bool(force_cp),
+        candidates=candidates,
+        coefs=coefs,
+        coefs_path=coefs_path,
+    )
+
+
+def _decide_intracard_cp_impl(
+    *,
+    nt: int,
+    batch_size: int,
+    num_v_heads: int,
+    head_v_dim: int,
+    sm_count: int,
+    mode: str,
+    arch: str | None,
+    tile_v_fwd: int,
+    tile_v_recomp: int,
+    tile_v_bwd: int,
+    use_cp_cache: bool,
+    include_recompute_h: bool,
+    skip_strong_in_prepare: bool,
+    warmup_per_head: Sequence[float] | None,
+    weak_head_frac: float | None,
+    strong_warmup_chunks: int,
+    min_chunks: int,
+    max_partitions: int,
+    margin: float,
+    force_cp: bool,
+    candidates: Sequence[int] | None,
+    coefs: GDN2AutoCPCoefs | None,
+    coefs_path: str | os.PathLike[str] | None,
+) -> GDN2AutoCPDecision:
 
     resolved_coefs = (
         coefs
@@ -1462,6 +1601,7 @@ __all__ = [
     "analytic_prior_coefs",
     "arch_from_compute_capability",
     "build_struct_features",
+    "clear_autocp_caches",
     "coefs_path_for",
     "decide_intracard_cp",
     "fit_autocp_coefs",
