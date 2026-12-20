@@ -36,6 +36,7 @@ from .native import (
     pack_qk_ref,
 )
 from .optimize import install_mla_optimizations, resolve_mla_recompute_prefix
+from .sm120_fp8_attn import get_mla_sm120_fp8_attn_stats
 
 MLA_SOURCE_FILES: tuple[str, ...] = (
     "speed/mla/__init__.py",
@@ -48,6 +49,7 @@ MLA_SOURCE_FILES: tuple[str, ...] = (
     "speed/mla/native.py",
     "speed/mla/optimize.py",
     "speed/mla/remote_router_triton.py",
+    "speed/mla/sm120_fp8_attn.py",
     "speed/mla/ncu_debug.py",
 )
 
@@ -64,6 +66,7 @@ __all__ = [
     "effective_remote_top_m",
     "fused_gate_linear",
     "get_mla_pipeline_stats",
+    "get_mla_sm120_fp8_attn_stats",
     "hisa_token_prune_active",
     "install_mla_optimizations",
     "logical_linear_weight",

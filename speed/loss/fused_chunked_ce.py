@@ -124,6 +124,7 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
                         need_dh=(inline_bwd and need_dh), need_dw=(inline_bwd and need_dw),
                         dgrad_split_acc=ws["dgrad_sacc"], wgrad_split_acc=ws["wgrad_sacc"],
                         reduction=reduction,
+                        sm120_ce=ws.get("sm120_ce"),
                     )
                     _release_fp8_ce_workspace(ws)
                     del ws
@@ -597,6 +598,7 @@ class _FusedChunkedMainMTPCEFunction(torch.autograd.Function):
                     ignore_index=ignore_index, chunk_cap=ws["chunk_cap"], fp8_fwd=fp8_fwd,
                     need_dh=need_dh1, need_dw=need_dw,
                     dgrad_split_acc=ws["dgrad_sacc"], wgrad_split_acc=ws["wgrad_sacc"],
+                    sm120_ce=ws.get("sm120_ce"),
                 )
                 l2, dh2, dw2, inv2, unscale2 = _fp8_run_head_inline(
                     h2, t2, v2_mask, ws["w_fp8"], w_t,
@@ -608,6 +610,7 @@ class _FusedChunkedMainMTPCEFunction(torch.autograd.Function):
                     ignore_index=ignore_index, chunk_cap=ws["chunk_cap"], fp8_fwd=fp8_fwd,
                     need_dh=need_dh2, need_dw=need_dw,
                     dgrad_split_acc=ws["dgrad_sacc"], wgrad_split_acc=ws["wgrad_sacc"],
+                    sm120_ce=ws.get("sm120_ce"),
                 )
                 _release_fp8_ce_workspace(ws)
                 del ws
@@ -823,6 +826,7 @@ class _FusedChunkedMainMTPCombinedCEFunction(torch.autograd.Function):
                     need_dh=need_dh1, need_dw=need_dw,
                     dgrad_split_acc=ws["dgrad_sacc"], wgrad_split_acc=ws["wgrad_sacc"],
                     head_scale=1.0, d_weight_out=None, d_weight_accum_into_existing=False,
+                    sm120_ce=ws.get("sm120_ce"),
                 )
                 l2, dh2, dw_shared, _inv2, _ = _fp8_run_head_inline(
                     h2, t2, v2_mask, ws["w_fp8"], w_t,
@@ -835,6 +839,7 @@ class _FusedChunkedMainMTPCombinedCEFunction(torch.autograd.Function):
                     need_dh=need_dh2, need_dw=need_dw,
                     dgrad_split_acc=ws["dgrad_sacc"], wgrad_split_acc=ws["wgrad_sacc"],
                     head_scale=scale2, d_weight_out=dw_shared, d_weight_accum_into_existing=(dw_shared is not None),
+                    sm120_ce=ws.get("sm120_ce"),
                 )
                 _release_fp8_ce_workspace(ws)
                 del ws

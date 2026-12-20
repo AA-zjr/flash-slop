@@ -37,6 +37,17 @@ from speed.common_wgrad import (
 )
 
 from .runtime import USE_TE, get_te_first_microbatch, is_fp8_runtime_enabled
+from .sm120_gemm import (
+    MODE_F32_CTRL,
+    TILE_96x128_4W_CPASYNC,
+    TILE_96x128_4W_TMA,
+    fp8_sm120_mlp_fc1_silu_quant,
+    fp8_sm120_mlp_fc2_dgrad_dsilu_quant,
+    parse_sm120_fp8_mlp_epilogue_env,
+    record_sm120_fp8_gemm_hit,
+    required_fp8_margin_for_mode,
+    select_sm120_fp8_tile,
+)
 from .te_compat import (
     TE_HELPERS_IMPORT_ERROR as _COMPRESSED_MLP_IMPORT_ERROR,
     TE_HELPERS_OK as _COMPRESSED_MLP_HELPERS_OK,
@@ -68,6 +79,10 @@ _COMPRESSED_MLP_STATS: dict[str, Any] = {
     "bwd_hits": 0,
     "wgrad_inplace_hits": 0,
     "wgrad_fallback_hits": 0,
+    "sm120_fc1_fused_hits": 0,
+    "sm120_fc2_dgrad_fused_hits": 0,
+    "sm120_epilogue_fallback_hits": 0,
+    "sm120_epilogue_last_fallback_reason": None,
     "fallback_hits": 0,
     "last_fallback_reason": None,
 }
@@ -78,8 +93,279 @@ def get_compressed_mlp_stats(reset: bool = False) -> dict[str, Any]:
     stats = dict(_COMPRESSED_MLP_STATS)
     if reset:
         for k in list(_COMPRESSED_MLP_STATS):
-            _COMPRESSED_MLP_STATS[k] = None if k == "last_fallback_reason" else 0
+            _COMPRESSED_MLP_STATS[k] = (
+                None if k in ("last_fallback_reason", "sm120_epilogue_last_fallback_reason") else 0
+            )
     return stats
+
+
+def _record_sm120_mlp_epilogue_fallback(reason: str, *, require: bool = False) -> None:
+    _COMPRESSED_MLP_STATS["sm120_epilogue_fallback_hits"] += 1
+    _COMPRESSED_MLP_STATS["sm120_epilogue_last_fallback_reason"] = str(reason)
+    if require:
+        raise RuntimeError(
+            f"SM120_REQUIRE_FP8_MLP_EPILOGUE=1 but SM120 fused MLP epilogue was bypassed: {reason}"
+        )
+
+
+def _try_sm120_fc1_silu_quant(
+    ln_out_row: torch.Tensor,
+    ln_scale_inv: torch.Tensor,
+    fc1_w_fp8: Any,
+    fc1_in_dtype: Any,
+    fc2_in_q: Any,
+    recipe: Any,
+    *,
+    act_fp8_row: torch.Tensor,
+    fc1_out_fp8: torch.Tensor | None,
+    fc1_scale: torch.Tensor | None,
+    need_fc1_comp: bool,
+    _tex_mod: Any = None,
+    _device_cc_fn: Any = None,
+    _kernel_fn: Any = None,
+) -> bool:
+    """Attempt fused SM120 FC1 FP8 GEMM + SiLU + quant + block-128 compression (fail-closed)."""
+    if (
+        os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "0"
+        and os.environ.get("SM120_REQUIRE_FP8_MLP_EPILOGUE", "0").strip() == "0"
+    ):
+        return False
+    cfg = parse_sm120_fp8_mlp_epilogue_env()
+    if not cfg.enabled:
+        return False
+
+    tex_mod = _te_tex if _tex_mod is None else _tex_mod
+    e4m3_dt = getattr(getattr(tex_mod, "DType", None), "kFloat8E4M3", None)
+    if e4m3_dt is None:
+        _record_sm120_mlp_epilogue_fallback("missing_te_e4m3_dtype", require=cfg.require)
+        return False
+    w_data = getattr(fc1_w_fp8, "_data", None)
+    w_scale_inv = getattr(fc1_w_fp8, "_scale_inv", None)
+    w_dt = getattr(fc1_w_fp8, "_fp8_dtype", None)
+    if (
+        fc1_in_dtype != e4m3_dt
+        or w_dt != e4m3_dt
+        or getattr(fc2_in_q, "dtype", None) != e4m3_dt
+    ):
+        _record_sm120_mlp_epilogue_fallback("fc1_non_e4m3_operand", require=cfg.require)
+        return False
+    if not isinstance(w_data, torch.Tensor) or not isinstance(w_scale_inv, torch.Tensor):
+        _record_sm120_mlp_epilogue_fallback("fc1_missing_weight_storage", require=cfg.require)
+        return False
+
+    M, C = int(ln_out_row.shape[0]), int(ln_out_row.shape[1])
+    H_mlp, C_w = int(w_data.shape[0]), int(w_data.shape[1])
+    if C != C_w or (C % 64) != 0 or (H_mlp % 128) != 0:
+        _record_sm120_mlp_epilogue_fallback(
+            f"fc1_unaligned_shape(M={M},H={H_mlp},C={C})", require=cfg.require
+        )
+        return False
+    if (
+        not ln_out_row.is_contiguous()
+        or not w_data.is_contiguous()
+        or (ln_out_row.data_ptr() & 15) != 0
+        or (w_data.data_ptr() & 15) != 0
+    ):
+        _record_sm120_mlp_epilogue_fallback("fc1_unaligned_or_noncontig_ptr", require=cfg.require)
+        return False
+
+    cc = (
+        torch.cuda.get_device_capability(ln_out_row.device)
+        if _device_cc_fn is None
+        else _device_cc_fn(ln_out_row.device)
+    )
+    if cc < (12, 0):
+        _record_sm120_mlp_epilogue_fallback(f"fc1_requires_sm120_got_sm{cc[0]}{cc[1]}", require=cfg.require)
+        return False
+
+    if cfg.mode != MODE_F32_CTRL:
+        req_margin = required_fp8_margin_for_mode(cfg.mode)
+        is_delayed = bool(recipe is not None and callable(getattr(recipe, "delayed", None)) and recipe.delayed())
+        obs_margin = int(getattr(recipe, "margin", 0)) if recipe is not None else -1
+        if not is_delayed or obs_margin < req_margin:
+            _record_sm120_mlp_epilogue_fallback(
+                f"fc1_insufficient_fp8_margin(margin={obs_margin},req={req_margin})",
+                require=cfg.require,
+            )
+            return False
+
+    tile_id = select_sm120_fp8_tile(M, H_mlp, C, tile_pref=cfg.tile_pref)
+    if tile_id == TILE_96x128_4W_CPASYNC or (tile_id in (1, 2) and (C % 128) != 0):
+        if cfg.tile_pref == "auto":
+            tile_id = TILE_96x128_4W_TMA
+        else:
+            _record_sm120_mlp_epilogue_fallback(
+                f"fc1_unsupported_tile(tile={tile_id},C={C})", require=cfg.require
+            )
+            return False
+
+    kernel_fn = fp8_sm120_mlp_fc1_silu_quant if _kernel_fn is None else _kernel_fn
+    try:
+        kernel_fn(
+            ln_out_row,
+            w_data,
+            ln_scale_inv,
+            w_scale_inv,
+            fc2_in_q.scale,
+            fc2_in_q.amax,
+            act_e4m3_out=act_fp8_row,
+            fc1_e4m3_out=fc1_out_fp8 if need_fc1_comp else None,
+            fc1_scale_out=fc1_scale if need_fc1_comp else None,
+            mode=cfg.mode,
+            tile=tile_id,
+            save_fc1_comp=bool(need_fc1_comp),
+        )
+    except Exception as exc:
+        _record_sm120_mlp_epilogue_fallback(
+            f"fc1_kernel_exec_failed:{type(exc).__name__}:{exc}", require=cfg.require
+        )
+        return False
+
+    _COMPRESSED_MLP_STATS["sm120_fc1_fused_hits"] += 1
+    record_sm120_fp8_gemm_hit("TN", tile_id, tag="mlp_fc1_silu_hits")
+    return True
+
+
+def _try_sm120_fc2_dgrad_dsilu_quant(
+    dy_fp8: Any,
+    fc2_w_fp8: Any,
+    fc1_out_fp8: torch.Tensor | None,
+    fc1_scale: torch.Tensor | None,
+    fc2_in_scale: torch.Tensor,
+    fc1_go_scale: torch.Tensor,
+    fc1_go_amax: torch.Tensor,
+    recipe: Any,
+    *,
+    act_col: torch.Tensor | None,
+    dfc1_row: torch.Tensor | None,
+    dfc1_col: torch.Tensor | None,
+    dfc1_is_e5m2: bool,
+    _tex_mod: Any = None,
+    _device_cc_fn: Any = None,
+    _kernel_fn: Any = None,
+) -> bool:
+    """Attempt fused SM120 FC2 dgrad FP8 GEMM + block-128 dSiLU + act_col + dfc1 row/col."""
+    if (
+        os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "0"
+        and os.environ.get("SM120_REQUIRE_FP8_MLP_EPILOGUE", "0").strip() == "0"
+    ):
+        return False
+    cfg = parse_sm120_fp8_mlp_epilogue_env()
+    if not cfg.enabled:
+        return False
+
+    tex_mod = _te_tex if _tex_mod is None else _tex_mod
+    e4m3_dt = getattr(getattr(tex_mod, "DType", None), "kFloat8E4M3", None)
+    e5m2_dt = getattr(getattr(tex_mod, "DType", None), "kFloat8E5M2", None)
+    if e4m3_dt is None:
+        _record_sm120_mlp_epilogue_fallback("missing_te_e4m3_dtype", require=cfg.require)
+        return False
+    if fc1_out_fp8 is None or fc1_scale is None:
+        _record_sm120_mlp_epilogue_fallback("fc2_missing_saved_fc1_comp", require=cfg.require)
+        return False
+    if bool(getattr(fc2_w_fp8, "_transpose_invalid", False)):
+        _record_sm120_mlp_epilogue_fallback("fc2_weight_transpose_invalid", require=cfg.require)
+        return False
+
+    dy_data = getattr(dy_fp8, "_data", None)
+    dy_scale_inv = getattr(dy_fp8, "_scale_inv", None)
+    dy_dt = getattr(dy_fp8, "_fp8_dtype", None)
+    w_t_data = getattr(fc2_w_fp8, "_transpose", None)
+    w_scale_inv = getattr(fc2_w_fp8, "_scale_inv", None)
+    w_dt = getattr(fc2_w_fp8, "_fp8_dtype", None)
+
+    if w_dt != e4m3_dt or dy_dt not in (e4m3_dt, e5m2_dt):
+        _record_sm120_mlp_epilogue_fallback("fc2_unsupported_fp8_dtype", require=cfg.require)
+        return False
+    if (
+        not isinstance(dy_data, torch.Tensor)
+        or not isinstance(w_t_data, torch.Tensor)
+        or not isinstance(dy_scale_inv, torch.Tensor)
+        or not isinstance(w_scale_inv, torch.Tensor)
+    ):
+        _record_sm120_mlp_epilogue_fallback("fc2_missing_fp8_storage", require=cfg.require)
+        return False
+
+    if dy_data.ndim > 2 and dy_data.is_contiguous():
+        dy_data = dy_data.view(-1, dy_data.shape[-1])
+    M, C = int(dy_data.shape[0]), int(dy_data.shape[1])
+    H_mlp, C_w = int(w_t_data.shape[0]), int(w_t_data.shape[1])
+    if C != C_w or (C % 64) != 0 or (H_mlp % 128) != 0:
+        _record_sm120_mlp_epilogue_fallback(
+            f"fc2_unaligned_shape(M={M},H={H_mlp},C={C})", require=cfg.require
+        )
+        return False
+    if (
+        not dy_data.is_contiguous()
+        or not w_t_data.is_contiguous()
+        or (dy_data.data_ptr() & 15) != 0
+        or (w_t_data.data_ptr() & 15) != 0
+    ):
+        _record_sm120_mlp_epilogue_fallback("fc2_unaligned_or_noncontig_ptr", require=cfg.require)
+        return False
+
+    cc = (
+        torch.cuda.get_device_capability(dy_data.device)
+        if _device_cc_fn is None
+        else _device_cc_fn(dy_data.device)
+    )
+    if cc < (12, 0):
+        _record_sm120_mlp_epilogue_fallback(f"fc2_requires_sm120_got_sm{cc[0]}{cc[1]}", require=cfg.require)
+        return False
+
+    a_e5m2 = bool(e5m2_dt is not None and dy_dt == e5m2_dt)
+    # Under TE HYBRID (E5M2 dy), force FP32 MMA accumulation so high-magnitude E5M2 grads never overflow FP16.
+    eff_mode = MODE_F32_CTRL if a_e5m2 else cfg.mode
+    if eff_mode != MODE_F32_CTRL:
+        req_margin = required_fp8_margin_for_mode(eff_mode)
+        is_delayed = bool(recipe is not None and callable(getattr(recipe, "delayed", None)) and recipe.delayed())
+        obs_margin = int(getattr(recipe, "margin", 0)) if recipe is not None else -1
+        if not is_delayed or obs_margin < req_margin:
+            _record_sm120_mlp_epilogue_fallback(
+                f"fc2_insufficient_fp8_margin(margin={obs_margin},req={req_margin})",
+                require=cfg.require,
+            )
+            return False
+
+    tile_id = select_sm120_fp8_tile(M, H_mlp, C, tile_pref=cfg.tile_pref)
+    if tile_id == TILE_96x128_4W_CPASYNC or (tile_id in (1, 2) and (C % 128) != 0):
+        if cfg.tile_pref == "auto":
+            tile_id = TILE_96x128_4W_TMA
+        else:
+            _record_sm120_mlp_epilogue_fallback(
+                f"fc2_unsupported_tile(tile={tile_id},C={C})", require=cfg.require
+            )
+            return False
+
+    kernel_fn = fp8_sm120_mlp_fc2_dgrad_dsilu_quant if _kernel_fn is None else _kernel_fn
+    try:
+        kernel_fn(
+            dy_data,
+            w_t_data,
+            dy_scale_inv,
+            w_scale_inv,
+            fc1_out_fp8,
+            fc1_scale,
+            fc2_in_scale=fc2_in_scale if act_col is not None else None,
+            fc1_go_scale=fc1_go_scale if (dfc1_row is not None or dfc1_col is not None) else None,
+            fc1_go_amax=fc1_go_amax if (dfc1_row is not None or dfc1_col is not None) else None,
+            act_col_out=act_col,
+            dfc1_row_out=dfc1_row,
+            dfc1_col_out=dfc1_col,
+            mode=eff_mode,
+            tile=tile_id,
+            a_e5m2=a_e5m2,
+            dfc1_is_e5m2=bool(dfc1_is_e5m2),
+        )
+    except Exception as exc:
+        _record_sm120_mlp_epilogue_fallback(
+            f"fc2_kernel_exec_failed:{type(exc).__name__}:{exc}", require=cfg.require
+        )
+        return False
+
+    _COMPRESSED_MLP_STATS["sm120_fc2_dgrad_fused_hits"] += 1
+    record_sm120_fp8_gemm_hit("NN", tile_id, e5m2=a_e5m2, tag="mlp_fc2_dsilu_hits")
+    return True
 
 
 def record_compressed_mlp_fallback(reason: str) -> None:
@@ -589,15 +875,6 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
             )
             if v2_on:
                 _WAVE20_BW_STATS["mlp_k1_grouped_hits"] += 1
-            ln_out_fp8 = _wrap_fp8_storage(ln_out_row, None, fc1_in_q, ln_scale_inv, fc1_in_q.dtype)
-
-            fc1_out, *_ = _te_general_gemm(
-                fc1_w_fp8,
-                ln_out_fp8,
-                out_dtype=activation_dtype,
-                use_split_accumulator=fprop_split_acc,
-            )
-
             need_fc1_comp = bool(is_grad_enabled and (needs_dgrad_input or fc1_weight.requires_grad or fc2_weight.requires_grad))
             if need_fc1_comp:
                 fc1_out_fp8 = torch.empty((M, H_mlp), device=x.device, dtype=torch.float8_e4m3fn)
@@ -608,27 +885,47 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
             act_fp8_row = torch.empty((M, H_mlp), device=x.device, dtype=torch.float8_e4m3fn)
             fc2_in_scale_inv = torch.reciprocal(fc2_in_q.scale)
 
-            BM2 = 16
-            k2_group_m = 1
-            _compressed_mlp_silu_quant_fwd_kernel[(triton.cdiv(M, BM2 * k2_group_m), N_BLK)](
-                fc1_out,
-                fc2_in_q.scale,
-                fc2_in_q.amax.view(torch.int32),
-                fc1_out_fp8,
-                fc1_scale,
-                act_fp8_row,
-                M,
-                N=H_mlp,
-                BM=BM2,
-                BN=128,
-                GROUP_M=k2_group_m,
-                SAVE_FC1_COMP=need_fc1_comp,
-                USE_CG_AMAX=v2_on,
-                num_warps=4,
+            fused_fc1_done = _try_sm120_fc1_silu_quant(
+                ln_out_row,
+                ln_scale_inv,
+                fc1_w_fp8,
+                fc1_in_q.dtype,
+                fc2_in_q,
+                recipe,
+                act_fp8_row=act_fp8_row,
+                fc1_out_fp8=fc1_out_fp8,
+                fc1_scale=fc1_scale,
+                need_fc1_comp=need_fc1_comp,
             )
-            if v2_on:
-                _WAVE20_BW_STATS["mlp_k2_grouped_hits"] += 1
-            del fc1_out
+            if not fused_fc1_done:
+                ln_out_fp8 = _wrap_fp8_storage(ln_out_row, None, fc1_in_q, ln_scale_inv, fc1_in_q.dtype)
+                fc1_out, *_ = _te_general_gemm(
+                    fc1_w_fp8,
+                    ln_out_fp8,
+                    out_dtype=activation_dtype,
+                    use_split_accumulator=fprop_split_acc,
+                )
+                BM2 = 16
+                k2_group_m = 1
+                _compressed_mlp_silu_quant_fwd_kernel[(triton.cdiv(M, BM2 * k2_group_m), N_BLK)](
+                    fc1_out,
+                    fc2_in_q.scale,
+                    fc2_in_q.amax.view(torch.int32),
+                    fc1_out_fp8,
+                    fc1_scale,
+                    act_fp8_row,
+                    M,
+                    N=H_mlp,
+                    BM=BM2,
+                    BN=128,
+                    GROUP_M=k2_group_m,
+                    SAVE_FC1_COMP=need_fc1_comp,
+                    USE_CG_AMAX=v2_on,
+                    num_warps=4,
+                )
+                if v2_on:
+                    _WAVE20_BW_STATS["mlp_k2_grouped_hits"] += 1
+                del fc1_out
 
             act_fp8_wrap = _wrap_fp8_storage(act_fp8_row, None, fc2_in_q, fc2_in_scale_inv, fc2_in_q.dtype)
             if fuse_res_out:
@@ -754,22 +1051,8 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
             ctx.fc2_go_q.set_usage(rowwise=True, columnwise=ctx.req_fc2_w)
             dy_fp8 = ctx.fc2_go_q(dy_2d)
 
-            # 1) FC2 dgrad -> dact
+            # 1+2) FC2 dgrad + K3 (dequant fc1_e4m3 + recompute SiLU & dSiLU -> act_col + dfc1 row/col)
             need_dact = bool(ctx.needs_dgrad_input or ctx.req_fc1_w or ctx.req_fc2_w)
-            dact = None
-            if need_dact:
-                dy_fp8.update_usage(rowwise_usage=True)
-                fc2_w_fp8.update_usage(columnwise_usage=True)
-                dact, *_ = _te_general_gemm(
-                    fc2_w_fp8,
-                    dy_fp8,
-                    layout="NN",
-                    grad=True,
-                    out_dtype=act_dtype,
-                    use_split_accumulator=dgrad_split_acc,
-                )
-
-            # 2) K3: dequant fc1_e4m3 + recompute SiLU & dSiLU -> act_col + dfc1 row/col
             dfc1_is_e5m2 = (ctx.fc1_go_q.dtype == _te_tex.DType.kFloat8E5M2)
             dfc1_torch_dt = torch.float8_e5m2 if dfc1_is_e5m2 else torch.float8_e4m3fn
             dfc1_max = 57344.0 if dfc1_is_e5m2 else 448.0
@@ -799,38 +1082,62 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
 
             v2_on = _fp8_mlp_bw_v2_enabled()
             if need_dact and (ctx.req_fc2_w or need_dfc1_row or need_dfc1_col):
-                if v2_on:
-                    k3_bm, k3_bn, k3_warps = 32, 128, 8
-                else:
-                    k3_bm, k3_bn, k3_warps = 32, 128, 4
-                _compressed_mlp_dsilu_recomp_bwd_kernel[
-                    (triton.cdiv(M, k3_bm), triton.cdiv(H_mlp, k3_bn))
-                ](
-                    dact,
+                dy_fp8.update_usage(rowwise_usage=True)
+                fc2_w_fp8.update_usage(columnwise_usage=True)
+                fused_fc2_done = _try_sm120_fc2_dgrad_dsilu_quant(
+                    dy_fp8,
+                    fc2_w_fp8,
                     fc1_out_fp8,
                     fc1_scale,
                     fc2_in_scale,
                     fc1_go_scale,
-                    ctx.fc1_go_q.amax.view(torch.int32),
-                    act_col,
-                    dfc1_row,
-                    dfc1_col,
-                    M,
-                    N=H_mlp,
-                    BM=k3_bm,
-                    BN=k3_bn,
-                    DFC1_MAX_VAL=dfc1_max,
-                    COMPUTE_ACT_COL=ctx.req_fc2_w,
-                    COMPUTE_DFC1_ROW=need_dfc1_row,
-                    COMPUTE_DFC1_COL=need_dfc1_col,
-                    USE_CG_AMAX=v2_on,
-                    num_warps=k3_warps,
-                    num_stages=1,
+                    ctx.fc1_go_q.amax,
+                    recipe,
+                    act_col=act_col if ctx.req_fc2_w else None,
+                    dfc1_row=dfc1_row if need_dfc1_row else None,
+                    dfc1_col=dfc1_col if need_dfc1_col else None,
+                    dfc1_is_e5m2=dfc1_is_e5m2,
                 )
-                if v2_on:
-                    _WAVE20_BW_STATS["mlp_k3_coalesced64_hits"] += 1
-            if dact is not None:
-                del dact
+                if not fused_fc2_done:
+                    dact, *_ = _te_general_gemm(
+                        fc2_w_fp8,
+                        dy_fp8,
+                        layout="NN",
+                        grad=True,
+                        out_dtype=act_dtype,
+                        use_split_accumulator=dgrad_split_acc,
+                    )
+                    if v2_on:
+                        k3_bm, k3_bn, k3_warps = 32, 128, 8
+                    else:
+                        k3_bm, k3_bn, k3_warps = 32, 128, 4
+                    _compressed_mlp_dsilu_recomp_bwd_kernel[
+                        (triton.cdiv(M, k3_bm), triton.cdiv(H_mlp, k3_bn))
+                    ](
+                        dact,
+                        fc1_out_fp8,
+                        fc1_scale,
+                        fc2_in_scale,
+                        fc1_go_scale,
+                        ctx.fc1_go_q.amax.view(torch.int32),
+                        act_col,
+                        dfc1_row,
+                        dfc1_col,
+                        M,
+                        N=H_mlp,
+                        BM=k3_bm,
+                        BN=k3_bn,
+                        DFC1_MAX_VAL=dfc1_max,
+                        COMPUTE_ACT_COL=ctx.req_fc2_w,
+                        COMPUTE_DFC1_ROW=need_dfc1_row,
+                        COMPUTE_DFC1_COL=need_dfc1_col,
+                        USE_CG_AMAX=v2_on,
+                        num_warps=k3_warps,
+                        num_stages=1,
+                    )
+                    if v2_on:
+                        _WAVE20_BW_STATS["mlp_k3_coalesced64_hits"] += 1
+                    del dact
 
             # 3) FC2 wgrad (NT) - direct in-place accumulation into fc2_weight.grad when safe
             dw2_ret = None

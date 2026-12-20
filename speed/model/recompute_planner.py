@@ -256,6 +256,7 @@ def plan_fine_grained_recompute_schedule(
     gdn2_skip_core_tier: str | None = None,
     mla_fp8_slim_act: bool = False,
     fp8_mlp_checkpoint: str = "auto",
+    sm120_fp8_mlp_epilogue: bool = False,
 ) -> dict[str, object]:
     """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
 
@@ -379,6 +380,10 @@ def plan_fine_grained_recompute_schedule(
         mla_per_eff_mib = 150.0 if bool(mla_fp8_slim_act) else 215.0
         non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 160) * scale * (1 << 20))
         ws_b = int(1.65 * scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
+    # P1a fused SM120 MLP epilogue eliminates the transient BF16 fc1_out buffer (~160 MiB @ 16K).
+    if bool(sm120_fp8_mlp_epilogue):
+        p1a_ws_save_b = int(4 * b * s_len * int(n_embd) * 2)
+        ws_b = max(0, ws_b - min(ws_b, p1a_ws_save_b))
     extra_loop_mem_b = (
         (loops - 1) * n_lin * (4 * b * int(n_head) * int(head_dim) * head_v_dim)
         if (loops > 1 and int(logical_chunks) > 1)
@@ -760,6 +765,7 @@ def plan_fine_grained_recompute_schedule(
             "mla_fp8_slim_act": bool(mla_fp8_slim_act),
             "extra_ce_scratch_mib": round(max(0, int(extra_ce_scratch_b)) / float(1 << 20), 1),
             "skip_core_tier": bool(skip_core_active),
+            "sm120_fp8_mlp_epilogue": bool(sm120_fp8_mlp_epilogue),
         },
     }
 

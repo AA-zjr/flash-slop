@@ -486,6 +486,7 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                 has_remote=has_remote,
                 top_m=top_m,
                 slim_act=bool(slim_act),
+                active_mask=active_mask if (has_remote and use_active_skip) else None,
             )
 
             # -----------------------------------------------------------------
@@ -710,10 +711,12 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
 
             prefix_k = None
             prefix_v = None
+            bwd_active_mask = None
             if has_remote:
                 if recompute_prefix:
                     active_mask, prefix_c, prefix_r = rem_a, rem_b, rem_c
                     use_active_skip = (prefix_c.size(1) // 64) > int(top_m)
+                    bwd_active_mask = active_mask if use_active_skip else None
                     prefix_k, prefix_v = expand_mla_prefix(
                         prefix_c,
                         prefix_r,
@@ -721,7 +724,7 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                         n_head=H,
                         qk_nope_head_dim=48,
                         v_head_dim=D,
-                        active_block_mask=active_mask if use_active_skip else None,
+                        active_block_mask=bwd_active_mask,
                     )
                 else:
                     prefix_k, prefix_v = rem_a, rem_b
@@ -748,6 +751,26 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
             else:
                 gate_view = gate_slice.view(B, T, 1, D)
                 dgate_view = None
+
+            from .sm120_fp8_attn import parse_mla_sm120_fp8_attn_env
+
+            sm120_bwd_cfg = parse_mla_sm120_fp8_attn_env()
+            emit_do_fp8 = bool(
+                sm120_bwd_cfg.bwd_enabled
+                and out_bshd.is_cuda
+                and torch.cuda.get_device_capability(device) >= (12, 0)
+                and (T % 64) == 0
+                and D == 64
+            )
+            do_fp8_buf = (
+                torch.empty((B, H, T, D), device=device, dtype=torch.uint8) if emit_do_fp8 else None
+            )
+            scale_do_buf = (
+                torch.empty((B * H, T), device=device, dtype=torch.float32) if emit_do_fp8 else None
+            )
+            delta_fp8_buf = (
+                torch.empty((B * H, T), device=device, dtype=torch.float32) if emit_do_fp8 else None
+            )
 
             do_bhtd = torch.empty((B, H, T, D), device=device, dtype=act_dtype)
             dw_o = None
@@ -778,6 +801,10 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                     grad_gate_out=dgate_view,
                     compute_delta=True,
                     fp8_scale=o_in_scale,
+                    do_fp8_out=do_fp8_buf,
+                    scale_do_out=scale_do_buf,
+                    delta_fp8_out=delta_fp8_buf,
+                    do_fp8_max_val=sm120_bwd_cfg.qkv_max_val,
                 )
                 _WAVE24_MLA_STATS["fp8_gate_bwd_col_hits"] += 1
                 _MLA_PIPELINE_STATS["free_do_bhtd_hits"] += 1
@@ -810,6 +837,10 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                     grad_y_out=do_bhtd.transpose(1, 2),
                     grad_gate_out=dgate_view,
                     compute_delta=True,
+                    do_fp8_out=do_fp8_buf,
+                    scale_do_out=scale_do_buf,
+                    delta_fp8_out=delta_fp8_buf,
+                    do_fp8_max_val=sm120_bwd_cfg.qkv_max_val,
                 )
                 _MLA_PIPELINE_STATS["free_do_bhtd_hits"] += 1
                 if dgate_view is None:
@@ -821,7 +852,7 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                 del gated_2d, grad_gated
 
             # -----------------------------------------------------------------
-            # 4-5. Landmark Attention Backward (TileLang fused or split Triton)
+            # 4-5. Landmark Attention Backward (SM120a TMA FP8 or split Triton)
             # -----------------------------------------------------------------
             dq_bshd, dkv_bshd, dkr_partial = _run_mla_attention_bwd(
                 q_bshd,
@@ -840,8 +871,13 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                 scale=scale,
                 has_remote=has_remote,
                 top_m=top_m,
+                out_bshd=out_bshd,
+                active_mask=bwd_active_mask,
+                do_fp8=do_fp8_buf,
+                scale_do=scale_do_buf,
+                delta_fp8=delta_fp8_buf,
             )
-            del do_bhtd, delta_buf
+            del do_bhtd, delta_buf, do_fp8_buf, scale_do_buf, delta_fp8_buf
 
             # -----------------------------------------------------------------
             # 6. q_b_proj & kv_b_proj backward GEMMs (lazy 1-byte E4M3 transpose!)

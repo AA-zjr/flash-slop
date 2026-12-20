@@ -1093,10 +1093,73 @@ def _run_mla_attention_fwd(
     has_remote: bool,
     top_m: int,
     slim_act: bool,
+    active_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     B, T = int(q_bshd.size(0)), int(q_bshd.size(1))
     D = 64
     cc_major = torch.cuda.get_device_capability(q_bshd.device)[0]
+
+    # Optional SM120a TMA FP8 Landmark forward fast path (fail-closed when REQUIRE=1).
+    from .sm120_fp8_attn import (
+        can_use_mla_sm120_fp8_fwd,
+        parse_mla_sm120_fp8_attn_env,
+        record_mla_sm120_fp8_attn_fallback,
+        run_mla_landmark_fwd_sm120_fp8,
+    )
+
+    sm120_cfg = parse_mla_sm120_fp8_attn_env()
+    if sm120_cfg.fwd_enabled:
+        ok, reason = can_use_mla_sm120_fp8_fwd(
+            q_bshd,
+            kv_bshd,
+            qkv_latent,
+            has_remote=has_remote,
+            prefix_k=prefix_k,
+            prefix_v=prefix_v,
+            routes=routes,
+            cfg=sm120_cfg,
+        )
+        if ok:
+            try:
+                out_bshd, lse_buf, _packed = run_mla_landmark_fwd_sm120_fp8(
+                    q_bshd,
+                    kv_bshd,
+                    qkv_latent,
+                    prefix_k,
+                    prefix_v,
+                    routes,
+                    active_mask=active_mask,
+                    R=R,
+                    L_phys=L_phys,
+                    scale=scale,
+                    has_remote=has_remote,
+                    cfg=sm120_cfg,
+                )
+                _MLA_PIPELINE_STATS["lse_log2_hits"] += 1
+                if slim_act:
+                    _WAVE24_MLA_STATS["slim_act_hits"] += 1
+                    return out_bshd, lse_buf, None
+                # Non-slim fallback still materializes BF16 k_bhtd for legacy Triton bwd.
+                k_bhtd = torch.empty((B, H, T, D), device=q_bshd.device, dtype=q_bshd.dtype)
+                _mla_pack_k_bhtd_fwd_kernel[(triton.cdiv(T, 32), B * H)](
+                    kv_bshd,
+                    qkv_latent,
+                    k_bhtd,
+                    T,
+                    H=H,
+                    R=R,
+                    L_STRIDE=L_phys,
+                    BLOCK_T=32,
+                    num_warps=4,
+                )
+                return out_bshd, lse_buf, k_bhtd
+            except Exception as exc:
+                record_mla_sm120_fp8_attn_fallback(
+                    f"runtime_error:{type(exc).__name__}:{exc}",
+                    require=sm120_cfg.require,
+                )
+        else:
+            record_mla_sm120_fp8_attn_fallback(reason, require=sm120_cfg.require)
 
     k_bhtd = torch.empty((B, H, T, D), device=q_bshd.device, dtype=q_bshd.dtype)
     _mla_pack_k_bhtd_fwd_kernel[(triton.cdiv(T, 32), B * H)](
@@ -1164,9 +1227,68 @@ def _run_mla_attention_bwd(
     scale: float,
     has_remote: bool,
     top_m: int,
+    out_bshd: torch.Tensor | None = None,
+    active_mask: torch.Tensor | None = None,
+    do_fp8: torch.Tensor | None = None,
+    scale_do: torch.Tensor | None = None,
+    delta_fp8: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T = int(q_bshd.size(0)), int(q_bshd.size(1))
     D = 64
+
+    # Optional SM120a TMA FP8 Landmark backward fast path (fail-closed when REQUIRE=1).
+    from .sm120_fp8_attn import (
+        can_use_mla_sm120_fp8_bwd,
+        parse_mla_sm120_fp8_attn_env,
+        record_mla_sm120_fp8_attn_fallback,
+        run_mla_landmark_bwd_sm120_fp8,
+    )
+
+    sm120_cfg = parse_mla_sm120_fp8_attn_env()
+    if sm120_cfg.bwd_enabled:
+        ok, reason = can_use_mla_sm120_fp8_bwd(
+            q_bshd,
+            kv_bshd,
+            qkv_latent,
+            do_bhtd,
+            lse_buf,
+            delta_buf,
+            has_remote=has_remote,
+            prefix_k=prefix_k,
+            prefix_v=prefix_v,
+            routes=routes,
+            cfg=sm120_cfg,
+        )
+        if ok:
+            try:
+                return run_mla_landmark_bwd_sm120_fp8(
+                    q_bshd,
+                    kv_bshd,
+                    qkv_latent,
+                    do_bhtd,
+                    lse_buf,
+                    delta_buf,
+                    prefix_k,
+                    prefix_v,
+                    routes,
+                    out_bshd=out_bshd,
+                    active_mask=active_mask,
+                    do_fp8=do_fp8,
+                    scale_do=scale_do,
+                    delta_fp8=delta_fp8,
+                    R=R,
+                    L_phys=L_phys,
+                    scale=scale,
+                    has_remote=has_remote,
+                    cfg=sm120_cfg,
+                )
+            except Exception as exc:
+                record_mla_sm120_fp8_attn_fallback(
+                    f"bwd_runtime_error:{type(exc).__name__}:{exc}",
+                    require=sm120_cfg.require,
+                )
+        else:
+            record_mla_sm120_fp8_attn_fallback(reason, require=sm120_cfg.require)
 
     if k_bhtd_saved is None:
         k_bhtd = torch.empty((B, H, T, D), device=q_bshd.device, dtype=q_bshd.dtype)

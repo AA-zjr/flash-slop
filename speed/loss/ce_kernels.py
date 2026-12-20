@@ -25,6 +25,10 @@ _FUSED_CHUNKED_CE_STATS: dict[str, Any] = {
     "fp8_hybrid_hits": 0,
     "fp8_full_hits": 0,
     "fp8_fallback_hits": 0,
+    "sm120_fp8_dgrad_hits": 0,
+    "sm120_fp8_wgrad_hits": 0,
+    "sm120_fp8_fallback_hits": 0,
+    "sm120_fp8_last_fallback_reason": None,
     "torch_fallback_hits": 0,
     "last_fallback_reason": None,
 }
@@ -34,7 +38,9 @@ def get_fused_chunked_ce_stats(reset: bool = False) -> dict[str, Any]:
     stats = dict(_FUSED_CHUNKED_CE_STATS)
     if reset:
         for k in list(_FUSED_CHUNKED_CE_STATS):
-            _FUSED_CHUNKED_CE_STATS[k] = None if k == "last_fallback_reason" else 0
+            _FUSED_CHUNKED_CE_STATS[k] = (
+                None if k in ("last_fallback_reason", "sm120_fp8_last_fallback_reason") else 0
+            )
     return stats
 
 
@@ -304,6 +310,7 @@ if TRITON_AVAILABLE:
         BM: tl.constexpr,
         BD: tl.constexpr,
         WRITE_ROW: tl.constexpr,
+        MAX_VAL: tl.constexpr = 448.0,
     ):
         """Mask ignored/padded hidden rows to 0 and quantize to E4M3 col (+ optional row)."""
         pid_m = tl.program_id(0).to(tl.int64)
@@ -323,10 +330,37 @@ if TRITON_AVAILABLE:
         v = tl.load(valid_ptr + rows, mask=m_valid_mask, other=0).to(tl.int32) != 0
         h = tl.where(v[:, None], h, 0.0)
         sc = tl.load(scale_ptr).to(tl.float32)
-        hq = tl.clamp(h * sc, -448.0, 448.0).to(h_col_ptr.dtype.element_ty)
+        hq = tl.clamp(h * sc, -MAX_VAL, MAX_VAL).to(h_col_ptr.dtype.element_ty)
         if WRITE_ROW:
             tl.store(h_row_ptr + row_offs, hq, mask=pad_mask)
         tl.store(h_col_ptr + col_offs, tl.trans(hq), mask=t_pad_mask)
+
+    @triton.jit
+    def _fused_ce_quant_w_col_e4m3_kernel(
+        w_ptr,
+        scale_ptr,
+        w_col_ptr,
+        V,
+        D,
+        stride_v,
+        stride_d,
+        BV: tl.constexpr,
+        BD: tl.constexpr,
+        MAX_VAL: tl.constexpr = 14.0,
+    ):
+        """Quantize & transpose lm_head weight [V, D] -> w_col [D, V] E4M3 capped at MAX_VAL."""
+        pid_v = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
+        vs = pid_v * BV + tl.arange(0, BV)
+        ds = pid_d * BD + tl.arange(0, BD)
+        vm = vs < V
+        dm = ds < D
+        w_offs = vs[:, None] * stride_v + ds[None, :] * stride_d
+        w = tl.load(w_ptr + w_offs, mask=vm[:, None] & dm[None, :], other=0.0).to(tl.float32)
+        sc = tl.load(scale_ptr).to(tl.float32)
+        wq = tl.clamp(w * sc, -MAX_VAL, MAX_VAL).to(w_col_ptr.dtype.element_ty)
+        col_offs = ds[:, None] * V + vs[None, :]
+        tl.store(w_col_ptr + col_offs, tl.trans(wq), mask=dm[:, None] & vm[None, :])
 
 
 else:
@@ -336,6 +370,7 @@ else:
     _fused_ce_lse_loss_kernel = None  # type: ignore[assignment]
     _fused_ce_dlogits_e5m2_col_kernel = None  # type: ignore[assignment]
     _fused_ce_mask_quant_e4m3_kernel = None  # type: ignore[assignment]
+    _fused_ce_quant_w_col_e4m3_kernel = None  # type: ignore[assignment]
 
 
 def _select_block_v_and_warps(vocab_size: int) -> tuple[int, int, bool]:

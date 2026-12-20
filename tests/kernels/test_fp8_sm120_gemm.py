@@ -24,7 +24,9 @@ from speed.fp8.sm120_gemm import (
     fp8_sm120_gemm_tn,
     fp8_sm120_gemm_tn_devscale,
     get_sm120_fp8_gemm_stats,
+    parse_sm120_fp8_ce_env,
     parse_sm120_fp8_gemm_env,
+    parse_sm120_fp8_mlp_epilogue_env,
     quantize_e4m3_per_tensor,
     required_fp8_margin_for_mode,
     reset_sm120_fp8_gemm_stats,
@@ -32,7 +34,19 @@ from speed.fp8.sm120_gemm import (
     select_sm120_fp8_tile,
     strict_no_overflow_cap,
 )
+from speed.fp8.compressed_mlp import (
+    _try_sm120_fc1_silu_quant,
+    _try_sm120_fc2_dgrad_dsilu_quant,
+    get_compressed_mlp_stats,
+)
 from speed.fp8.te_compat import _dispatch_sm120_te_general_gemm
+from speed.loss.ce_fp8 import (
+    SM120_CE_E4M3_MAX_VAL,
+    SM120_CE_E5M2_Q_SCALE,
+    _check_sm120_ce_eligibility,
+    _select_sm120_ce_tile,
+)
+from speed.loss.ce_kernels import get_fused_chunked_ce_stats
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "speed" / "src" / "fp8_sm120_gemm"
@@ -81,19 +95,27 @@ def test_strict_no_overflow_cap_and_quantizer_cpu():
 @pytest.mark.cpu
 @pytest.mark.contract
 def test_fp8_sm120_cuda_static_safety_and_env_registry():
-    cu_text = (SRC_DIR / "fp8_sm120_gemm.cu").read_text(encoding="utf-8")
+    cu_files = sorted(list(SRC_DIR.glob("*.cu")) + list(SRC_DIR.glob("*.cuh")))
+    assert len(cu_files) >= 3, f"Expected common header + GEMM + MLP epilogue sources in {SRC_DIR}"
+    all_cu_text = "\n".join(p.read_text(encoding="utf-8") for p in cu_files)
     cpp_text = (SRC_DIR / "fp8_sm120_gemm.cpp").read_text(encoding="utf-8")
 
-    assert "cudaDeviceSynchronize" not in cu_text
+    assert "cudaDeviceSynchronize" not in all_cu_text
     assert "cudaDeviceSynchronize" not in cpp_text
-    assert "extern __shared__ uint4 smem_raw_u4[];" in cu_text
-    assert "cudaFuncAttributeMaxDynamicSharedMemorySize" in cu_text
-    assert "cuTensorMapEncodeTiled" in cu_text
-    assert "cp.async.bulk.tensor.2d" in cu_text
+    assert "extern __shared__ uint4 smem_raw_u4[];" in all_cu_text
+    assert "cudaFuncAttributeMaxDynamicSharedMemorySize" in all_cu_text
+    assert "cuTensorMapEncodeTiled" in all_cu_text
+    assert "cp.async.bulk.tensor.2d" in all_cu_text
+    assert "mma.sync.aligned.m16n8k32.row.col.f16.e5m2.e4m3.f16" in all_cu_text
+    assert "mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e4m3.f32" in all_cu_text
     assert "fp8_gemm_tn_sm120_devscale" in cpp_text
-    for m in re.finditer(r"__global__\s+([^\n{]+)", cu_text):
-        assert "__launch_bounds__" in m.group(1), f"Missing __launch_bounds__: {m.group(0)}"
-    assert re.search(r"reinterpret_cast<[^>]+>\s*\(\s*&", cu_text) is None
+    assert "fp8_gemm_fc1_silu_quant_sm120" in cpp_text
+    assert "fp8_gemm_fc2_dgrad_dsilu_quant_sm120" in cpp_text
+    for p in cu_files:
+        txt = p.read_text(encoding="utf-8")
+        for m in re.finditer(r"__global__\s+([^\n{]+)", txt):
+            assert "__launch_bounds__" in m.group(1), f"Missing __launch_bounds__ in {p.name}: {m.group(0)}"
+        assert re.search(r"reinterpret_cast<[^>]+>\s*\(\s*&", txt) is None, f"Forbidden &local cast in {p.name}"
 
     bootstrap_text = (REPO_ROOT / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
     for env_key in (
@@ -102,6 +124,10 @@ def test_fp8_sm120_cuda_static_safety_and_env_registry():
         "SM120_FP8_GEMM_MODE",
         "SM120_FP8_GEMM_TILE",
         "SM120_REQUIRE_FP8_GEMM",
+        "SM120_FP8_MLP_EPILOGUE",
+        "SM120_REQUIRE_FP8_MLP_EPILOGUE",
+        "SM120_FP8_CE",
+        "SM120_REQUIRE_FP8_CE",
         "GDN2_FGBW_DOWN_PRECISION",
     ):
         assert f'"{env_key}":' in bootstrap_text, f"{env_key} missing from fixed defaults"
@@ -318,6 +344,133 @@ def test_te_general_gemm_sm120_dispatcher_routing_and_fail_closed_cpu(monkeypatc
             _recipe_fn=lambda: _DummyRecipe(margin=5),
             _device_props_fn=_sm90_props,
         )
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_m3_mlp_epilogue_and_ce_contracts_cpu(monkeypatch):
+    # 1) Mathematical FP16 overflow-free bound for SM120 CE E5M2 x E4M3 under p8_k256
+    assert 256.0 * SM120_CE_E5M2_Q_SCALE * SM120_CE_E4M3_MAX_VAL < FP16_MAX_FINITE
+    assert 32.0 * SM120_CE_E4M3_MAX_VAL < FP16_MAX_FINITE
+    assert _select_sm120_ce_tile(2048, 1280, 65536) == TILE_128x128_BK128_S2_TMA
+    assert _select_sm120_ce_tile(65536, 1280, 2048) == TILE_96x128_4W_TMA
+
+    # 2) Env parsers fail closed on invalid/conflicting combinations
+    monkeypatch.setenv("SM120_FP8_GEMM", "all")
+    monkeypatch.setenv("SM120_FP8_GEMM_MODE", "p8_k256")
+    monkeypatch.setenv("SM120_FP8_GEMM_TILE", "auto")
+    monkeypatch.setenv("SM120_FP8_MLP_EPILOGUE", "0")
+    monkeypatch.setenv("SM120_REQUIRE_FP8_MLP_EPILOGUE", "1")
+    with pytest.raises(RuntimeError, match="conflicts with SM120_FP8_MLP_EPILOGUE=0"):
+        parse_sm120_fp8_mlp_epilogue_env()
+
+    monkeypatch.setenv("SM120_FP8_CE", "0")
+    monkeypatch.setenv("SM120_REQUIRE_FP8_CE", "1")
+    with pytest.raises(RuntimeError, match="conflicts with SM120_FP8_CE=0"):
+        parse_sm120_fp8_ce_env()
+
+    monkeypatch.setenv("SM120_FP8_MLP_EPILOGUE", "1")
+    monkeypatch.setenv("SM120_REQUIRE_FP8_MLP_EPILOGUE", "1")
+    monkeypatch.setenv("SM120_FP8_CE", "1")
+    monkeypatch.setenv("SM120_REQUIRE_FP8_CE", "1")
+    mlp_cfg = parse_sm120_fp8_mlp_epilogue_env()
+    ce_cfg = parse_sm120_fp8_ce_env()
+    assert mlp_cfg.enabled and mlp_cfg.require and mlp_cfg.mode == MODE_P8_K256
+    assert ce_cfg.enabled and ce_cfg.require and ce_cfg.mode == MODE_P8_K256
+
+    # 3) _try_sm120_fc1_silu_quant & _try_sm120_fc2_dgrad_dsilu_quant routing + E5M2->f32 safety
+    class _DummyDType:
+        kFloat8E4M3 = "E4M3"
+        kFloat8E5M2 = "E5M2"
+
+    class _DummyTex:
+        DType = _DummyDType
+
+    class _DummyStorage:
+        def __init__(self, row, col, scale_inv, fp8_dtype, transpose_invalid=False):
+            self._data = row
+            self._transpose = col
+            self._scale_inv = scale_inv
+            self._fp8_dtype = fp8_dtype
+            self._transpose_invalid = transpose_invalid
+
+    class _DummyRecipe:
+        def __init__(self, margin: int):
+            self.margin = margin
+
+        def delayed(self) -> bool:
+            return True
+
+    s_one = torch.ones((1,), dtype=torch.float32)
+    amax_z = torch.zeros((1,), dtype=torch.float32)
+    fc1_in = torch.zeros((128, 128), dtype=torch.uint8)
+    fc1_w = _DummyStorage(torch.zeros((256, 128), dtype=torch.uint8), None, s_one, _DummyDType.kFloat8E4M3)
+    fc2_in_q = types.SimpleNamespace(dtype=_DummyDType.kFloat8E4M3, scale=s_one, amax=amax_z)
+    act_row = torch.empty((128, 256), dtype=torch.uint8)
+    fc1_comp = torch.empty((128, 256), dtype=torch.uint8)
+    fc1_scale = torch.empty((2, 128), dtype=torch.float32)
+
+    fc1_calls: list[dict] = []
+    fc2_calls: list[dict] = []
+    get_compressed_mlp_stats(reset=True)
+    reset_sm120_fp8_gemm_stats()
+
+    ok1 = _try_sm120_fc1_silu_quant(
+        fc1_in, s_one, fc1_w, _DummyDType.kFloat8E4M3, fc2_in_q, _DummyRecipe(margin=5),
+        act_fp8_row=act_row, fc1_out_fp8=fc1_comp, fc1_scale=fc1_scale, need_fc1_comp=True,
+        _tex_mod=_DummyTex, _device_cc_fn=lambda _d: (12, 0),
+        _kernel_fn=lambda *a, **kw: fc1_calls.append(kw),
+    )
+    assert ok1 is True and len(fc1_calls) == 1
+    assert fc1_calls[0]["mode"] == MODE_P8_K256 and fc1_calls[0]["save_fc1_comp"] is True
+
+    # Under E5M2 dy (TE HYBRID), fc2 dgrad MUST force MODE_F32_CTRL (overflow-free)!
+    dy_e5m2 = _DummyStorage(torch.zeros((128, 128), dtype=torch.uint8), None, s_one, _DummyDType.kFloat8E5M2)
+    fc2_w = _DummyStorage(None, torch.zeros((256, 128), dtype=torch.uint8), s_one, _DummyDType.kFloat8E4M3)
+    ok2 = _try_sm120_fc2_dgrad_dsilu_quant(
+        dy_e5m2, fc2_w, fc1_comp, fc1_scale, s_one, s_one, amax_z, _DummyRecipe(margin=0),
+        act_col=torch.empty((256, 128), dtype=torch.uint8),
+        dfc1_row=torch.empty((128, 256), dtype=torch.uint8),
+        dfc1_col=torch.empty((256, 128), dtype=torch.uint8),
+        dfc1_is_e5m2=True,
+        _tex_mod=_DummyTex, _device_cc_fn=lambda _d: (12, 0),
+        _kernel_fn=lambda *a, **kw: fc2_calls.append(kw),
+    )
+    assert ok2 is True and len(fc2_calls) == 1
+    assert fc2_calls[0]["a_e5m2"] is True and fc2_calls[0]["mode"] == MODE_F32_CTRL
+    assert fc2_calls[0]["dfc1_is_e5m2"] is True
+
+    mlp_stats = get_compressed_mlp_stats(reset=False)
+    gemm_stats = get_sm120_fp8_gemm_stats(reset=False)
+    assert mlp_stats["sm120_fc1_fused_hits"] == 1
+    assert mlp_stats["sm120_fc2_dgrad_fused_hits"] == 1
+    assert gemm_stats["mlp_fc1_silu_hits"] == 1
+    assert gemm_stats["mlp_fc2_dsilu_hits"] == 1 and gemm_stats["e5m2_hits"] == 1
+
+    # Unsafe margin under SM120_REQUIRE_FP8_MLP_EPILOGUE=1 MUST fail closed
+    with pytest.raises(RuntimeError, match="fc1_insufficient_fp8_margin"):
+        _try_sm120_fc1_silu_quant(
+            fc1_in, s_one, fc1_w, _DummyDType.kFloat8E4M3, fc2_in_q, _DummyRecipe(margin=0),
+            act_fp8_row=act_row, fc1_out_fp8=fc1_comp, fc1_scale=fc1_scale, need_fc1_comp=True,
+            _tex_mod=_DummyTex, _device_cc_fn=lambda _d: (12, 0),
+            _kernel_fn=lambda *a, **kw: fc1_calls.append(kw),
+        )
+
+    # 4) _check_sm120_ce_eligibility fail-closed checks
+    import speed.loss.ce_fp8 as ce_fp8_mod
+
+    monkeypatch.setattr(ce_fp8_mod, "TRITON_AVAILABLE", True)
+    get_fused_chunked_ce_stats(reset=True)
+    with pytest.raises(RuntimeError, match="sm120_ce_requires_hybrid_bf16_fwd"):
+        _check_sm120_ce_eligibility(
+            torch.device("cuda", 0), 65536, 1280, fp8_fwd=True, _device_cc_fn=lambda _d: (12, 0)
+        )
+    with pytest.raises(RuntimeError, match="requires_sm120_got_sm90"):
+        _check_sm120_ce_eligibility(
+            torch.device("cuda", 0), 65536, 1280, fp8_fwd=False, _device_cc_fn=lambda _d: (9, 0)
+        )
+    ce_stats = get_fused_chunked_ce_stats(reset=False)
+    assert ce_stats["sm120_fp8_fallback_hits"] == 2
 
 
 def _require_sm90_cuda():

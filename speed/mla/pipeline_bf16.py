@@ -371,6 +371,7 @@ class _FusedNoPEMLAFunc(torch.autograd.Function):
             scale=scale,
             has_remote=has_remote,
             top_m=top_m,
+            out_bshd=out_bshd,
         )
         del do_bhtd, delta_buf
 

@@ -95,9 +95,13 @@ def load_tokenizer(
         raise RuntimeError("SBSTRUCT1 production requires TOKENIZER_USE_FAST=1")
 
     tokenizer_path = Path(path).expanduser().resolve()
-    from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
     if tokenizer_path.is_file():
+        # Import PreTrainedTokenizerFast directly so loading a local tokenizer.json
+        # does not pull in transformers.generation -> sklearn -> pandas (avoiding
+        # numpy 2.x ABI mismatches on container images with stale pandas/sklearn).
+        from transformers.tokenization_utils_fast import PreTrainedTokenizerFast
+
         tokenizer = PreTrainedTokenizerFast(
             tokenizer_file=str(tokenizer_path),
             pad_token="<|pad|>",
@@ -106,11 +110,25 @@ def load_tokenizer(
             unk_token="<|unk|>",
         )
     elif tokenizer_path.is_dir():
-        tokenizer = AutoTokenizer.from_pretrained(
-            str(tokenizer_path),
-            use_fast=True,
-            local_files_only=True,
-        )
+        tok_json = tokenizer_path / "tokenizer.json"
+        if tok_json.is_file():
+            from transformers.tokenization_utils_fast import PreTrainedTokenizerFast
+
+            tokenizer = PreTrainedTokenizerFast(
+                tokenizer_file=str(tok_json),
+                pad_token="<|pad|>",
+                bos_token="<|bos|>",
+                eos_token="<|eos|>",
+                unk_token="<|unk|>",
+            )
+        else:
+            from transformers import AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(
+                str(tokenizer_path),
+                use_fast=True,
+                local_files_only=True,
+            )
     else:
         raise RuntimeError(f"Structured tokenizer path does not exist: {tokenizer_path}")
 

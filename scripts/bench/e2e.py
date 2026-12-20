@@ -501,6 +501,7 @@ def _build_e2e_config(
             gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
             mla_fp8_slim_act=_eff_mla_fp8_slim_act,
             fp8_mlp_checkpoint=_fp8_mlp_ckpt_env,
+            sm120_fp8_mlp_epilogue=(os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "1"),
         )
         outer_ords = plan["gdn2_outer_ckpt_ordinals"]
         cfg.gdn2_outer_ckpt_ordinals = outer_ords if outer_ords else None
@@ -2102,6 +2103,21 @@ def run_e2e_anatomy(
             res["runtime_counters"]["wave19_defrag"] = get_wave19_defrag_stats(reset=False)
             res["runtime_counters"]["wave20_bw"] = get_wave20_bw_stats(reset=False)
             res["runtime_counters"]["wave23_fp8"] = get_wave23_fp8_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.mla.sm120_fp8_attn import get_mla_sm120_fp8_attn_stats
+            res["runtime_counters"]["mla_sm120_fp8"] = get_mla_sm120_fp8_attn_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.loss.ce_kernels import get_fused_chunked_ce_stats
+            res["runtime_counters"]["fused_chunked_ce"] = get_fused_chunked_ce_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.gdn2.cuda_kernels import get_gdn2_cuda_stats
+            res["runtime_counters"]["gdn2_cuda"] = get_gdn2_cuda_stats(reset=False)
         except Exception:
             pass
         try:

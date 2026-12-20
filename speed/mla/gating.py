@@ -67,6 +67,7 @@ _FUSED_GATE_STATS: dict[str, int] = {
     "fwd_triton_gemm_hits": 0,
     "bwd_triton_hits": 0,
     "bwd_fused_delta_hits": 0,
+    "bwd_fused_do_fp8_hits": 0,
     "bwd_fallback_hits": 0,
 }
 
@@ -335,6 +336,9 @@ def _fused_gate_bwd_kernel(
     grad_gate_out_ptr,
     delta_out_ptr,
     o_in_scale_ptr,
+    do_fp8_out_ptr,
+    scale_do_out_ptr,
+    delta_fp8_out_ptr,
     M,
     T,
     stride_y_b,
@@ -357,6 +361,8 @@ def _fused_gate_bwd_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
     FP8_GATED_COL: tl.constexpr = False,
+    EMIT_DO_FP8: tl.constexpr = False,
+    DO_FP8_MAX_VAL: tl.constexpr = 28.0,
 ):
     """Single-pass strided fused gate backward:
     - Reads strided y (BSHD or BHTD view) & strided gate_score (directly inside qkv_latent)
@@ -429,6 +435,49 @@ def _fused_gate_bwd_kernel(
         y_cast = y.to(y_ptr.dtype.element_ty).to(tl.float32)
         delta_val = tl.sum(tl.where(m_rd, y_cast * grad_y_cast.to(tl.float32), 0.0), axis=1)
         tl.store(delta_out_ptr + (b * H + pid_h) * T + t, delta_val, mask=m_r)
+
+    if EMIT_DO_FP8:
+        gy_f = grad_y_cast.to(tl.float32)
+        amax_do = tl.maximum(tl.max(tl.where(m_rd, tl.abs(gy_f), 0.0), axis=1), 1.0e-12)
+        s_do = tl.inline_asm_elementwise(
+            asm="div.rn.f32 $0, $1, $2;",
+            constraints="=f,f,f",
+            args=[amax_do, tl.full([BLOCK_M], DO_FP8_MAX_VAL, tl.float32)],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        inv_s_do = tl.inline_asm_elementwise(
+            asm="rcp.rn.f32 $0, $1;",
+            constraints="=f,f",
+            args=[s_do],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        do_u32 = tl.inline_asm_elementwise(
+            asm="{ .reg .b16 tmp; cvt.rn.satfinite.e4m3x2.f32 tmp, $1, $1; cvt.u32.u16 $0, tmp; }",
+            constraints="=r,f",
+            args=[gy_f * inv_s_do[:, None]],
+            dtype=tl.int32,
+            is_pure=True,
+            pack=1,
+        )
+        do_bhtd_off = ((b * H + pid_h) * T + t)[:, None] * D + dims[None, :]
+        tl.store(do_fp8_out_ptr + do_bhtd_off, do_u32.to(tl.uint8), mask=m_rd)
+        tl.store(scale_do_out_ptr + (b * H + pid_h) * T + t, s_do, mask=m_r)
+        if COMPUTE_DELTA:
+            do_deq = tl.inline_asm_elementwise(
+                asm="{ .reg .b16 u16, h0, h1; .reg .b32 h2; cvt.u16.u32 u16, $1; cvt.rn.f16x2.e4m3x2 h2, u16; mov.b32 {h0, h1}, h2; cvt.f32.f16 $0, h0; }",
+                constraints="=f,r",
+                args=[do_u32],
+                dtype=tl.float32,
+                is_pure=True,
+                pack=1,
+            )
+            y_cast_f = y.to(y_ptr.dtype.element_ty).to(tl.float32)
+            delta_fp8_val = tl.sum(tl.where(m_rd, y_cast_f * do_deq, 0.0), axis=1) * s_do
+            tl.store(delta_fp8_out_ptr + (b * H + pid_h) * T + t, delta_fp8_val, mask=m_r)
 
     raw_g = tl.where(m_rd, gg * y * deriv, 0.0)
     if GATE_KIND == 0 or GATE_KIND == 1:
@@ -558,6 +607,10 @@ def launch_strided_gate_bwd(
     grad_gate_out: torch.Tensor | None = None,
     compute_delta: bool = False,
     fp8_scale: torch.Tensor | None = None,
+    do_fp8_out: torch.Tensor | None = None,
+    scale_do_out: torch.Tensor | None = None,
+    delta_fp8_out: torch.Tensor | None = None,
+    do_fp8_max_val: float = 28.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Run strided single-pass gate backward with optional in-register Landmark Delta,
     optional direct scatter of grad_gate into a pre-allocated buffer (e.g. dqkv_latent),
@@ -610,6 +663,11 @@ def launch_strided_gate_bwd(
         delta_buf = None
         delta_ptr = y_s  # dummy non-null pointer (never accessed when COMPUTE_DELTA=False)
 
+    emit_do_fp8 = do_fp8_out is not None and scale_do_out is not None
+    do_fp8_ptr = do_fp8_out.view(torch.uint8) if emit_do_fp8 else y_s
+    scale_do_ptr = scale_do_out if emit_do_fp8 else y_s
+    delta_fp8_ptr = delta_fp8_out if (emit_do_fp8 and compute_delta and delta_fp8_out is not None) else y_s
+
     if use_fp8_col:
         block_m = 16 if block_d <= 128 else 8
     else:
@@ -624,6 +682,9 @@ def launch_strided_gate_bwd(
         gg_buf,
         delta_ptr,
         o_scale_ptr,
+        do_fp8_ptr,
+        scale_do_ptr,
+        delta_fp8_ptr,
         M,
         T,
         y_s.stride(0),
@@ -646,11 +707,15 @@ def launch_strided_gate_bwd(
         BLOCK_M=block_m,
         BLOCK_D=block_d,
         FP8_GATED_COL=bool(use_fp8_col),
+        EMIT_DO_FP8=bool(emit_do_fp8),
+        DO_FP8_MAX_VAL=float(do_fp8_max_val),
         num_warps=4,
     )
     _FUSED_GATE_STATS["bwd_triton_hits"] += 1
     if compute_delta:
         _FUSED_GATE_STATS["bwd_fused_delta_hits"] += 1
+    if emit_do_fp8:
+        _FUSED_GATE_STATS["bwd_fused_do_fp8_hits"] += 1
 
     if direct_gg:
         grad_gate = gg_buf

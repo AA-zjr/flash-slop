@@ -7,6 +7,15 @@ from typing import Any
 
 import torch
 
+from speed.fp8.sm120_gemm import (
+    TILE_128x128_BK128_S2_TMA,
+    TILE_96x128_4W_CPASYNC,
+    TILE_96x128_4W_TMA,
+    fp8_sm120_gemm_tn_devscale,
+    parse_sm120_fp8_ce_env,
+    record_sm120_fp8_gemm_hit,
+    select_sm120_fp8_tile,
+)
 from speed.fp8.te_compat import (
     TE_FP8_CE_HELPERS_OK as _TE_FP8_CE_OK,
     TE_FP8_CE_IMPORT_ERROR as _TE_FP8_CE_ERROR,
@@ -25,9 +34,19 @@ from .ce_kernels import (
     _fused_ce_inplace_kernel,
     _fused_ce_lse_loss_kernel,
     _fused_ce_mask_quant_e4m3_kernel,
+    _fused_ce_quant_w_col_e4m3_kernel,
     _select_block_v_and_warps,
     triton,
 )
+
+# Strictly overflow-free SM120 E5M2 x E4M3 FP16-acc bounds for CE backward:
+#   - E5M2 dlogits scaled by 16.0 (2^4): exact power-of-2 mantissa preservation,
+#     p=1/65536 -> 2^-12 (4x above E5M2 normal floor 2^-14), |d| <= 16.0, sum|d| <= 32.0.
+#   - E4M3 w_col & h_col capped at 14.0 (margin=5: 448/32).
+#   - dgrad max sum <= 14.0 * 32.0 = 448 << 65504 (146x headroom!).
+#   - wgrad worst-case K=256 window <= 256 * 16.0 * 14.0 = 57344 < 65504 (strictly overflow-free!).
+SM120_CE_E5M2_Q_SCALE: float = 16.0
+SM120_CE_E4M3_MAX_VAL: float = 14.0
 
 
 def resolve_fp8_ce_mode(
@@ -59,6 +78,62 @@ def resolve_fp8_ce_mode(
     )
 
 
+def _select_sm120_ce_tile(M: int, N: int, K: int, *, tile_pref: str = "auto") -> int:
+    """Select optimal SM120 TMA tile for CE E5M2xE4M3 GEMMs (dgrad huge-K / wgrad huge-M)."""
+    tid = select_sm120_fp8_tile(M, N, K, tile_pref=tile_pref)
+    if tile_pref == "auto":
+        # For CE dgrad (e.g. [2048, 1280] x K=65536), BK=128 s2 cuts K-barriers in half
+        # whenever 128x128 grid still saturates >= 128 CTAs (e.g. 160 CTAs on 170 SMs).
+        if (K % 128) == 0 and K >= 4096:
+            ctas_128 = ((M + 127) // 128) * ((N + 127) // 128)
+            if ctas_128 >= 128:
+                return TILE_128x128_BK128_S2_TMA
+    if tid == TILE_96x128_4W_CPASYNC or (tid in (1, 2) and (K % 128) != 0):
+        return TILE_96x128_4W_TMA
+    return tid
+
+
+def _check_sm120_ce_eligibility(
+    device: torch.device,
+    V: int,
+    D: int,
+    *,
+    fp8_fwd: bool,
+    _device_cc_fn: Any = None,
+) -> tuple[bool, str | None, Any]:
+    """Check whether SM120 E5M2xE4M3 CE backward can run (fail-closed under SM120_REQUIRE_FP8_CE=1)."""
+    if (
+        os.environ.get("SM120_FP8_CE", "0").strip() == "0"
+        and os.environ.get("SM120_REQUIRE_FP8_CE", "0").strip() == "0"
+    ):
+        return False, "disabled", None
+    cfg = parse_sm120_fp8_ce_env()
+    if not cfg.enabled:
+        return False, "disabled", cfg
+
+    def _reject(reason: str) -> tuple[bool, str, Any]:
+        _FUSED_CHUNKED_CE_STATS["sm120_fp8_fallback_hits"] += 1
+        _FUSED_CHUNKED_CE_STATS["sm120_fp8_last_fallback_reason"] = reason
+        if cfg.require:
+            raise RuntimeError(
+                f"SM120_REQUIRE_FP8_CE=1 but SM120 FP8 CE backward cannot run: {reason}"
+            )
+        return False, reason, cfg
+
+    if fp8_fwd:
+        return _reject("sm120_ce_requires_hybrid_bf16_fwd")
+    if not TRITON_AVAILABLE:
+        return _reject(f"triton_unavailable:{TRITON_IMPORT_ERROR}")
+    if device.type != "cuda":
+        return _reject(f"non_cuda_device:{device}")
+    cc = torch.cuda.get_device_capability(device) if _device_cc_fn is None else _device_cc_fn(device)
+    if cc < (12, 0):
+        return _reject(f"requires_sm120_got_sm{cc[0]}{cc[1]}")
+    if V <= 0 or (V % 64) != 0 or D <= 0 or (D % 16) != 0:
+        return _reject(f"unaligned_dims:V={V},D={D}")
+    return True, None, cfg
+
+
 def _check_fp8_ce_eligibility(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -70,8 +145,6 @@ def _check_fp8_ce_eligibility(
         return False, "disabled"
     if not TRITON_AVAILABLE:
         return False, f"triton_unavailable:{TRITON_IMPORT_ERROR}"
-    if not _TE_FP8_CE_OK:
-        return False, f"te_fp8_ce_unavailable:{_TE_FP8_CE_ERROR}"
     if not hidden.is_cuda:
         return False, f"non_cuda_device:{hidden.device}"
     if torch.cuda.get_device_capability(hidden.device) < (8, 9):
@@ -86,6 +159,12 @@ def _check_fp8_ce_eligibility(
     V = int(weight.shape[0])
     if D <= 0 or (D % 16) != 0 or V <= 0 or (V % 16) != 0:
         return False, f"unaligned_dims:D={D},V={V}"
+    if not _TE_FP8_CE_OK:
+        sm120_ok, _, _ = _check_sm120_ce_eligibility(
+            hidden.device, V, D, fp8_fwd=(fp8_mode == "full")
+        )
+        if not sm120_ok:
+            return False, f"te_fp8_ce_unavailable:{_TE_FP8_CE_ERROR}"
     return True, None
 
 
@@ -126,51 +205,90 @@ def _prepare_fp8_ce_workspace(
     need_dw: bool,
     need_dh_pad: bool,
 ) -> dict[str, Any]:
-    """Allocate shared TE FP8 weight/quantizers and chunked scratchpads for CE."""
+    """Allocate shared FP8 weight/quantizers and chunked scratchpads for CE."""
     V, D = w_mat.shape
-    chunk_cap = min(
-        ((max(max_n, 1) + 15) // 16) * 16,
-        max(16, ((int(chunk_size) + 15) // 16) * 16),
-    )
     inline_bwd = bool(need_dh or need_dw)
-    if fp8_fwd or need_dh:
-        w_q = _te_Float8CurrentScalingQuantizer(
-            _te_tex.DType.kFloat8E4M3,
-            w_mat.device,
-            rowwise=True,
-            columnwise=bool(need_dh),
-        )
-        w_fp8 = w_q(w_mat)
-        if not fp8_fwd:
-            w_fp8.update_usage(rowwise_usage=False, columnwise_usage=bool(need_dh))
-    else:
+    sm120_ok, _, sm120_cfg = _check_sm120_ce_eligibility(w_mat.device, V, D, fp8_fwd=fp8_fwd)
+    use_sm120_ce = bool(sm120_ok and inline_bwd and not fp8_fwd)
+
+    pad_align = 64 if use_sm120_ce else 16
+    chunk_cap = min(
+        ((max(max_n, 1) + pad_align - 1) // pad_align) * pad_align,
+        max(pad_align, ((int(chunk_size) + pad_align - 1) // pad_align) * pad_align),
+    )
+
+    sm120_ce: dict[str, Any] | None = None
+    if use_sm120_ce:
         w_fp8 = None
-    h_q = (
-        _te_Float8CurrentScalingQuantizer(
-            _te_tex.DType.kFloat8E4M3,
-            w_mat.device,
-            rowwise=fp8_fwd,
-            columnwise=bool(need_dw),
+        h_q = None
+        g_q = None
+        w_col = None
+        w_scale_inv = None
+        if need_dh:
+            w_amax = w_mat.abs().amax().clamp_min(1e-12).to(torch.float32)
+            w_sc = (SM120_CE_E4M3_MAX_VAL / w_amax).view(1).contiguous()
+            w_scale_inv = (w_amax / SM120_CE_E4M3_MAX_VAL).view(1).contiguous()
+            w_col = torch.empty((D, V), device=w_mat.device, dtype=torch.float8_e4m3fn)
+            _fused_ce_quant_w_col_e4m3_kernel[(triton.cdiv(V, 64), triton.cdiv(D, 64))](
+                w_mat,
+                w_sc,
+                w_col,
+                V,
+                D,
+                w_mat.stride(0),
+                w_mat.stride(1),
+                BV=64,
+                BD=64,
+                MAX_VAL=SM120_CE_E4M3_MAX_VAL,
+                num_warps=4,
+                num_stages=1,
+            )
+        sm120_ce = {
+            "cfg": sm120_cfg,
+            "w_col": w_col,
+            "w_scale_inv": w_scale_inv,
+        }
+    else:
+        if fp8_fwd or need_dh:
+            w_q = _te_Float8CurrentScalingQuantizer(
+                _te_tex.DType.kFloat8E4M3,
+                w_mat.device,
+                rowwise=True,
+                columnwise=bool(need_dh),
+            )
+            w_fp8 = w_q(w_mat)
+            if not fp8_fwd:
+                w_fp8.update_usage(rowwise_usage=False, columnwise_usage=bool(need_dh))
+        else:
+            w_fp8 = None
+        h_q = (
+            _te_Float8CurrentScalingQuantizer(
+                _te_tex.DType.kFloat8E4M3,
+                w_mat.device,
+                rowwise=fp8_fwd,
+                columnwise=bool(need_dw),
+            )
+            if (fp8_fwd or inline_bwd)
+            else None
         )
-        if (fp8_fwd or inline_bwd)
-        else None
-    )
-    g_q = (
-        _te_Float8CurrentScalingQuantizer(
-            _te_tex.DType.kFloat8E5M2,
-            w_mat.device,
-            rowwise=True,
-            columnwise=bool(need_dw),
+        g_q = (
+            _te_Float8CurrentScalingQuantizer(
+                _te_tex.DType.kFloat8E5M2,
+                w_mat.device,
+                rowwise=True,
+                columnwise=bool(need_dw),
+            )
+            if inline_bwd
+            else None
         )
-        if inline_bwd
-        else None
-    )
     dgrad_sacc, wgrad_sacc = _get_fp8_ce_gemm_accum_flags()
+    alloc_dh_pad = bool(inline_bwd and need_dh and (need_dh_pad or (max_n % pad_align != 0)))
     return {
         "chunk_cap": chunk_cap,
         "w_fp8": w_fp8,
         "h_q": h_q,
         "g_q": g_q,
+        "sm120_ce": sm120_ce,
         "logits_buf": torch.empty((chunk_cap, V), device=w_mat.device, dtype=torch.bfloat16),
         "lse_buf": torch.empty((chunk_cap,), device=w_mat.device, dtype=torch.float32),
         "loss_chunk_buf": torch.empty((chunk_cap,), device=w_mat.device, dtype=torch.float32),
@@ -179,8 +297,8 @@ def _prepare_fp8_ce_workspace(
         "drow_buf": torch.empty((chunk_cap, V), device=w_mat.device, dtype=torch.float8_e5m2) if inline_bwd else None,
         "dcol_flat": torch.empty((V * chunk_cap,), device=w_mat.device, dtype=torch.float8_e5m2) if inline_bwd else None,
         "hrow_buf": torch.empty((chunk_cap, D), device=w_mat.device, dtype=torch.float8_e4m3fn) if fp8_fwd else None,
-        "hcol_flat": torch.empty((D * chunk_cap,), device=w_mat.device, dtype=torch.float8_e4m3fn) if (fp8_fwd or inline_bwd) else None,
-        "dh_pad_buf": torch.empty((chunk_cap, D), device=w_mat.device, dtype=torch.bfloat16) if (inline_bwd and need_dh and need_dh_pad) else None,
+        "hcol_flat": torch.empty((D * chunk_cap,), device=w_mat.device, dtype=torch.float8_e4m3fn) if (fp8_fwd or (inline_bwd and (not use_sm120_ce or need_dw))) else None,
+        "dh_pad_buf": torch.empty((chunk_cap, D), device=w_mat.device, dtype=torch.bfloat16) if alloc_dh_pad else None,
         "dgrad_sacc": dgrad_sacc,
         "wgrad_sacc": wgrad_sacc,
     }
@@ -222,10 +340,14 @@ def _fp8_run_head_inline(
     d_weight_out: torch.Tensor | None = None,
     d_weight_accum_into_existing: bool = False,
     reduction: str = "mean",
+    sm120_ce: dict[str, Any] | None = None,
 ):
     N, D = h_flat.shape
     V = w_t.shape[1]
-    Q_E5M2_CONST = 16384.0
+    use_sm120_ce = bool(sm120_ce is not None and not fp8_fwd)
+    Q_E5M2_CONST = SM120_CE_E5M2_Q_SCALE if use_sm120_ce else 16384.0
+    H_E4M3_MAX = SM120_CE_E4M3_MAX_VAL if use_sm120_ce else 448.0
+    pad_align = 64 if use_sm120_ce else 16
     inv_q_const = 1.0 / Q_E5M2_CONST
     inline_bwd = need_dh or need_dw
     block_v, lse_warps, single_tile = _select_block_v_and_warps(V)
@@ -242,14 +364,14 @@ def _fp8_run_head_inline(
     tot_loss = torch.zeros((), device=h_flat.device, dtype=torch.float32)
 
     if isinstance(head_scale, torch.Tensor):
-        d_sc_inv = (head_scale * inv_q_const).view(1).to(torch.float32)
+        d_sc_inv = (head_scale * inv_q_const).view(1).to(torch.float32).contiguous()
     else:
         d_sc_inv = torch.full((1,), float(head_scale) * inv_q_const, device=h_flat.device, dtype=torch.float32)
 
     for start in range(0, N, chunk_cap):
         end = min(start + chunk_cap, N)
         m = end - start
-        m_pad = ((m + 15) // 16) * 16
+        m_pad = ((m + pad_align - 1) // pad_align) * pad_align
         h_c = h_flat[start:end]
         t_c = t_flat[start:end]
         v_c = valid_all[start:end]
@@ -262,11 +384,14 @@ def _fp8_run_head_inline(
         else:
             h_safe_c = h_c
 
-        if fp8_fwd or inline_bwd:
-            assert h_q is not None and hcol_flat is not None
+        need_h_quant = bool(fp8_fwd or (inline_bwd and (not use_sm120_ce or need_dw)))
+        hcol_c = None
+        h_sc_inv = None
+        if need_h_quant:
+            assert hcol_flat is not None
             h_amax = h_safe_c.abs().amax().clamp_min(1e-12).to(torch.float32)
-            h_sc = (448.0 / h_amax).view(1)
-            h_sc_inv = (h_amax / 448.0).view(1)
+            h_sc = (H_E4M3_MAX / h_amax).view(1).contiguous()
+            h_sc_inv = (h_amax / H_E4M3_MAX).view(1).contiguous()
             hrow_c = hrow_buf[:m_pad] if (fp8_fwd and hrow_buf is not None) else None
             hcol_c = hcol_flat[: D * m_pad].view(D, m_pad)
             _fused_ce_mask_quant_e4m3_kernel[(triton.cdiv(m_pad, 32), triton.cdiv(D, 64))](
@@ -281,12 +406,17 @@ def _fp8_run_head_inline(
                 BM=32,
                 BD=64,
                 WRITE_ROW=bool(hrow_c is not None),
+                MAX_VAL=H_E4M3_MAX,
                 num_warps=4,
                 num_stages=1,
             )
-            h_fp8 = _wrap_fp8_ce_storage(
-                hrow_c, hcol_c, h_q, h_sc_inv, _te_tex.DType.kFloat8E4M3
-            )
+            if not use_sm120_ce:
+                assert h_q is not None
+                h_fp8 = _wrap_fp8_ce_storage(
+                    hrow_c, hcol_c, h_q, h_sc_inv, _te_tex.DType.kFloat8E4M3
+                )
+            else:
+                h_fp8 = None
         else:
             h_fp8 = None
 
@@ -321,7 +451,7 @@ def _fp8_run_head_inline(
         tot_loss.add_(loss_c.sum())
 
         if inline_bwd:
-            assert drow_buf is not None and dcol_flat is not None and g_q is not None
+            assert drow_buf is not None and dcol_flat is not None
             drow_c = drow_buf[:m_pad]
             dcol_c = dcol_flat[: V * m_pad].view(V, m_pad)
             _fused_ce_dlogits_e5m2_col_kernel[(triton.cdiv(m_pad, 64), triton.cdiv(V, 64))](
@@ -340,50 +470,114 @@ def _fp8_run_head_inline(
                 num_warps=4,
                 num_stages=1,
             )
-            d_fp8 = _wrap_fp8_ce_storage(
-                drow_c, dcol_c, g_q, d_sc_inv, _te_tex.DType.kFloat8E5M2
-            )
 
-            if d_hidden is not None:
-                w_fp8.update_usage(columnwise_usage=True)
-                if m == m_pad:
-                    _te_general_gemm(
-                        w_fp8,
-                        d_fp8,
-                        layout="NN",
-                        grad=True,
-                        out=d_hidden[start:end],
-                        out_dtype=torch.bfloat16,
-                        use_split_accumulator=dgrad_split_acc,
-                    )
-                else:
-                    assert dh_pad_buf is not None
-                    out_pad = dh_pad_buf[:m_pad]
-                    _te_general_gemm(
-                        w_fp8,
-                        d_fp8,
-                        layout="NN",
-                        grad=True,
-                        out=out_pad,
-                        out_dtype=torch.bfloat16,
-                        use_split_accumulator=dgrad_split_acc,
-                    )
-                    d_hidden[start:end].copy_(out_pad[:m])
+            if use_sm120_ce:
+                assert sm120_ce is not None
+                sm_cfg = sm120_ce["cfg"]
+                if d_hidden is not None:
+                    w_col = sm120_ce["w_col"]
+                    w_sc_inv = sm120_ce["w_scale_inv"]
+                    assert w_col is not None and w_sc_inv is not None
+                    tile_dg = _select_sm120_ce_tile(m_pad, D, V, tile_pref=sm_cfg.tile_pref)
+                    if m == m_pad:
+                        fp8_sm120_gemm_tn_devscale(
+                            drow_c,
+                            w_col,
+                            d_sc_inv,
+                            w_sc_inv,
+                            out=d_hidden[start:end],
+                            mode=sm_cfg.mode,
+                            tile=tile_dg,
+                            out_dtype=torch.bfloat16,
+                            accumulate=False,
+                            a_e5m2=True,
+                            b_e5m2=False,
+                        )
+                    else:
+                        assert dh_pad_buf is not None
+                        out_pad = dh_pad_buf[:m_pad]
+                        fp8_sm120_gemm_tn_devscale(
+                            drow_c,
+                            w_col,
+                            d_sc_inv,
+                            w_sc_inv,
+                            out=out_pad,
+                            mode=sm_cfg.mode,
+                            tile=tile_dg,
+                            out_dtype=torch.bfloat16,
+                            accumulate=False,
+                            a_e5m2=True,
+                            b_e5m2=False,
+                        )
+                        d_hidden[start:end].copy_(out_pad[:m])
+                    _FUSED_CHUNKED_CE_STATS["sm120_fp8_dgrad_hits"] += 1
+                    record_sm120_fp8_gemm_hit("NN", tile_dg, e5m2=True, tag="ce_dgrad_hits")
 
-            if d_weight is not None:
-                acc = bool(d_weight_accum_into_existing or start > 0)
-                _te_general_gemm(
-                    h_fp8,
-                    d_fp8,
-                    layout="NT",
-                    grad=True,
-                    out=d_weight,
-                    accumulate=acc,
-                    alpha=1.0,
-                    beta=(1.0 if acc else None),
-                    out_dtype=torch.bfloat16,
-                    use_split_accumulator=wgrad_split_acc,
+                if d_weight is not None:
+                    assert hcol_c is not None and h_sc_inv is not None
+                    acc = bool(d_weight_accum_into_existing or start > 0)
+                    tile_wg = _select_sm120_ce_tile(V, D, m_pad, tile_pref=sm_cfg.tile_pref)
+                    fp8_sm120_gemm_tn_devscale(
+                        dcol_c,
+                        hcol_c,
+                        d_sc_inv,
+                        h_sc_inv,
+                        out=d_weight,
+                        mode=sm_cfg.mode,
+                        tile=tile_wg,
+                        out_dtype=torch.bfloat16,
+                        accumulate=acc,
+                        a_e5m2=True,
+                        b_e5m2=False,
+                    )
+                    _FUSED_CHUNKED_CE_STATS["sm120_fp8_wgrad_hits"] += 1
+                    record_sm120_fp8_gemm_hit("NT", tile_wg, e5m2=True, tag="ce_wgrad_hits")
+            else:
+                assert g_q is not None
+                d_fp8 = _wrap_fp8_ce_storage(
+                    drow_c, dcol_c, g_q, d_sc_inv, _te_tex.DType.kFloat8E5M2
                 )
+
+                if d_hidden is not None:
+                    w_fp8.update_usage(columnwise_usage=True)
+                    if m == m_pad:
+                        _te_general_gemm(
+                            w_fp8,
+                            d_fp8,
+                            layout="NN",
+                            grad=True,
+                            out=d_hidden[start:end],
+                            out_dtype=torch.bfloat16,
+                            use_split_accumulator=dgrad_split_acc,
+                        )
+                    else:
+                        assert dh_pad_buf is not None
+                        out_pad = dh_pad_buf[:m_pad]
+                        _te_general_gemm(
+                            w_fp8,
+                            d_fp8,
+                            layout="NN",
+                            grad=True,
+                            out=out_pad,
+                            out_dtype=torch.bfloat16,
+                            use_split_accumulator=dgrad_split_acc,
+                        )
+                        d_hidden[start:end].copy_(out_pad[:m])
+
+                if d_weight is not None:
+                    acc = bool(d_weight_accum_into_existing or start > 0)
+                    _te_general_gemm(
+                        h_fp8,
+                        d_fp8,
+                        layout="NT",
+                        grad=True,
+                        out=d_weight,
+                        accumulate=acc,
+                        alpha=1.0,
+                        beta=(1.0 if acc else None),
+                        out_dtype=torch.bfloat16,
+                        use_split_accumulator=wgrad_split_acc,
+                    )
 
     if reduction == "mean":
         valid_count = valid_all.sum().clamp_min(1).to(torch.float32)

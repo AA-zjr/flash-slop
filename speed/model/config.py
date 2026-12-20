@@ -402,6 +402,7 @@ class GPTConfig:
             gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
             mla_fp8_slim_act=_eff_mla_fp8_slim_act,
             fp8_mlp_checkpoint=fp8_mlp_checkpoint,
+            sm120_fp8_mlp_epilogue=(os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "1"),
         )
         _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
         gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None

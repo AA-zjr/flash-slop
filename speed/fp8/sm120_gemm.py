@@ -198,6 +198,70 @@ def parse_sm120_fp8_gemm_env() -> Sm120Fp8GemmEnvConfig:
     )
 
 
+@dataclass(frozen=True)
+class Sm120Fp8MlpEpilogueEnvConfig:
+    enabled: bool
+    require: bool
+    mode: int
+    mode_name: str
+    tile_pref: str
+
+
+def parse_sm120_fp8_mlp_epilogue_env() -> Sm120Fp8MlpEpilogueEnvConfig:
+    """Parse canonical SM120 fused MLP epilogue env controls (fail-closed)."""
+    en_raw = os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip()
+    if en_raw not in ("0", "1"):
+        raise ValueError(
+            f"Invalid SM120_FP8_MLP_EPILOGUE={en_raw!r}; expected '0' or '1'"
+        )
+    req_raw = os.environ.get("SM120_REQUIRE_FP8_MLP_EPILOGUE", "0").strip()
+    if req_raw not in ("0", "1"):
+        raise ValueError(
+            f"Invalid SM120_REQUIRE_FP8_MLP_EPILOGUE={req_raw!r}; expected '0' or '1'"
+        )
+    if req_raw == "1" and en_raw != "1":
+        raise RuntimeError(
+            "SM120_REQUIRE_FP8_MLP_EPILOGUE=1 conflicts with SM120_FP8_MLP_EPILOGUE=0"
+        )
+    gemm_cfg = parse_sm120_fp8_gemm_env()
+    return Sm120Fp8MlpEpilogueEnvConfig(
+        enabled=(en_raw == "1"),
+        require=(req_raw == "1"),
+        mode=gemm_cfg.mode,
+        mode_name=gemm_cfg.mode_name,
+        tile_pref=gemm_cfg.tile_pref,
+    )
+
+
+@dataclass(frozen=True)
+class Sm120Fp8CeEnvConfig:
+    enabled: bool
+    require: bool
+    mode: int
+    mode_name: str
+    tile_pref: str
+
+
+def parse_sm120_fp8_ce_env() -> Sm120Fp8CeEnvConfig:
+    """Parse canonical SM120 E5M2xE4M3 CE backward env controls (fail-closed)."""
+    en_raw = os.environ.get("SM120_FP8_CE", "0").strip()
+    if en_raw not in ("0", "1"):
+        raise ValueError(f"Invalid SM120_FP8_CE={en_raw!r}; expected '0' or '1'")
+    req_raw = os.environ.get("SM120_REQUIRE_FP8_CE", "0").strip()
+    if req_raw not in ("0", "1"):
+        raise ValueError(f"Invalid SM120_REQUIRE_FP8_CE={req_raw!r}; expected '0' or '1'")
+    if req_raw == "1" and en_raw != "1":
+        raise RuntimeError("SM120_REQUIRE_FP8_CE=1 conflicts with SM120_FP8_CE=0")
+    gemm_cfg = parse_sm120_fp8_gemm_env()
+    return Sm120Fp8CeEnvConfig(
+        enabled=(en_raw == "1"),
+        require=(req_raw == "1"),
+        mode=gemm_cfg.mode,
+        mode_name=gemm_cfg.mode_name,
+        tile_pref=gemm_cfg.tile_pref,
+    )
+
+
 def select_sm120_fp8_tile(M: int, N: int, K: int, *, tile_pref: str = "auto") -> int:
     """Select the empirically optimal SM120 TMA tile for (M, N, K) without hardcoded shapes."""
     pref = str(tile_pref).strip().lower()
@@ -253,6 +317,11 @@ _SM120_FP8_GEMM_STATS: dict[str, Any] = {
     "nn_hits": 0,
     "nt_hits": 0,
     "splitk_hits": 0,
+    "e5m2_hits": 0,
+    "mlp_fc1_silu_hits": 0,
+    "mlp_fc2_dsilu_hits": 0,
+    "ce_dgrad_hits": 0,
+    "ce_wgrad_hits": 0,
     "bypass_hits": 0,
     "fallback_hits": 0,
     "last_fallback_reason": None,
@@ -261,13 +330,24 @@ _SM120_FP8_GEMM_STATS: dict[str, Any] = {
 }
 
 
-def record_sm120_fp8_gemm_hit(layout: str, tile_id: int, *, split_k: int = 1) -> None:
+def record_sm120_fp8_gemm_hit(
+    layout: str,
+    tile_id: int,
+    *,
+    split_k: int = 1,
+    e5m2: bool = False,
+    tag: str | None = None,
+) -> None:
     _SM120_FP8_GEMM_STATS["fast_path_hits"] += 1
     key = f"{layout.lower()}_hits"
     if key in _SM120_FP8_GEMM_STATS:
         _SM120_FP8_GEMM_STATS[key] += 1
     if int(split_k) > 1:
         _SM120_FP8_GEMM_STATS["splitk_hits"] += 1
+    if e5m2:
+        _SM120_FP8_GEMM_STATS["e5m2_hits"] += 1
+    if tag is not None and tag in _SM120_FP8_GEMM_STATS:
+        _SM120_FP8_GEMM_STATS[tag] += 1
     tname = TILE_NAMES.get(tile_id, str(tile_id))
     th = _SM120_FP8_GEMM_STATS["tile_hits"]
     th[tname] = int(th.get(tname, 0)) + 1
@@ -290,6 +370,11 @@ def reset_sm120_fp8_gemm_stats() -> None:
     _SM120_FP8_GEMM_STATS["nn_hits"] = 0
     _SM120_FP8_GEMM_STATS["nt_hits"] = 0
     _SM120_FP8_GEMM_STATS["splitk_hits"] = 0
+    _SM120_FP8_GEMM_STATS["e5m2_hits"] = 0
+    _SM120_FP8_GEMM_STATS["mlp_fc1_silu_hits"] = 0
+    _SM120_FP8_GEMM_STATS["mlp_fc2_dsilu_hits"] = 0
+    _SM120_FP8_GEMM_STATS["ce_dgrad_hits"] = 0
+    _SM120_FP8_GEMM_STATS["ce_wgrad_hits"] = 0
     _SM120_FP8_GEMM_STATS["bypass_hits"] = 0
     _SM120_FP8_GEMM_STATS["fallback_hits"] = 0
     _SM120_FP8_GEMM_STATS["last_fallback_reason"] = None
@@ -305,6 +390,11 @@ def get_sm120_fp8_gemm_stats(reset: bool = False) -> dict[str, Any]:
         "nn_hits": int(_SM120_FP8_GEMM_STATS["nn_hits"]),
         "nt_hits": int(_SM120_FP8_GEMM_STATS["nt_hits"]),
         "splitk_hits": int(_SM120_FP8_GEMM_STATS["splitk_hits"]),
+        "e5m2_hits": int(_SM120_FP8_GEMM_STATS["e5m2_hits"]),
+        "mlp_fc1_silu_hits": int(_SM120_FP8_GEMM_STATS["mlp_fc1_silu_hits"]),
+        "mlp_fc2_dsilu_hits": int(_SM120_FP8_GEMM_STATS["mlp_fc2_dsilu_hits"]),
+        "ce_dgrad_hits": int(_SM120_FP8_GEMM_STATS["ce_dgrad_hits"]),
+        "ce_wgrad_hits": int(_SM120_FP8_GEMM_STATS["ce_wgrad_hits"]),
         "bypass_hits": int(_SM120_FP8_GEMM_STATS["bypass_hits"]),
         "fallback_hits": int(_SM120_FP8_GEMM_STATS["fallback_hits"]),
         "last_fallback_reason": _SM120_FP8_GEMM_STATS["last_fallback_reason"],
@@ -320,7 +410,8 @@ _LOADER = CudaExtensionLoader(
     label="SM120 FP8-FP16acc TMA Promotion GEMM",
     ext_prefix="fp8_sm120_gemm",
     src_subdir="fp8_sm120_gemm",
-    sources=("fp8_sm120_gemm.cpp", "fp8_sm120_gemm.cu"),
+    sources=("fp8_sm120_gemm.cpp", "fp8_sm120_gemm.cu", "fp8_sm120_mlp_epilogue.cu"),
+    required_headers=("fp8_sm120_gemm_common.cuh",),
     build_dir_env="FP8_SM120_GEMM_BUILD_DIR",
     min_sm=89,
     min_sm_label="SM120 FP8 TMA Promotion GEMM",
@@ -383,6 +474,8 @@ def fp8_sm120_gemm_tn(
     out_dtype: Any | None = None,
     accumulate: bool = False,
     split_k: int = 1,
+    a_e5m2: bool = False,
+    b_e5m2: bool = False,
 ) -> Any:
     """Compute ``C = scale_ab * (A @ B.T)`` (or ``+=``) using SM120a TMA FP8 promo GEMM."""
     import torch
@@ -409,6 +502,8 @@ def fp8_sm120_gemm_tn(
         bool(out_bf16),
         bool(accumulate),
         int(split_k),
+        bool(a_e5m2),
+        bool(b_e5m2),
     )
 
 
@@ -424,6 +519,8 @@ def fp8_sm120_gemm_tn_devscale(
     out_dtype: Any | None = None,
     accumulate: bool = False,
     split_k: int = 1,
+    a_e5m2: bool = False,
+    b_e5m2: bool = False,
 ) -> Any:
     """Zero-sync ``C = (*scale_a_inv * *scale_b_inv) * (A @ B.T)`` reading 1-elem FP32 GPU scales."""
     import torch
@@ -451,6 +548,86 @@ def fp8_sm120_gemm_tn_devscale(
         bool(out_bf16),
         bool(accumulate),
         int(split_k),
+        bool(a_e5m2),
+        bool(b_e5m2),
+    )
+
+
+def fp8_sm120_mlp_fc1_silu_quant(
+    a: Any,
+    b: Any,
+    scale_a_inv: Any,
+    scale_b_inv: Any,
+    fc2_in_scale: Any,
+    fc2_in_amax: Any,
+    *,
+    act_e4m3_out: Any,
+    fc1_e4m3_out: Any | None = None,
+    fc1_scale_out: Any | None = None,
+    mode: int | str = MODE_P8_K256,
+    tile: int | str = TILE_96x128_4W_TMA,
+    save_fc1_comp: bool = True,
+) -> None:
+    """Fused SM120 FC1 FP8 GEMM + block-128 compression + SiLU + amax + E4M3 quant."""
+    mid = _resolve_mode(mode)
+    tid = _resolve_tile(tile)
+    ext = load_fp8_sm120_ext()
+    ext.fp8_gemm_fc1_silu_quant_sm120(
+        a,
+        b,
+        scale_a_inv,
+        scale_b_inv,
+        fc2_in_scale,
+        fc2_in_amax,
+        act_e4m3_out,
+        fc1_e4m3_out if save_fc1_comp else None,
+        fc1_scale_out if save_fc1_comp else None,
+        mid,
+        tid,
+        bool(save_fc1_comp),
+    )
+
+
+def fp8_sm120_mlp_fc2_dgrad_dsilu_quant(
+    a: Any,
+    b: Any,
+    scale_a_inv: Any,
+    scale_b_inv: Any,
+    fc1_e4m3_in: Any,
+    fc1_scale_in: Any,
+    *,
+    fc2_in_scale: Any | None = None,
+    fc1_go_scale: Any | None = None,
+    fc1_go_amax: Any | None = None,
+    act_col_out: Any | None = None,
+    dfc1_row_out: Any | None = None,
+    dfc1_col_out: Any | None = None,
+    mode: int | str = MODE_P8_K256,
+    tile: int | str = TILE_96x128_4W_TMA,
+    a_e5m2: bool = False,
+    dfc1_is_e5m2: bool = False,
+) -> None:
+    """Fused SM120 FC2 dgrad FP8 GEMM + block-128 fc1 dequant + dSiLU + act_col + dfc1 row/col."""
+    mid = _resolve_mode(mode)
+    tid = _resolve_tile(tile)
+    ext = load_fp8_sm120_ext()
+    ext.fp8_gemm_fc2_dgrad_dsilu_quant_sm120(
+        a,
+        b,
+        scale_a_inv,
+        scale_b_inv,
+        fc1_e4m3_in,
+        fc1_scale_in,
+        fc2_in_scale,
+        fc1_go_scale,
+        fc1_go_amax,
+        act_col_out,
+        dfc1_row_out,
+        dfc1_col_out,
+        mid,
+        tid,
+        bool(a_e5m2),
+        bool(dfc1_is_e5m2),
     )
 
 
@@ -464,7 +641,9 @@ __all__ = [
     "MODE_P4_K128",
     "MODE_P8_K256",
     "MODE_TO_KPROMO",
+    "Sm120Fp8CeEnvConfig",
     "Sm120Fp8GemmEnvConfig",
+    "Sm120Fp8MlpEpilogueEnvConfig",
     "TILE_128x128_BK128_S2_TMA",
     "TILE_128x128_BK128_S3_TMA",
     "TILE_96x128_4W_CPASYNC",
@@ -473,10 +652,14 @@ __all__ = [
     "VALID_SM120_FP8_GEMM_SCOPES",
     "fp8_sm120_gemm_tn",
     "fp8_sm120_gemm_tn_devscale",
+    "fp8_sm120_mlp_fc1_silu_quant",
+    "fp8_sm120_mlp_fc2_dgrad_dsilu_quant",
     "get_fp8_sm120_lib_path",
     "get_sm120_fp8_gemm_stats",
     "load_fp8_sm120_ext",
+    "parse_sm120_fp8_ce_env",
     "parse_sm120_fp8_gemm_env",
+    "parse_sm120_fp8_mlp_epilogue_env",
     "quantize_e4m3_per_tensor",
     "record_sm120_fp8_gemm_bypass",
     "record_sm120_fp8_gemm_fallback",
