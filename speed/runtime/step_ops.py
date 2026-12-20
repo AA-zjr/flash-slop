@@ -12,16 +12,67 @@ from speed.optim import prefetch_r17_muon_h2d
 from speed.runtime.profiling import StepTimingTracker
 
 _ATTN_GRAD_NAME_PATTERNS = (
+    # MLA projections
     "attn.qkv_a_proj",
     "attn.q_b_proj",
     "attn.kv_b_proj",
     "attn.o_proj",
+    # GDN-2 frontend, conv, low-rank gate/beta/w projections
+    "attn.in_proj",
+    "attn.fgbw_down",
+    "attn.fg_down",
+    "attn.f_down",
+    "attn.g_down",
+    "attn.b_proj",
+    "attn.w_proj",
+    "attn.f_up",
+    "attn.g_up",
+    "attn.b_up",
+    "attn.w_up",
+    "attn.conv1d",
+    # Legacy KDA names kept for backward compatibility
     "attn.qkv_proj",
     "attn.qkv_conv1d",
     "attn.fgb_proj",
     "attn.f_b_proj",
     "attn.g_b_proj",
 )
+
+
+def diagnose_nonfinite_model_state(model: Any, *, max_items: int = 8) -> str:
+    """Inspect model params/grads on crash path (zero hot-path overhead) to pinpoint NaN/Inf sources."""
+    if model is None or not hasattr(model, "named_parameters"):
+        return "model_diagnostics=unavailable"
+    bad_grads: list[str] = []
+    bad_params: list[str] = []
+    top_grad_norms: list[tuple[float, str]] = []
+    for name, p in model.named_parameters():
+        if p is not None and not torch.isfinite(p.detach()).all().item():
+            if len(bad_params) < max_items:
+                bad_params.append(name)
+        g = getattr(p, "grad", None)
+        if g is None:
+            continue
+        gd = g.detach()
+        if not torch.isfinite(gd).all().item():
+            if len(bad_grads) < max_items:
+                nan_n = int(torch.isnan(gd).sum().item())
+                inf_n = int(torch.isinf(gd).sum().item())
+                bad_grads.append(f"{name}(nan={nan_n},inf={inf_n})")
+        else:
+            gn = float(torch.linalg.vector_norm(gd.float()).item())
+            if len(top_grad_norms) < 5 or gn > top_grad_norms[-1][0]:
+                top_grad_norms.append((gn, name))
+                top_grad_norms.sort(key=lambda x: x[0], reverse=True)
+                del top_grad_norms[5:]
+    parts = [
+        f"nonfinite_params={bad_params or 'none'}",
+        f"nonfinite_grads={bad_grads or 'none'}",
+    ]
+    if top_grad_norms:
+        top_s = ", ".join(f"{n}:{v:.3e}" for v, n in top_grad_norms)
+        parts.append(f"top_finite_grad_norms=[{top_s}]")
+    return " | ".join(parts)
 
 
 def clip_and_scale_gradients(
@@ -111,6 +162,7 @@ def sync_step_metric_packet(
     logical_chunks: int,
     optimizer: Any,
     device: str,
+    model: Any = None,
 ) -> dict[str, Any]:
     """Pack all per-step scalars into one D2H transfer, prefetch Muon H2D, and verify finiteness."""
     if train_loss_accum is None or main_loss_accum is None or mtp_loss_accum is None:
@@ -172,10 +224,11 @@ def sync_step_metric_packet(
         for i, valid in enumerate(chunk_valid_tokens_accum)
     ]
     if step_bad_state:
+        diag = diagnose_nonfinite_model_state(model)
         raise RuntimeError(
             "Non-finite training state before optimizer step: "
             f"loss={step_train_loss!r} grad_norm={step_grad_norm!r}. "
-            "Optimizer update was not applied."
+            f"Optimizer update was not applied. ({diag})"
         )
     return {
         "train_loss": step_train_loss,

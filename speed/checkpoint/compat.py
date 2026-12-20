@@ -200,14 +200,26 @@ def build_checkpoint_config(
             cfg["gdn2_decay_precision"] = str(getattr(config, "gdn2_decay_precision", "bf16"))
             cfg["gdn2_bw_precision"] = str(getattr(config, "gdn2_bw_precision", "fp8"))
             cfg["gdn2_out_gate_precision"] = str(getattr(config, "gdn2_out_gate_precision", "bf16"))
+            cfg["gdn2_fgbw_down_precision"] = str(
+                getattr(config, "gdn2_fgbw_down_precision", "bf16")
+            )
     if bool(getattr(config, "fp8_enabled", False)):
         cfg["mla_qkv_a_precision"] = str(getattr(config, "mla_qkv_a_precision", "bf16"))
+        cfg["sm120_fp8_gemm"] = os.environ.get("SM120_FP8_GEMM", "0").strip().lower()
+        cfg["sm120_fp8_gemm_mode"] = os.environ.get("SM120_FP8_GEMM_MODE", "p8_k256").strip().lower()
+        cfg["sm120_fp8_split_k"] = os.environ.get("SM120_FP8_SPLIT_K", "1").strip()
     return cfg
 
 
 def _r29_normalize_resume_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Add schema-compatible defaults for checkpoints written before R29."""
+    """Add schema-compatible defaults for checkpoints written before R29 / SM120 FP8 extensions."""
     out = copy.deepcopy(cfg)
+    if bool(out.get("fp8_enabled", False)):
+        if str(out.get("kda_mixer", "kda")).lower() == "gdn2":
+            out.setdefault("gdn2_fgbw_down_precision", "bf16")
+        out.setdefault("sm120_fp8_gemm", "0")
+        out.setdefault("sm120_fp8_gemm_mode", "p8_k256")
+        out.setdefault("sm120_fp8_split_k", "1")
     training = out.get("training")
     if isinstance(training, dict):
         for key, value in _R29_RESUME_TRAINING_DEFAULTS.items():

@@ -120,6 +120,11 @@ class TrainOptions:
     dataloader_persistent_workers: bool
     checkpoint_path: str
     final_checkpoint_path: str
+    external_val_dir: str
+    eval_interval: int
+    eval_max_groups: int
+    save_best_checkpoint: bool
+    best_checkpoint_path: str
     logical_geometry: LogicalContextGeometry
     logical_context_enabled: bool
     use_gdn2: bool
@@ -606,6 +611,22 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         "FINAL_CHECKPOINT_PATH",
         f"experiment_{recipe_tag}_chunk{config.block_size}_lctx{config.logical_context_size}_mb{micro_batch_size}.pt",
     )
+    external_val_dir = os.environ.get("EXTERNAL_VAL_DIR", "").strip()
+    eval_interval = int(os.environ.get("EVAL_INTERVAL", "0"))
+    eval_max_groups = int(os.environ.get("EVAL_MAX_GROUPS", "0"))
+    save_best_checkpoint = os.environ.get("SAVE_BEST_CHECKPOINT", "1") == "1"
+    if eval_interval < 0:
+        raise RuntimeError(f"EVAL_INTERVAL must be >= 0, got {eval_interval!r}")
+    if eval_max_groups < 0:
+        raise RuntimeError(f"EVAL_MAX_GROUPS must be >= 0, got {eval_max_groups!r}")
+    if eval_interval > 0 and not external_val_dir:
+        raise RuntimeError(
+            f"EVAL_INTERVAL={eval_interval} requires EXTERNAL_VAL_DIR to point to a packed EXTVAL1 directory"
+        )
+    best_checkpoint_path = os.environ.get("BEST_CHECKPOINT_PATH", "").strip()
+    if not best_checkpoint_path:
+        ckpt_base, ckpt_ext = os.path.splitext(checkpoint_path)
+        best_checkpoint_path = f"{ckpt_base}_best{ckpt_ext or '.pt'}"
     tokens_per_step = micro_batch_size * gradient_accumulation_steps * int(
         getattr(config, "training_real_context_size", config.block_size)
     )
@@ -687,6 +708,11 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         dataloader_persistent_workers=dataloader_persistent_workers,
         checkpoint_path=checkpoint_path,
         final_checkpoint_path=final_checkpoint_path,
+        external_val_dir=external_val_dir,
+        eval_interval=eval_interval,
+        eval_max_groups=eval_max_groups,
+        save_best_checkpoint=save_best_checkpoint,
+        best_checkpoint_path=best_checkpoint_path,
         logical_geometry=logical_geometry,
         logical_context_enabled=logical_context_enabled,
         use_gdn2=use_gdn2,

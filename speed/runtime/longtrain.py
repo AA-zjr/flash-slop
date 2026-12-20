@@ -28,12 +28,7 @@ from speed.checkpoint import (
     sha256_file as _sha256_file,
     validate_resume_config,
 )
-from speed.data import (
-    DATA_SOURCE_FILES,
-    StructuredOnlinePacker,
-    dataset_manifest as _dataset_manifest_signature,
-    evaluate_holdout as evaluate_logical_holdout,
-)
+from speed.data import DATA_SOURCE_FILES
 from speed.fp8 import FP8_SOURCE_FILES, TE_VERSION
 from speed.gdn2 import GDN2_SOURCE_FILES
 from speed.gdn2.triton.chunk_gdn2 import FLA_PACKAGE_VERSIONS
@@ -79,16 +74,19 @@ def get_stop_signal() -> int | None:
 
 def _longtrain_signal_handler(signum: int, _frame: Any) -> None:
     global _LONGTRAIN_STOP_REQUESTED, _LONGTRAIN_STOP_SIGNAL
+    if _LONGTRAIN_STOP_REQUESTED and signum == signal.SIGINT:
+        # Second Ctrl-C forces immediate interruption so operators are never stuck mid-step.
+        raise KeyboardInterrupt("Second SIGINT received; aborting immediately.")
     _LONGTRAIN_STOP_REQUESTED = True
     _LONGTRAIN_STOP_SIGNAL = int(signum)
     print(
-        f"long-train graceful stop requested by signal {signum}; "
-        "checkpoint will be committed at the next optimizer-step boundary"
+        f"graceful stop requested by signal {signum}; "
+        "will commit clean exit at the next optimizer-step boundary (press Ctrl-C again to abort now)"
     )
 
 
-def install_longtrain_signal_handlers() -> None:
-    if not is_long_train():
+def install_longtrain_signal_handlers(*, always: bool = True) -> None:
+    if not always and not is_long_train():
         return
     signal.signal(signal.SIGTERM, _longtrain_signal_handler)
     signal.signal(signal.SIGINT, _longtrain_signal_handler)
@@ -240,6 +238,22 @@ def resume_or_warmstart(
             checkpoint_path, map_location="cpu", long_train=long_train
         )
         loop_validate_resume_architecture(resume_ckpt.get("config"), config)
+        saved_cfg = resume_ckpt.get("config") or {}
+        if bool(getattr(config, "fp8_enabled", False)) and isinstance(saved_cfg, dict):
+            saved_qkv = str(saved_cfg.get("mla_qkv_a_precision", "bf16")).lower()
+            cur_qkv = str(getattr(config, "mla_qkv_a_precision", "bf16")).lower()
+            saved_sm120 = str(saved_cfg.get("sm120_fp8_gemm", "0")).lower()
+            cur_sm120 = os.environ.get("SM120_FP8_GEMM", "0").strip().lower()
+            if saved_qkv != cur_qkv or (
+                cur_qkv == "fp8" and (saved_sm120 != "0") != (cur_sm120 != "0")
+            ):
+                raise RuntimeError(
+                    "Checkpoint MLA qkv_a_proj padding/precision mismatch before state_dict load: "
+                    f"saved=(mla_qkv_a_precision={saved_qkv!r}, sm120_fp8_gemm={saved_sm120!r}) vs "
+                    f"current=(mla_qkv_a_precision={cur_qkv!r}, sm120_fp8_gemm={cur_sm120!r}). "
+                    "Match MLA_QKV_A_PRECISION and SM120_FP8_GEMM (548 vs 560 vs 576 padded rows) "
+                    "or use MODEL_WARMSTART for cross-shape migration."
+                )
         schema = int(resume_ckpt.get("checkpoint_schema", 1))
         load_model_state_for_resume(
             model,
@@ -332,6 +346,7 @@ def resolve_data_and_holdout(config: Any, opts: TrainOptions) -> DataSourcesSpec
             raise RuntimeError("holdout validation requires LONG_TRAIN=1 and positive validation groups")
         if os.environ.get("MODEL_WARMSTART", "").strip():
             raise RuntimeError("holdout validation requires fresh initialization, not a model warm-start")
+        from speed.data import dataset_manifest as _dataset_manifest_signature
         from speed.training_metrics import paired_web_holdout
 
         validation_path = str(Path(validation_path).expanduser().resolve())
@@ -407,6 +422,8 @@ def build_full_checkpoint_config(
     repo_root: Path | None = None,
 ) -> tuple[dict[str, Any], int, str | None]:
     """Assemble full checkpoint metadata dictionary, data seed, and raw data manifest hash."""
+    from speed.data import StructuredOnlinePacker
+
     checkpoint_config = build_checkpoint_config(
         config,
         str(tok_info.path),
@@ -470,6 +487,8 @@ def build_full_checkpoint_config(
     checkpoint_config["tokenizer_runtime"] = dict(tok_info.runtime_signature)
     run_data_manifest_sha256: str | None = None
     if is_long_train():
+        from speed.data import dataset_manifest as _dataset_manifest_signature
+
         checkpoint_config["data_manifest"] = [_dataset_manifest_signature(p) for p in data_spec.sources]
         if data_spec.raw_mode:
             run_data_manifest_sha256 = hashlib.sha256(
@@ -569,6 +588,7 @@ def run_holdout_validation(
     """Verify holdout split integrity and run final logical-context holdout evaluation."""
     if data_spec.validation_info is None:
         return None
+    from speed.data import evaluate_holdout as evaluate_logical_holdout
     from speed.training_metrics import paired_web_holdout
 
     if paired_web_holdout(data_spec.structured_data_path, data_spec.validation_path) != {
@@ -603,5 +623,78 @@ def run_holdout_validation(
         f"Holdout step {step} | val_main_loss={result['val_main_loss']:.6f} | "
         f"valid_tokens={result['valid_loss_tokens']:,} | "
         f"logical_groups={data_spec.validation_groups}"
+    )
+    return result
+
+
+def load_external_val_if_configured(
+    config: Any,
+    opts: TrainOptions,
+    *,
+    tokenizer_sha256: str,
+) -> Any | None:
+    """Fail-closed load and verify the static EXTVAL1 pack once at training startup."""
+    if not opts.external_val_dir:
+        return None
+    from speed.data.external_val import load_external_val_pack
+
+    suite = load_external_val_pack(
+        opts.external_val_dir,
+        expected_tokenizer_sha256=tokenizer_sha256,
+        expected_chunk_real_tokens=int(opts.logical_geometry.chunk_real_tokens),
+        expected_chunks_per_group=int(opts.logical_geometry.chunks),
+        verify_sha256=True,
+    )
+    axis_desc = ", ".join(
+        f"{name}({pack.num_groups}g)" for name, pack in suite.axes.items()
+    )
+    print(
+        f"📊 External EXTVAL1 suite verified: dir={suite.root} | "
+        f"axes=[{axis_desc}] | eval_interval={opts.eval_interval} | "
+        f"max_groups={opts.eval_max_groups or 'all'}"
+    )
+    return suite
+
+
+def run_external_validation(
+    model: Any,
+    config: Any,
+    opts: TrainOptions,
+    suite: Any | None,
+    *,
+    step: int,
+    loss_fn: Any,
+) -> dict[str, Any] | None:
+    """Run multi-axis external validation, log console & JSONL summary, return result dict."""
+    if suite is None:
+        return None
+    from speed.data.external_val import evaluate_external_val
+
+    result = evaluate_external_val(
+        model,
+        config,
+        suite,
+        logical_geometry=opts.logical_geometry,
+        loss_fn=loss_fn,
+        device=opts.device,
+        max_groups_per_axis=int(opts.eval_max_groups),
+    )
+    append_longtrain_metric({
+        "event": "external_validation",
+        "step": int(step),
+        **result,
+    })
+    axis_parts: list[str] = []
+    for axis_name, entry in result.get("axes", {}).items():
+        bpb_s = f"{entry['bpb']:.4f}" if entry.get("bpb") is not None else "n/a"
+        extra = ""
+        if axis_name == "longctx" and entry.get("gain_c0_to_last") is not None:
+            extra = f",c0->last={entry['gain_c0_to_last']:+.4f}"
+        axis_parts.append(f"{axis_name}={entry['loss']:.4f}(bpb={bpb_s}{extra})")
+    macro_bpb_s = f"{result['val_macro_bpb']:.4f}" if result.get("val_macro_bpb") is not None else "n/a"
+    print(
+        f"🧪 ExternalVal step {step} ({result['elapsed_seconds']:.1f}s) | "
+        f"macro_loss={result['val_macro_loss']:.4f} macro_bpb={macro_bpb_s} | "
+        + " | ".join(axis_parts)
     )
     return result

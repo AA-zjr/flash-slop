@@ -148,6 +148,11 @@ def build_swanlab_run_config(
         "model/mixer": str(getattr(config, "kda_mixer", "gdn2")),
         "model/fp8_enabled": bool(getattr(config, "fp8_enabled", False)),
         "model/fp8_scope": str(getattr(config, "fp8_scope", "")),
+        "model/te_fp8_format": str(getattr(config, "fp8_format", "hybrid")),
+        "model/te_fp8_margin": int(getattr(config, "fp8_margin", 0)),
+        "model/sm120_fp8_gemm": os.environ.get("SM120_FP8_GEMM", "0").strip().lower(),
+        "model/mla_qkv_a_precision": str(getattr(config, "mla_qkv_a_precision", "bf16")),
+        "model/gdn2_fgbw_down_precision": str(getattr(config, "gdn2_fgbw_down_precision", "bf16")),
         "model/init_std": float(getattr(config, "init_std", 0.02)),
         "model/mtp_loss_weight": float(getattr(config, "mtp_loss_weight", 0.1)),
         "optim/muon_lr": float(getattr(config, "muon_lr", 0.01)),
@@ -247,9 +252,24 @@ def format_step_metrics(
             _put(f"chunk/chunk{idx}_mtp_loss", chunk.get("mtp_loss"))
 
     if isinstance(interval_metrics, dict):
-        _put("perf/tokens_per_sec", interval_metrics.get("tokens_per_sec"))
-        _put("perf/loss_tokens_per_sec", interval_metrics.get("loss_tokens_per_sec"))
-        _put("perf/sec_per_step", interval_metrics.get("sec_per_step"))
+        # Canonical keys from speed.runtime.step_ops.log_step_interval with legacy aliases.
+        _put(
+            "perf/tokens_per_sec",
+            interval_metrics.get("raw_tokens_per_second", interval_metrics.get("tokens_per_sec")),
+        )
+        _put(
+            "perf/loss_tokens_per_sec",
+            interval_metrics.get(
+                "valid_loss_tokens_per_second",
+                interval_metrics.get("loss_tokens_per_sec"),
+            ),
+        )
+        _put(
+            "perf/sec_per_step",
+            interval_metrics.get("seconds_per_step", interval_metrics.get("sec_per_step")),
+        )
+        _put("mem/driver_used_gib", interval_metrics.get("driver_used_gib"))
+        _put("mem/driver_free_gib", interval_metrics.get("driver_free_gib"))
 
     if isinstance(memory_report, dict):
         _put("mem/peak_allocated_gib", memory_report.get("peak_allocated_gib"))
@@ -258,13 +278,30 @@ def format_step_metrics(
     return metrics
 
 
-def format_validation_metrics(result: dict[str, Any]) -> dict[str, float]:
+def format_validation_metrics(
+    result: dict[str, Any], *, prefix: str = "val"
+) -> dict[str, float]:
     metrics: dict[str, float] = {}
-    for key, val in result.items():
+
+    def _put_scalar(key: str, val: Any) -> None:
         if isinstance(val, (int, float)) and not isinstance(val, bool):
             fval = float(val)
             if math.isfinite(fval):
-                metrics[f"val/{key}"] = fval
+                metrics[key] = fval
+
+    for key, val in result.items():
+        if key == "axes" and isinstance(val, dict):
+            for axis_name, axis_res in val.items():
+                if not isinstance(axis_res, dict):
+                    continue
+                for a_key, a_val in axis_res.items():
+                    if a_key == "chunk_losses" and isinstance(a_val, list):
+                        for c_idx, c_loss in enumerate(a_val):
+                            _put_scalar(f"{prefix}/{axis_name}_chunk{c_idx}_loss", c_loss)
+                    else:
+                        _put_scalar(f"{prefix}/{axis_name}_{a_key}", a_val)
+            continue
+        _put_scalar(f"{prefix}/{key}", val)
     return metrics
 
 
@@ -410,10 +447,16 @@ class SwanLabTracker:
         self._swanlab.log(payload, step=int(step))
         self.logged_steps += 1
 
-    def log_validation(self, *, step: int, result: dict[str, Any] | None) -> None:
+    def log_validation(
+        self,
+        *,
+        step: int,
+        result: dict[str, Any] | None,
+        prefix: str = "val",
+    ) -> None:
         if not self.enabled or self._finished or not result:
             return
-        payload = format_validation_metrics(result)
+        payload = format_validation_metrics(result, prefix=prefix)
         if payload:
             self._swanlab.log(payload, step=int(step))
 

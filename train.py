@@ -7,7 +7,63 @@ package overlays before importing torch or any GPU/operator package.
 
 from __future__ import annotations
 
+import argparse
+import os as _os
 from pathlib import Path
+
+
+def _apply_cli_overrides() -> None:
+    """Parse optional turnkey CLI flags into env vars before bootstrap/torch import."""
+    parser = argparse.ArgumentParser(
+        prog="train.py",
+        description="Turnkey RTX 5090 Loop2 (GDN-2 + MLA Landmark + TE FP8 SM120) trainer.",
+    )
+    parser.add_argument("--steps", type=int, default=None, help="Optimizer steps (sets MAX_STEPS / LONG_TRAIN_TOTAL_STEPS)")
+    parser.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation micro-steps (multiple of 4 for 64K logical ctx)")
+    parser.add_argument("--log-interval", type=int, default=None, help="Console log interval in optimizer steps")
+    parser.add_argument("--checkpoint-interval", type=int, default=None, help="Checkpoint interval in optimizer steps")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Checkpoint path")
+    parser.add_argument("--eval-dir", type=str, default=None, help="External EXTVAL1 directory (sets EXTERNAL_VAL_DIR)")
+    parser.add_argument("--eval-interval", type=int, default=None, help="Periodic external eval interval in optimizer steps")
+    parser.add_argument("--eval-max-groups", type=int, default=None, help="Optional cap on groups per axis during external eval")
+    parser.add_argument("--long-train", action="store_true", default=False, help="Enable LONG_TRAIN=1 exact-resume production mode")
+    parser.add_argument("--swanlab", action="store_true", default=False, help="Enable SwanLab experiment tracking")
+    parser.add_argument("--seed", type=int, default=None, help="Fix random seed")
+    parser.add_argument("--lr", type=float, default=None, help="Aux (Lion8bit) learning rate")
+    parser.add_argument("--muon-lr", type=float, default=None, help="Muon 2D matrix learning rate")
+    args = parser.parse_args()
+
+    if args.long_train:
+        _os.environ["LONG_TRAIN"] = "1"
+    is_lt = _os.environ.get("LONG_TRAIN", "0") == "1"
+    if args.steps is not None:
+        _os.environ["LONG_TRAIN_TOTAL_STEPS" if is_lt else "MAX_STEPS"] = str(args.steps)
+    if args.grad_accum is not None:
+        _os.environ["GRAD_ACCUM_STEPS"] = str(args.grad_accum)
+    if args.log_interval is not None:
+        _os.environ["LOG_INTERVAL"] = str(args.log_interval)
+    if args.checkpoint_interval is not None:
+        _os.environ["LONG_TRAIN_CHECKPOINT_INTERVAL" if is_lt else "CHECKPOINT_INTERVAL"] = str(args.checkpoint_interval)
+    if args.checkpoint is not None:
+        _os.environ["LONG_TRAIN_CHECKPOINT_PATH" if is_lt else "CHECKPOINT_PATH"] = args.checkpoint
+    if args.eval_dir is not None:
+        _os.environ["EXTERNAL_VAL_DIR"] = args.eval_dir
+    if args.eval_interval is not None:
+        _os.environ["EVAL_INTERVAL"] = str(args.eval_interval)
+    if args.eval_max_groups is not None:
+        _os.environ["EVAL_MAX_GROUPS"] = str(args.eval_max_groups)
+    if args.swanlab:
+        _os.environ["SWANLAB_ENABLED"] = "1"
+    if args.seed is not None:
+        _os.environ["SEED"] = str(args.seed)
+    if args.lr is not None:
+        _os.environ["LEARNING_RATE"] = str(args.lr)
+    if args.muon_lr is not None:
+        _os.environ["MUON_LR"] = str(args.muon_lr)
+
+
+if __name__ == "__main__":
+    _apply_cli_overrides()
 
 from speed.runtime.bootstrap import (
     is_long_train,
@@ -51,9 +107,11 @@ from speed.runtime.longtrain import (
     get_stop_signal,
     install_longtrain_signal_handlers,
     is_stop_requested,
+    load_external_val_if_configured,
     log_longtrain_run_start,
     resolve_data_and_holdout,
     resume_or_warmstart,
+    run_external_validation,
     run_holdout_validation,
     save_training_checkpoint,
     validate_resume_if_needed,
@@ -163,6 +221,9 @@ def main():
     tokenizer = tok_info.tokenizer
     tokenizer_sha256 = tok_info.sha256
     data_spec = resolve_data_and_holdout(config, opts)
+    external_val_suite = load_external_val_if_configured(
+        config, opts, tokenizer_sha256=tokenizer_sha256
+    )
     checkpoint_config, data_pipeline_seed, run_data_manifest_sha256 = build_full_checkpoint_config(
         config, opts, tok_info, data_spec, repo_root=REPO_ROOT
     )
@@ -268,430 +329,514 @@ def main():
         extra_config={"data_pipeline_seed": data_pipeline_seed, "long_train": long_train},
     )
 
-    # 6. Main training loop
-    for batch in dataloader:
-        if step >= opts.max_steps:
-            break
-        if timing.enabled and use_stateless_data_pipeline:
-            timing.add("data", float(dataset.last_batch_build_seconds))
+    # 6. Main training loop (guarded by try/finally so worker pool & tracker always close cleanly)
+    best_val_score = float("inf")
+    last_ext_val_step = -1
+    dataset_closed = False
 
-        accum_slot = micro_step % opts.gradient_accumulation_steps
-        target_opt_step = step + 1
-        profiler.on_microbatch_start(target_opt_step, accum_slot)
-        timing_t0 = timing.now()
+    def _close_dataset_once() -> None:
+        nonlocal dataset_closed
+        if use_stateless_data_pipeline and not dataset_closed:
+            dataset_closed = True
+            dataset.close()
 
-        if len(batch) == 2:
-            X, Y = batch
-            valid_count = (Y != -1).sum(dim=1)
-            fim_valid_count = torch.zeros_like(valid_count)
-            normal_valid_count = valid_count.clone()
-        else:
-            X, Y, valid_count, fim_valid_count, normal_valid_count = batch
+    def _maybe_save_best_external_val(ext_res: dict | None, eval_step: int) -> None:
+        nonlocal best_val_score
+        if ext_res is None or not opts.save_best_checkpoint:
+            return
+        score = ext_res.get("val_macro_bpb")
+        metric_name = "val_macro_bpb"
+        if score is None or not math.isfinite(float(score)):
+            score = ext_res.get("val_macro_loss")
+            metric_name = "val_macro_loss"
+        if score is None or not math.isfinite(float(score)):
+            return
+        score_f = float(score)
+        if score_f < best_val_score:
+            prev_s = f"{best_val_score:.4f}" if math.isfinite(best_val_score) else "inf"
+            best_val_score = score_f
+            save_checkpoint(
+                model,
+                optimizer,
+                eval_step,
+                opts.best_checkpoint_path,
+                dataset=dataset,
+                checkpoint_config=checkpoint_config,
+            )
+            print(
+                f"🏆 New best external val ({metric_name}: {prev_s} -> {score_f:.4f}) "
+                f"saved -> {opts.best_checkpoint_path}"
+            )
 
-        batch_valid_tokens = int(valid_count.sum().item())
-        batch_fim_valid_tokens = int(fim_valid_count.sum().item())
-        batch_normal_valid_tokens = int(normal_valid_count.sum().item())
-        if batch_valid_tokens <= 0:
-            continue
+    try:
+        for batch in dataloader:
+            if step >= opts.max_steps:
+                break
+            if timing.enabled and use_stateless_data_pipeline:
+                timing.add("data", float(dataset.last_batch_build_seconds))
 
-        with nvtx_range("DATA/H2D_TRANSFER"):
-            X = X.to(opts.device, non_blocking=opts.non_blocking_transfer)
-            Y = Y.to(opts.device, non_blocking=opts.non_blocking_transfer)
-        timing_t1 = timing.now()
-        timing.add("transfer", timing_t1 - timing_t0)
+            accum_slot = micro_step % opts.gradient_accumulation_steps
+            target_opt_step = step + 1
+            profiler.on_microbatch_start(target_opt_step, accum_slot)
+            timing_t0 = timing.now()
 
-        set_te_first_microbatch(accum_slot == 0)
-        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=(opts.device == "cuda")):
-            with te_fp8_autocast_context():
-                timing_t2 = timing.now()
-                with nvtx_range("TRAIN/MODEL_FORWARD"):
-                    logical_chunk_slot = accum_slot % logical_geometry.chunks
-                    if opts.logical_context_enabled:
-                        if logical_chunk_slot == 0:
-                            logical_train_state = None
-                        with nvtx_range(
-                            f"LOGICAL/CHUNK_{logical_chunk_slot + 1:02d}_OF_{logical_geometry.chunks:02d}"
-                        ):
-                            hidden, logical_train_state = model.forward_logical_chunk(
-                                X,
-                                state=logical_train_state,
-                                is_first_microbatch=(accum_slot == 0),
-                            )
-                    else:
-                        hidden = model(X)
-                timing_t3 = timing.now()
-                timing.add("forward", timing_t3 - timing_t2)
+            if len(batch) == 2:
+                X, Y = batch
+                valid_count = (Y != -1).sum(dim=1)
+                fim_valid_count = torch.zeros_like(valid_count)
+                normal_valid_count = valid_count.clone()
+            else:
+                X, Y, valid_count, fim_valid_count, normal_valid_count = batch
 
-                mtp_loss = hidden.new_zeros(())
-                mtp_valid_tokens = torch.zeros((), device=hidden.device, dtype=torch.long)
-                mtp_active = (
-                    bool(getattr(config, "mtp_enabled", False))
-                    and float(getattr(config, "mtp_loss_weight", 0.0)) > 0.0
-                )
-                if not mtp_active:
-                    model._mtp_cached_tok_emb = None
+            batch_valid_tokens = int(valid_count.sum().item())
+            batch_fim_valid_tokens = int(fim_valid_count.sum().item())
+            batch_normal_valid_tokens = int(normal_valid_count.sum().item())
+            if batch_valid_tokens <= 0:
+                if opts.logical_context_enabled and logical_train_state is not None:
+                    print(
+                        f"⚠️ Empty valid-token microbatch at step={step} slot={accum_slot}; "
+                        "resetting logical_train_state to prevent cross-gap state stitching."
+                    )
+                    logical_train_state = None
+                continue
 
-                if CUTCE_FUSE_MAIN_MTP:
+            with nvtx_range("DATA/H2D_TRANSFER"):
+                X = X.to(opts.device, non_blocking=opts.non_blocking_transfer)
+                Y = Y.to(opts.device, non_blocking=opts.non_blocking_transfer)
+            timing_t1 = timing.now()
+            timing.add("transfer", timing_t1 - timing_t0)
+
+            set_te_first_microbatch(accum_slot == 0)
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=(opts.device == "cuda")):
+                with te_fp8_autocast_context():
+                    timing_t2 = timing.now()
+                    with nvtx_range("TRAIN/MODEL_FORWARD"):
+                        logical_chunk_slot = accum_slot % logical_geometry.chunks
+                        if opts.logical_context_enabled:
+                            if logical_chunk_slot == 0:
+                                logical_train_state = None
+                            with nvtx_range(
+                                f"LOGICAL/CHUNK_{logical_chunk_slot + 1:02d}_OF_{logical_geometry.chunks:02d}"
+                            ):
+                                hidden, logical_train_state = model.forward_logical_chunk(
+                                    X,
+                                    state=logical_train_state,
+                                    is_first_microbatch=(accum_slot == 0),
+                                )
+                        else:
+                            hidden = model(X)
+                    timing_t3 = timing.now()
+                    timing.add("forward", timing_t3 - timing_t2)
+
+                    mtp_loss = hidden.new_zeros(())
+                    mtp_valid_tokens = torch.zeros((), device=hidden.device, dtype=torch.long)
+                    mtp_active = (
+                        bool(getattr(config, "mtp_enabled", False))
+                        and float(getattr(config, "mtp_loss_weight", 0.0)) > 0.0
+                    )
                     if not mtp_active:
-                        raise RuntimeError(
-                            "CUTCE_FUSE_MAIN_MTP=1 requires enabled MTP with positive loss weight"
-                        )
-                    with nvtx_range("MTP/FORWARD"):
-                        mtp_hidden, mtp_targets, mtp_valid_tokens = model.compute_mtp_dense_targets(
-                            X, hidden, Y, ignore_index=-1, bos_token_id=tokenizer.bos_token_id
-                        )
-                    timing_mtp_done = timing.now()
-                    if mtp_targets.numel() == 0:
-                        raise RuntimeError("CUTCE_FUSE_MAIN_MTP=1 produced empty MTP targets")
-                    with nvtx_range("LOSS/MAIN_MTP_CUTCE"):
-                        loss, main_loss, mtp_loss = compute_main_mtp_cutce_eager(
-                            model,
-                            hidden,
-                            Y,
-                            mtp_hidden,
-                            mtp_targets,
-                            loss_backend=config.loss_backend,
-                            liger_flce_loss=liger_flce_loss,
-                            ignore_index=-1,
-                            sanity_max=config.loss_sanity_max,
-                            mtp_loss_weight=float(getattr(config, "mtp_loss_weight", 0.0)),
-                        )
-                    timing_t5 = timing.now()
-                    timing.add("mtp", timing_mtp_done - timing_t3)
-                    timing.add("main_loss", timing_t5 - timing_mtp_done)
-                else:
-                    with nvtx_range("LOSS/MAIN_CUTCE"):
-                        main_loss = compute_lm_loss_eager(
-                            model,
-                            hidden,
-                            Y,
-                            loss_backend=config.loss_backend,
-                            liger_flce_loss=liger_flce_loss,
-                            ignore_index=-1,
-                            sanity_max=config.loss_sanity_max,
-                        )
-                    timing_t4 = timing.now()
-                    timing.add("main_loss", timing_t4 - timing_t3)
-                    if mtp_active:
+                        model._mtp_cached_tok_emb = None
+
+                    if CUTCE_FUSE_MAIN_MTP:
+                        if not mtp_active:
+                            raise RuntimeError(
+                                "CUTCE_FUSE_MAIN_MTP=1 requires enabled MTP with positive loss weight"
+                            )
                         with nvtx_range("MTP/FORWARD"):
                             mtp_hidden, mtp_targets, mtp_valid_tokens = model.compute_mtp_dense_targets(
                                 X, hidden, Y, ignore_index=-1, bos_token_id=tokenizer.bos_token_id
                             )
-                        if mtp_targets.numel() > 0:
-                            with nvtx_range("MTP/CUTCE"):
-                                mtp_loss_sum = compute_lm_loss_eager(
-                                    model,
-                                    mtp_hidden,
-                                    mtp_targets,
-                                    loss_backend=config.loss_backend,
-                                    liger_flce_loss=liger_flce_loss,
-                                    ignore_index=-1,
-                                    sanity_max=config.loss_sanity_max,
-                                    reduction="sum",
+                        timing_mtp_done = timing.now()
+                        if mtp_targets.numel() == 0:
+                            raise RuntimeError("CUTCE_FUSE_MAIN_MTP=1 produced empty MTP targets")
+                        with nvtx_range("LOSS/MAIN_MTP_CUTCE"):
+                            loss, main_loss, mtp_loss = compute_main_mtp_cutce_eager(
+                                model,
+                                hidden,
+                                Y,
+                                mtp_hidden,
+                                mtp_targets,
+                                loss_backend=config.loss_backend,
+                                liger_flce_loss=liger_flce_loss,
+                                ignore_index=-1,
+                                sanity_max=config.loss_sanity_max,
+                                mtp_loss_weight=float(getattr(config, "mtp_loss_weight", 0.0)),
+                            )
+                        timing_t5 = timing.now()
+                        timing.add("mtp", timing_mtp_done - timing_t3)
+                        timing.add("main_loss", timing_t5 - timing_mtp_done)
+                    else:
+                        with nvtx_range("LOSS/MAIN_CUTCE"):
+                            main_loss = compute_lm_loss_eager(
+                                model,
+                                hidden,
+                                Y,
+                                loss_backend=config.loss_backend,
+                                liger_flce_loss=liger_flce_loss,
+                                ignore_index=-1,
+                                sanity_max=config.loss_sanity_max,
+                            )
+                        timing_t4 = timing.now()
+                        timing.add("main_loss", timing_t4 - timing_t3)
+                        if mtp_active:
+                            with nvtx_range("MTP/FORWARD"):
+                                mtp_hidden, mtp_targets, mtp_valid_tokens = model.compute_mtp_dense_targets(
+                                    X, hidden, Y, ignore_index=-1, bos_token_id=tokenizer.bos_token_id
                                 )
-                            mtp_loss = mtp_loss_sum / mtp_valid_tokens.clamp_min(1).to(mtp_loss_sum.dtype)
-                    timing_t5 = timing.now()
-                    timing.add("mtp", timing_t5 - timing_t4)
-                    loss = main_loss + float(getattr(config, "mtp_loss_weight", 0.0)) * mtp_loss
+                            if mtp_targets.numel() > 0:
+                                with nvtx_range("MTP/CUTCE"):
+                                    mtp_loss_sum = compute_lm_loss_eager(
+                                        model,
+                                        mtp_hidden,
+                                        mtp_targets,
+                                        loss_backend=config.loss_backend,
+                                        liger_flce_loss=liger_flce_loss,
+                                        ignore_index=-1,
+                                        sanity_max=config.loss_sanity_max,
+                                        reduction="sum",
+                                    )
+                                mtp_loss = mtp_loss_sum / mtp_valid_tokens.clamp_min(1).to(mtp_loss_sum.dtype)
+                        timing_t5 = timing.now()
+                        timing.add("mtp", timing_t5 - timing_t4)
+                        loss = main_loss + float(getattr(config, "mtp_loss_weight", 0.0)) * mtp_loss
 
-        loss_weight = float(batch_valid_tokens)
-        loss_detached = loss.detach().float() * loss_weight
-        main_loss_detached = main_loss.detach().float() * loss_weight
-        mtp_loss_detached = mtp_loss.detach().float() * loss_weight
-        if long_train:
-            chunk_main_loss_accum[logical_chunk_slot] = (
-                main_loss_detached
-                if chunk_main_loss_accum[logical_chunk_slot] is None
-                else chunk_main_loss_accum[logical_chunk_slot] + main_loss_detached
-            )
-            chunk_mtp_loss_accum[logical_chunk_slot] = (
-                mtp_loss_detached
-                if chunk_mtp_loss_accum[logical_chunk_slot] is None
-                else chunk_mtp_loss_accum[logical_chunk_slot] + mtp_loss_detached
-            )
-            chunk_valid_tokens_accum[logical_chunk_slot] += batch_valid_tokens
-            chunk_fim_tokens_accum[logical_chunk_slot] += batch_fim_valid_tokens
-            chunk_normal_tokens_accum[logical_chunk_slot] += batch_normal_valid_tokens
-
-        train_loss_accum = loss_detached if train_loss_accum is None else train_loss_accum + loss_detached
-        main_loss_accum = main_loss_detached if main_loss_accum is None else main_loss_accum + main_loss_detached
-        mtp_loss_accum = mtp_loss_detached if mtp_loss_accum is None else mtp_loss_accum + mtp_loss_detached
-        timing_t6 = timing.now()
-        timing.add("stats", timing_t6 - timing_t5)
-
-        mtp_valid_detached = mtp_valid_tokens.detach()
-        mtp_valid_tokens_accum = (
-            mtp_valid_detached
-            if mtp_valid_tokens_accum is None
-            else mtp_valid_tokens_accum + mtp_valid_detached
-        )
-        valid_loss_tokens_accum += batch_valid_tokens
-        fim_valid_tokens_accum += batch_fim_valid_tokens
-        normal_valid_tokens_accum += batch_normal_valid_tokens
-
-        loss = loss * loss_weight
-        with nvtx_range("TRAIN/BACKWARD"):
-            loss.backward()
-        if opts.logical_context_enabled and logical_chunk_slot == logical_geometry.chunks - 1:
-            logical_train_state = None
-        timing_t7 = timing.now()
-        timing.add("backward", timing_t7 - timing_t6)
-
-        micro_step += 1
-
-        if micro_step % opts.gradient_accumulation_steps == 0:
-            timing_t8 = timing.now()
-            audit_loop_optimizer_boundary(model, opts.gradient_accumulation_steps)
-
-            grad_denom = max(1, valid_loss_tokens_accum)
-            will_log_this_step = ((step + 1) % opts.log_interval == 0)
-            grad_norm, native_mla_grad_norm = clip_and_scale_gradients(
-                model,
-                grad_denom=grad_denom,
-                device=opts.device,
-                will_log_this_step=will_log_this_step,
-                max_grad_norm=opts.grad_clip_norm,
-            )
-            step_metrics = sync_step_metric_packet(
-                train_loss_accum=train_loss_accum,
-                main_loss_accum=main_loss_accum,
-                mtp_loss_accum=mtp_loss_accum,
-                mtp_valid_tokens_accum=mtp_valid_tokens_accum,
-                grad_norm=grad_norm,
-                native_mla_grad_norm=native_mla_grad_norm,
-                grad_denom=grad_denom,
-                chunk_valid_tokens_accum=chunk_valid_tokens_accum,
-                chunk_main_loss_accum=chunk_main_loss_accum,
-                chunk_mtp_loss_accum=chunk_mtp_loss_accum,
-                logical_chunks=logical_geometry.chunks,
-                optimizer=optimizer,
-                device=opts.device,
-            )
-            timing_t9 = timing.now()
-            timing.add("grad", timing_t9 - timing_t8)
-
-            lr = get_lr(
-                step,
-                opts.max_steps,
-                learning_rate=opts.learning_rate,
-                min_lr=opts.min_lr,
-                warmup_steps=opts.warmup_steps,
-                schedule=opts.lr_schedule,
-                decay_steps=(opts.lr_decay_steps if opts.lr_decay_steps > 0 else None),
-                decay_frac=opts.lr_decay_frac,
-                decay_shape=opts.lr_decay_shape,
-            )
-            optimizer.set_lr_from_schedule(lr, opts.learning_rate)
-
-            with nvtx_range("TRAIN/OPTIMIZER_MUON_LION8BIT"):
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-                record_loop_graph_probe_step(model)
-                memory_report = sample_memory_budget_light()
-            timing_t10 = timing.now()
-            timing.add("optim", timing_t10 - timing_t9)
-
-            profiler.on_optimizer_step_end(step + 1)
-
-            step += 1
+            loss_weight = float(batch_valid_tokens)
+            loss_detached = loss.detach().float() * loss_weight
+            main_loss_detached = main_loss.detach().float() * loss_weight
+            mtp_loss_detached = mtp_loss.detach().float() * loss_weight
             if long_train:
-                _, fim_ratios_used, curriculum_phase_used = dataset.current_weights_and_fim_ratios()
-            dataset.set_train_step(step)
-            opt_steps_since_log += 1
-
-            train_loss = step_metrics["train_loss"]
-            train_main_loss = step_metrics["main_loss"]
-            train_mtp_loss = step_metrics["mtp_loss"]
-            step_grad_norm = step_metrics["grad_norm"]
-            step_mtp_valid_tokens = step_metrics["mtp_valid_tokens"]
-            step_attn_grad = step_metrics["attn_grad"]
-            if not math.isfinite(train_loss):
-                raise RuntimeError(f"Non-finite loss before log: {train_loss!r}")
-
-            step_valid_loss_tokens = valid_loss_tokens_accum
-            step_fim_valid_tokens = fim_valid_tokens_accum
-            step_normal_valid_tokens = normal_valid_tokens_accum
-            step_chunks = (
-                chunk_loss_metrics(
-                    chunk_valid_tokens_accum,
-                    chunk_fim_tokens_accum,
-                    chunk_normal_tokens_accum,
-                    step_metrics["chunk_main_losses"],
-                    step_metrics["chunk_mtp_losses"],
-                    step_valid_tokens=step_valid_loss_tokens,
+                chunk_main_loss_accum[logical_chunk_slot] = (
+                    main_loss_detached
+                    if chunk_main_loss_accum[logical_chunk_slot] is None
+                    else chunk_main_loss_accum[logical_chunk_slot] + main_loss_detached
                 )
-                if long_train
-                else None
+                chunk_mtp_loss_accum[logical_chunk_slot] = (
+                    mtp_loss_detached
+                    if chunk_mtp_loss_accum[logical_chunk_slot] is None
+                    else chunk_mtp_loss_accum[logical_chunk_slot] + mtp_loss_detached
+                )
+                chunk_valid_tokens_accum[logical_chunk_slot] += batch_valid_tokens
+                chunk_fim_tokens_accum[logical_chunk_slot] += batch_fim_valid_tokens
+                chunk_normal_tokens_accum[logical_chunk_slot] += batch_normal_valid_tokens
+
+            train_loss_accum = loss_detached if train_loss_accum is None else train_loss_accum + loss_detached
+            main_loss_accum = main_loss_detached if main_loss_accum is None else main_loss_accum + main_loss_detached
+            mtp_loss_accum = mtp_loss_detached if mtp_loss_accum is None else mtp_loss_accum + mtp_loss_detached
+            timing_t6 = timing.now()
+            timing.add("stats", timing_t6 - timing_t5)
+
+            mtp_valid_detached = mtp_valid_tokens.detach()
+            mtp_valid_tokens_accum = (
+                mtp_valid_detached
+                if mtp_valid_tokens_accum is None
+                else mtp_valid_tokens_accum + mtp_valid_detached
             )
+            valid_loss_tokens_accum += batch_valid_tokens
+            fim_valid_tokens_accum += batch_fim_valid_tokens
+            normal_valid_tokens_accum += batch_normal_valid_tokens
 
-            train_loss_accum = main_loss_accum = mtp_loss_accum = mtp_valid_tokens_accum = None
-            valid_loss_tokens_accum = fim_valid_tokens_accum = normal_valid_tokens_accum = 0
-            if long_train:
-                chunk_main_loss_accum = [None] * logical_geometry.chunks
-                chunk_mtp_loss_accum = [None] * logical_geometry.chunks
-                chunk_valid_tokens_accum = [0] * logical_geometry.chunks
-                chunk_fim_tokens_accum = [0] * logical_geometry.chunks
-                chunk_normal_tokens_accum = [0] * logical_geometry.chunks
+            loss = loss * loss_weight
+            with nvtx_range("TRAIN/BACKWARD"):
+                loss.backward()
+            if opts.logical_context_enabled and logical_chunk_slot == logical_geometry.chunks - 1:
+                logical_train_state = None
+            timing_t7 = timing.now()
+            timing.add("backward", timing_t7 - timing_t6)
 
-            loss_token_ratio = step_valid_loss_tokens / max(1, opts.tokens_per_step)
-            loss_tokens_since_log += step_valid_loss_tokens
-            ema_loss = train_loss if ema_loss is None else ema_beta * ema_loss + (1.0 - ema_beta) * train_loss
+            micro_step += 1
 
-            just_logged = False
-            interval_metrics = None
-            if step % opts.log_interval == 0:
-                interval_metrics, last_log_time = log_step_interval(
-                    step=step,
-                    max_steps=opts.max_steps,
-                    train_loss=train_loss,
-                    train_main_loss=train_main_loss,
-                    train_mtp_loss=train_mtp_loss,
-                    ema_loss=ema_loss,
-                    lr=lr,
-                    step_grad_norm=step_grad_norm,
-                    step_attn_grad=step_attn_grad,
-                    step_valid_loss_tokens=step_valid_loss_tokens,
-                    loss_token_ratio=loss_token_ratio,
-                    step_mtp_valid_tokens=step_mtp_valid_tokens,
-                    step_fim_valid_tokens=step_fim_valid_tokens,
-                    step_normal_valid_tokens=step_normal_valid_tokens,
-                    opt_steps_since_log=opt_steps_since_log,
-                    loss_tokens_since_log=loss_tokens_since_log,
-                    last_log_time=last_log_time,
-                    tokens_per_step=opts.tokens_per_step,
+            if micro_step % opts.gradient_accumulation_steps == 0:
+                timing_t8 = timing.now()
+                audit_loop_optimizer_boundary(model, opts.gradient_accumulation_steps)
+
+                grad_denom = max(1, valid_loss_tokens_accum)
+                will_log_this_step = ((step + 1) % opts.log_interval == 0)
+                grad_norm, native_mla_grad_norm = clip_and_scale_gradients(
+                    model,
+                    grad_denom=grad_denom,
                     device=opts.device,
-                    dataset=dataset,
-                    use_stateless_data_pipeline=use_stateless_data_pipeline,
-                    dataloader_num_workers=opts.dataloader_num_workers,
-                    timing_tracker=timing,
+                    will_log_this_step=will_log_this_step,
+                    max_grad_norm=opts.grad_clip_norm,
                 )
-                opt_steps_since_log = 0
-                loss_tokens_since_log = 0
-                just_logged = True
-
-            if long_train:
-                previous_data_counters = log_longtrain_optimizer_step(
-                    step=step,
-                    max_steps=opts.max_steps,
-                    config=config,
+                step_metrics = sync_step_metric_packet(
+                    train_loss_accum=train_loss_accum,
+                    main_loss_accum=main_loss_accum,
+                    mtp_loss_accum=mtp_loss_accum,
+                    mtp_valid_tokens_accum=mtp_valid_tokens_accum,
+                    grad_norm=grad_norm,
+                    native_mla_grad_norm=native_mla_grad_norm,
+                    grad_denom=grad_denom,
+                    chunk_valid_tokens_accum=chunk_valid_tokens_accum,
+                    chunk_main_loss_accum=chunk_main_loss_accum,
+                    chunk_mtp_loss_accum=chunk_mtp_loss_accum,
+                    logical_chunks=logical_geometry.chunks,
                     optimizer=optimizer,
-                    lr=lr,
+                    device=opts.device,
+                    model=model,
+                )
+                timing_t9 = timing.now()
+                timing.add("grad", timing_t9 - timing_t8)
+
+                lr = get_lr(
+                    step,
+                    opts.max_steps,
+                    learning_rate=opts.learning_rate,
+                    min_lr=opts.min_lr,
+                    warmup_steps=opts.warmup_steps,
+                    schedule=opts.lr_schedule,
+                    decay_steps=(opts.lr_decay_steps if opts.lr_decay_steps > 0 else None),
+                    decay_frac=opts.lr_decay_frac,
+                    decay_shape=opts.lr_decay_shape,
+                )
+                optimizer.set_lr_from_schedule(lr, opts.learning_rate)
+
+                with nvtx_range("TRAIN/OPTIMIZER_MUON_LION8BIT"):
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    record_loop_graph_probe_step(model)
+                    memory_report = sample_memory_budget_light()
+                timing_t10 = timing.now()
+                timing.add("optim", timing_t10 - timing_t9)
+
+                profiler.on_optimizer_step_end(step + 1)
+
+                step += 1
+                if long_train:
+                    _, fim_ratios_used, curriculum_phase_used = dataset.current_weights_and_fim_ratios()
+                dataset.set_train_step(step)
+                opt_steps_since_log += 1
+
+                train_loss = step_metrics["train_loss"]
+                train_main_loss = step_metrics["main_loss"]
+                train_mtp_loss = step_metrics["mtp_loss"]
+                step_grad_norm = step_metrics["grad_norm"]
+                step_mtp_valid_tokens = step_metrics["mtp_valid_tokens"]
+                step_attn_grad = step_metrics["attn_grad"]
+                if not math.isfinite(train_loss):
+                    raise RuntimeError(f"Non-finite loss before log: {train_loss!r}")
+
+                step_valid_loss_tokens = valid_loss_tokens_accum
+                step_fim_valid_tokens = fim_valid_tokens_accum
+                step_normal_valid_tokens = normal_valid_tokens_accum
+                step_chunks = (
+                    chunk_loss_metrics(
+                        chunk_valid_tokens_accum,
+                        chunk_fim_tokens_accum,
+                        chunk_normal_tokens_accum,
+                        step_metrics["chunk_main_losses"],
+                        step_metrics["chunk_mtp_losses"],
+                        step_valid_tokens=step_valid_loss_tokens,
+                    )
+                    if long_train
+                    else None
+                )
+
+                train_loss_accum = main_loss_accum = mtp_loss_accum = mtp_valid_tokens_accum = None
+                valid_loss_tokens_accum = fim_valid_tokens_accum = normal_valid_tokens_accum = 0
+                if long_train:
+                    chunk_main_loss_accum = [None] * logical_geometry.chunks
+                    chunk_mtp_loss_accum = [None] * logical_geometry.chunks
+                    chunk_valid_tokens_accum = [0] * logical_geometry.chunks
+                    chunk_fim_tokens_accum = [0] * logical_geometry.chunks
+                    chunk_normal_tokens_accum = [0] * logical_geometry.chunks
+
+                loss_token_ratio = step_valid_loss_tokens / max(1, opts.tokens_per_step)
+                loss_tokens_since_log += step_valid_loss_tokens
+                ema_loss = train_loss if ema_loss is None else ema_beta * ema_loss + (1.0 - ema_beta) * train_loss
+
+                just_logged = False
+                interval_metrics = None
+                if step % opts.log_interval == 0:
+                    interval_metrics, last_log_time = log_step_interval(
+                        step=step,
+                        max_steps=opts.max_steps,
+                        train_loss=train_loss,
+                        train_main_loss=train_main_loss,
+                        train_mtp_loss=train_mtp_loss,
+                        ema_loss=ema_loss,
+                        lr=lr,
+                        step_grad_norm=step_grad_norm,
+                        step_attn_grad=step_attn_grad,
+                        step_valid_loss_tokens=step_valid_loss_tokens,
+                        loss_token_ratio=loss_token_ratio,
+                        step_mtp_valid_tokens=step_mtp_valid_tokens,
+                        step_fim_valid_tokens=step_fim_valid_tokens,
+                        step_normal_valid_tokens=step_normal_valid_tokens,
+                        opt_steps_since_log=opt_steps_since_log,
+                        loss_tokens_since_log=loss_tokens_since_log,
+                        last_log_time=last_log_time,
+                        tokens_per_step=opts.tokens_per_step,
+                        device=opts.device,
+                        dataset=dataset,
+                        use_stateless_data_pipeline=use_stateless_data_pipeline,
+                        dataloader_num_workers=opts.dataloader_num_workers,
+                        timing_tracker=timing,
+                    )
+                    opt_steps_since_log = 0
+                    loss_tokens_since_log = 0
+                    just_logged = True
+
+                if long_train:
+                    previous_data_counters = log_longtrain_optimizer_step(
+                        step=step,
+                        max_steps=opts.max_steps,
+                        config=config,
+                        optimizer=optimizer,
+                        lr=lr,
+                        train_loss=train_loss,
+                        train_main_loss=train_main_loss,
+                        train_mtp_loss=train_mtp_loss,
+                        ema_loss=ema_loss,
+                        step_grad_norm=step_grad_norm,
+                        step_attn_grad=step_attn_grad,
+                        just_logged=just_logged,
+                        tokens_per_step=opts.tokens_per_step,
+                        step_valid_loss_tokens=step_valid_loss_tokens,
+                        step_mtp_valid_tokens=step_mtp_valid_tokens,
+                        step_fim_valid_tokens=step_fim_valid_tokens,
+                        step_normal_valid_tokens=step_normal_valid_tokens,
+                        loss_token_ratio=loss_token_ratio,
+                        curriculum_phase_used=curriculum_phase_used,
+                        fim_ratios_used=fim_ratios_used,
+                        step_chunks=step_chunks,
+                        dataset=dataset,
+                        previous_data_counters=previous_data_counters,
+                        hisa_stats=hisa_stats,
+                        memory_report=memory_report,
+                        interval_metrics=interval_metrics,
+                    )
+
+                tracker.log_step(
+                    step=step,
                     train_loss=train_loss,
                     train_main_loss=train_main_loss,
                     train_mtp_loss=train_mtp_loss,
                     ema_loss=ema_loss,
+                    lr=lr,
+                    optimizer=optimizer,
                     step_grad_norm=step_grad_norm,
-                    step_attn_grad=step_attn_grad,
-                    just_logged=just_logged,
-                    tokens_per_step=opts.tokens_per_step,
-                    step_valid_loss_tokens=step_valid_loss_tokens,
-                    step_mtp_valid_tokens=step_mtp_valid_tokens,
-                    step_fim_valid_tokens=step_fim_valid_tokens,
-                    step_normal_valid_tokens=step_normal_valid_tokens,
+                    step_attn_grad=(step_attn_grad if just_logged else None),
                     loss_token_ratio=loss_token_ratio,
-                    curriculum_phase_used=curriculum_phase_used,
-                    fim_ratios_used=fim_ratios_used,
+                    tokens_per_step=opts.tokens_per_step,
                     step_chunks=step_chunks,
-                    dataset=dataset,
-                    previous_data_counters=previous_data_counters,
-                    hisa_stats=hisa_stats,
-                    memory_report=memory_report,
                     interval_metrics=interval_metrics,
+                    memory_report=memory_report,
+                    force=(step == opts.max_steps),
                 )
 
-            tracker.log_step(
-                step=step,
-                train_loss=train_loss,
-                train_main_loss=train_main_loss,
-                train_mtp_loss=train_mtp_loss,
-                ema_loss=ema_loss,
-                lr=lr,
-                optimizer=optimizer,
-                step_grad_norm=step_grad_norm,
-                step_attn_grad=(step_attn_grad if just_logged else None),
-                loss_token_ratio=loss_token_ratio,
-                tokens_per_step=opts.tokens_per_step,
-                step_chunks=step_chunks,
-                interval_metrics=interval_metrics,
-                memory_report=memory_report,
-                force=(step == opts.max_steps),
-            )
-
-            checkpointed_this_step = False
-            if step > 0 and step % opts.checkpoint_interval == 0:
-                save_checkpoint(
-                    model, optimizer, step, opts.checkpoint_path,
-                    dataset=dataset, checkpoint_config=checkpoint_config,
-                )
-                checkpointed_this_step = True
-                if just_logged and opts.device == "cuda":
-                    torch.cuda.synchronize()
-                    last_log_time = time.time()
-                    torch.cuda.reset_peak_memory_stats()
-
-            if long_train and is_stop_requested():
-                save_on_stop = os.environ.get("LONG_TRAIN_SAVE_ON_STOP", "1") == "1"
-                if save_on_stop and not checkpointed_this_step:
+                checkpointed_this_step = False
+                if step > 0 and step % opts.checkpoint_interval == 0:
                     save_checkpoint(
                         model, optimizer, step, opts.checkpoint_path,
                         dataset=dataset, checkpoint_config=checkpoint_config,
                     )
-                stop_sig = get_stop_signal()
-                append_longtrain_metric({"event": "graceful_stop", "step": int(step), "signal": stop_sig})
-                print(
-                    f"long-train graceful stop committed at optimizer step {step}; "
-                    f"signal={stop_sig} | saved_checkpoint={bool(save_on_stop)}"
-                )
-                tracker.finish()
-                if use_stateless_data_pipeline:
-                    dataset.close()
-                return
+                    checkpointed_this_step = True
+                    if just_logged and opts.device == "cuda":
+                        torch.cuda.synchronize()
+                        last_log_time = time.time()
+                        torch.cuda.reset_peak_memory_stats()
 
-            step_wall_sync = (not long_train) or os.environ.get("R22_STEP_WALL_SYNC", "0") == "1"
-            if step_wall_sync:
-                if opts.device == "cuda":
-                    torch.cuda.synchronize()
-                r20_step_wall_end = time.time()
-                print(
-                    f"R20 step wall | step={step}/{opts.max_steps} "
-                    f"seconds={r20_step_wall_end - r20_step_wall_start:.6f}"
-                )
-                r20_step_wall_start = time.time()
+                if (
+                    external_val_suite is not None
+                    and opts.eval_interval > 0
+                    and step > 0
+                    and step % opts.eval_interval == 0
+                ):
+                    ext_val = run_external_validation(
+                        model,
+                        config,
+                        opts,
+                        external_val_suite,
+                        step=step,
+                        loss_fn=compute_lm_loss_eager,
+                    )
+                    last_ext_val_step = step
+                    tracker.log_validation(step=step, result=ext_val, prefix="val_ext")
+                    _maybe_save_best_external_val(ext_val, step)
+                    if opts.device == "cuda":
+                        torch.cuda.synchronize()
+                        torch.cuda.reset_peak_memory_stats()
+                    last_log_time = time.time()
+                    r20_step_wall_start = last_log_time
 
-        profiler.on_microbatch_end()
+                if is_stop_requested():
+                    save_on_stop = (
+                        os.environ.get("LONG_TRAIN_SAVE_ON_STOP", "1") == "1"
+                        if long_train
+                        else os.environ.get("SAVE_ON_STOP", "0") == "1"
+                    )
+                    if save_on_stop and not checkpointed_this_step:
+                        save_checkpoint(
+                            model, optimizer, step, opts.checkpoint_path,
+                            dataset=dataset, checkpoint_config=checkpoint_config,
+                        )
+                    stop_sig = get_stop_signal()
+                    append_longtrain_metric({"event": "graceful_stop", "step": int(step), "signal": stop_sig})
+                    print(
+                        f"graceful stop committed at optimizer step {step}; "
+                        f"signal={stop_sig} | saved_checkpoint={bool(save_on_stop)}"
+                    )
+                    return
 
-    # 7. Finalization: probe verdict, final checkpoint, holdout eval, run_end metric
-    print_loop_graph_probe_verdict()
-    if long_train and step != opts.max_steps:
-        raise RuntimeError(f"long-train data stream ended at step {step} before target {opts.max_steps}")
-    if opts.save_final_checkpoint:
-        save_checkpoint(
-            model, optimizer, step, opts.final_checkpoint_path,
-            dataset=dataset, checkpoint_config=checkpoint_config,
+                step_wall_sync = (not long_train) or os.environ.get("R22_STEP_WALL_SYNC", "0") == "1"
+                if step_wall_sync:
+                    if opts.device == "cuda":
+                        torch.cuda.synchronize()
+                    r20_step_wall_end = time.time()
+                    print(
+                        f"R20 step wall | step={step}/{opts.max_steps} "
+                        f"seconds={r20_step_wall_end - r20_step_wall_start:.6f}"
+                    )
+                    r20_step_wall_start = time.time()
+
+            profiler.on_microbatch_end()
+
+        # 7. Finalization: probe verdict, final checkpoint, holdout & external eval, run_end metric
+        print_loop_graph_probe_verdict()
+        if long_train and step != opts.max_steps:
+            raise RuntimeError(f"long-train data stream ended at step {step} before target {opts.max_steps}")
+        if opts.save_final_checkpoint:
+            save_checkpoint(
+                model, optimizer, step, opts.final_checkpoint_path,
+                dataset=dataset, checkpoint_config=checkpoint_config,
+            )
+        else:
+            print("Final checkpoint skipped by SAVE_FINAL_CHECKPOINT=0 (benchmark-only mode).")
+        _close_dataset_once()
+
+        val_result = run_holdout_validation(
+            model,
+            config,
+            opts,
+            data_spec,
+            tokenizer=tokenizer,
+            tokenizer_sha256=tokenizer_sha256,
+            step=step,
+            loss_fn=compute_lm_loss_eager,
         )
-    else:
-        print("Final checkpoint skipped by SAVE_FINAL_CHECKPOINT=0 (benchmark-only mode).")
-    if use_stateless_data_pipeline:
-        dataset.close()
+        tracker.log_validation(step=step, result=val_result)
 
-    val_result = run_holdout_validation(
-        model,
-        config,
-        opts,
-        data_spec,
-        tokenizer=tokenizer,
-        tokenizer_sha256=tokenizer_sha256,
-        step=step,
-        loss_fn=compute_lm_loss_eager,
-    )
-    tracker.log_validation(step=step, result=val_result)
-    append_longtrain_metric({
-        "event": "run_end",
-        "step": int(step),
-        "max_steps": int(opts.max_steps),
-        "checkpoint": os.path.abspath(opts.final_checkpoint_path) if opts.save_final_checkpoint else None,
-    })
-    tracker.finish()
+        if external_val_suite is not None and last_ext_val_step != step:
+            ext_val = run_external_validation(
+                model,
+                config,
+                opts,
+                external_val_suite,
+                step=step,
+                loss_fn=compute_lm_loss_eager,
+            )
+            tracker.log_validation(step=step, result=ext_val, prefix="val_ext")
+            _maybe_save_best_external_val(ext_val, step)
+
+        append_longtrain_metric({
+            "event": "run_end",
+            "step": int(step),
+            "max_steps": int(opts.max_steps),
+            "checkpoint": os.path.abspath(opts.final_checkpoint_path) if opts.save_final_checkpoint else None,
+        })
+    finally:
+        _close_dataset_once()
+        tracker.finish()
 
 
 if __name__ == "__main__":

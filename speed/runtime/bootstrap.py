@@ -273,6 +273,19 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "mla_proj", "mlp_mla", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear"
     )
     is_gdn2_mixer = os.environ.get("KDA_MIXER", "gdn2").strip().lower() == "gdn2"
+    sm120_gemm_raw = os.environ.get("SM120_FP8_GEMM")
+    if sm120_gemm_raw is not None:
+        sm120_gemm_default = sm120_gemm_raw.strip().lower()
+    else:
+        sm120_gemm_default = "all" if fp8_default_on else "0"
+    sm120_gemm_on = fp8_default_on and sm120_gemm_default != "0"
+
+    # Only require pip fla-core==0.5.1 when pip distribution is installed; allow bundled repo fla/.
+    try:
+        importlib_metadata.version("fla-core")
+        fla_req_ver_default = "0.5.1"
+    except importlib_metadata.PackageNotFoundError:
+        fla_req_ver_default = ""
 
     fixed: dict[str, str] = {
         "CUDA_VISIBLE_DEVICES": "0",
@@ -370,7 +383,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "GDN2_DECAY_PRECISION": "bf16",
         "GDN2_BW_PRECISION": "fp8",
         "GDN2_OUT_GATE_PRECISION": "bf16",
-        "GDN2_FGBW_DOWN_PRECISION": "bf16",
+        "GDN2_FGBW_DOWN_PRECISION": "fp8" if sm120_gemm_on else "bf16",
         "GDN2_HEAD_DIM": "64",
         "GDN2_EXPAND_V": "2.0",
         "GDN2_NUM_V_HEADS": "0",
@@ -438,7 +451,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "GDN2_CUDA_BUILD_VERBOSE": "0",
         "GDN2_CUDA_BUILD_DIR": "",
         "FP8_SM120_GEMM_BUILD_DIR": "",
-        "SM120_FP8_GEMM": "0",
+        "SM120_FP8_GEMM": sm120_gemm_default,
         "SM120_FP8_GEMM_MODE": "p8_k256",
         "SM120_FP8_GEMM_TILE": "auto",
         "SM120_FP8_SPLIT_K": "1",
@@ -469,7 +482,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "GDN2_INTRACARD_CP_PTXAS_VERBOSE": "0",
         "GDN2_INTRACARD_CP_BUILD_VERBOSE": "0",
         "GDN2_REQUIRE_FUSED": "0",
-        "MLA_QKV_A_PRECISION": "bf16",
+        "MLA_QKV_A_PRECISION": "fp8" if sm120_gemm_on else "bf16",
         "MLA_RECOMPUTE_PREFIX": "auto",
         "MLA_FUSED_PIPELINE": "1",
         "MLA_GATE_O_MODE": "auto",
@@ -504,7 +517,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "FLA_BACKEND_LOG": "1",
         "KDA_REQUIRE_FLA": "1",
         "KDA_REQUIRE_GATE_BETA_FUSION": "1",
-        "FLA_REQUIRE_VERSION": "0.5.1",
+        "FLA_REQUIRE_VERSION": fla_req_ver_default,
         "TRITON_REQUIRE_VERSION": PINNED_TRITON_VERSION,
         "TE_REQUIRE_VERSION": "",
         "CUTCE_REQUIRE_SM120_STATIC": "0",
@@ -540,8 +553,8 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "FP8_TE_LINEAR_INPLACE_WGRAD": "1",
         "FP8_REQUIRE_COMPRESSED_MLP": "0",
         "TE_FP8_RECIPE": "delayed",
-        "TE_FP8_FORMAT": "hybrid",
-        "TE_FP8_MARGIN": "0",
+        "TE_FP8_FORMAT": "e4m3" if sm120_gemm_on else "hybrid",
+        "TE_FP8_MARGIN": "5" if sm120_gemm_on else "0",
         "TE_FP8_AMAX_HISTORY_LEN": "16",
         "TE_FP8_AMAX_COMPUTE_ALGO": "max",
         "TE_FP8_CACHE_WEIGHTS": "1",
@@ -593,6 +606,12 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "SWANLAB_LOG_INTERVAL": "1",
         "LONG_TRAIN_SAVE_FINAL_CHECKPOINT": "1",
         "LONG_TRAIN_SAVE_ON_STOP": "1",
+        "SAVE_ON_STOP": "0",
+        "EXTERNAL_VAL_DIR": "",
+        "EVAL_INTERVAL": "0",
+        "EVAL_MAX_GROUPS": "0",
+        "SAVE_BEST_CHECKPOINT": "1",
+        "BEST_CHECKPOINT_PATH": "",
         "CURRICULUM_SOURCE_SAMPLING": "weighted",
         "CURRICULUM_BOUNDARY_FRACS": "0.33,0.66,0.85",
         "CURRICULUM_PHASE0_WEIGHTS": "15,75,10",
@@ -626,6 +645,9 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "SWANLAB_MODE", "SWANLAB_LOGDIR", "SWANLAB_GROUP",
         "SWANLAB_TAGS", "SWANLAB_WORKSPACE", "SWANLAB_LOG_INTERVAL",
         "LONG_TRAIN_SAVE_FINAL_CHECKPOINT", "LONG_TRAIN_SAVE_ON_STOP",
+        "SAVE_ON_STOP",
+        "EXTERNAL_VAL_DIR", "EVAL_INTERVAL", "EVAL_MAX_GROUPS",
+        "SAVE_BEST_CHECKPOINT", "BEST_CHECKPOINT_PATH",
         "CURRICULUM_SOURCE_SAMPLING", "CURRICULUM_BOUNDARY_FRACS",
         "CURRICULUM_PHASE0_WEIGHTS", "CURRICULUM_PHASE1_WEIGHTS",
         "CURRICULUM_PHASE2_WEIGHTS", "CURRICULUM_PHASE3_WEIGHTS",
@@ -734,6 +756,18 @@ def apply_production_defaults(root: Path | None = None) -> None:
                 Path(target_triton_cache).mkdir(parents=True, exist_ok=True)
             except OSError:
                 pass
+        target_build_dir = "/output/train/speed/build"
+        try:
+            Path(target_build_dir).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        for bvar in (
+            "GDN2_CUDA_BUILD_DIR",
+            "GDN2_INTRACARD_CP_BUILD_DIR",
+            "FP8_SM120_GEMM_BUILD_DIR",
+        ):
+            if not os.environ.get(bvar, "").strip():
+                os.environ[bvar] = target_build_dir
 
     if LONG_TRAIN:
         os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "1")
@@ -779,6 +813,9 @@ def bootstrap_package_paths(root: Path | None = None) -> None:
     desired = [
         speed / "overlays" / "fla",
     ]
+    bundled_fla = resolved_root / "fla"
+    if bundled_fla.is_dir():
+        desired.append(bundled_fla)
     if source_site:
         desired.append(Path(source_site))
     for path in reversed(desired):
