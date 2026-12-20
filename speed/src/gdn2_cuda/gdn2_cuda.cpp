@@ -169,7 +169,8 @@ std::vector<torch::Tensor> gdn2_conv_silu_l2norm_w4_bwd_e5m2_cuda(
     int64_t head_v_dim,
     double eps,
     bool need_dw,
-    bool need_db) {
+    bool need_db,
+    bool fp8_is_e4m3) {
   check_bf16_3d_last_contig(x, "x");
   const auto dev = x.device();
   const int64_t B = x.size(0);
@@ -279,6 +280,7 @@ std::vector<torch::Tensor> gdn2_conv_silu_l2norm_w4_bwd_e5m2_cuda(
       static_cast<int>(head_k_dim),
       static_cast<int>(head_v_dim),
       static_cast<float>(eps),
+      fp8_is_e4m3,
       stream);
 
   return {dw_f32, db_f32};
@@ -1468,7 +1470,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("head_v_dim"),
       py::arg("eps"),
       py::arg("need_dw"),
-      py::arg("need_db"));
+      py::arg("need_db"),
+      py::arg("fp8_is_e4m3") = false);
   m.def(
       "rmsnorm_gate_lowrank_bwd",
       &gdn2_rmsnorm_gate_lowrank_bwd_cuda,

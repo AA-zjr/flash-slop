@@ -639,14 +639,17 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                         quantizer=dx_fp8_box["quantizer"],
                     )
                 if use_cuda_fp8:
+                    import transformer_engine_torch as _te_tex_cuda  # type: ignore[import-not-found]
                     from speed.fp8.compressed_mlp import _wrap_fp8_storage
 
                     in_go_q = dx_fp8_box["quantizer"]
                     need_wgrad = bool(dx_fp8_box.get("need_wgrad", True))
+                    fp8_is_e4m3 = (getattr(in_go_q, "dtype", None) == _te_tex_cuda.DType.kFloat8E4M3)
+                    fp8_torch_dt = torch.float8_e4m3fn if fp8_is_e4m3 else torch.float8_e5m2
                     M_fp8 = B * T
-                    dx_e5m2_row = torch.empty((M_fp8, C), device=x.device, dtype=torch.float8_e5m2)
-                    dx_e5m2_col = (
-                        torch.empty((C, M_fp8), device=x.device, dtype=torch.float8_e5m2)
+                    dx_fp8_row = torch.empty((M_fp8, C), device=x.device, dtype=fp8_torch_dt)
+                    dx_fp8_col = (
+                        torch.empty((C, M_fp8), device=x.device, dtype=fp8_torch_dt)
                         if need_wgrad
                         else None
                     )
@@ -660,8 +663,8 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                             dq=dq,
                             dk=dk,
                             dv=dv,
-                            dx_row_e5m2=dx_e5m2_row,
-                            dx_col_e5m2=dx_e5m2_col,
+                            dx_row_e5m2=dx_fp8_row,
+                            dx_col_e5m2=dx_fp8_col,
                             fp8_scale=in_go_q.scale,
                             fp8_amax=in_go_q.amax,
                             num_heads=num_heads,
@@ -671,9 +674,10 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                             eps=eps,
                             need_dw=need_dw,
                             need_db=need_db,
+                            fp8_is_e4m3=fp8_is_e4m3,
                         )
                     dx_fp8_box["quantized_grad"] = _wrap_fp8_storage(
-                        dx_e5m2_row, dx_e5m2_col, in_go_q, scale_inv, in_go_q.dtype
+                        dx_fp8_row, dx_fp8_col, in_go_q, scale_inv, in_go_q.dtype
                     )
                     dx = x.new_empty((1,), dtype=x.dtype).expand_as(x)
                     record_gdn2_cuda_hit("conv_bwd_e5m2")
@@ -714,10 +718,24 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                 and (2 * head_k_dim == bd)
                 and (head_v_dim == bd)
             )
+            _dx_fp8_q = (
+                dx_fp8_box.get("quantizer")
+                if (need_dx and dx_fp8_box is not None)
+                else None
+            )
+            _dx_fp8_is_e5m2 = False
+            if _dx_fp8_q is not None:
+                try:
+                    import transformer_engine_torch as _te_tex_conv  # type: ignore[import-not-found]
+
+                    _dx_fp8_is_e5m2 = (
+                        getattr(_dx_fp8_q, "dtype", None) == _te_tex_conv.DType.kFloat8E5M2
+                    )
+                except Exception:
+                    _dx_fp8_is_e5m2 = False
             use_fused_dx_fp8 = (
                 need_dx
-                and dx_fp8_box is not None
-                and dx_fp8_box.get("quantizer") is not None
+                and _dx_fp8_is_e5m2
                 and ((B * T) % 16 == 0)
                 and (C % 16 == 0)
             )

@@ -13,6 +13,7 @@ constexpr int kConvStepRows = 32;    // 8 warps * 4 consecutive rows/warp
 constexpr int kConvNSteps = kConvG / kConvStepRows;  // 8
 constexpr int kConvThreads = 256;    // 8 warps
 constexpr float kFp8E5M2Max = 57344.0f;
+constexpr float kFp8E4M3Max = 448.0f;
 
 __device__ __forceinline__ float load_param_f32(const void* ptr, int idx, bool is_fp32) {
   if (is_fp32) {
@@ -143,7 +144,8 @@ constexpr uint32_t kConvFlagPreAlign8  = 1u << 9;
 template <
     int K_DIM,
     bool FP8_OUT,
-    bool FP8_COLWISE>
+    bool FP8_COLWISE,
+    bool FP8_IS_E4M3 = false>
 __global__ __launch_bounds__(kConvThreads, (FP8_OUT && FP8_COLWISE) ? 2 : 3) void gdn2_conv_silu_l2norm_w4_bwd_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ prefix,
@@ -416,15 +418,18 @@ __global__ __launch_bounds__(kConvThreads, (FP8_OUT && FP8_COLWISE) ? 2 : 3) voi
           }
 
           if constexpr (FP8_OUT) {
+            constexpr float kFp8Max = FP8_IS_E4M3 ? kFp8E4M3Max : kFp8E5M2Max;
             float q_in[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-              // Match Wave 27 BF16-rounded amax & scaling boundary before E5M2 quantization
+              // Match Wave 27 BF16-rounded amax & scaling boundary before FP8 quantization
               const float bf_v = __bfloat162float(__float2bfloat16(dx_f[j]));
               local_amax = fmaxf(local_amax, fabsf(bf_v));
-              q_in[j] = fmaxf(fminf(bf_v * sc_v, kFp8E5M2Max), -kFp8E5M2Max);
+              q_in[j] = fmaxf(fminf(bf_v * sc_v, kFp8Max), -kFp8Max);
             }
-            const uint32_t e5_packed = f32x4_to_e5m2x4_u32(q_in[0], q_in[1], q_in[2], q_in[3]);
+            const uint32_t e5_packed = FP8_IS_E4M3
+                                           ? f32x4_to_e4m3x4_u32(q_in[0], q_in[1], q_in[2], q_in[3])
+                                           : f32x4_to_e5m2x4_u32(q_in[0], q_in[1], q_in[2], q_in[3]);
             // Coalesced 128B warp store (32 lanes * 4B = 128B full cache line!)
             const int64_t row_off = (static_cast<int64_t>(i_b) * T + t_out) * C + ch_base + c0;
             *reinterpret_cast<uint32_t*>(dx_row_e5m2 + row_off) = e5_packed;
@@ -577,7 +582,7 @@ __global__ __launch_bounds__(kConvThreads, (FP8_OUT && FP8_COLWISE) ? 2 : 3) voi
   }
 }
 
-template <int K_DIM, bool FP8_OUT, bool FP8_COLWISE>
+template <int K_DIM, bool FP8_OUT, bool FP8_COLWISE, bool FP8_IS_E4M3 = false>
 void dispatch_conv_bwd_flags(
     const __nv_bfloat16* x,
     const __nv_bfloat16* prefix,
@@ -641,7 +646,7 @@ void dispatch_conv_bwd_flags(
   if (x_align8)       flags |= kConvFlagXAlign8;
   if (pre_align8)     flags |= kConvFlagPreAlign8;
 
-  gdn2_conv_silu_l2norm_w4_bwd_kernel<K_DIM, FP8_OUT, FP8_COLWISE><<<grid, block, 0, stream>>>(
+  gdn2_conv_silu_l2norm_w4_bwd_kernel<K_DIM, FP8_OUT, FP8_COLWISE, FP8_IS_E4M3><<<grid, block, 0, stream>>>(
       x, prefix, weight, bias, dq, dk, dv,
       dx_bf16, dx_row_e5m2, dx_col_e5m2, fp8_scale, fp8_amax,
       dweight_f32, dbias_f32,
@@ -720,17 +725,50 @@ void launch_conv_silu_l2norm_w4_bwd_e5m2(
     int K,
     int V,
     float eps,
+    bool fp8_is_e4m3,
     cudaStream_t stream) {
   const bool need_col = (dx_col_e5m2 != nullptr);
+  if (fp8_is_e4m3) {
+    if (K == 64) {
+      if (need_col) {
+        dispatch_conv_bwd_flags<64, true, true, true>(
+            x, prefix, weight, weight_is_fp32, bias, bias_is_fp32, dq, dk, dv,
+            nullptr, dx_row_e5m2, dx_col_e5m2, fp8_scale, fp8_amax, dweight_f32, dbias_f32,
+            x_stride_b, x_stride_t, pre_stride_b, pre_stride_t,
+            B, T, C, H, HV, V, eps, stream);
+      } else {
+        dispatch_conv_bwd_flags<64, true, false, true>(
+            x, prefix, weight, weight_is_fp32, bias, bias_is_fp32, dq, dk, dv,
+            nullptr, dx_row_e5m2, nullptr, fp8_scale, fp8_amax, dweight_f32, dbias_f32,
+            x_stride_b, x_stride_t, pre_stride_b, pre_stride_t,
+            B, T, C, H, HV, V, eps, stream);
+      }
+    } else {
+      if (need_col) {
+        dispatch_conv_bwd_flags<128, true, true, true>(
+            x, prefix, weight, weight_is_fp32, bias, bias_is_fp32, dq, dk, dv,
+            nullptr, dx_row_e5m2, dx_col_e5m2, fp8_scale, fp8_amax, dweight_f32, dbias_f32,
+            x_stride_b, x_stride_t, pre_stride_b, pre_stride_t,
+            B, T, C, H, HV, V, eps, stream);
+      } else {
+        dispatch_conv_bwd_flags<128, true, false, true>(
+            x, prefix, weight, weight_is_fp32, bias, bias_is_fp32, dq, dk, dv,
+            nullptr, dx_row_e5m2, nullptr, fp8_scale, fp8_amax, dweight_f32, dbias_f32,
+            x_stride_b, x_stride_t, pre_stride_b, pre_stride_t,
+            B, T, C, H, HV, V, eps, stream);
+      }
+    }
+    return;
+  }
   if (K == 64) {
     if (need_col) {
-      dispatch_conv_bwd_flags<64, true, true>(
+      dispatch_conv_bwd_flags<64, true, true, false>(
           x, prefix, weight, weight_is_fp32, bias, bias_is_fp32, dq, dk, dv,
           nullptr, dx_row_e5m2, dx_col_e5m2, fp8_scale, fp8_amax, dweight_f32, dbias_f32,
           x_stride_b, x_stride_t, pre_stride_b, pre_stride_t,
           B, T, C, H, HV, V, eps, stream);
     } else {
-      dispatch_conv_bwd_flags<64, true, false>(
+      dispatch_conv_bwd_flags<64, true, false, false>(
           x, prefix, weight, weight_is_fp32, bias, bias_is_fp32, dq, dk, dv,
           nullptr, dx_row_e5m2, nullptr, fp8_scale, fp8_amax, dweight_f32, dbias_f32,
           x_stride_b, x_stride_t, pre_stride_b, pre_stride_t,
@@ -738,13 +776,13 @@ void launch_conv_silu_l2norm_w4_bwd_e5m2(
     }
   } else {
     if (need_col) {
-      dispatch_conv_bwd_flags<128, true, true>(
+      dispatch_conv_bwd_flags<128, true, true, false>(
           x, prefix, weight, weight_is_fp32, bias, bias_is_fp32, dq, dk, dv,
           nullptr, dx_row_e5m2, dx_col_e5m2, fp8_scale, fp8_amax, dweight_f32, dbias_f32,
           x_stride_b, x_stride_t, pre_stride_b, pre_stride_t,
           B, T, C, H, HV, V, eps, stream);
     } else {
-      dispatch_conv_bwd_flags<128, true, false>(
+      dispatch_conv_bwd_flags<128, true, false, false>(
           x, prefix, weight, weight_is_fp32, bias, bias_is_fp32, dq, dk, dv,
           nullptr, dx_row_e5m2, nullptr, fp8_scale, fp8_amax, dweight_f32, dbias_f32,
           x_stride_b, x_stride_t, pre_stride_b, pre_stride_t,

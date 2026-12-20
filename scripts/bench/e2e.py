@@ -347,7 +347,11 @@ def _build_e2e_config(
     cfg.sm120_fp4_enabled = (eff_prec == "nvfp4")
     _fp8_recipe_env = (os.environ.get("TE_FP8_RECIPE") or "").strip().lower()
     cfg.fp8_recipe = _fp8_recipe_env if _fp8_recipe_env else "delayed"
-    cfg.fp8_format = "hybrid"
+    _fp8_fmt_env = (os.environ.get("TE_FP8_FORMAT") or "").strip().lower()
+    cfg.fp8_format = _fp8_fmt_env if _fp8_fmt_env else "hybrid"
+    _fp8_margin_env = (os.environ.get("TE_FP8_MARGIN") or "").strip()
+    if _fp8_margin_env:
+        cfg.fp8_margin = int(_fp8_margin_env)
     _fp8_scope_env = (os.environ.get("FP8_SCOPE") or "").strip().lower()
     cfg.fp8_scope = _fp8_scope_env if _fp8_scope_env else "mlp_mla_kda_qkv_o"
     _mla_in_fp8 = (eff_prec == "fp8") and (
@@ -355,6 +359,9 @@ def _build_e2e_config(
     )
     cfg.mla_qkv_a_precision = (
         os.environ.get("MLA_QKV_A_PRECISION") or "bf16"
+    ).strip().lower()
+    cfg.gdn2_fgbw_down_precision = (
+        os.environ.get("GDN2_FGBW_DOWN_PRECISION") or "bf16"
     ).strip().lower()
     _mla_fused_pipe_env = (os.environ.get("MLA_FUSED_PIPELINE") or "1").strip().lower()
     _mla_slim_act_env = (os.environ.get("MLA_SLIM_SAVED_ACT") or "auto").strip().lower()
@@ -1115,6 +1122,12 @@ def run_e2e_anatomy(
             "loop_steps": cfg.loop_steps,
             "effective_layers": int(cfg.n_layer) * max(1, int(cfg.loop_steps)),
             "mtp_enabled": cfg.mtp_enabled,
+            "fp8_format": getattr(cfg, "fp8_format", "hybrid"),
+            "fp8_margin": int(getattr(cfg, "fp8_margin", 0)),
+            "sm120_fp8_gemm": os.environ.get("SM120_FP8_GEMM", "0"),
+            "sm120_fp8_gemm_mode": os.environ.get("SM120_FP8_GEMM_MODE", "p8_k256"),
+            "sm120_fp8_gemm_tile": os.environ.get("SM120_FP8_GEMM_TILE", "auto"),
+            "sm120_fp8_split_k": os.environ.get("SM120_FP8_SPLIT_K", "1"),
             "hisa_top_k": cfg.hisa_token_top_k,
             "block_top_m": cfg.landmark_remote_top_m,
             "route_tile": cfg.landmark_remote_route_tile,
@@ -1550,8 +1563,14 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
-            from speed.fp8 import get_compressed_mlp_stats, get_wave19_defrag_stats, get_wave20_bw_stats
+            from speed.fp8 import (
+                get_compressed_mlp_stats,
+                get_sm120_fp8_gemm_stats,
+                get_wave19_defrag_stats,
+                get_wave20_bw_stats,
+            )
             get_compressed_mlp_stats(reset=True)
+            get_sm120_fp8_gemm_stats(reset=True)
             get_wave19_defrag_stats(reset=True)
             get_wave20_bw_stats(reset=True)
         except Exception:
@@ -2072,11 +2091,13 @@ def run_e2e_anatomy(
             from speed.fp8 import (
                 get_compressed_mlp_stats,
                 get_fp8_gemm_accum_config,
+                get_sm120_fp8_gemm_stats,
                 get_wave19_defrag_stats,
                 get_wave20_bw_stats,
                 get_wave23_fp8_stats,
             )
             res["runtime_counters"]["fp8_gemm_accum"] = get_fp8_gemm_accum_config()
+            res["runtime_counters"]["sm120_fp8_gemm"] = get_sm120_fp8_gemm_stats(reset=False)
             res["runtime_counters"]["compressed_mlp"] = get_compressed_mlp_stats(reset=False)
             res["runtime_counters"]["wave19_defrag"] = get_wave19_defrag_stats(reset=False)
             res["runtime_counters"]["wave20_bw"] = get_wave20_bw_stats(reset=False)

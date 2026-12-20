@@ -122,6 +122,20 @@ __device__ __forceinline__ uint32_t f32x4_to_e5m2x4_u32(
   return static_cast<uint32_t>(p01) | (static_cast<uint32_t>(p23) << 16);
 }
 
+// Pack 4 FP32 values into 4 E4M3 bytes (little-endian: f0=byte0 .. f3=byte3).
+// Compiles to two hardware cvt.rn.satfinite.e4m3x2.f32 instructions on sm_89+.
+__device__ __forceinline__ uint32_t f32x4_to_e4m3x4_u32(
+    float f0,
+    float f1,
+    float f2,
+    float f3) {
+  const __nv_fp8x2_storage_t p01 =
+      __nv_cvt_float2_to_fp8x2(make_float2(f0, f1), __NV_SATFINITE, __NV_E4M3);
+  const __nv_fp8x2_storage_t p23 =
+      __nv_cvt_float2_to_fp8x2(make_float2(f2, f3), __NV_SATFINITE, __NV_E4M3);
+  return static_cast<uint32_t>(p01) | (static_cast<uint32_t>(p23) << 16);
+}
+
 // Fast device math helpers matching Triton / TileLang fast-math semantics.
 __device__ __forceinline__ float fast_sigmoid(float x) {
   return __frcp_rn(1.0f + __expf(-x));
@@ -228,6 +242,7 @@ void launch_conv_silu_l2norm_w4_bwd_e5m2(
     int K,
     int V,
     float eps,
+    bool fp8_is_e4m3,
     cudaStream_t stream);
 
 void launch_rmsnorm_gate_lowrank_bwd(

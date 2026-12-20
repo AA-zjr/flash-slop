@@ -8,11 +8,25 @@ registration always succeeds, and reports exact missing symbols on failure.
 
 from __future__ import annotations
 
-from typing import Any
+import os
+from typing import Any, Callable
 
 import torch
 
-from .runtime import USE_TE
+from .runtime import USE_TE, get_fp8_recipe
+from .sm120_gemm import (
+    MODE_F32_CTRL,
+    TILE_96x128_4W_CPASYNC,
+    TILE_96x128_4W_TMA,
+    fp8_sm120_gemm_tn_devscale,
+    parse_sm120_fp8_gemm_env,
+    record_sm120_fp8_gemm_bypass,
+    record_sm120_fp8_gemm_fallback,
+    record_sm120_fp8_gemm_hit,
+    required_fp8_margin_for_mode,
+    select_sm120_fp8_split_k,
+    select_sm120_fp8_tile,
+)
 
 TE_HELPERS_OK: bool = False
 TE_HELPERS_IMPORT_ERROR: str | None = None
@@ -22,6 +36,7 @@ TE_FP8_CE_HELPERS_OK: bool = False
 TE_FP8_CE_IMPORT_ERROR: str | None = None
 
 _te_tex: Any = None
+_te_raw_general_gemm: Any = None
 _te_general_gemm: Any = None
 _te_apply_normalization: Any = None
 _te_FP8GlobalStateManager: Any = None
@@ -64,7 +79,7 @@ if USE_TE:
     _te_tex, _e = _try_import("transformer_engine_torch")
     if _e:
         _missing.append(_e)
-    _te_general_gemm, _e = _try_import("transformer_engine.pytorch.cpp_extensions", "general_gemm")
+    _te_raw_general_gemm, _e = _try_import("transformer_engine.pytorch.cpp_extensions", "general_gemm")
     if _e:
         _missing.append(_e)
     _te_apply_normalization, _e = _try_import(
@@ -143,7 +158,7 @@ if USE_TE:
     _ce_missing: list[str] = []
     if _te_tex is None:
         _ce_missing.append("transformer_engine_torch")
-    if _te_general_gemm is None:
+    if _te_raw_general_gemm is None:
         _ce_missing.append("general_gemm")
     if _te_Float8TensorStorage is None:
         _ce_missing.append("Float8TensorStorage")
@@ -207,3 +222,271 @@ def _quantize_te_grad(grad: torch.Tensor, quantizer: Any, *, need_wgrad: bool):
     # TE's quantize kernel requires rowwise=True whenever quantizing gradients.
     quantizer.set_usage(rowwise=True, columnwise=need_wgrad)
     return quantizer(grad_2d)
+
+
+_CUDA_DEV_PROPS_CACHE: dict[int, tuple[tuple[int, int], int]] = {}
+
+
+def _get_cuda_dev_props(device: torch.device) -> tuple[tuple[int, int], int]:
+    idx = 0 if device.index is None else int(device.index)
+    cached = _CUDA_DEV_PROPS_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    props = torch.cuda.get_device_properties(idx)
+    val = ((int(props.major), int(props.minor)), int(props.multi_processor_count))
+    _CUDA_DEV_PROPS_CACHE[idx] = val
+    return val
+
+
+def _active_te_fp8_recipe() -> Any:
+    recipe = get_fp8_recipe()
+    if recipe is not None:
+        return recipe
+    if _te_FP8GlobalStateManager is not None:
+        try:
+            return _te_FP8GlobalStateManager.get_fp8_recipe()
+        except Exception:
+            return None
+    return None
+
+
+def _dispatch_sm120_te_general_gemm(
+    raw_gemm_fn: Callable[..., Any],
+    A: Any,
+    B: Any,
+    *args: Any,
+    _gemm_fn: Callable[..., torch.Tensor] | None = None,
+    _tex_mod: Any = None,
+    _current_scaling_cls: Any = None,
+    _recipe_fn: Callable[[], Any] | None = None,
+    _device_props_fn: Callable[[torch.device], tuple[tuple[int, int], int]] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Fail-closed SM120 FP8 TMA promotion dispatcher wrapping TE ``general_gemm``."""
+    if os.environ.get("SM120_FP8_GEMM", "0").strip() == "0":
+        return raw_gemm_fn(A, B, *args, **kwargs)
+
+    cfg = parse_sm120_fp8_gemm_env()
+
+    def _call_raw() -> Any:
+        return raw_gemm_fn(A, B, *args, **kwargs)
+
+    def _bypass(reason: str) -> Any:
+        record_sm120_fp8_gemm_bypass(reason)
+        return _call_raw()
+
+    def _fallback(reason: str) -> Any:
+        record_sm120_fp8_gemm_fallback(reason)
+        if cfg.require:
+            raise RuntimeError(
+                f"SM120_REQUIRE_FP8_GEMM=1 failed (scope={cfg.scope}, mode={cfg.mode_name}, "
+                f"layout={layout}): {reason}"
+            )
+        return _call_raw()
+
+    layout = str(kwargs.get("layout", "TN"))
+    out_dtype = kwargs.get("out_dtype", None)
+    quantization_params = kwargs.get("quantization_params", None)
+    gelu = bool(kwargs.get("gelu", False))
+    gelu_in = kwargs.get("gelu_in", None)
+    accumulate = bool(kwargs.get("accumulate", False))
+    out = kwargs.get("out", None)
+    bias = kwargs.get("bias", None)
+    ub = kwargs.get("ub", None)
+    ub_type = kwargs.get("ub_type", None)
+    extra_output = kwargs.get("extra_output", None)
+    bulk_overlap = bool(kwargs.get("bulk_overlap", False))
+    alpha = kwargs.get("alpha", 1.0)
+    beta = kwargs.get("beta", None)
+
+    _KNOWN_KWARGS = frozenset({
+        "out_dtype", "quantization_params", "gelu", "gelu_in", "accumulate",
+        "layout", "out", "bias", "use_split_accumulator", "grad", "ub", "ub_type",
+        "extra_output", "bulk_overlap", "alpha", "beta", "workspace",
+    })
+    if args or any(k not in _KNOWN_KWARGS for k in kwargs):
+        return _bypass("unsupported_extra_args")
+    if layout not in cfg.allowed_layouts:
+        return _bypass(f"scope_excluded:{layout}")
+    if (
+        quantization_params is not None
+        or gelu
+        or gelu_in is not None
+        or bias is not None
+        or ub is not None
+        or ub_type is not None
+        or extra_output is not None
+        or bulk_overlap
+    ):
+        return _bypass("unsupported_fused_epilogue")
+    if float(alpha) != 1.0:
+        return _bypass(f"unsupported_alpha:{alpha}")
+    if accumulate:
+        if beta is not None and float(beta) != 1.0:
+            return _bypass(f"unsupported_accum_beta:{beta}")
+    else:
+        if beta is not None and float(beta) != 0.0:
+            return _bypass(f"unsupported_beta:{beta}")
+
+    a_scale_inv = getattr(A, "_scale_inv", None)
+    b_scale_inv = getattr(B, "_scale_inv", None)
+    a_fp8_dt = getattr(A, "_fp8_dtype", None)
+    b_fp8_dt = getattr(B, "_fp8_dtype", None)
+    if a_scale_inv is None or b_scale_inv is None or a_fp8_dt is None or b_fp8_dt is None:
+        return _bypass("not_te_fp8_storage")
+
+    tex_mod = _te_tex if _tex_mod is None else _tex_mod
+    e4m3_dt = getattr(getattr(tex_mod, "DType", None), "kFloat8E4M3", None)
+    if e4m3_dt is None:
+        return _fallback("missing_te_e4m3_dtype_enum")
+    if a_fp8_dt != e4m3_dt or b_fp8_dt != e4m3_dt:
+        return _bypass("non_e4m3_operand")
+
+    cs_cls = _te_Float8CurrentScalingQuantizer if _current_scaling_cls is None else _current_scaling_cls
+    if cfg.mode != MODE_F32_CTRL and cs_cls is not None:
+        qa = getattr(A, "_quantizer", None)
+        qb = getattr(B, "_quantizer", None)
+        if isinstance(qa, cs_cls) or isinstance(qb, cs_cls):
+            return _bypass("current_scaling_unmargined")
+
+    # Enforce overflow-free TE DelayedScaling margin before running FP16-acc modes.
+    if cfg.mode != MODE_F32_CTRL:
+        recipe = _active_te_fp8_recipe() if _recipe_fn is None else _recipe_fn()
+        req_margin = required_fp8_margin_for_mode(cfg.mode)
+        is_delayed = bool(recipe is not None and callable(getattr(recipe, "delayed", None)) and recipe.delayed())
+        obs_margin = int(getattr(recipe, "margin", 0)) if recipe is not None else -1
+        if not is_delayed or obs_margin < req_margin:
+            return _fallback(
+                f"insufficient_fp8_margin(recipe={type(recipe).__name__},margin={obs_margin},req={req_margin})"
+            )
+
+    # Extract row-major (a_mat [M, K], b_mat [N, K]) for TN/NN/NT without any transpose copy.
+    if layout == "TN":
+        a_mat = getattr(B, "_data", None)
+        scale_a = b_scale_inv
+        b_mat = getattr(A, "_data", None)
+        scale_b = a_scale_inv
+    elif layout == "NN":
+        if bool(getattr(A, "_transpose_invalid", False)):
+            return _fallback("a_transpose_invalid")
+        a_mat = getattr(B, "_data", None)
+        scale_a = b_scale_inv
+        b_mat = getattr(A, "_transpose", None)
+        scale_b = a_scale_inv
+    elif layout == "NT":
+        if bool(getattr(A, "_transpose_invalid", False)) or bool(getattr(B, "_transpose_invalid", False)):
+            return _fallback("nt_transpose_invalid")
+        a_mat = getattr(B, "_transpose", None)
+        scale_a = b_scale_inv
+        b_mat = getattr(A, "_transpose", None)
+        scale_b = a_scale_inv
+    else:
+        return _bypass(f"unsupported_layout:{layout}")
+
+    if not isinstance(a_mat, torch.Tensor) or not isinstance(b_mat, torch.Tensor):
+        return _fallback("missing_fp8_data_tensor")
+
+    if a_mat.ndim > 2 and a_mat.is_contiguous():
+        a_mat = a_mat.view(-1, a_mat.shape[-1])
+    if b_mat.ndim > 2 and b_mat.is_contiguous():
+        b_mat = b_mat.view(-1, b_mat.shape[-1])
+    if a_mat.ndim != 2 or b_mat.ndim != 2:
+        return _fallback(f"non_2d_operands(a={tuple(a_mat.shape)},b={tuple(b_mat.shape)})")
+
+    M, K = int(a_mat.shape[0]), int(a_mat.shape[1])
+    N, K_b = int(b_mat.shape[0]), int(b_mat.shape[1])
+    if K != K_b or M <= 0 or N <= 0 or K <= 0:
+        return _fallback(f"shape_mismatch(a={(M, K)},b={(N, K_b)})")
+
+    if not (a_mat.is_contiguous() and b_mat.is_contiguous()):
+        return _fallback("non_contiguous_fp8_operand")
+    if a_mat.device != b_mat.device:
+        return _fallback("operand_device_mismatch")
+    if _gemm_fn is None and not a_mat.is_cuda:
+        return _fallback("non_cuda_operand")
+    if (a_mat.data_ptr() & 15) != 0 or (b_mat.data_ptr() & 15) != 0:
+        return _fallback("unaligned_fp8_ptr")
+    if (
+        not isinstance(scale_a, torch.Tensor)
+        or not isinstance(scale_b, torch.Tensor)
+        or scale_a.dtype != torch.float32
+        or scale_b.dtype != torch.float32
+        or scale_a.numel() != 1
+        or scale_b.numel() != 1
+        or not scale_a.is_contiguous()
+        or not scale_b.is_contiguous()
+        or scale_a.device != a_mat.device
+        or scale_b.device != a_mat.device
+    ):
+        return _fallback("unsupported_scale_inv_layout")
+
+    tile_id = select_sm120_fp8_tile(M, N, K, tile_pref=cfg.tile_pref)
+    k_align = 128 if tile_id in (1, 2) else 64
+    if (K % k_align) != 0:
+        if cfg.tile_pref == "auto" and (K % 64) == 0:
+            tile_id = TILE_96x128_4W_TMA
+        else:
+            return _bypass(f"k_unaligned(K={K},align={k_align})")
+
+    dev_props_fn = _get_cuda_dev_props if _device_props_fn is None else _device_props_fn
+    cc, sm_count = dev_props_fn(a_mat.device)
+    if tile_id != TILE_96x128_4W_CPASYNC:
+        if cc < (12, 0):
+            return _fallback(f"tma_requires_sm120_got_sm{cc[0]}{cc[1]}")
+    elif cc < (8, 9):
+        return _fallback(f"cpasync_requires_sm89_got_sm{cc[0]}{cc[1]}")
+
+    # For small-output, huge-K Wgrad shapes (e.g. MLA o_proj / q_b_proj / kv_b_proj / qkv_a_proj
+    # and GDN2 fgbw_down), engage deterministic Split-K to saturate all SMs on RTX 5090.
+    split_k = 1
+    if layout == "NT" and cfg.tile_pref == "auto" and K >= 1024:
+        bm = 128 if tile_id in (1, 2) else 96
+        num_ctas = ((M + bm - 1) // bm) * ((N + 127) // 128)
+        if num_ctas < sm_count:
+            if cfg.split_k_enabled:
+                split_k = select_sm120_fp8_split_k(M, N, K, tile_id=tile_id, sm_count=sm_count)
+            if split_k <= 1 and K >= 4096:
+                return _bypass("wgrad_underfills_sms")
+
+    eff_out_dtype = out.dtype if out is not None else (out_dtype if out_dtype is not None else torch.bfloat16)
+    if eff_out_dtype not in (torch.bfloat16, torch.float32):
+        return _bypass(f"unsupported_out_dtype:{eff_out_dtype}")
+    if out is not None:
+        if (
+            out.device != a_mat.device
+            or not out.is_contiguous()
+            or tuple(out.shape) != (M, N)
+            or (out_dtype is not None and out.dtype != out_dtype)
+        ):
+            return _fallback(
+                f"unsupported_out_tensor(shape={tuple(out.shape)},dtype={out.dtype},expect={(M, N)}/{out_dtype})"
+            )
+
+    gemm_fn = fp8_sm120_gemm_tn_devscale if _gemm_fn is None else _gemm_fn
+    try:
+        res = gemm_fn(
+            a_mat,
+            b_mat,
+            scale_a,
+            scale_b,
+            out=out,
+            mode=cfg.mode,
+            tile=tile_id,
+            out_dtype=eff_out_dtype,
+            accumulate=bool(accumulate),
+            split_k=int(split_k),
+        )
+    except Exception as exc:
+        return _fallback(f"kernel_exec_failed:{type(exc).__name__}:{exc}")
+
+    record_sm120_fp8_gemm_hit(layout, tile_id, split_k=split_k)
+    return (res, None, None, None)
+
+
+def _sm120_aware_te_general_gemm(*args: Any, **kwargs: Any) -> Any:
+    assert _te_raw_general_gemm is not None
+    return _dispatch_sm120_te_general_gemm(_te_raw_general_gemm, *args, **kwargs)
+
+
+if _te_raw_general_gemm is not None:
+    _te_general_gemm = _sm120_aware_te_general_gemm

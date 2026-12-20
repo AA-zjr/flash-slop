@@ -111,6 +111,8 @@ class GPTConfig:
     fp8_require_full_coverage = os.environ.get("FP8_REQUIRE_FULL_COVERAGE", "0") == "1"
     _mla_qkv_a_env = (os.environ.get("MLA_QKV_A_PRECISION") or "").strip().lower()
     mla_qkv_a_precision = _mla_qkv_a_env if _mla_qkv_a_env else "bf16"
+    _gdn2_fgbw_env = (os.environ.get("GDN2_FGBW_DOWN_PRECISION") or "").strip().lower()
+    gdn2_fgbw_down_precision = _gdn2_fgbw_env if _gdn2_fgbw_env else "bf16"
     mla_recompute_prefix = os.environ.get("MLA_RECOMPUTE_PREFIX", "auto").strip().lower()
     gdn2_checkpoint_exclude_o_proj = os.environ.get("GDN2_CHECKPOINT_EXCLUDE_O_PROJ", "auto").strip().lower()
     gdn2_recompute_lowrank_gates = os.environ.get("GDN2_RECOMPUTE_LOWRANK_GATES", "auto").strip().lower()

@@ -99,6 +99,7 @@ def _read_precision_policies(config: Any) -> dict[str, str]:
         "gdn2_decay": str(getattr(config, "gdn2_decay_precision", "bf16")).lower(),
         "gdn2_bw": str(getattr(config, "gdn2_bw_precision", "fp8")).lower(),
         "gdn2_out_gate": str(getattr(config, "gdn2_out_gate_precision", "bf16")).lower(),
+        "gdn2_fgbw_down": str(getattr(config, "gdn2_fgbw_down_precision", "bf16")).lower(),
         "mla_qkv_a": str(getattr(config, "mla_qkv_a_precision", "bf16")).lower(),
     }
     for key, val in policies.items():
@@ -304,10 +305,11 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
                 return policies["gdn2_out_gate"] == "fp8"
             if rel in {"f_down", "f_up", "f_proj.0", "f_proj.1"}:
                 return policies["gdn2_decay"] == "fp8"
+            if rel == "fgbw_down":
+                return policies["gdn2_fgbw_down"] == "fp8"
             if rel in {
                 "g_down",
                 "fg_down",
-                "fgbw_down",
                 "b_down",
                 "w_down",
                 "b_up",
@@ -388,7 +390,9 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
     for fqn, old in list(model.named_modules()):
         if not _matches_scope(fqn, old):
             continue
-        # TE FP8 GEMMs require in_features % 16 == 0; out_features % 16 != 0 uses PaddedTEManagedLinear.
+        # TE FP8 GEMMs require in_features % 16 == 0; out_features % pad_align != 0 uses PaddedTEManagedLinear.
+        # Under SM120_FP8_GEMM != 0, align padded outputs to 64 (e.g. MLA qkv_a_proj 548 -> 576)
+        # so dgrad (NN, K=576) also hits the K%64-aligned SM120 TMA FP8 GEMM kernel.
         if int(old.in_features) % 16 != 0:
             unaligned_in_skipped_names.append(fqn)
             continue
@@ -399,8 +403,11 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
             "params_dtype": old.weight.dtype,
             "device": old.weight.device,
         }
-        needs_pad = int(old.out_features) % 16 != 0
+        pad_align = 64 if os.environ.get("SM120_FP8_GEMM", "0").strip() != "0" else 16
+        needs_pad = int(old.out_features) % pad_align != 0
         linear_cls = PaddedTEManagedLinear if needs_pad else TEManagedLinear
+        if needs_pad:
+            kwargs["pad_align"] = pad_align
         try:
             new = linear_cls(old.in_features, old.out_features, **kwargs)
         except TypeError:
@@ -554,7 +561,12 @@ def verify_fp8_precision_contract(model: nn.Module, config: Any) -> dict[str, An
                 )
                 bw_rank = int(getattr(mod, "bw_rank", 0) or 0)
                 if bw_rank > 0:
-                    _expect(f"{fqn}.fgbw_down", getattr(mod, "fgbw_down", None), False, "gdn2.fgbw_down")
+                    _expect(
+                        f"{fqn}.fgbw_down",
+                        getattr(mod, "fgbw_down", None),
+                        policies["gdn2_fgbw_down"] == "fp8",
+                        "gdn2.fgbw_down",
+                    )
                     _expect(f"{fqn}.b_down", getattr(mod, "b_down", None), False, "gdn2.b_down")
                     _expect(f"{fqn}.w_down", getattr(mod, "w_down", None), False, "gdn2.w_down")
                     _expect(f"{fqn}.g_down", getattr(mod, "g_down", None), False, "gdn2.g_down")

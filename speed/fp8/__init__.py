@@ -64,11 +64,17 @@ from .runtime import (
     te_fp8_autocast_context,
 )
 
+from .sm120_gemm import (
+    get_sm120_fp8_gemm_stats,
+    reset_sm120_fp8_gemm_stats,
+)
+
 FP8_SOURCE_FILES: tuple[str, ...] = (
     "speed/common_wgrad.py",
     "speed/fp8/__init__.py",
     "speed/fp8/runtime.py",
     "speed/fp8/te_compat.py",
+    "speed/fp8/sm120_gemm.py",
     "speed/fp8/norm_fp8.py",
     "speed/fp8/compressed_mlp.py",
     "speed/fp8/modules.py",
@@ -111,6 +117,8 @@ __all__ = [
     "get_fp8_cache_weights",
     "get_fp8_gemm_accum_config",
     "get_fp8_recipe",
+    "get_sm120_fp8_gemm_stats",
+    "reset_sm120_fp8_gemm_stats",
     "get_te_first_microbatch",
     "get_te_root_first_microbatch",
     "in_te_fp8_recompute_phase",

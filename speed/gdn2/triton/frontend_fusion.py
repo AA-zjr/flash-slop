@@ -1175,6 +1175,7 @@ def fused_gdn2_project(
                     None,
                     None,
                     fgbw_down_weight=fgbw_down_mod.weight,
+                    fgbw_down_mod=fgbw_down_mod,
                     hv=hv,
                     bw_rank=br,
                     fuses_in_norm=fuses_in_norm,
@@ -1189,9 +1190,12 @@ def fused_gdn2_project(
                     x_norm = x
                 if fgbw_down_mod is not None:
                     _GDN2_FRONTEND_STATS["fg_down_split_hits"] += 1
-                    f0, b0, w0, g0 = _FusedSplitLinearFunc.apply(
-                        x_norm, fgbw_down_mod.weight, (hv, br, br, hv)
-                    )
+                    if type(fgbw_down_mod) is nn.Linear:
+                        f0, b0, w0, g0 = _FusedSplitLinearFunc.apply(
+                            x_norm, fgbw_down_mod.weight, (hv, br, br, hv)
+                        )
+                    else:
+                        f0, b0, w0, g0 = fgbw_down_mod(x_norm).split((hv, br, br, hv), dim=-1)
                 else:
                     f0 = f_down_mod(x_norm)
                     b0 = b_down_mod(x_norm)

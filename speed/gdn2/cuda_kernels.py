@@ -520,8 +520,9 @@ def can_use_cuda_conv_norm_bwd_e5m2(
     try:
         import transformer_engine_torch as _tex  # type: ignore[import-not-found]
 
-        if getattr(quantizer, "dtype", None) != _tex.DType.kFloat8E5M2:
-            return False, f"fp8_quantizer_not_e5m2({getattr(quantizer, 'dtype', None)})"
+        q_dt = getattr(quantizer, "dtype", None)
+        if q_dt not in (_tex.DType.kFloat8E5M2, _tex.DType.kFloat8E4M3):
+            return False, f"fp8_quantizer_unsupported_dtype({q_dt})"
     except Exception as exc:
         return False, f"fp8_te_unavailable({type(exc).__name__})"
     return True, "ok"
@@ -591,8 +592,9 @@ def run_cuda_conv_norm_bwd_e5m2(
     eps: float,
     need_dw: bool = True,
     need_db: bool = True,
+    fp8_is_e4m3: bool = False,
 ) -> ConvNormBwdE5m2Result:
-    """Run pure CUDA M3b FP8 E5M2 conv+SiLU+L2Norm backward, returning ``(dweight, dbias)``."""
+    """Run pure CUDA M3b FP8 (E5M2 or E4M3) conv+SiLU+L2Norm backward, returning ``(dweight, dbias)``."""
     import torch
 
     ext = load_gdn2_cuda_ext()
@@ -618,6 +620,7 @@ def run_cuda_conv_norm_bwd_e5m2(
         eps=float(eps),
         need_dw=bool(need_dw),
         need_db=eff_need_db,
+        fp8_is_e4m3=bool(fp8_is_e4m3),
     )
     dweight = dw_f32.to(weight.dtype) if need_dw else None
     dbias = db_f32.to(bias.dtype) if eff_need_db else None

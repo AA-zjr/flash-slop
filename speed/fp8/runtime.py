@@ -232,6 +232,37 @@ def _apply_gemm_accum_overrides(recipe: Any) -> Any:
     return recipe
 
 
+def _resolve_effective_fp8_margin(config: Any) -> int:
+    """Resolve TE DelayedScaling margin, enforcing overflow-free floor for SM120 FP8-FP16acc."""
+    margin = int(getattr(config, "fp8_margin", 0))
+    from .sm120_gemm import MODE_F32_CTRL, parse_sm120_fp8_gemm_env, required_fp8_margin_for_mode
+
+    sm120_cfg = parse_sm120_fp8_gemm_env()
+    if not sm120_cfg.enabled or sm120_cfg.mode == MODE_F32_CTRL:
+        return margin
+    req_margin = required_fp8_margin_for_mode(sm120_cfg.mode)
+    if margin >= req_margin:
+        return margin
+    explicit_env = os.environ.get("TE_FP8_MARGIN", "").strip()
+    if margin == 0 and explicit_env == "":
+        print(
+            f"ℹ️ SM120_FP8_GEMM={sm120_cfg.scope} ({sm120_cfg.mode_name}) auto-raised "
+            f"TE DelayedScaling margin: 0 -> {req_margin} "
+            f"(E4M3 cap {448.0 / float(1 << req_margin):.1f})."
+        )
+        return req_margin
+    if sm120_cfg.require:
+        raise RuntimeError(
+            f"SM120_REQUIRE_FP8_GEMM=1 with SM120_FP8_GEMM_MODE={sm120_cfg.mode_name} "
+            f"requires TE DelayedScaling margin >= {req_margin} (got margin={margin})."
+        )
+    print(
+        f"⚠️ TE DelayedScaling margin={margin} < {req_margin} required for "
+        f"SM120_FP8_GEMM_MODE={sm120_cfg.mode_name}; SM120 FP8 GEMM will bypass to TE cuBLASLt."
+    )
+    return margin
+
+
 def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
     """Construct and normalize a Transformer Engine FP8 scaling recipe."""
     if not USE_TE or TEFormat is None or TEDelayedScaling is None:
@@ -249,10 +280,12 @@ def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
     else:
         raise RuntimeError("TE_FP8_FORMAT must be one of: hybrid, e4m3")
 
+    eff_margin = _resolve_effective_fp8_margin(config)
+
     if recipe_name in ("delayed", "delayed_scaling", "hybrid", "tensorwise"):
         return _apply_gemm_accum_overrides(
             TEDelayedScaling(
-                margin=int(getattr(config, "fp8_margin", 0)),
+                margin=eff_margin,
                 fp8_format=fp8_format,
                 amax_history_len=max(1, int(getattr(config, "fp8_amax_history_len", 16))),
                 amax_compute_algo=str(getattr(config, "fp8_amax_compute_algo", "max")),
@@ -270,7 +303,7 @@ def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
             )
             return _apply_gemm_accum_overrides(
                 TEDelayedScaling(
-                    margin=int(getattr(config, "fp8_margin", 0)),
+                    margin=eff_margin,
                     fp8_format=fp8_format,
                     amax_history_len=max(1, int(getattr(config, "fp8_amax_history_len", 16))),
                     amax_compute_algo=str(getattr(config, "fp8_amax_compute_algo", "max")),

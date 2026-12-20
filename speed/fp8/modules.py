@@ -236,11 +236,12 @@ if USE_TE:
 
 
     class PaddedTEManagedLinear(TEManagedLinear):
-        """TE Linear that pads out_features to a multiple of 16 for FP8 GEMM alignment."""
+        """TE Linear that pads out_features to a multiple of 16 (or 64 for SM120 TMA FP8)."""
 
-        def __init__(self, in_features, out_features, **kwargs):
+        def __init__(self, in_features, out_features, *, pad_align: int = 16, **kwargs):
             logical_out = int(out_features)
-            padded_out = ((logical_out + 15) // 16) * 16
+            align = max(16, int(pad_align))
+            padded_out = ((logical_out + align - 1) // align) * align
             super().__init__(int(in_features), padded_out, **kwargs)
             self.logical_out_features = logical_out
             self.padded_out_features = padded_out

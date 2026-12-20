@@ -163,7 +163,11 @@ def can_use_fused_gdn2_te_frontend(
             return False, err
         if fgbw_down is None:
             return False, "missing_fgbw_down"
-        if type(fgbw_down) is not nn.Linear or fgbw_down.bias is not None:
+        if TEManagedLinear is not None and isinstance(fgbw_down, TEManagedLinear):
+            err_fg = _check_te_fp8_gemm_linear(fgbw_down, "fgbw_down", allow_norm=False)
+            if err_fg is not None:
+                return False, err_fg
+        elif type(fgbw_down) is not nn.Linear or fgbw_down.bias is not None:
             return False, f"fgbw_down_unsupported:{type(fgbw_down).__name__}"
         if fg_down is not None or f_down is not None or g_down is not None:
             return False, "fgbw_down_with_other_down_proj"
@@ -235,6 +239,8 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 in_quantizers,
                 b_quantizers,
                 w_quantizers,
+                fgbw_down_mod,
+                fgbw_quantizers,
                 on_bwd_cb,
                 dqkv_fp8_box,
                 expect_dqkv_fp8_box,
@@ -261,6 +267,14 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
             else:
                 w_w_q = None
                 w_go_q = None
+            fgbw_is_fp8 = bool(
+                bw_rank > 0 and fgbw_down_mod is not None and fgbw_quantizers is not None
+            )
+            if fgbw_is_fp8:
+                _, fgbw_w_q, _, _, _, fgbw_go_q = fgbw_quantizers
+            else:
+                fgbw_w_q = None
+                fgbw_go_q = None
 
             ln_w_cast = None
             rsigma = None
@@ -270,6 +284,7 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                     w_qkv.requires_grad
                     or (w_b is not None and w_b.requires_grad)
                     or (w_w is not None and w_w.requires_grad)
+                    or (fgbw_is_fp8 and w_fg is not None and w_fg.requires_grad)
                 )
             )
             recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
@@ -346,7 +361,7 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                             ln_w_cast,
                             float(in_proj.eps),
                             in_inp_q,
-                            need_bf16=True,
+                            need_bf16=not (bw_rank > 0 and fgbw_is_fp8),
                             need_rstd=needs_dx_norm,
                             need_colwise=need_x_colwise,
                         )
@@ -427,10 +442,27 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 w_b_fp8 = None
                 w_w_fp8 = None
                 assert w_fg is not None
-                w_fg_c = _te_cast_if_needed(w_fg, activation_dtype)
                 w_f_c = None
                 w_g_c = None
-                fgbw_2d = torch.mm(x_norm_2d, w_fg_c.t())
+                if fgbw_is_fp8:
+                    w_fg_c = _get_te_quantized_weight(
+                        fgbw_down_mod,
+                        w_fg,
+                        fgbw_w_q,
+                        is_first_microbatch=is_first_microbatch,
+                        skip_fp8_weight_update=skip_fp8_weight_update,
+                        columnwise_usage=w_colwise,
+                        activation_dtype=activation_dtype,
+                    )
+                    fgbw_2d, *_ = _te_general_gemm(
+                        w_fg_c,
+                        x_norm_fp8,
+                        out_dtype=activation_dtype,
+                        use_split_accumulator=fprop_split_acc,
+                    )
+                else:
+                    w_fg_c = _te_cast_if_needed(w_fg, activation_dtype)
+                    fgbw_2d = torch.mm(x_norm_2d, w_fg_c.t())
                 f0_2d, b_flat_2d, w_flat_2d, g0_2d = fgbw_2d.split(
                     (hv, bw_rank, bw_rank, hv), dim=-1
                 )
@@ -496,7 +528,7 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                     x_norm_fp8 = None
 
                 need_x_norm_bf16 = bool(
-                    (w_fg is not None and w_fg.requires_grad)
+                    ((not fgbw_is_fp8) and w_fg is not None and w_fg.requires_grad)
                     or (w_f is not None and w_f.requires_grad)
                     or (w_g is not None and w_g.requires_grad)
                 )
@@ -557,13 +589,21 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 ctx.in_go_q = in_go_q
                 ctx.b_go_q = b_go_q
                 ctx.w_go_q = w_go_q
+                ctx.fgbw_is_fp8 = fgbw_is_fp8
+                ctx.fgbw_go_q = fgbw_go_q
                 ctx.on_bwd_cb = on_bwd_cb
                 ctx.dqkv_fp8_box = dqkv_fp8_box
                 ctx.expect_dqkv_fp8_box = bool(expect_dqkv_fp8_box)
                 ctx.residual_passthrough = bool(residual_passthrough)
 
                 ctx.reduce_and_update_bwd_fp8_tensors = False
-                if _te_requires_grad(*(t for t in (inp, ln_weight, w_qkv, w_b, w_w) if t is not None)):
+                if _te_requires_grad(
+                    *(
+                        t
+                        for t in (inp, ln_weight, w_qkv, w_b, w_w, w_fg if fgbw_is_fp8 else None)
+                        if t is not None
+                    )
+                ):
                     _first_fp8_module = _te_FP8GlobalStateManager.IS_FIRST_FP8_MODULE
                     ctx.reduce_and_update_bwd_fp8_tensors = (
                         _te_FP8GlobalStateManager.is_first_fp8_module()
@@ -707,8 +747,9 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                         split_acc=wgrad_split_acc,
                     )
 
-            if x_norm_fp8 is not None and isinstance(x_norm_fp8, _te_QuantizedTensorStorage):
+            if (not getattr(ctx, "fgbw_is_fp8", False)) and x_norm_fp8 is not None and isinstance(x_norm_fp8, _te_QuantizedTensorStorage):
                 _te_clear_tensor_data(x_norm_fp8)
+                x_norm_fp8 = None
 
             dW_qkv, dW_b, dW_w = fp8_wgrads
 
@@ -756,7 +797,79 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                     fg_total_rows = 2 * hv
 
                 _all_fg_present = all(dy_2d is not None for dy_2d, _, _ in fg_slices)
-                if _all_fg_present and (br > 0 and len(fg_slices) >= 2):
+                if getattr(ctx, "fgbw_is_fp8", False):
+                    if _all_fg_present:
+                        dfgbw_2d, _is_zc = _try_recover_contiguous_concat(
+                            tuple(dy_2d for dy_2d, _, _ in fg_slices),
+                            fg_total_rows,
+                        )
+                        record_wave19_hit("fgbw_bwd_concat_hits")
+                        if _is_zc:
+                            record_wave19_hit("fgbw_bwd_zerocopy_hits")
+                    elif any(dy_2d is not None for dy_2d, _, _ in fg_slices):
+                        first_dy = next(dy_2d for dy_2d, _, _ in fg_slices if dy_2d is not None)
+                        dfgbw_2d = first_dy.new_zeros((first_dy.shape[0], fg_total_rows))
+                        for dy_2d, s_idx, e_idx in fg_slices:
+                            if dy_2d is not None:
+                                dfgbw_2d[:, s_idx:e_idx].copy_(dy_2d)
+                    else:
+                        dfgbw_2d = None
+
+                    if dfgbw_2d is not None and (ctx.needs_dx_norm or ctx.req_wfg):
+                        dfgbw_fp8 = _quantize_te_grad(
+                            dfgbw_2d, ctx.fgbw_go_q, need_wgrad=ctx.req_wfg
+                        )
+                        if ctx.needs_dx_norm and w_fg_c is not None:
+                            if isinstance(dfgbw_fp8, _te_QuantizedTensorStorage):
+                                dfgbw_fp8.update_usage(rowwise_usage=True)
+                            if isinstance(w_fg_c, _te_QuantizedTensorStorage):
+                                w_fg_c.update_usage(columnwise_usage=True)
+                            if dx_norm_2d is None:
+                                dx_norm_2d, *_ = _te_general_gemm(
+                                    w_fg_c,
+                                    dfgbw_fp8,
+                                    layout="NN",
+                                    grad=True,
+                                    out=None,
+                                    out_dtype=act_dtype,
+                                    accumulate=False,
+                                    use_split_accumulator=dgrad_split_acc,
+                                )
+                            else:
+                                _te_general_gemm(
+                                    w_fg_c,
+                                    dfgbw_fp8,
+                                    layout="NN",
+                                    grad=True,
+                                    out=dx_norm_2d,
+                                    out_dtype=act_dtype,
+                                    accumulate=True,
+                                    alpha=1.0,
+                                    beta=1.0,
+                                    use_split_accumulator=dgrad_split_acc,
+                                )
+                        if ctx.req_wfg:
+                            if x_norm_fp8 is None:
+                                raise RuntimeError(
+                                    "x_norm_fp8 columnwise storage missing for FP8 fgbw_down wgrad"
+                                )
+                            if isinstance(x_norm_fp8, _te_QuantizedTensorStorage):
+                                x_norm_fp8.update_usage(columnwise_usage=True)
+                            if isinstance(dfgbw_fp8, _te_QuantizedTensorStorage):
+                                dfgbw_fp8.update_usage(columnwise_usage=True)
+                            dW_fg = te_gemm_wgrad_inplace_or_return(
+                                x_norm_fp8,
+                                dfgbw_fp8,
+                                ctx.w_fg_param,
+                                act_dtype=act_dtype,
+                                w_dtype=ctx.w_fg_dtype,
+                                split_acc=wgrad_split_acc,
+                            )
+                        del dfgbw_fp8
+                    if x_norm_fp8 is not None and isinstance(x_norm_fp8, _te_QuantizedTensorStorage):
+                        _te_clear_tensor_data(x_norm_fp8)
+                        x_norm_fp8 = None
+                elif _all_fg_present and (br > 0 and len(fg_slices) >= 2):
                     dfgbw_2d, _is_zc = _try_recover_contiguous_concat(
                         tuple(dy_2d for dy_2d, _, _ in fg_slices),
                         fg_total_rows,
@@ -929,6 +1042,7 @@ def te_fused_gdn2_frontend_apply(
     f_down_weight: torch.Tensor | None = None,
     g_down_weight: torch.Tensor | None = None,
     fgbw_down_weight: torch.Tensor | None = None,
+    fgbw_down_mod: Any | None = None,
     hv: int,
     bw_rank: int = 0,
     fuses_in_norm: bool,
@@ -951,6 +1065,12 @@ def te_fused_gdn2_frontend_apply(
 
     is_grad_enabled = torch.is_grad_enabled()
     bw_rank_i = int(bw_rank)
+    fgbw_is_te = bool(
+        bw_rank_i > 0
+        and fgbw_down_mod is not None
+        and TEManagedLinear is not None
+        and isinstance(fgbw_down_mod, TEManagedLinear)
+    )
     down_fg_weight = fgbw_down_weight if bw_rank_i > 0 else fg_down_weight
 
     res_req = None
@@ -974,6 +1094,11 @@ def te_fused_gdn2_frontend_apply(
             if (bw_rank_i == 0 and w_proj is not None)
             else contextlib.nullcontext()
         ),
+        (
+            fgbw_down_mod.prepare_forward(x_in, allow_non_contiguous=True)
+            if fgbw_is_te
+            else contextlib.nullcontext()
+        ),
     ):
         in_quantizers = in_proj._get_quantizers(False, False, is_grad_enabled)
         b_quantizers = (
@@ -984,6 +1109,11 @@ def te_fused_gdn2_frontend_apply(
         w_quantizers = (
             w_proj._get_quantizers(False, False, is_grad_enabled)
             if (bw_rank_i == 0 and w_proj is not None)
+            else None
+        )
+        fgbw_quantizers = (
+            fgbw_down_mod._get_quantizers(False, False, is_grad_enabled)
+            if fgbw_is_te
             else None
         )
         if _te_is_custom(in_quantizers[0]) or _te_is_custom(in_quantizers[1]):
@@ -1000,24 +1130,33 @@ def te_fused_gdn2_frontend_apply(
             and os.environ.get("GDN2_FUSED_DQKV_FP8_E5M2", "1").strip() == "1"
             and x_in.is_cuda
         )
+        _in_go_q = in_quantizers[5]
+        _in_go_dt = getattr(_in_go_q, "dtype", None) if _in_go_q is not None else None
+        _in_go_is_e5m2 = (_in_go_dt == _te_tex.DType.kFloat8E5M2)
+        _cuda_conv_bwd_on = os.environ.get("GDN2_CUDA_CONV_NORM_BWD", "auto").strip().lower() != "0"
+        _in_go_supported_fp8 = bool(
+            _in_go_is_e5m2
+            or (_in_go_dt == _te_tex.DType.kFloat8E4M3 and _cuda_conv_bwd_on)
+        )
         # Note: Do NOT skip arming under _is_outer_ckpt_orig_fwd()! Under non-reentrant
         # checkpointing (te.checkpoint(..., use_reentrant=False)), backward runs on the
         # original forward's autograd ctx (replay ctx is discarded). dqkv_fp8_box holds
         # zero activation tensors until backward populates quantized_grad.
         if (
             _want_dqkv_fp8
-            and in_quantizers[5] is not None
-            and not _te_is_custom(in_quantizers[5])
+            and _in_go_supported_fp8
+            and not _te_is_custom(_in_go_q)
         ):
             _rcp = _te_FP8GlobalStateManager.get_fp8_recipe()
             _cc = torch.cuda.get_device_capability(x_in.device)
             if _rcp is not None and _rcp.delayed() and _cc >= (8, 9) and _cc[0] != 10:
                 dqkv_fp8_box = dqkv_fp8_box_out
-                dqkv_fp8_box["quantizer"] = in_quantizers[5]
+                dqkv_fp8_box["quantizer"] = _in_go_q
                 dqkv_fp8_box["need_wgrad"] = bool(in_proj.weight.requires_grad)
                 dqkv_fp8_box["quantized_grad"] = None
         expect_dqkv_fp8_box = bool(
             _want_dqkv_fp8
+            and _in_go_supported_fp8
             and _te_FP8GlobalStateManager.get_fp8_recipe() is not None
             and _te_FP8GlobalStateManager.get_fp8_recipe().delayed()
             and torch.cuda.get_device_capability(x_in.device) >= (8, 9)
@@ -1038,6 +1177,8 @@ def te_fused_gdn2_frontend_apply(
             in_quantizers,
             b_quantizers,
             w_quantizers,
+            fgbw_down_mod if fgbw_is_te else None,
+            fgbw_quantizers,
             on_bwd_cb,
             dqkv_fp8_box,
             expect_dqkv_fp8_box,
