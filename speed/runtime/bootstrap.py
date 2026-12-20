@@ -884,8 +884,9 @@ def bootstrap_package_paths(root: Path | None = None) -> None:
         desired.append(Path(source_site))
     for path in reversed(desired):
         raw = str(path)
-        if raw not in sys.path:
-            sys.path.insert(0, raw)
+        while raw in sys.path:
+            sys.path.remove(raw)
+        sys.path.insert(0, raw)
 
 
 def acquire_gpu_lock() -> None:
