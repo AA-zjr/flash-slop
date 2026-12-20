@@ -1001,7 +1001,7 @@ def verify_and_log_model_stats(model: Any, config: Any, opts: TrainOptions) -> N
             "(KDA production_parameter_bounds bypassed for KDA_MIXER=gdn2)"
         )
 
-    effective_remote_top_m = _effective_remote_top_m(
+    eff_remote_top_m = effective_remote_top_m(
         config.hisa_enabled,
         config.hisa_block_top_m,
         int(getattr(config, "landmark_remote_top_m", 0)),
@@ -1015,7 +1015,7 @@ def verify_and_log_model_stats(model: Any, config: Any, opts: TrainOptions) -> N
         )
     else:
         remote_backend_tag = (
-            f"sparse_top{effective_remote_top_m}_"
+            f"sparse_top{eff_remote_top_m}_"
             f"tile{int(config.landmark_remote_route_tile)}"
         )
     print(
