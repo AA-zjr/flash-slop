@@ -47,6 +47,48 @@ class GPTConfig:
     _loop_core_end_env = os.environ.get("LOOP_CORE_END", "").strip()
     loop_core_end: int | None = int(_loop_core_end_env) if _loop_core_end_env else None
     loop_residual_gate = os.environ.get("LOOP_RESIDUAL_GATE", "0") == "1"
+
+    # U-MoLT-CT1 (Mixture-of-Loops Transformer, arXiv:2611.34923):
+    # Half-Encoder (MoLA strict-prefix Memory KV + current-loop depth KV) +
+    # Half-Decoder (CT1: GDN-2 self residual, MLA re-proj causal cross-attention from z^r).
+    umolt_enabled = os.environ.get("UMOLT_ENABLED", "0") == "1"
+    _umolt_enc_raw = int(os.environ.get("UMOLT_ENCODER_LAYERS", "0"))
+    umolt_encoder_layers = _umolt_enc_raw if _umolt_enc_raw > 0 else (n_layer // 2)
+    umolt_num_loops = int(os.environ.get("UMOLT_NUM_LOOPS", "2"))
+    _umolt_w_raw = os.environ.get("UMOLT_LOOP_LOSS_WEIGHTS", "1,2").strip()
+    umolt_loop_loss_weights: tuple[float, ...] = tuple(
+        float(tok.strip()) for tok in _umolt_w_raw.split(",") if tok.strip()
+    )
+    umolt_detach_loop_feedback = os.environ.get("UMOLT_DETACH_LOOP_FEEDBACK", "1") == "1"
+    umolt_qk_norm = os.environ.get("UMOLT_QK_NORM", "1") == "1"
+    umolt_depth_sources = os.environ.get("UMOLT_DEPTH_SOURCES", "all").strip().lower()
+    umolt_decoder_gdn2_mode = os.environ.get("UMOLT_DECODER_GDN2_MODE", "ct1").strip().lower()
+    if umolt_enabled:
+        if loop_steps > 1:
+            raise RuntimeError(
+                "UMOLT_ENABLED=1 is mutually exclusive with legacy LOOP_STEPS>1; "
+                "set LOOP_STEPS=1 and configure UMOLT_NUM_LOOPS instead."
+            )
+        if not (1 <= umolt_encoder_layers < n_layer):
+            raise RuntimeError(
+                f"UMOLT_ENCODER_LAYERS={umolt_encoder_layers} must satisfy 1 <= L_E < n_layer={n_layer}"
+            )
+        if umolt_num_loops < 1:
+            raise RuntimeError(f"UMOLT_NUM_LOOPS must be >= 1, got {umolt_num_loops}")
+        if len(umolt_loop_loss_weights) != umolt_num_loops or any(
+            w < 0.0 for w in umolt_loop_loss_weights
+        ) or sum(umolt_loop_loss_weights) <= 0.0:
+            raise RuntimeError(
+                f"UMOLT_LOOP_LOSS_WEIGHTS={_umolt_w_raw!r} must have {umolt_num_loops} non-negative weights with sum > 0"
+            )
+        if umolt_depth_sources not in ("all", "first"):
+            raise RuntimeError(
+                f"UMOLT_DEPTH_SOURCES must be 'all' or 'first', got {umolt_depth_sources!r}"
+            )
+        if umolt_decoder_gdn2_mode != "ct1":
+            raise RuntimeError(
+                f"UMOLT_DECODER_GDN2_MODE must be 'ct1', got {umolt_decoder_gdn2_mode!r}"
+            )
     # Stored-layer count stays 32; this flag changes executed depth only.
     dropout = 0.0
     bias = False
@@ -374,6 +416,11 @@ class GPTConfig:
     )
     mla_fp8_slim_act = _eff_mla_fp8_slim_act
     if _use_fine_grained_auto:
+        _planner_loop_steps = (
+            (1 if umolt_detach_loop_feedback else min(2, max(1, umolt_num_loops)))
+            if umolt_enabled
+            else loop_steps
+        )
         _fg_plan = plan_fine_grained_recompute_schedule(
             kda_mixer=kda_mixer,
             sm120_fp4_enabled=sm120_fp4_enabled,
@@ -385,7 +432,7 @@ class GPTConfig:
             batch_size=int(os.environ.get("MICRO_BATCH_SIZE", "1")),
             seq_len=block_size,
             logical_chunks=logical_context_chunks,
-            loop_steps=loop_steps,
+            loop_steps=_planner_loop_steps,
             mtp_enabled=(os.environ.get("MTP_ENABLED", "0") == "1"),
             budget_frac=recompute_vram_budget_frac,
             gdn2_outer_ckpt_layers=gdn2_outer_ckpt_layers,
@@ -404,11 +451,11 @@ class GPTConfig:
             fp8_mlp_compress_act=_eff_fp8_mlp_compress,
             extra_ce_scratch_b=_eff_ce_extra_b,
             gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
-            mla_fp8_slim_act=_eff_mla_fp8_slim_act,
+            mla_fp8_slim_act=(False if umolt_enabled else _eff_mla_fp8_slim_act),
             fp8_mlp_checkpoint=fp8_mlp_checkpoint,
             sm120_fp8_mlp_epilogue=(os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "1"),
-            loop_core_start=loop_core_start,
-            loop_core_end=loop_core_end,
+            loop_core_start=(0 if umolt_enabled else loop_core_start),
+            loop_core_end=(None if umolt_enabled else loop_core_end),
         )
         _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
         gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None

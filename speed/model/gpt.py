@@ -88,6 +88,23 @@ class GPT(nn.Module):
         else:
             self.loop_residual_gate = None
 
+        # U-MoLT-CT1 (arXiv:2611.34923): normalized encoder output z^r shared across
+        # Encoder Memory KV (next loop) and Decoder re-proj Cross-Attention (current loop).
+        self.umolt_enabled = bool(getattr(config, "umolt_enabled", False))
+        if self.umolt_enabled:
+            enc_l = int(getattr(config, "umolt_encoder_layers", 0)) or (int(config.n_layer) // 2)
+            if not (1 <= enc_l < int(config.n_layer)):
+                raise RuntimeError(
+                    f"umolt_encoder_layers={enc_l} must satisfy 1 <= L_E < n_layer={config.n_layer}"
+                )
+            self.umolt_encoder_layers = enc_l
+            self.umolt_loop_output_norm: nn.Module | None = NativeRMSNorm(
+                config.n_embd, fuse_rmsnorm=bool(getattr(config, "fuse_rmsnorm", True))
+            )
+        else:
+            self.umolt_encoder_layers = 0
+            self.umolt_loop_output_norm = None
+
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
             nn.init.normal_(module.weight, mean=0.0, std=self.config.init_std)
@@ -107,6 +124,32 @@ class GPT(nn.Module):
         FusedLinearCE / CutCE / fallback chunked CE do not trigger Inductor autotune
         on huge vocab matmuls.
         """
+        if self.umolt_enabled:
+            num_loops = int(getattr(self.config, "umolt_num_loops", 2))
+            prev_z = None
+            hidden = None
+            for r in range(num_loops):
+                run_dec = r == num_loops - 1
+                hidden_r, z_curr, _ = self.forward_umolt_loop(
+                    idx,
+                    loop_idx=r,
+                    prev_z=prev_z,
+                    loop_state=None,
+                    chunks_seen=0,
+                    total_chunks=1,
+                    is_first_microbatch=is_first_microbatch,
+                    run_decoder=run_dec,
+                )
+                prev_z = (
+                    z_curr.detach()
+                    if bool(getattr(self.config, "umolt_detach_loop_feedback", True))
+                    else z_curr
+                )
+                if run_dec:
+                    hidden = hidden_r
+            assert hidden is not None
+            return hidden
+
         loops = int(getattr(self.config, "loop_steps", 1))
         ckpt_mode = str(getattr(self.config, "activation_checkpoint_mode", "block")).lower()
         use_unified_logical = loops > 1 or (
@@ -235,7 +278,78 @@ class GPT(nn.Module):
             from speed.fp8.runtime import set_te_first_microbatch
 
             set_te_first_microbatch(bool(is_first_microbatch))
+        if self.umolt_enabled:
+            chunks = int(getattr(self.config, "logical_context_chunks", 1))
+            num_loops = int(getattr(self.config, "umolt_num_loops", 2))
+            if state is None:
+                chunks_seen = 0
+                loop_states = [None] * num_loops
+            else:
+                if not state.get("umolt", False) or len(state.get("loop_states", ())) != num_loops:
+                    raise RuntimeError("U-MoLT logical state mismatch")
+                chunks_seen = int(state.get("chunks_seen", 0))
+                loop_states = list(state["loop_states"])
+            if chunks_seen >= chunks:
+                raise RuntimeError("U-MoLT logical state exceeded configured chunk count; reset state")
+            prev_z = None
+            new_loop_states: list[Any] = []
+            hidden = None
+            for r in range(num_loops):
+                run_dec = r == num_loops - 1
+                hidden_r, z_curr, next_ls = self.forward_umolt_loop(
+                    idx,
+                    loop_idx=r,
+                    prev_z=prev_z,
+                    loop_state=loop_states[r],
+                    chunks_seen=chunks_seen,
+                    total_chunks=chunks,
+                    is_first_microbatch=is_first_microbatch,
+                    run_decoder=run_dec,
+                )
+                loop_states[r] = None
+                new_loop_states.append(next_ls)
+                prev_z = (
+                    z_curr.detach()
+                    if bool(getattr(self.config, "umolt_detach_loop_feedback", True))
+                    else z_curr
+                )
+                if run_dec:
+                    hidden = hidden_r
+            assert hidden is not None
+            out_state = {
+                "umolt": True,
+                "chunks_seen": chunks_seen + 1,
+                "loop_states": new_loop_states,
+            }
+            return hidden, out_state
+
         chunks = int(getattr(self.config, "logical_context_chunks", 1))
+        if self.umolt_enabled:
+            num_loops = int(getattr(self.config, "umolt_num_loops", 2))
+            prev_z = None
+            hidden = None
+            for r in range(num_loops):
+                run_dec = r == num_loops - 1
+                hidden_r, z_curr, _ = self.forward_umolt_loop(
+                    idx,
+                    loop_idx=r,
+                    prev_z=prev_z,
+                    loop_state=None,
+                    chunks_seen=0,
+                    total_chunks=1,
+                    is_first_microbatch=is_first_microbatch,
+                    run_decoder=run_dec,
+                )
+                prev_z = (
+                    z_curr.detach()
+                    if bool(getattr(self.config, "umolt_detach_loop_feedback", True))
+                    else z_curr
+                )
+                if run_dec:
+                    hidden = hidden_r
+            assert hidden is not None
+            return hidden
+
         loops = int(getattr(self.config, "loop_steps", 1))
         if chunks < 1:
             raise RuntimeError(f"forward_logical_chunk requires logical_context_chunks >= 1, got {chunks}")
@@ -309,6 +423,422 @@ class GPT(nn.Module):
         x = self.transformer.ln_f(x)
         x = gather_training_real_states(x, block_size=int(self.config.landmark_block_size))
         return x, out_state
+
+    # =========================================================================
+    # U-MoLT-CT1 Loop Forcing Training & Single-Traversal MoL/MoL-Hybrid Decode
+    # =========================================================================
+
+    def forward_umolt_loop(
+        self,
+        idx: torch.Tensor,
+        *,
+        loop_idx: int,
+        prev_z: torch.Tensor | None = None,
+        loop_state: list[Any] | None = None,
+        chunks_seen: int = 0,
+        total_chunks: int = 1,
+        is_first_microbatch: bool | None = None,
+        run_decoder: bool = True,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, list[Any]]:
+        """Execute a single U-MoLT-CT1 loop pass (Encoder 0..L_E-1 + optional Decoder L_E..L-1).
+
+        Used directly by ``train.py`` for Loop Forcing: when ``umolt_detach_loop_feedback=True``,
+        the caller runs ``loss_r.backward()`` immediately after each loop before starting loop
+        ``r + 1``, keeping peak activation VRAM at 1x single-loop depth (32L instead of 64L).
+        """
+        if not self.umolt_enabled or self.umolt_loop_output_norm is None:
+            raise RuntimeError("forward_umolt_loop requires UMOLT_ENABLED=1")
+
+        from speed.common import detach_state_tree
+
+        set_te_fn = None
+        root_first = None
+        if is_first_microbatch is not None:
+            from speed.fp8.runtime import get_te_root_first_microbatch, set_te_first_microbatch
+
+            set_te_fn = set_te_first_microbatch
+            root_first = get_te_root_first_microbatch()
+            set_te_first_microbatch(bool(is_first_microbatch) and int(loop_idx) == 0, update_root=False)
+
+        try:
+            n_layer = len(self.transformer.h)
+            enc_l = self.umolt_encoder_layers
+            landmark_active = bool(getattr(self.config, "landmark_enabled", False))
+            depth_sources = str(getattr(self.config, "umolt_depth_sources", "all")).lower()
+
+            if loop_state is None:
+                layer_memories: list[Any] = [None] * n_layer
+            else:
+                if len(loop_state) != n_layer:
+                    raise RuntimeError(
+                        f"U-MoLT loop_state expected {n_layer} entries, got {len(loop_state)}"
+                    )
+                layer_memories = list(loop_state)
+
+            tok_emb = self.transformer.wte(idx)
+            if self.mtp_modules and not (
+                tok_emb.is_cuda and torch.cuda.is_current_stream_capturing()
+            ):
+                self._mtp_cached_tok_emb = (idx, tok_emb)
+            else:
+                self._mtp_cached_tok_emb = None
+
+            if landmark_active:
+                expected_real = int(getattr(self.config, "training_real_context_size", idx.size(1)))
+                if idx.size(1) != expected_real:
+                    raise RuntimeError(
+                        f"U-MoLT Landmark expects {expected_real} real tokens, got {idx.size(1)}"
+                    )
+                x = augment_training_sequence(
+                    tok_emb,
+                    self.landmark_embedding,
+                    block_size=int(self.config.landmark_block_size),
+                )
+            else:
+                x = tok_emb
+
+            is_final_chunk = (int(chunks_seen) + 1) >= max(1, int(total_chunks))
+            max_history_tokens = (
+                0
+                if is_final_chunk
+                else int(getattr(self.config, "logical_history_model_positions", 0))
+            )
+            output_final_state = not is_final_chunk
+
+            new_memories: list[Any] = [None] * n_layer
+            depth_kv_bank: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+            # 1. U-MoLT Encoder: layers 0 .. L_E - 1
+            for i in range(enc_l):
+                block = self.transformer.h[i]
+                mem_i = layer_memories[i]
+                layer_memories[i] = None
+                x, own_kv, new_mem = block.forward_umolt_encoder_chunk(
+                    x,
+                    prev_z=prev_z,
+                    prev_depth_kv=depth_kv_bank,
+                    depth_sources=depth_sources,
+                    memory=mem_i,
+                    max_history_tokens=max_history_tokens,
+                    output_final_state=output_final_state,
+                )
+                if own_kv is not None:
+                    depth_kv_bank.append(own_kv)
+                new_memories[i] = detach_state_tree(new_mem)
+
+            enc_residual = x
+            z_curr = self.umolt_loop_output_norm(enc_residual)
+
+            if not run_decoder:
+                return None, z_curr, new_memories
+
+            # 2. U-MoLT-CT1 Decoder: layers L_E .. n_layer - 1
+            y = enc_residual
+            for i in range(enc_l, n_layer):
+                block = self.transformer.h[i]
+                mem_i = layer_memories[i]
+                layer_memories[i] = None
+                y, new_mem = block.forward_umolt_decoder_chunk(
+                    y,
+                    z_curr,
+                    memory=mem_i,
+                    max_history_tokens=max_history_tokens,
+                    output_final_state=output_final_state,
+                )
+                new_memories[i] = detach_state_tree(new_mem)
+
+            hidden = self.transformer.ln_f(y)
+            if landmark_active:
+                hidden = gather_training_real_states(
+                    hidden, block_size=int(self.config.landmark_block_size)
+                )
+            return hidden, z_curr, new_memories
+        finally:
+            if set_te_fn is not None:
+                set_te_fn(root_first, update_root=False)
+
+    def _require_umolt_decode(self) -> None:
+        if not self.umolt_enabled or self.umolt_loop_output_norm is None:
+            raise RuntimeError("U-MoLT decode methods require UMOLT_ENABLED=1")
+
+    def _umolt_publish_memory_kv(
+        self,
+        z_curr: torch.Tensor,
+        enc_cache_list: list[Any],
+        start_pos: int,
+    ) -> None:
+        """Append Encoder MLA Memory KV projected from z_curr into enc_cache_list."""
+        for i in range(self.umolt_encoder_layers):
+            block = self.transformer.h[i]
+            if block.mixer_kind != "MLA":
+                continue
+            k_mem, v_mem, _, _ = block.attn.project_umolt_memory_kv(z_curr, start_pos=start_pos)
+            prev = enc_cache_list[i]
+            if prev is None:
+                enc_cache_list[i] = (k_mem, v_mem)
+            else:
+                enc_cache_list[i] = (
+                    torch.cat((prev[0], k_mem), dim=1),
+                    torch.cat((prev[1], v_mem), dim=1),
+                )
+
+    def new_umolt_fixed_loop_state(self, num_loops: int | None = None) -> dict[str, Any]:
+        self._require_umolt_decode()
+        loops = int(getattr(self.config, "umolt_num_loops", 2)) if num_loops is None else int(num_loops)
+        if loops < 1:
+            raise ValueError(f"num_loops must be >= 1, got {loops}")
+        enc_l = self.umolt_encoder_layers
+        dec_l = len(self.transformer.h) - enc_l
+        return {
+            "kind": "umolt_fixed_loop",
+            "position": 0,
+            "num_loops": loops,
+            "encoder": [[None] * enc_l for _ in range(loops)],
+            "decoder": [None] * dec_l,
+        }
+
+    def new_umolt_mol_state(self) -> dict[str, Any]:
+        self._require_umolt_decode()
+        enc_l = self.umolt_encoder_layers
+        dec_l = len(self.transformer.h) - enc_l
+        return {
+            "kind": "umolt_mol",
+            "position": 0,
+            "encoder": [None] * enc_l,
+            "decoder": [None] * dec_l,
+        }
+
+    def _run_umolt_encoder_cached(
+        self,
+        embeddings: torch.Tensor,
+        enc_cache_list: list[Any],
+        *,
+        start_pos: int,
+        first_loop: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.umolt_loop_output_norm is not None
+        depth_sources = str(getattr(self.config, "umolt_depth_sources", "all")).lower()
+        x = embeddings
+        depth_kv_bank: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for i in range(self.umolt_encoder_layers):
+            block = self.transformer.h[i]
+            x, own_kv, new_cache = block.forward_umolt_encoder_cached(
+                x,
+                cache=enc_cache_list[i],
+                prev_depth_kv=depth_kv_bank,
+                depth_sources=depth_sources,
+                start_pos=start_pos,
+                first_loop=first_loop,
+            )
+            enc_cache_list[i] = new_cache
+            if own_kv is not None:
+                depth_kv_bank.append(own_kv)
+        return x, self.umolt_loop_output_norm(x)
+
+    def _run_umolt_decoder_cached(
+        self,
+        enc_residual: torch.Tensor,
+        z_curr: torch.Tensor,
+        dec_cache_list: list[Any],
+        *,
+        start_pos: int,
+    ) -> torch.Tensor:
+        y = enc_residual
+        enc_l = self.umolt_encoder_layers
+        for offset, block in enumerate(self.transformer.h[enc_l:]):
+            y, new_cache = block.forward_umolt_decoder_cached(
+                y,
+                z_curr,
+                cache=dec_cache_list[offset],
+                start_pos=start_pos,
+            )
+            dec_cache_list[offset] = new_cache
+        return y
+
+    @torch.no_grad()
+    def umolt_fixed_loop_step(
+        self,
+        idx: torch.Tensor,
+        state: dict[str, Any] | None = None,
+        *,
+        last_token_only: bool = False,
+        num_loops: int | None = None,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Fixed-loop N-pass cached prefill/continuation matching training forward."""
+        self._require_umolt_decode()
+        if state is None:
+            state = self.new_umolt_fixed_loop_state(num_loops=num_loops)
+        start_pos = int(state["position"])
+        embeddings = self.transformer.wte(idx)
+        z_curr: torch.Tensor | None = None
+        enc_res: torch.Tensor | None = None
+        for r, enc_cache in enumerate(state["encoder"]):
+            if r > 0:
+                assert z_curr is not None
+                self._umolt_publish_memory_kv(z_curr, enc_cache, start_pos=start_pos)
+            enc_res, z_curr = self._run_umolt_encoder_cached(
+                embeddings,
+                enc_cache,
+                start_pos=start_pos,
+                first_loop=(r == 0),
+            )
+        assert enc_res is not None and z_curr is not None
+        y = self._run_umolt_decoder_cached(enc_res, z_curr, state["decoder"], start_pos=start_pos)
+        hidden = self.transformer.ln_f(y[:, -1:] if last_token_only else y)
+        state["position"] = start_pos + int(idx.size(1))
+        return self.lm_head(hidden), state
+
+    @torch.no_grad()
+    def umolt_mol_step(
+        self,
+        token: torch.Tensor,
+        state: dict[str, Any] | None = None,
+        *,
+        emit_logits: bool = True,
+    ) -> tuple[torch.Tensor | None, dict[str, Any]]:
+        """Single-traversal 1x MoL decode step (1x Encoder + publish Memory KV + 1x Decoder)."""
+        self._require_umolt_decode()
+        if state is None:
+            state = self.new_umolt_mol_state()
+        if token.ndim == 1:
+            token = token[:, None]
+        if token.ndim != 2 or token.size(1) != 1:
+            raise ValueError(f"umolt_mol_step expects [B, 1] token, got {tuple(token.shape)}")
+        start_pos = int(state["position"])
+        emb = self.transformer.wte(token)
+        # Encoder reads existing strict-prefix Memory KV (0..t-1) + own/depth Local KV at t.
+        enc_res, z_curr = self._run_umolt_encoder_cached(
+            emb,
+            state["encoder"],
+            start_pos=start_pos,
+            first_loop=False,
+        )
+        # Publish Memory KV from z_t ONLY AFTER Encoder finishes so token t+1 sees z_t.
+        self._umolt_publish_memory_kv(z_curr, state["encoder"], start_pos=start_pos)
+        y = self._run_umolt_decoder_cached(enc_res, z_curr, state["decoder"], start_pos=start_pos)
+        state["position"] = start_pos + 1
+        if not emit_logits:
+            return None, state
+        return self.lm_head(self.transformer.ln_f(y)), state
+
+    @torch.no_grad()
+    def forward_umolt_mol(
+        self,
+        idx: torch.Tensor,
+        state: dict[str, Any] | None = None,
+        *,
+        last_token_only: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Run pure single-traversal MoL decoding token-by-token over idx."""
+        self._require_umolt_decode()
+        logits_list: list[torch.Tensor] = []
+        T = int(idx.size(1))
+        for i in range(T):
+            tok = idx[:, i : i + 1]
+            emit = (not last_token_only) or (i == T - 1)
+            out, state = self.umolt_mol_step(tok, state=state, emit_logits=emit)
+            if out is not None:
+                logits_list.append(out)
+        return torch.cat(logits_list, dim=1), state
+
+    @torch.no_grad()
+    def prefill_umolt_mol_hybrid(
+        self,
+        idx: torch.Tensor,
+        *,
+        num_loops: int | None = None,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """MoL-Hybrid-N prefill: N parallel loops over prompt, then 1x single-traversal MoL decode."""
+        self._require_umolt_decode()
+        fl_state = self.new_umolt_fixed_loop_state(num_loops=num_loops)
+        embeddings = self.transformer.wte(idx)
+        z_curr: torch.Tensor | None = None
+        enc_res: torch.Tensor | None = None
+        for r, enc_cache in enumerate(fl_state["encoder"]):
+            if r > 0:
+                assert z_curr is not None
+                self._umolt_publish_memory_kv(z_curr, enc_cache, start_pos=0)
+            enc_res, z_curr = self._run_umolt_encoder_cached(
+                embeddings,
+                enc_cache,
+                start_pos=0,
+                first_loop=(r == 0),
+            )
+        assert enc_res is not None and z_curr is not None
+        y = self._run_umolt_decoder_cached(enc_res, z_curr, fl_state["decoder"], start_pos=0)
+        last_logits = self.lm_head(self.transformer.ln_f(y[:, -1:]))
+
+        # Build single persistent 1x MoL state: keep final-loop GDN-2 states and replace
+        # Encoder MLA caches with Memory KV projected from final z^N.
+        mol_state = self.new_umolt_mol_state()
+        mol_state["position"] = int(idx.size(1))
+        mol_state["decoder"] = fl_state["decoder"]
+        final_enc = fl_state["encoder"][-1]
+        for i in range(self.umolt_encoder_layers):
+            block = self.transformer.h[i]
+            if block.mixer_kind == "MLA":
+                k_mem, v_mem, _, _ = block.attn.project_umolt_memory_kv(z_curr, start_pos=0)
+                mol_state["encoder"][i] = (k_mem, v_mem)
+            else:
+                mol_state["encoder"][i] = final_enc[i]
+        return last_logits, mol_state
+
+    @torch.no_grad()
+    def generate_umolt(
+        self,
+        idx: torch.Tensor,
+        max_new_tokens: int,
+        *,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        eos_token_id: int | None = None,
+        schedule: str = "mol_hybrid",
+        num_loops: int | None = None,
+    ) -> torch.Tensor:
+        """Generate with Fixed-Loop, pure MoL (1x), or MoL-Hybrid (N-loop prefill + 1x decode)."""
+        self._require_umolt_decode()
+        if schedule not in ("fixed_loop", "mol", "mol_hybrid"):
+            raise ValueError(f"schedule must be fixed_loop|mol|mol_hybrid, got {schedule!r}")
+        max_new_tokens = int(max_new_tokens)
+        if max_new_tokens <= 0:
+            return idx
+        was_training = self.training
+        self.eval()
+        try:
+            if schedule == "fixed_loop":
+                logits, state = self.umolt_fixed_loop_step(
+                    idx, last_token_only=True, num_loops=num_loops
+                )
+            elif schedule == "mol":
+                logits, state = self.forward_umolt_mol(idx, last_token_only=True)
+            else:
+                logits, state = self.prefill_umolt_mol_hybrid(idx, num_loops=num_loops)
+
+            out_tokens = [idx]
+            for step_i in range(max_new_tokens):
+                scores = logits[:, -1, :]
+                if temperature is None or float(temperature) <= 0.0:
+                    next_tok = torch.argmax(scores, dim=-1, keepdim=True)
+                else:
+                    scores = scores / float(temperature)
+                    if top_k is not None and int(top_k) > 0:
+                        k = min(int(top_k), scores.size(-1))
+                        cutoff = torch.topk(scores, k).values[:, -1:]
+                        scores = scores.masked_fill(scores < cutoff, -float("inf"))
+                    next_tok = torch.multinomial(F.softmax(scores.float(), dim=-1), num_samples=1)
+                out_tokens.append(next_tok)
+                if eos_token_id is not None and bool((next_tok == int(eos_token_id)).all().item()):
+                    break
+                if step_i + 1 < max_new_tokens:
+                    if schedule == "fixed_loop":
+                        logits, state = self.umolt_fixed_loop_step(
+                            next_tok, state=state, last_token_only=True
+                        )
+                    else:
+                        logits, state = self.umolt_mol_step(next_tok, state=state)
+            return torch.cat(out_tokens, dim=1)
+        finally:
+            self.train(was_training)
 
     def compute_mtp_dense_targets(
         self,

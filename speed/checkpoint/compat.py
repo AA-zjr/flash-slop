@@ -203,6 +203,21 @@ def build_checkpoint_config(
             cfg["gdn2_fgbw_down_precision"] = str(
                 getattr(config, "gdn2_fgbw_down_precision", "bf16")
             )
+    if bool(getattr(config, "umolt_enabled", False)):
+        cfg["umolt_enabled"] = True
+        cfg["umolt_encoder_layers"] = int(
+            getattr(config, "umolt_encoder_layers", int(config.n_layer) // 2)
+        )
+        cfg["umolt_num_loops"] = int(getattr(config, "umolt_num_loops", 2))
+        cfg["umolt_loop_loss_weights"] = [
+            float(w) for w in getattr(config, "umolt_loop_loss_weights", (1.0, 2.0))
+        ]
+        cfg["umolt_detach_loop_feedback"] = bool(
+            getattr(config, "umolt_detach_loop_feedback", True)
+        )
+        cfg["umolt_qk_norm"] = bool(getattr(config, "umolt_qk_norm", True))
+        cfg["umolt_depth_sources"] = str(getattr(config, "umolt_depth_sources", "all"))
+        cfg["umolt_decoder_gdn2_mode"] = str(getattr(config, "umolt_decoder_gdn2_mode", "ct1"))
     if bool(getattr(config, "fp8_enabled", False)):
         cfg["mla_qkv_a_precision"] = str(getattr(config, "mla_qkv_a_precision", "bf16"))
         cfg["sm120_fp8_gemm"] = os.environ.get("SM120_FP8_GEMM", "0").strip().lower()
@@ -374,11 +389,12 @@ def validate_resume_config(
 
     allow_ctx_ext = os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
     allow_loop_exp = os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
-    if allow_ctx_ext or allow_loop_exp:
-        # Progressive stage transitions (context extension 4K -> 16K/64K and/or Stage-1 loop=1 ->
-        # Stage-2 Sandwich Loop-2 upcycling): allow ONLY stage-transition keys (context geometry,
-        # loop topology/gate, recompute planner knobs, batching, LR schedule tail/re-warmup) to
-        # change while strictly failing closed on ANY n_layer/n_embd/n_head/vocab/tokenizer/data drift.
+    allow_umolt_adapt = os.environ.get("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "0") == "1"
+    if allow_ctx_ext or allow_loop_exp or allow_umolt_adapt:
+        # Progressive stage transitions (context extension 4K -> 16K/64K, Stage-1 loop=1 ->
+        # Stage-2 Sandwich Loop-2 upcycling, or Stage-1 loop=1 -> U-MoLT-CT1 adaptation):
+        # allow ONLY stage-transition keys while strictly failing closed on ANY
+        # n_layer/n_embd/n_head/vocab/tokenizer/data drift.
         saved_ext = _r29_normalize_resume_config(saved)
         current_ext = _r29_normalize_resume_config(current)
         _ctx_top_keys = (
@@ -400,6 +416,16 @@ def validate_resume_config(
             "loop_core_end",
             "loop_effective_layers",
             "loop_residual_gate",
+        )
+        _umolt_top_keys = (
+            "umolt_enabled",
+            "umolt_encoder_layers",
+            "umolt_num_loops",
+            "umolt_loop_loss_weights",
+            "umolt_detach_loop_feedback",
+            "umolt_qk_norm",
+            "umolt_depth_sources",
+            "umolt_decoder_gdn2_mode",
         )
         _recomp_top_keys = (
             "kda_block_checkpoint",
@@ -430,6 +456,9 @@ def validate_resume_config(
             if allow_loop_exp:
                 for k in _loop_top_keys:
                     cfg.pop(k, None)
+            if allow_umolt_adapt:
+                for k in _umolt_top_keys:
+                    cfg.pop(k, None)
             for k in _recomp_top_keys:
                 cfg.pop(k, None)
             tr = cfg.get("training")
@@ -453,6 +482,11 @@ def validate_resume_config(
                     f"loop({saved.get('loop_steps', 1)}->{current.get('loop_steps', 1)}, "
                     f"core=[{current.get('loop_core_start', 0)}:{current.get('loop_core_end', current.get('n_layer'))}), "
                     f"gate={current.get('loop_residual_gate', False)})"
+                )
+            if allow_umolt_adapt:
+                tags.append(
+                    f"umolt({bool(saved.get('umolt_enabled', False))}->{bool(current.get('umolt_enabled', False))}, "
+                    f"enc={current.get('umolt_encoder_layers')}, loops={current.get('umolt_num_loops')})"
                 )
             print("🔄 Long-train progressive stage transition accepted: " + " + ".join(tags) + ".")
             return

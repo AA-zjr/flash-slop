@@ -703,7 +703,12 @@ class R17PinnedHostMuon(Optimizer):
             ],
         }
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    def load_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        *,
+        allow_partial_name_match: bool = False,
+    ) -> None:
         # Intentionally bypass the generic Optimizer loader and every cast.
         if not isinstance(state_dict, dict):
             raise RuntimeError("R17 Muon raw state must be a dict")
@@ -712,37 +717,69 @@ class R17PinnedHostMuon(Optimizer):
                 "R17 Muon refuses legacy/generic optimizer state; "
                 f"expected schema={RAW_CHECKPOINT_SCHEMA!r}"
             )
-        if state_dict.get("inventory_sha256") != self._inventory_sha256:
-            raise RuntimeError("R17 Muon raw checkpoint inventory digest mismatch")
         rows = state_dict.get("states")
-        if not isinstance(rows, list) or len(rows) != self._expected_tensor_count:
-            raise RuntimeError("R17 Muon raw checkpoint state count mismatch")
-        self._ensure_storage()
-        assert self._host_states is not None
-        for expected, target, row in zip(self._specs, self._host_states, rows):
-            if not isinstance(row, dict):
-                raise RuntimeError(
-                    f"R17 Muon raw checkpoint row is not a dict at {expected.ordinal}"
-                )
-            raw = row.get("momentum_buffer_fp32")
-            if (
-                row.get("ordinal") != expected.ordinal
-                or row.get("name") != expected.name
-                or tuple(row.get("shape", ())) != expected.shape
-            ):
-                raise RuntimeError(
-                    f"R17 Muon raw checkpoint identity drift at {expected.ordinal}"
-                )
-            if (
-                not isinstance(raw, torch.Tensor)
-                or raw.dtype != torch.float32
-                or raw.is_cuda
-                or tuple(raw.shape) != expected.shape
-            ):
-                raise RuntimeError(
-                    f"R17 Muon raw checkpoint tensor drift at {expected.name}"
-                )
-            target.copy_(raw)
+        if not isinstance(rows, list):
+            raise RuntimeError("R17 Muon raw checkpoint state list missing")
+        if not allow_partial_name_match:
+            if state_dict.get("inventory_sha256") != self._inventory_sha256:
+                raise RuntimeError("R17 Muon raw checkpoint inventory digest mismatch")
+            if len(rows) != self._expected_tensor_count:
+                raise RuntimeError("R17 Muon raw checkpoint state count mismatch")
+            self._ensure_storage()
+            assert self._host_states is not None
+            for expected, target, row in zip(self._specs, self._host_states, rows):
+                if not isinstance(row, dict):
+                    raise RuntimeError(
+                        f"R17 Muon raw checkpoint row is not a dict at {expected.ordinal}"
+                    )
+                raw = row.get("momentum_buffer_fp32")
+                if (
+                    row.get("ordinal") != expected.ordinal
+                    or row.get("name") != expected.name
+                    or tuple(row.get("shape", ())) != expected.shape
+                ):
+                    raise RuntimeError(
+                        f"R17 Muon raw checkpoint identity drift at {expected.ordinal}"
+                    )
+                if (
+                    not isinstance(raw, torch.Tensor)
+                    or raw.dtype != torch.float32
+                    or raw.is_cuda
+                    or tuple(raw.shape) != expected.shape
+                ):
+                    raise RuntimeError(
+                        f"R17 Muon raw checkpoint tensor drift at {expected.name}"
+                    )
+                target.copy_(raw)
+        else:
+            # Explicit stage adaptation (e.g. Stage-1 -> U-MoLT-CT1): match all unchanged
+            # 2D matrices by exact (name, shape) and zero-init newly added/split projections.
+            self._ensure_storage()
+            assert self._host_states is not None
+            by_name: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                if isinstance(row, dict) and isinstance(row.get("name"), str):
+                    by_name[row["name"]] = row
+            matched = 0
+            fresh = 0
+            for expected, target in zip(self._specs, self._host_states):
+                row = by_name.get(expected.name)
+                raw = row.get("momentum_buffer_fp32") if isinstance(row, dict) else None
+                if (
+                    isinstance(raw, torch.Tensor)
+                    and raw.dtype == torch.float32
+                    and not raw.is_cuda
+                    and tuple(raw.shape) == expected.shape
+                ):
+                    target.copy_(raw)
+                    matched += 1
+                else:
+                    target.zero_()
+                    fresh += 1
+            print(
+                f"🔄 R17 Muon partial-name adaptation: restored {matched}/{len(self._specs)} "
+                f"momentum buffers, zero-initialized {fresh} newly added/split 2D matrices."
+            )
         hyperparameters = state_dict.get("hyperparameters", {})
         if not isinstance(hyperparameters, dict):
             raise RuntimeError("R17 Muon raw hyperparameters must be a dict")

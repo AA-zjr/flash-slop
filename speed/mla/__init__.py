@@ -29,6 +29,12 @@ from .gating import (
     project_gated_output,
     shape_sdpa_output_gate_score,
 )
+from .mola import (
+    get_mola_stats,
+    mola_attention,
+    mola_depth_merge_eager,
+    mola_joint_attention_eager,
+)
 from .native import (
     NativeMLASelfAttention,
     apply_rope_ref,
@@ -43,6 +49,7 @@ MLA_SOURCE_FILES: tuple[str, ...] = (
     "speed/mla/config.py",
     "speed/mla/gating.py",
     "speed/mla/kernels_bshd.py",
+    "speed/mla/mola.py",
     "speed/mla/pipeline_bf16.py",
     "speed/mla/pipeline_fp8.py",
     "speed/mla/fused_pipeline.py",
@@ -67,9 +74,13 @@ __all__ = [
     "fused_gate_linear",
     "get_mla_pipeline_stats",
     "get_mla_sm120_fp8_attn_stats",
+    "get_mola_stats",
     "hisa_token_prune_active",
     "install_mla_optimizations",
     "logical_linear_weight",
+    "mola_attention",
+    "mola_depth_merge_eager",
+    "mola_joint_attention_eager",
     "normalize_gated_attention_config",
     "pack_qk_ref",
     "project_gated_output",

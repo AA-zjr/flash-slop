@@ -206,6 +206,104 @@ def load_matching_model_weights(model, state, skip_lm_head_if_tied=True):
     return missing, unexpected, skipped
 
 
+def adapt_loop1_state_dict_to_umolt(model, state):
+    """Adapt a Stage-1 (loop=1) checkpoint state_dict into a U-MoLT-CT1 model.
+
+    - Encoder MLA layers: initialize kv_mem_a/norm/b by copying Local KV slices, and QK norms to ones.
+    - Decoder MLA layers: split fused qkv_a_proj into q_a_proj + kv_a_proj_with_mqa, and QK norms to ones.
+    - Model-level umolt_loop_output_norm: initialize to ones.
+    Returns ``(adapted_state, allowed_new_extra_state_keys)``.
+    """
+    if not bool(getattr(model, "umolt_enabled", False)):
+        return state, set()
+    target = model.state_dict()
+    out = dict(state)
+    allowed_new_extra: set[str] = set()
+    adapted_enc = 0
+    adapted_dec = 0
+
+    def _fit_rows(src_t: torch.Tensor, dst_template: torch.Tensor) -> torch.Tensor:
+        dst = torch.zeros_like(dst_template, device=src_t.device, dtype=src_t.dtype)
+        rows = min(int(src_t.size(0)), int(dst.size(0)))
+        dst[:rows].copy_(src_t[:rows])
+        return dst
+
+    if "umolt_loop_output_norm.weight" in target and "umolt_loop_output_norm.weight" not in out:
+        out["umolt_loop_output_norm.weight"] = torch.ones_like(target["umolt_loop_output_norm.weight"])
+
+    transformer = getattr(model, "transformer", None)
+    blocks = getattr(transformer, "h", ()) if transformer is not None else ()
+    for idx, block in enumerate(blocks):
+        attn = getattr(block, "attn", None)
+        role = getattr(attn, "umolt_role", "none")
+        if role not in ("encoder", "decoder"):
+            continue
+        prefix = f"transformer.h.{idx}.attn."
+        q_rank = int(getattr(attn, "q_rank", 0))
+        kv_rank = int(getattr(attn, "kv_rank", 0))
+        rope_dim = int(getattr(attn, "qk_rope_head_dim", 0))
+        gate_dim = int(getattr(attn, "sdpa_output_gate_dim", 0))
+
+        # Initialize newly added per-head QK RMSNorm weights to identity (1.0).
+        for qk_name in ("q_qk_norm.weight", "k_loc_qk_norm.weight", "k_mem_qk_norm.weight", "k_enc_qk_norm.weight"):
+            k = prefix + qk_name
+            if k in target and k not in out:
+                out[k] = torch.ones_like(target[k])
+
+        if role == "encoder":
+            kv_mem_a_k = prefix + "kv_mem_a_proj.weight"
+            if kv_mem_a_k in target and kv_mem_a_k not in out:
+                src_qkv = out.get(prefix + "qkv_a_proj.weight")
+                src_kva = out.get(prefix + "kv_a_proj_with_mqa.weight")
+                if torch.is_tensor(src_qkv) and q_rank > 0:
+                    kv_slice = src_qkv[q_rank : q_rank + kv_rank + rope_dim]
+                    out[kv_mem_a_k] = _fit_rows(kv_slice, target[kv_mem_a_k])
+                elif torch.is_tensor(src_kva):
+                    out[kv_mem_a_k] = _fit_rows(src_kva[: kv_rank + rope_dim], target[kv_mem_a_k])
+                if prefix + "kv_mem_a_proj._extra_state" in target:
+                    allowed_new_extra.add(prefix + "kv_mem_a_proj._extra_state")
+                adapted_enc += 1
+            kv_mem_ln_k = prefix + "kv_mem_a_layernorm.weight"
+            if kv_mem_ln_k in target and kv_mem_ln_k not in out:
+                src_ln = out.get(prefix + "kv_a_layernorm.weight")
+                out[kv_mem_ln_k] = (
+                    src_ln.detach().clone() if torch.is_tensor(src_ln) else torch.ones_like(target[kv_mem_ln_k])
+                )
+            kv_mem_b_k = prefix + "kv_mem_b_proj.weight"
+            if kv_mem_b_k in target and kv_mem_b_k not in out:
+                src_kvb = out.get(prefix + "kv_b_proj.weight")
+                if torch.is_tensor(src_kvb):
+                    out[kv_mem_b_k] = _fit_rows(src_kvb, target[kv_mem_b_k])
+                if prefix + "kv_mem_b_proj._extra_state" in target:
+                    allowed_new_extra.add(prefix + "kv_mem_b_proj._extra_state")
+
+        elif role == "decoder":
+            qa_k = prefix + "q_a_proj.weight"
+            kva_k = prefix + "kv_a_proj_with_mqa.weight"
+            qkv_k = prefix + "qkv_a_proj.weight"
+            if (qa_k in target and qa_k not in out) and (kva_k in target and kva_k not in out) and qkv_k in out:
+                old_qkv = out.pop(qkv_k)
+                out.pop(prefix + "qkv_a_proj._extra_state", None)
+                q_part = old_qkv[:q_rank]
+                kv_part = old_qkv[q_rank : q_rank + kv_rank + rope_dim]
+                gate_part = old_qkv[q_rank + kv_rank + rope_dim : q_rank + kv_rank + rope_dim + gate_dim]
+                qa_src = torch.cat((q_part, gate_part), dim=0) if gate_dim > 0 else q_part
+                out[qa_k] = _fit_rows(qa_src, target[qa_k])
+                out[kva_k] = _fit_rows(kv_part, target[kva_k])
+                if prefix + "q_a_proj._extra_state" in target:
+                    allowed_new_extra.add(prefix + "q_a_proj._extra_state")
+                if prefix + "kv_a_proj_with_mqa._extra_state" in target:
+                    allowed_new_extra.add(prefix + "kv_a_proj_with_mqa._extra_state")
+                adapted_dec += 1
+
+    if adapted_enc or adapted_dec:
+        print(
+            f"🔄 U-MoLT-CT1 adaptation: initialized {adapted_enc} Encoder MLA Memory-KV blocks "
+            f"(from Local KV) and split {adapted_dec} Decoder MLA qkv_a_proj blocks into Q/KV cross-attn."
+        )
+    return out, allowed_new_extra
+
+
 def load_model_state_for_resume(
     model,
     state,
@@ -213,11 +311,15 @@ def load_model_state_for_resume(
     require_backend_state: bool = False,
     forbid_fused_mlp_migration: bool = False,
     allow_new_loop_gate: bool = False,
+    allow_umolt_adaptation: bool = False,
 ):
     """Load a resume checkpoint; schema-v2+ long training requires backend state too."""
     state = migrate_legacy_mlp_state_for_fusion(model, state)
-    missing, unexpected = model.load_state_dict(state, strict=False)
     allowed_new_keys: set[str] = set()
+    if allow_umolt_adaptation:
+        state, umolt_extra_keys = adapt_loop1_state_dict_to_umolt(model, state)
+        allowed_new_keys.update(umolt_extra_keys)
+    missing, unexpected = model.load_state_dict(state, strict=False)
     if allow_new_loop_gate and "loop_residual_gate" in missing:
         gate_param = getattr(model, "loop_residual_gate", None)
         if gate_param is not None:

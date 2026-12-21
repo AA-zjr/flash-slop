@@ -165,6 +165,14 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
             "SM120 NVFP4 is removed from main (preserved on git branch 'archive' under archive/nvfp4/; run with TE_FP8=1 or BF16."
         )
     loop_validate_config(config, uses_sm120_fp4=False)
+    if bool(getattr(config, "umolt_enabled", False)):
+        if int(getattr(config, "loop_steps", 1)) > 1:
+            raise RuntimeError("UMOLT_ENABLED=1 requires LOOP_STEPS=1")
+        if (
+            os.environ.get("USE_TORCH_COMPILE", "0") == "1"
+            or os.environ.get("CUDA_GRAPH_MODEL", "0") == "1"
+        ):
+            raise RuntimeError("U-MoLT runtime requires eager execution, not compile/CUDA Graphs")
 
     production_locked_config = (
         int(config.vocab_size_multiple), int(config.vocab_size_requested),
@@ -621,6 +629,8 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         else f"{model_dtype_label}"
     )
     shape_tag = f"L{config.n_layer}_D{config.n_embd}_H{config.n_head}"
+    if bool(getattr(config, "umolt_enabled", False)):
+        shape_tag += f"_umolt_e{config.umolt_encoder_layers}_n{config.umolt_num_loops}"
     if config.kimi_linear_enabled:
         mixer_tag = "gdn2" if use_gdn2 else "kda"
         mixer_hd = config.gdn2_head_dim if use_gdn2 else config.kda_head_dim

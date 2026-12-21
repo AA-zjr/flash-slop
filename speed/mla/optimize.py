@@ -126,11 +126,17 @@ def install_mla_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
         attn.recompute_prefix_policy = recompute_policy
         attn._total_mla_layers = len(pairs)
         attn._project_gated_output = types.MethodType(_opt_project_gated_output, attn)
-        if use_fused_pipeline:
+        is_umolt_mla = getattr(attn, "umolt_role", "none") != "none"
+        if use_fused_pipeline and not is_umolt_mla:
             attn.forward = types.MethodType(_opt_fused_pipeline_forward, attn)
             attn.forward_logical_chunk = types.MethodType(_opt_fused_pipeline_logical, attn)
 
-        if want_fuse_in_norm and block is not None and not bool(getattr(block, "is_mtp_block", False)):
+        if (
+            want_fuse_in_norm
+            and not is_umolt_mla
+            and block is not None
+            and not bool(getattr(block, "is_mtp_block", False))
+        ):
             ln_1 = getattr(block, "ln_1", None)
             can_fuse_norm = (
                 attn.landmark_enabled

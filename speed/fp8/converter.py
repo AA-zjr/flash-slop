@@ -274,9 +274,9 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
         attn_mod, rel = _resolve_attn_owner(model, fqn)
         if attn_mod is None or getattr(attn_mod, "attention_kind", "") != "native_mla":
             return False
-        if rel in {"q_b_proj", "kv_b_proj", "o_proj", "q_proj"}:
+        if rel in {"q_b_proj", "kv_b_proj", "kv_mem_b_proj", "o_proj", "q_proj"}:
             return True
-        if rel in {"qkv_a_proj", "kv_a_proj_with_mqa"}:
+        if rel in {"qkv_a_proj", "q_a_proj", "kv_a_proj_with_mqa", "kv_mem_a_proj"}:
             return policies["mla_qkv_a"] == "fp8"
         return False
 
@@ -641,6 +641,7 @@ def verify_fp8_precision_contract(model: nn.Module, config: Any) -> dict[str, An
         elif kind == "native_mla" and scope in _MLA_IN_SCOPES:
             _expect(f"{fqn}.q_b_proj", getattr(mod, "q_b_proj", None), True, "mla.q_b_proj")
             _expect(f"{fqn}.kv_b_proj", getattr(mod, "kv_b_proj", None), True, "mla.kv_b_proj")
+            _expect(f"{fqn}.kv_mem_b_proj", getattr(mod, "kv_mem_b_proj", None), True, "mla.kv_mem_b_proj")
             _expect(f"{fqn}.q_proj", getattr(mod, "q_proj", None), True, "mla.q_proj")
             if allow_fp8_mla_o:
                 _expect(f"{fqn}.o_proj", getattr(mod, "o_proj", None), True, "mla.o_proj")
@@ -651,10 +652,22 @@ def verify_fp8_precision_contract(model: nn.Module, config: Any) -> dict[str, An
                 "mla.qkv_a_proj",
             )
             _expect(
+                f"{fqn}.q_a_proj",
+                getattr(mod, "q_a_proj", None),
+                policies["mla_qkv_a"] == "fp8",
+                "mla.q_a_proj",
+            )
+            _expect(
                 f"{fqn}.kv_a_proj_with_mqa",
                 getattr(mod, "kv_a_proj_with_mqa", None),
                 policies["mla_qkv_a"] == "fp8",
                 "mla.kv_a_proj_with_mqa",
+            )
+            _expect(
+                f"{fqn}.kv_mem_a_proj",
+                getattr(mod, "kv_mem_a_proj", None),
+                policies["mla_qkv_a"] == "fp8",
+                "mla.kv_mem_a_proj",
             )
 
     return coverage

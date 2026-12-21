@@ -16,6 +16,7 @@ from .io import (
 )
 from .save import save_checkpoint
 from .weights import (
+    adapt_loop1_state_dict_to_umolt,
     load_matching_model_weights,
     load_model_state_for_resume,
     migrate_legacy_mlp_state_for_fusion,
@@ -34,6 +35,7 @@ __all__ = [
     "CHECKPOINT_SOURCE_FILES",
     "LONGTRAIN_BACKEND_STATE_SCHEMA",
     "LONGTRAIN_CHECKPOINT_SCHEMA",
+    "adapt_loop1_state_dict_to_umolt",
     "build_checkpoint_config",
     "capture_rng_state",
     "compute_code_sha256",

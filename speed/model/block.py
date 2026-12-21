@@ -375,3 +375,128 @@ class Block(nn.Module):
         attn_out, cache = self.attn.decode_step(self.ln_1(x), cache=cache)
         x = self._mlp_residual(x, attn_out)
         return x, cache
+
+    # =========================================================================
+    # U-MoLT-CT1 Encoder & Decoder Execution (Training + Cached Inference)
+    # =========================================================================
+
+    def forward_umolt_encoder_chunk(
+        self,
+        x,
+        *,
+        prev_z=None,
+        prev_depth_kv=(),
+        depth_sources: str = "all",
+        memory=None,
+        max_history_tokens: int = 0,
+        output_final_state: bool = True,
+    ):
+        if self.mixer_kind == "GDN2":
+            x_out, new_memory = self.forward_logical_chunk(
+                x,
+                memory=memory,
+                max_history_tokens=0,
+                output_final_state=output_final_state,
+            )
+            return x_out, None, new_memory
+        with nvtx_range(self._profile_prefix() + "/UMOLT_ENC_MLA"):
+            inp = x if self.attn_fuses_norm else self.ln_1(x)
+            attn_out, own_kv, new_memory = self.attn.forward_umolt_encoder(
+                inp,
+                prev_z=prev_z,
+                prev_depth_kv=prev_depth_kv,
+                depth_sources=depth_sources,
+                memory=memory,
+                max_history_tokens=max_history_tokens,
+            )
+        if self._should_checkpoint_fp8_mlp(x):
+            x_sum = x + attn_out
+            x_out = activation_checkpoint(self._mlp_residual, x_sum)
+        else:
+            x_out = self._mlp_residual(x, attn_out)
+        return x_out, own_kv, new_memory
+
+    def forward_umolt_decoder_chunk(
+        self,
+        y,
+        z_curr,
+        *,
+        memory=None,
+        max_history_tokens: int = 0,
+        output_final_state: bool = True,
+    ):
+        if self.mixer_kind == "GDN2":
+            # U-MoLT-CT1: Decoder GDN-2 keeps its own residual stream (Table 8 winner).
+            return self.forward_logical_chunk(
+                y,
+                memory=memory,
+                max_history_tokens=0,
+                output_final_state=output_final_state,
+            )
+        with nvtx_range(self._profile_prefix() + "/UMOLT_DEC_MLA"):
+            inp = y if self.attn_fuses_norm else self.ln_1(y)
+            attn_out, new_memory = self.attn.forward_umolt_decoder(
+                inp,
+                z_curr,
+                memory=memory,
+                max_history_tokens=max_history_tokens,
+            )
+        if self._should_checkpoint_fp8_mlp(y):
+            y_sum = y + attn_out
+            y_out = activation_checkpoint(self._mlp_residual, y_sum)
+        else:
+            y_out = self._mlp_residual(y, attn_out)
+        return y_out, new_memory
+
+    def forward_umolt_encoder_cached(
+        self,
+        x,
+        *,
+        cache=None,
+        prev_depth_kv=(),
+        depth_sources: str = "all",
+        start_pos: int = 0,
+        first_loop: bool = False,
+    ):
+        if self.mixer_kind == "GDN2":
+            inp = x if self.attn_fuses_norm else self.ln_1(x)
+            attn_out, new_cache = self.attn.forward_logical_chunk(
+                inp, memory=cache, output_final_state=True, packed_conv_cache=False
+            )
+            return self._mlp_residual(x, attn_out), None, new_cache
+        inp = x if self.attn_fuses_norm else self.ln_1(x)
+        attn_out, own_kv, new_cache = self.attn.forward_umolt_encoder_cached(
+            inp,
+            seq_cache=cache,
+            prev_depth_kv=prev_depth_kv,
+            depth_sources=depth_sources,
+            start_pos=start_pos,
+            first_loop=first_loop,
+        )
+        return self._mlp_residual(x, attn_out), own_kv, new_cache
+
+    def forward_umolt_decoder_cached(
+        self,
+        y,
+        z_curr,
+        *,
+        cache=None,
+        start_pos: int = 0,
+    ):
+        if self.mixer_kind == "GDN2":
+            inp = y if self.attn_fuses_norm else self.ln_1(y)
+            attn_out, new_cache = self.attn.forward_logical_chunk(
+                inp, memory=cache, output_final_state=True, packed_conv_cache=False
+            )
+            return self._mlp_residual(y, attn_out), new_cache
+        inp = y if self.attn_fuses_norm else self.ln_1(y)
+        attn_out, new_cache = self.attn.forward_umolt_decoder_cached(
+            inp,
+            z_curr,
+            dec_cache=cache,
+            start_pos=start_pos,
+            last_token_only=False,
+            project_only=False,
+        )
+        assert attn_out is not None
+        return self._mlp_residual(y, attn_out), new_cache

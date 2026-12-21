@@ -12,10 +12,14 @@ from speed.optim import prefetch_r17_muon_h2d
 from speed.runtime.profiling import StepTimingTracker
 
 _ATTN_GRAD_NAME_PATTERNS = (
-    # MLA projections
+    # MLA projections (including U-MoLT Encoder Memory KV and Decoder Cross-Attn)
     "attn.qkv_a_proj",
+    "attn.q_a_proj",
+    "attn.kv_a_proj_with_mqa",
+    "attn.kv_mem_a_proj",
     "attn.q_b_proj",
     "attn.kv_b_proj",
+    "attn.kv_mem_b_proj",
     "attn.o_proj",
     # GDN-2 frontend, conv, low-rank gate/beta/w projections
     "attn.in_proj",

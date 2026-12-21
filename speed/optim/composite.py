@@ -57,14 +57,23 @@ class CompositeOptimizer:
     def state_dict(self):
         return {name: opt.state_dict() for name, opt in self.named_optimizers}
 
-    def load_state_dict(self, state_dict, *, allow_new_aux_params: bool = False):
+    def load_state_dict(
+        self,
+        state_dict,
+        *,
+        allow_new_aux_params: bool = False,
+        allow_umolt_adaptation: bool = False,
+    ):
         if not isinstance(state_dict, dict):
             raise RuntimeError("CompositeOptimizer expected a dict state_dict")
         for name, opt in self.named_optimizers:
             if name not in state_dict:
                 raise RuntimeError(f"CompositeOptimizer state missing sub-optimizer {name!r}")
             sub_sd = state_dict[name]
-            if allow_new_aux_params and name == "aux_lion8bit" and isinstance(sub_sd, dict):
+            if name == "muon" and isinstance(opt, R17PinnedHostMuon):
+                opt.load_state_dict(sub_sd, allow_partial_name_match=bool(allow_umolt_adaptation))
+                continue
+            if (allow_new_aux_params or allow_umolt_adaptation) and name == "aux_lion8bit" and isinstance(sub_sd, dict):
                 saved_groups = sub_sd.get("param_groups")
                 if (
                     isinstance(saved_groups, list)
@@ -73,22 +82,41 @@ class CompositeOptimizer:
                 ):
                     cur_last_n = len(opt.param_groups[-1]["params"])
                     saved_last_params = list(saved_groups[-1].get("params", ()))
-                    if cur_last_n > len(saved_last_params):
+                    if cur_last_n != len(saved_last_params):
                         import copy as _copy
 
                         sub_sd = _copy.deepcopy(sub_sd)
-                        max_id = -1
-                        for grp in sub_sd["param_groups"]:
-                            for pid in grp.get("params", ()):
-                                if isinstance(pid, int) and pid > max_id:
-                                    max_id = pid
-                        extra_n = cur_last_n - len(saved_last_params)
-                        for offset in range(1, extra_n + 1):
-                            sub_sd["param_groups"][-1]["params"].append(max_id + offset)
-                        print(
-                            f"🔄 CompositeOptimizer ({name}): preserved all existing states and "
-                            f"initialized {extra_n} new trailing no-decay aux param(s) fresh."
-                        )
+                        if allow_umolt_adaptation:
+                            # U-MoLT inserts 1D QK-norms and loop_output_norm into the no-decay group.
+                            # Preserve group 0 (2D embeddings/lm_head) states and reset only no-decay states.
+                            saved_state = sub_sd.get("state", {})
+                            for pid in saved_last_params:
+                                saved_state.pop(pid, None)
+                            next_id = 0
+                            for grp in sub_sd["param_groups"][:-1]:
+                                for pid in grp.get("params", ()):
+                                    if isinstance(pid, int) and pid >= next_id:
+                                        next_id = pid + 1
+                            sub_sd["param_groups"][-1]["params"] = list(
+                                range(next_id, next_id + cur_last_n)
+                            )
+                            print(
+                                f"🔄 CompositeOptimizer ({name}): preserved 2D decay aux states and "
+                                f"re-initialized {cur_last_n} 1D no-decay aux params for U-MoLT adaptation."
+                            )
+                        elif cur_last_n > len(saved_last_params):
+                            max_id = -1
+                            for grp in sub_sd["param_groups"]:
+                                for pid in grp.get("params", ()):
+                                    if isinstance(pid, int) and pid > max_id:
+                                        max_id = pid
+                            extra_n = cur_last_n - len(saved_last_params)
+                            for offset in range(1, extra_n + 1):
+                                sub_sd["param_groups"][-1]["params"].append(max_id + offset)
+                            print(
+                                f"🔄 CompositeOptimizer ({name}): preserved all existing states and "
+                                f"initialized {extra_n} new trailing no-decay aux param(s) fresh."
+                            )
             opt.load_state_dict(sub_sd)
 
 

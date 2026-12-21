@@ -174,7 +174,25 @@ def format_loop_architecture_summary(
     kda_layers: int,
     mla_layers: int,
 ) -> str:
-    """Format the startup Loop architecture summary banner."""
+    """Format the startup Loop / U-MoLT architecture summary banner."""
+    if bool(getattr(config, "umolt_enabled", False)):
+        n_layer = int(getattr(config, "n_layer", 0))
+        enc_l = int(getattr(config, "umolt_encoder_layers", n_layer // 2))
+        dec_l = n_layer - enc_l
+        n_loops = int(getattr(config, "umolt_num_loops", 2))
+        weights = getattr(config, "umolt_loop_loss_weights", (1.0, 2.0))
+        detach_fb = bool(getattr(config, "umolt_detach_loop_feedback", True))
+        qk_norm = bool(getattr(config, "umolt_qk_norm", True))
+        depth_src = str(getattr(config, "umolt_depth_sources", "all"))
+        dec_gdn2 = str(getattr(config, "umolt_decoder_gdn2_mode", "ct1"))
+        return (
+            f"U-MoLT architecture | mode=U-MoLT-{dec_gdn2.upper()} | stored_layers={n_layer} "
+            f"(Enc={enc_l}, Dec={dec_l}) | umolt_loops={n_loops} | "
+            f"effective_layers={n_layer * n_loops} (peak_vram={'1x' if detach_fb else f'{n_loops}x'}) | "
+            f"loop_weights={list(weights)} | detach_feedback={detach_fb} | "
+            f"qk_norm={qk_norm} | depth_sources={depth_src} | "
+            f"decode_modes=fixed_loop,mol(1x),mol_hybrid(1x)"
+        )
     loops = int(getattr(config, "loop_steps", 1))
     n_layer = int(getattr(config, "n_layer", 0))
     core_start, core_end = resolve_loop_core_bounds(

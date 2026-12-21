@@ -63,6 +63,8 @@ def _query_partition(
     key_length: int,
     block_size: int,
     device: torch.device,
+    *,
+    strict_causal: bool = False,
 ) -> Tuple[Tensor, list[Tensor], Tensor]:
     """Return direct-current tokens, past-block token groups, and landmarks.
 
@@ -70,14 +72,25 @@ def _query_partition(
     query is assigned an effective causal position one step earlier, so it
     cannot attend to its own key/value.  Landmark values never enter the final
     weighted sum; prior landmarks only supply outer grouped-softmax gates.
+
+    When ``strict_causal=True`` (used by U-MoLT MoLA strict-prefix sequence
+    attention, ``j < t``), every query at ``t`` sees only keys strictly before
+    ``t`` (all prior blocks plus ``[direct_start, min(t, direct_start + block_size - 1))``).
+    At ``t == 0`` with no prefix, both ``direct`` and ``landmarks`` are empty.
     """
 
     query_block = absolute_query_position // block_size
     query_offset = absolute_query_position % block_size
-    effective_position = absolute_query_position - 1 if query_offset == block_size - 1 else absolute_query_position
-
     direct_start = query_block * block_size
-    direct_stop = min(effective_position + 1, direct_start + block_size - 1, key_length)
+    if strict_causal:
+        direct_stop = min(absolute_query_position, direct_start + block_size - 1, key_length)
+    else:
+        effective_position = (
+            absolute_query_position - 1
+            if query_offset == block_size - 1
+            else absolute_query_position
+        )
+        direct_stop = min(effective_position + 1, direct_start + block_size - 1, key_length)
     direct = torch.arange(direct_start, max(direct_start, direct_stop), device=device, dtype=torch.long)
 
     block_tokens: list[Tensor] = []
@@ -93,7 +106,7 @@ def _query_partition(
         landmark_positions.append(landmark_position)
 
     landmarks = torch.tensor(landmark_positions, device=device, dtype=torch.long)
-    if direct.numel() == 0 and landmarks.numel() == 0:
+    if not strict_causal and direct.numel() == 0 and landmarks.numel() == 0:
         raise ValueError("a query has no causally visible ordinary token")
     return direct, block_tokens, landmarks
 
@@ -183,13 +196,19 @@ def landmark_attention_factorized(
     block_size: int = 64,
     scale: Optional[float] = None,
     query_start: Optional[int] = None,
-) -> Tensor:
+    strict_causal: bool = False,
+    return_lse: bool = False,
+):
     """Exact grouped-softmax attention without materializing Q-by-K weights.
 
     For each prior block, ordinary-token attention is normalized inside the
     block to produce a conditional block value.  That value then competes in
     an outer softmax using the corresponding landmark logit.  Current-block
     ordinary tokens compete directly in the same outer softmax.
+
+    When ``strict_causal=True``, query at ``t`` only attends to keys strictly
+    before ``t`` (``j < t``); if no keys are visible (``t == 0``), output is
+    zeros and natural-log LSE is ``-inf``.
     """
 
     query_start = _validate_qkv(q, k, v, block_size, query_start)
@@ -197,48 +216,78 @@ def landmark_attention_factorized(
         scale = 1.0 / math.sqrt(q.shape[-1])
     batch, heads, query_length, _ = q.shape
     key_length = k.shape[-2]
+    v_dim = v.shape[-1]
+    acc_dt = torch.float64 if q.dtype == torch.float64 else torch.float32
     outputs: list[Tensor] = []
+    lses: list[Tensor] = []
 
     for local_query in range(query_length):
         absolute_query = query_start + local_query
         direct, token_groups, landmarks = _query_partition(
-            absolute_query, key_length, block_size, q.device
+            absolute_query,
+            key_length,
+            block_size,
+            q.device,
+            strict_causal=bool(strict_causal),
         )
-        query = q[..., local_query, :]
+        query = q[..., local_query, :].to(acc_dt)
+        direct_count = direct.numel()
 
-        direct_keys = k.index_select(-2, direct)
-        direct_logits = torch.einsum("bhd,bhnd->bhn", query, direct_keys) * scale
+        if direct_count == 0 and landmarks.numel() == 0:
+            outputs.append(torch.zeros((batch, heads, v_dim), device=q.device, dtype=q.dtype))
+            if return_lse:
+                lses.append(
+                    torch.full((batch, heads), -float("inf"), device=q.device, dtype=acc_dt)
+                )
+            continue
+
+        direct_logits = (
+            torch.einsum("bhd,bhnd->bhn", query, k.index_select(-2, direct).to(acc_dt)) * scale
+            if direct_count > 0
+            else query.new_empty((batch, heads, 0))
+        )
 
         block_values: list[Tensor] = []
         landmark_logits: list[Tensor] = []
         for token_indices, landmark_position in zip(token_groups, landmarks.unbind()):
-            token_keys = k.index_select(-2, token_indices)
-            token_values = v.index_select(-2, token_indices)
+            token_keys = k.index_select(-2, token_indices).to(acc_dt)
+            token_values = v.index_select(-2, token_indices).to(acc_dt)
             token_logits = torch.einsum("bhd,bhnd->bhn", query, token_keys) * scale
             conditional = torch.softmax(token_logits, dim=-1)
             block_values.append(torch.einsum("bhn,bhnv->bhv", conditional, token_values))
 
-            landmark_key = k[..., landmark_position, :]
+            landmark_key = k[..., landmark_position, :].to(acc_dt)
             landmark_logits.append((query * landmark_key).sum(dim=-1) * scale)
 
-        if landmark_logits:
+        if landmark_logits and direct_count > 0:
             outer_logits = torch.cat(
                 (direct_logits, torch.stack(landmark_logits, dim=-1)), dim=-1
             )
+        elif landmark_logits:
+            outer_logits = torch.stack(landmark_logits, dim=-1)
         else:
             outer_logits = direct_logits
+
+        if return_lse:
+            lses.append(torch.logsumexp(outer_logits, dim=-1).to(acc_dt))
         outer_probabilities = torch.softmax(outer_logits, dim=-1)
 
-        direct_values = v.index_select(-2, direct)
-        direct_count = direct.numel()
-        output = torch.einsum(
-            "bhn,bhnv->bhv",
-            outer_probabilities[..., :direct_count],
-            direct_values,
-        )
+        if direct_count > 0:
+            direct_values = v.index_select(-2, direct).to(acc_dt)
+            output = torch.einsum(
+                "bhn,bhnv->bhv",
+                outer_probabilities[..., :direct_count],
+                direct_values,
+            )
+        else:
+            output = torch.zeros((batch, heads, v_dim), device=q.device, dtype=acc_dt)
         for block_offset, block_value in enumerate(block_values):
             gate = outer_probabilities[..., direct_count + block_offset]
             output = output + gate.unsqueeze(-1) * block_value
-        outputs.append(output)
+        outputs.append(output.to(q.dtype))
 
-    return torch.stack(outputs, dim=-2).reshape(batch, heads, query_length, v.shape[-1])
+    out_tensor = torch.stack(outputs, dim=-2).reshape(batch, heads, query_length, v_dim)
+    if return_lse:
+        lse_tensor = torch.stack(lses, dim=-1)  # [B, H, Tq]
+        return out_tensor, lse_tensor
+    return out_tensor

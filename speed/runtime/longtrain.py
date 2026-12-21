@@ -258,14 +258,20 @@ def resume_or_warmstart(
                 )
         schema = int(resume_ckpt.get("checkpoint_schema", 1))
         allow_loop_exp = os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
+        allow_umolt_adapt = os.environ.get("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "0") == "1"
         load_model_state_for_resume(
             model,
             resume_ckpt["model"],
             require_backend_state=(long_train and schema >= LONGTRAIN_BACKEND_STATE_SCHEMA),
             forbid_fused_mlp_migration=True,
             allow_new_loop_gate=allow_loop_exp,
+            allow_umolt_adaptation=allow_umolt_adapt,
         )
-        optimizer.load_state_dict(resume_ckpt["opt"], allow_new_aux_params=allow_loop_exp)
+        optimizer.load_state_dict(
+            resume_ckpt["opt"],
+            allow_new_aux_params=allow_loop_exp,
+            allow_umolt_adaptation=allow_umolt_adapt,
+        )
         start_step = int(resume_ckpt["step"])
         if long_train and schema >= LONGTRAIN_BACKEND_STATE_SCHEMA:
             restore_longtrain_runtime_step(start_step, resume_ckpt.get("runtime_state"))
