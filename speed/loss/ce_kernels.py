@@ -25,6 +25,9 @@ _FUSED_CHUNKED_CE_STATS: dict[str, Any] = {
     "fp8_hybrid_hits": 0,
     "fp8_full_hits": 0,
     "fp8_fallback_hits": 0,
+    "sm120_fp8_fwd_hits": 0,
+    "sm120_fp8_fwd_fallback_hits": 0,
+    "sm120_fp8_fwd_last_fallback_reason": None,
     "sm120_fp8_dgrad_hits": 0,
     "sm120_fp8_wgrad_hits": 0,
     "sm120_fp8_fallback_hits": 0,
@@ -39,7 +42,9 @@ def get_fused_chunked_ce_stats(reset: bool = False) -> dict[str, Any]:
     if reset:
         for k in list(_FUSED_CHUNKED_CE_STATS):
             _FUSED_CHUNKED_CE_STATS[k] = (
-                None if k in ("last_fallback_reason", "sm120_fp8_last_fallback_reason") else 0
+                None
+                if k in ("last_fallback_reason", "sm120_fp8_last_fallback_reason", "sm120_fp8_fwd_last_fallback_reason")
+                else 0
             )
     return stats
 
@@ -362,6 +367,33 @@ if TRITON_AVAILABLE:
         col_offs = ds[:, None] * V + vs[None, :]
         tl.store(w_col_ptr + col_offs, tl.trans(wq), mask=dm[:, None] & vm[None, :])
 
+    @triton.jit
+    def _fused_ce_quant_w_row_e4m3_kernel(
+        w_ptr,
+        scale_ptr,
+        w_row_ptr,
+        V,
+        D,
+        stride_v,
+        stride_d,
+        BV: tl.constexpr,
+        BD: tl.constexpr,
+        MAX_VAL: tl.constexpr = 448.0,
+    ):
+        """Quantize lm_head weight [V, D] -> row-major w_row [V, D] E4M3 capped at MAX_VAL."""
+        pid_v = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
+        vs = pid_v * BV + tl.arange(0, BV)
+        ds = pid_d * BD + tl.arange(0, BD)
+        vm = vs < V
+        dm = ds < D
+        w_offs = vs[:, None] * stride_v + ds[None, :] * stride_d
+        w = tl.load(w_ptr + w_offs, mask=vm[:, None] & dm[None, :], other=0.0).to(tl.float32)
+        sc = tl.load(scale_ptr).to(tl.float32)
+        wq = tl.clamp(w * sc, -MAX_VAL, MAX_VAL).to(w_row_ptr.dtype.element_ty)
+        row_offs = vs[:, None] * D + ds[None, :]
+        tl.store(w_row_ptr + row_offs, wq, mask=vm[:, None] & dm[None, :])
+
 
 else:
     _combine_scaled_dw_inplace_kernel = None  # type: ignore[assignment]
@@ -371,6 +403,7 @@ else:
     _fused_ce_dlogits_e5m2_col_kernel = None  # type: ignore[assignment]
     _fused_ce_mask_quant_e4m3_kernel = None  # type: ignore[assignment]
     _fused_ce_quant_w_col_e4m3_kernel = None  # type: ignore[assignment]
+    _fused_ce_quant_w_row_e4m3_kernel = None  # type: ignore[assignment]
 
 
 def _select_block_v_and_warps(vocab_size: int) -> tuple[int, int, bool]:

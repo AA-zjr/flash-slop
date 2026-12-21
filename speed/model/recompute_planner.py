@@ -436,7 +436,14 @@ def plan_fine_grained_recompute_schedule(
         t2_b = int(1.25 * bthk + 2.0 * bthv)
         t3_b = int(0.625 * bthk + 0.625 * bthv)
     mlp_fc1_save_b = 4 * b * s_len * int(n_embd) * 2
-    lr_gate_save_b = (4 * bthk + 4 * bthv) if int(gdn2_bw_rank) > 0 else 0
+    # Under TE FP8 compressed MLP, g_up (2*bthv) is already fused/skipped in core via
+    # _can_fuse_lowrank_out_gate_in_core; calibrated against RTX 5090 32Lx2 @ 4Kxmb2 (20 h_only layers),
+    # true additional low-rank gate saving is 2*bthk + 2*bthv (vs 4*bthk + 4*bthv on legacy non-compressed path).
+    lr_gate_save_b = (
+        ((2 * bthk + 2 * bthv) if bool(fp8_mlp_compress_act) else (4 * bthk + 4 * bthv))
+        if int(gdn2_bw_rank) > 0
+        else 0
+    )
     save_o_extra_b = 2 * bthv + 4 * b * s_len * max(1, int(n_head))
     lr_gates_active = False
 

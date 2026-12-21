@@ -163,9 +163,15 @@ def test_profiler_config_headwise_and_fp8_defaults() -> None:
     assert cfg.gated_attention_enabled is True
     assert cfg.gated_attention_granularity == "headwise"
     assert cfg.fp8_scope == "mlp_mla_kda_qkv_o"
-    assert cfg.mla_qkv_a_precision == "bf16"
+    assert cfg.mla_qkv_a_precision == "fp8"
+    assert cfg.gdn2_fgbw_down_precision == "fp8"
     assert cfg.mla_fp8_slim_act is True
     assert meta["mla_fp8_slim_act"] is True
+
+    with _patched_env({"SM120_FP8_GEMM": "0"}):
+        cfg_no_sm120, _ = _build_l40s_profile_cfg(precision="fp8", use_te=True)
+    assert cfg_no_sm120.mla_qkv_a_precision == "bf16"
+    assert cfg_no_sm120.gdn2_fgbw_down_precision == "bf16"
 
     mla = NativeMLASelfAttention(cfg)
     assert mla.sdpa_output_gate_dim == 20
@@ -304,24 +310,42 @@ def test_rtx5090_fp8_compressed_mlp_recompute_planner() -> None:
     assert p16["fp8_mlp_outer_ckpt_blocks"] == ()
     assert p16["gdn2_exclude_o_proj"] == "1"
 
-    # 32Lx2 on RTX 5090 (calibrated against 24.72G/27.09G measured DriverUsed):
-    # promotes 2 h_only layers + save_o slack promotion with 0 MLP outer ckpt.
+    # 32Lx2 on RTX 5090 (calibrated against 16K Drv=28.57G & 4Kxmb2 20-layer h_only):
+    # with extra_ce=480M (e2e) keeps <=23 outer ckpts + >=1 h_only + save_o promotions and 0 MLP outer ckpt.
     p32 = plan_fine_grained_recompute_schedule(n_layer=32, **common)
     assert p32["summary"]["est_peak_gib"] <= p32["summary"]["budget_gib"]
     assert p32["gdn2_exclude_o_proj"] == "1"
-    assert p32["summary"]["outer_ckpt_count"] <= 22
-    assert p32["summary"]["trunk_gdn2_tiers"].get("h_only", 0) >= 2
+    assert p32["summary"]["outer_ckpt_count"] <= 23
+    assert p32["summary"]["trunk_gdn2_tiers"].get("h_only", 0) >= 1
     assert p32["summary"]["outer_save_o_count"] >= 1
     assert p32["fp8_mlp_outer_ckpt_blocks"] == ()
     assert p32["mtp_checkpoint_block"] is False
 
-    # train.py default (fused_chunked_ce extra_ce=0) gets 2 h_only + >=4 save_o under budget
+    # train.py default (fused_chunked_ce extra_ce=0, sm120_fp8_mlp_epilogue=True) gets 2 h_only + >=2 save_o under budget
     p32_train = plan_fine_grained_recompute_schedule(
-        n_layer=32, **{**common, "extra_ce_scratch_b": 0}
+        n_layer=32, **{**common, "extra_ce_scratch_b": 0, "sm120_fp8_mlp_epilogue": True}
     )
     assert p32_train["summary"]["est_peak_gib"] <= p32_train["summary"]["budget_gib"]
+    assert p32_train["summary"]["outer_ckpt_count"] == 22
     assert p32_train["summary"]["trunk_gdn2_tiers"].get("h_only", 0) >= 2
-    assert p32_train["summary"]["outer_save_o_count"] >= 4
+    assert p32_train["summary"]["outer_save_o_count"] >= 2
+
+    # Progressive Stage-1 4Kxmb2 on RTX 5090: calibrated lr_gate_save_b prevents over-promoting h_only
+    # (keeps >=5 outer_ckpt layers so measured DrvMax stays <= ~28.5 GiB / FreeMin >= 2.0 GiB).
+    p32_4k_mb2 = plan_fine_grained_recompute_schedule(
+        n_layer=32,
+        **{
+            **common,
+            "batch_size": 2,
+            "seq_len": 4096,
+            "logical_chunks": 1,
+            "extra_ce_scratch_b": 0,
+            "sm120_fp8_mlp_epilogue": True,
+        },
+    )
+    assert p32_4k_mb2["summary"]["est_peak_gib"] <= p32_4k_mb2["summary"]["budget_gib"]
+    assert p32_4k_mb2["summary"]["outer_ckpt_count"] >= 5
+    assert p32_4k_mb2["fp8_mlp_outer_ckpt_blocks"] == ()
     # Regression guard: config.py MUST forward muon_offload_cpu=True to planner (avoids +1.92 GiB phantom charge)
     cfg_src = (REPO_ROOT / "speed/model/config.py").read_text(encoding="utf-8")
     assert "muon_offload_cpu=True" in cfg_src

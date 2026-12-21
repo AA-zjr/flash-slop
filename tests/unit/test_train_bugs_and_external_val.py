@@ -589,3 +589,122 @@ def test_multi_lane_logical_context_batching_preserves_per_lane_continuity():
     assert len(packer._logical_batch_queue) == 3
     with pytest.raises(RuntimeError, match="mid-logical-group"):
         packer.state_dict()
+
+
+def test_progressive_context_presets_and_resume_compat(monkeypatch):
+    """Progressive 4K->64K presets align MTP padding and allow safe Stage-1 -> Stage-2 resume."""
+    import copy
+    import os
+    from speed.checkpoint.compat import validate_resume_config
+    from speed.fp8.sm120_gemm import MODE_F32_CTRL, parse_sm120_fp8_ce_fwd_env
+    from speed.loss.ce_fp8 import _check_sm120_ce_fwd_eligibility
+    from speed.runtime.bootstrap import TRAIN_PRESETS, apply_production_defaults
+
+    for name in ("250b_2m_s1_4k", "250b_2m_s2_64k", "250b_4m_s1_4k", "250b_4m_s2_64k"):
+        assert name in TRAIN_PRESETS
+
+    saved = dict(os.environ)
+    try:
+        for k in list(TRAIN_PRESETS["250b_2m_s1_4k"]) + ["TRAIN_PRESET", "BLOCK_SIZE", "LOGICAL_CONTEXT_SIZE", "MTP_PAD_TO_MULTIPLE", "HISA_ENABLED", "SM120_FP8_CE_FWD"]:
+            os.environ.pop(k, None)
+        os.environ["TRAIN_PRESET"] = "250b_2m_s1_4k"
+        apply_production_defaults()
+        assert os.environ["BLOCK_SIZE"] == "4096"
+        assert os.environ["LOGICAL_CONTEXT_SIZE"] == "4096"
+        assert os.environ["MTP_PAD_TO_MULTIPLE"] == "4096"
+        assert os.environ["HISA_ENABLED"] == "0"
+        assert os.environ["MICRO_BATCH_SIZE"] == "2"
+        assert os.environ["GRAD_ACCUM_STEPS"] == "256"
+        assert os.environ["LR_DECAY_FRAC"] == "0.0"
+        assert os.environ["SM120_FP8_MLP_EPILOGUE"] == "1"
+        assert os.environ["MLA_SM120_FP8_ATTN"] == "all"
+        assert os.environ["MLA_SM120_FP8_ACCUM"] == "f32"
+        assert os.environ["SM120_FP8_CE"] == "0"
+        assert os.environ["SM120_FP8_CE_FWD"] == "1"
+        assert os.environ["SM120_FP8_CE_FWD_MODE"] == "f32_ctrl"
+
+        # Verify full loop2 + HISA validation passes for 4K Stage 1 in a fresh config load
+        import importlib
+        import speed.model.config as cfg_mod
+        from speed.loop2.checkpoint import loop_validate_config
+
+        try:
+            cfg_s1 = importlib.reload(cfg_mod).GPTConfig()
+            assert cfg_s1.block_size == 4096 and cfg_s1.logical_context_size == 4096
+            assert cfg_s1.hisa_enabled is False
+            assert cfg_s1.mtp_pad_to_multiple == 4096
+            loop_validate_config(cfg_s1, uses_sm120_fp4=False)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+            importlib.reload(cfg_mod)
+        os.environ["TRAIN_PRESET"] = "250b_2m_s1_4k"
+        apply_production_defaults()
+
+        # Verify SM120_FP8_CE_FWD fail-closed parser & eligibility contract on CPU
+        os.environ["SM120_FP8_CE_FWD"] = "0"
+        os.environ["SM120_REQUIRE_FP8_CE_FWD"] = "1"
+        with pytest.raises(RuntimeError, match="conflicts with SM120_FP8_CE_FWD=0"):
+            parse_sm120_fp8_ce_fwd_env()
+        os.environ["SM120_FP8_CE_FWD"] = "1"
+        os.environ["SM120_FP8_CE_FWD_MODE"] = "f32_ctrl"
+        cfg_fwd = parse_sm120_fp8_ce_fwd_env()
+        assert cfg_fwd.enabled and cfg_fwd.require and cfg_fwd.mode == MODE_F32_CTRL
+        with pytest.raises(RuntimeError, match="triton_unavailable|non_cuda_device"):
+            _check_sm120_ce_fwd_eligibility(torch.device("cpu"), 65536, 1280, fp8_fwd=False)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+    # Cross-context Stage-1 (4K) -> Stage-2 (64K) resume compatibility check
+    base_cfg = {
+        "n_layer": 32,
+        "n_embd": 1280,
+        "vocab_size": 65536,
+        "block_size": 4096,
+        "training_real_context_size": 4032,
+        "logical_context_size": 4096,
+        "logical_context_chunks": 1,
+        "logical_real_context_size": 4032,
+        "logical_history_model_positions": 0,
+        "landmark_num_blocks": 64,
+        "mtp_pad_to_multiple": 4096,
+        "training": {
+            "micro_batch_size": 2,
+            "grad_accum_steps": 256,
+            "max_steps": 102935,
+            "lr_decay_frac": 0.0,
+        },
+    }
+    stage2_cfg = copy.deepcopy(base_cfg)
+    stage2_cfg.update({
+        "block_size": 16384,
+        "training_real_context_size": 16128,
+        "logical_context_size": 65536,
+        "logical_context_chunks": 4,
+        "logical_real_context_size": 64512,
+        "logical_history_model_positions": 49152,
+        "landmark_num_blocks": 256,
+        "mtp_pad_to_multiple": 16384,
+    })
+    stage2_cfg["training"].update({
+        "micro_batch_size": 1,
+        "grad_accum_steps": 128,
+        "max_steps": 121100,
+        "lr_decay_frac": 0.15,
+    })
+
+    # Without explicit LONG_TRAIN_ALLOW_CONTEXT_EXTENSION=1, exact resume must refuse
+    monkeypatch.setenv("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0")
+    with pytest.raises(RuntimeError, match="long-train resume recipe changed"):
+        validate_resume_config(base_cfg, stage2_cfg, long_train=True)
+
+    # With LONG_TRAIN_ALLOW_CONTEXT_EXTENSION=1, pure context geometry transition succeeds
+    monkeypatch.setenv("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "1")
+    validate_resume_config(base_cfg, stage2_cfg, long_train=True)
+
+    # Even with LONG_TRAIN_ALLOW_CONTEXT_EXTENSION=1, architecture mismatch must STILL fail closed
+    bad_arch = copy.deepcopy(stage2_cfg)
+    bad_arch["n_embd"] = 1536
+    with pytest.raises(RuntimeError, match="long-train resume recipe changed"):
+        validate_resume_config(base_cfg, bad_arch, long_train=True)

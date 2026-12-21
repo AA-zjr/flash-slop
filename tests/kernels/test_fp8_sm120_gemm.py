@@ -128,6 +128,9 @@ def test_fp8_sm120_cuda_static_safety_and_env_registry():
         "SM120_REQUIRE_FP8_MLP_EPILOGUE",
         "SM120_FP8_CE",
         "SM120_REQUIRE_FP8_CE",
+        "SM120_FP8_CE_FWD",
+        "SM120_FP8_CE_FWD_MODE",
+        "SM120_REQUIRE_FP8_CE_FWD",
         "GDN2_FGBW_DOWN_PRECISION",
     ):
         assert f'"{env_key}":' in bootstrap_text, f"{env_key} missing from fixed defaults"

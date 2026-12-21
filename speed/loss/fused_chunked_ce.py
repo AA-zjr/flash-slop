@@ -101,7 +101,8 @@ class _FusedChunkedLinearCEFunction(torch.autograd.Function):
             )
             if fp8_ok:
                 fp8_fwd = (eff_fp8_mode == "full")
-                if inline_bwd or fp8_fwd:
+                sm120_fwd_req = os.environ.get("SM120_FP8_CE_FWD", "0").strip() == "1"
+                if inline_bwd or fp8_fwd or sm120_fwd_req:
                     ws = _prepare_fp8_ce_workspace(
                         w_mat,
                         max_n=N,
@@ -574,7 +575,8 @@ class _FusedChunkedMainMTPCEFunction(torch.autograd.Function):
             fp8_ok, fp8_reason = _check_fp8_ce_eligibility(
                 h1, w_mat, "mean", fp8_mode=eff_fp8_mode
             )
-            if fp8_ok and (need_dh1 or need_dh2 or need_dw or eff_fp8_mode == "full"):
+            sm120_fwd_req = os.environ.get("SM120_FP8_CE_FWD", "0").strip() == "1"
+            if fp8_ok and (need_dh1 or need_dh2 or need_dw or eff_fp8_mode == "full" or sm120_fwd_req):
                 fp8_fwd = (eff_fp8_mode == "full")
                 ws = _prepare_fp8_ce_workspace(
                     w_mat,
@@ -797,7 +799,8 @@ class _FusedChunkedMainMTPCombinedCEFunction(torch.autograd.Function):
             fp8_ok, fp8_reason = _check_fp8_ce_eligibility(
                 h1, w_mat, "mean", fp8_mode=eff_fp8_mode
             )
-            if fp8_ok and (need_dh1 or need_dh2 or need_dw or eff_fp8_mode == "full"):
+            sm120_fwd_req = os.environ.get("SM120_FP8_CE_FWD", "0").strip() == "1"
+            if fp8_ok and (need_dh1 or need_dh2 or need_dw or eff_fp8_mode == "full" or sm120_fwd_req):
                 fp8_fwd = (eff_fp8_mode == "full")
                 ws = _prepare_fp8_ce_workspace(
                     w_mat,

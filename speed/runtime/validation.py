@@ -176,8 +176,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         int(config.mla_v_head_dim), bool(config.mtp_debug_validate_idx),
         bool(config.mtp_compile), str(config.fp8_scope),
         bool(config.landmark_enabled), str(config.landmark_backend),
-        int(config.landmark_block_size), int(config.training_real_context_size),
-        int(config.mtp_pad_to_multiple),
+        int(config.landmark_block_size),
     )
     if production_locked_config != (
         128, 65536, 65536, True, True, True,
@@ -185,9 +184,20 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         "<|fim_suffix|>", "<|fim_middle|>",
         50.0, 4, True, True, "dao", 256, 256, 48, 16, 64,
         False, False, "mlp_mla_kda_qkv_o",
-        True, "triton", 64, 16128, 16384,
+        True, "triton", 64,
     ):
         raise RuntimeError(f"Production config drifted: {production_locked_config}")
+    eff_blk = int(config.block_size)
+    expected_real_ctx = (eff_blk // 64) * 63
+    if eff_blk not in (4096, 8192, 16384) or int(config.training_real_context_size) != expected_real_ctx:
+        raise RuntimeError(
+            f"Unsupported progressive context geometry: block_size={eff_blk}, "
+            f"training_real_context_size={config.training_real_context_size} (expected {expected_real_ctx})"
+        )
+    if int(config.mtp_pad_to_multiple) not in (eff_blk, 16384) or int(config.mtp_pad_to_multiple) % 16 != 0:
+        raise RuntimeError(
+            f"Unsupported mtp_pad_to_multiple={config.mtp_pad_to_multiple} for block_size={eff_blk}"
+        )
     if int(config.bnb_min_8bit_size) < 1:
         raise RuntimeError(f"BNB_MIN_8BIT_SIZE must be >= 1, got {config.bnb_min_8bit_size!r}")
     if not (math.isfinite(float(config.init_std)) and float(config.init_std) > 0.0):
@@ -251,9 +261,11 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
             raise RuntimeError("LANDMARK_BACKEND must be one of: triton, reference")
         if int(config.block_size) % int(config.landmark_block_size):
             raise RuntimeError("BLOCK_SIZE must be divisible by LANDMARK_BLOCK_SIZE")
-        if int(config.training_real_context_size) != 16128:
+        expected_real_lm = (int(config.block_size) // int(config.landmark_block_size)) * (int(config.landmark_block_size) - 1)
+        if int(config.training_real_context_size) != expected_real_lm:
             raise RuntimeError(
-                f"Production Landmark geometry drifted: real_context={config.training_real_context_size}"
+                f"Production Landmark geometry drifted: real_context={config.training_real_context_size} "
+                f"(expected {expected_real_lm} for block_size={config.block_size})"
             )
         if config.landmark_backend != "triton":
             raise RuntimeError("Production Landmark training requires LANDMARK_BACKEND=triton")

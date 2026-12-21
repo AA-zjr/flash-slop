@@ -829,10 +829,21 @@ class StructuredOnlinePacker:
             or state.get("manifest_sha256") != self.index.manifest_sha256
         ):
             raise RuntimeError("structured dataset changed across resume")
-        if int(state.get("block_size", -1)) != self.block_size:
+        allow_ctx_ext = os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
+        ctx_geometry_changed = (
+            int(state.get("block_size", -1)) != self.block_size
+            or bool(state.get("logical_continuation", False)) != self.logical_continuation
+        )
+        if int(state.get("block_size", -1)) != self.block_size and not allow_ctx_ext:
             raise RuntimeError("structured data block size changed across resume")
-        if bool(state.get("logical_continuation", False)) != self.logical_continuation:
+        if bool(state.get("logical_continuation", False)) != self.logical_continuation and not allow_ctx_ext:
             raise RuntimeError("structured data logical-continuation mode changed across resume")
+        if ctx_geometry_changed and allow_ctx_ext:
+            print(
+                f"🔄 SBSTRUCT1 context extension resume: block_size={state.get('block_size')}->{self.block_size}, "
+                f"logical_continuation={state.get('logical_continuation')}->{self.logical_continuation} "
+                "(preserving exact group cursors & phase token counts)."
+            )
         if int(state.get("data_seed", -1)) != self.data_seed:
             raise RuntimeError("structured data seed changed across resume")
 

@@ -357,11 +357,14 @@ def _build_e2e_config(
     _mla_in_fp8 = (eff_prec == "fp8") and (
         cfg.fp8_scope in ("mla_proj", "mlp_mla", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear")
     )
+    _sm120_gemm_on = (eff_prec == "fp8") and (
+        os.environ.get("SM120_FP8_GEMM", "all").strip().lower() != "0"
+    )
     cfg.mla_qkv_a_precision = (
-        os.environ.get("MLA_QKV_A_PRECISION") or "bf16"
+        os.environ.get("MLA_QKV_A_PRECISION") or ("fp8" if _sm120_gemm_on else "bf16")
     ).strip().lower()
     cfg.gdn2_fgbw_down_precision = (
-        os.environ.get("GDN2_FGBW_DOWN_PRECISION") or "bf16"
+        os.environ.get("GDN2_FGBW_DOWN_PRECISION") or ("fp8" if _sm120_gemm_on else "bf16")
     ).strip().lower()
     _mla_fused_pipe_env = (os.environ.get("MLA_FUSED_PIPELINE") or "1").strip().lower()
     _mla_slim_act_env = (os.environ.get("MLA_SLIM_SAVED_ACT") or "auto").strip().lower()

@@ -262,6 +262,37 @@ def parse_sm120_fp8_ce_env() -> Sm120Fp8CeEnvConfig:
     )
 
 
+@dataclass(frozen=True)
+class Sm120Fp8CeFwdEnvConfig:
+    enabled: bool
+    require: bool
+    mode: int
+    mode_name: str
+    tile_pref: str
+
+
+def parse_sm120_fp8_ce_fwd_env() -> Sm120Fp8CeFwdEnvConfig:
+    """Parse canonical SM120 E4M3xE4M3 CE forward (LM Head) env controls (fail-closed)."""
+    en_raw = os.environ.get("SM120_FP8_CE_FWD", "0").strip()
+    if en_raw not in ("0", "1"):
+        raise ValueError(f"Invalid SM120_FP8_CE_FWD={en_raw!r}; expected '0' or '1'")
+    req_raw = os.environ.get("SM120_REQUIRE_FP8_CE_FWD", "0").strip()
+    if req_raw not in ("0", "1"):
+        raise ValueError(f"Invalid SM120_REQUIRE_FP8_CE_FWD={req_raw!r}; expected '0' or '1'")
+    if req_raw == "1" and en_raw != "1":
+        raise RuntimeError("SM120_REQUIRE_FP8_CE_FWD=1 conflicts with SM120_FP8_CE_FWD=0")
+    mode_raw = os.environ.get("SM120_FP8_CE_FWD_MODE", "f32_ctrl").strip().lower()
+    mode = _resolve_mode(mode_raw)
+    gemm_cfg = parse_sm120_fp8_gemm_env()
+    return Sm120Fp8CeFwdEnvConfig(
+        enabled=(en_raw == "1"),
+        require=(req_raw == "1"),
+        mode=mode,
+        mode_name=MODE_NAMES[mode],
+        tile_pref=gemm_cfg.tile_pref,
+    )
+
+
 def select_sm120_fp8_tile(M: int, N: int, K: int, *, tile_pref: str = "auto") -> int:
     """Select the empirically optimal SM120 TMA tile for (M, N, K) without hardcoded shapes."""
     pref = str(tile_pref).strip().lower()
@@ -320,6 +351,7 @@ _SM120_FP8_GEMM_STATS: dict[str, Any] = {
     "e5m2_hits": 0,
     "mlp_fc1_silu_hits": 0,
     "mlp_fc2_dsilu_hits": 0,
+    "ce_fwd_hits": 0,
     "ce_dgrad_hits": 0,
     "ce_wgrad_hits": 0,
     "bypass_hits": 0,
@@ -373,6 +405,7 @@ def reset_sm120_fp8_gemm_stats() -> None:
     _SM120_FP8_GEMM_STATS["e5m2_hits"] = 0
     _SM120_FP8_GEMM_STATS["mlp_fc1_silu_hits"] = 0
     _SM120_FP8_GEMM_STATS["mlp_fc2_dsilu_hits"] = 0
+    _SM120_FP8_GEMM_STATS["ce_fwd_hits"] = 0
     _SM120_FP8_GEMM_STATS["ce_dgrad_hits"] = 0
     _SM120_FP8_GEMM_STATS["ce_wgrad_hits"] = 0
     _SM120_FP8_GEMM_STATS["bypass_hits"] = 0
@@ -393,6 +426,7 @@ def get_sm120_fp8_gemm_stats(reset: bool = False) -> dict[str, Any]:
         "e5m2_hits": int(_SM120_FP8_GEMM_STATS["e5m2_hits"]),
         "mlp_fc1_silu_hits": int(_SM120_FP8_GEMM_STATS["mlp_fc1_silu_hits"]),
         "mlp_fc2_dsilu_hits": int(_SM120_FP8_GEMM_STATS["mlp_fc2_dsilu_hits"]),
+        "ce_fwd_hits": int(_SM120_FP8_GEMM_STATS["ce_fwd_hits"]),
         "ce_dgrad_hits": int(_SM120_FP8_GEMM_STATS["ce_dgrad_hits"]),
         "ce_wgrad_hits": int(_SM120_FP8_GEMM_STATS["ce_wgrad_hits"]),
         "bypass_hits": int(_SM120_FP8_GEMM_STATS["bypass_hits"]),

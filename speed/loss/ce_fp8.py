@@ -8,11 +8,14 @@ from typing import Any
 import torch
 
 from speed.fp8.sm120_gemm import (
+    MODE_F32_CTRL,
+    MODE_P2_K64,
     TILE_128x128_BK128_S2_TMA,
     TILE_96x128_4W_CPASYNC,
     TILE_96x128_4W_TMA,
     fp8_sm120_gemm_tn_devscale,
     parse_sm120_fp8_ce_env,
+    parse_sm120_fp8_ce_fwd_env,
     record_sm120_fp8_gemm_hit,
     select_sm120_fp8_tile,
 )
@@ -35,6 +38,7 @@ from .ce_kernels import (
     _fused_ce_lse_loss_kernel,
     _fused_ce_mask_quant_e4m3_kernel,
     _fused_ce_quant_w_col_e4m3_kernel,
+    _fused_ce_quant_w_row_e4m3_kernel,
     _select_block_v_and_warps,
     triton,
 )
@@ -134,6 +138,47 @@ def _check_sm120_ce_eligibility(
     return True, None, cfg
 
 
+def _check_sm120_ce_fwd_eligibility(
+    device: torch.device,
+    V: int,
+    D: int,
+    *,
+    fp8_fwd: bool,
+    _device_cc_fn: Any = None,
+) -> tuple[bool, str | None, Any]:
+    """Check whether SM120 E4M3xE4M3 CE forward (LM Head) can run (fail-closed under SM120_REQUIRE_FP8_CE_FWD=1)."""
+    if (
+        os.environ.get("SM120_FP8_CE_FWD", "0").strip() == "0"
+        and os.environ.get("SM120_REQUIRE_FP8_CE_FWD", "0").strip() == "0"
+    ):
+        return False, "disabled", None
+    cfg = parse_sm120_fp8_ce_fwd_env()
+    if not cfg.enabled:
+        return False, "disabled", cfg
+
+    def _reject(reason: str) -> tuple[bool, str, Any]:
+        _FUSED_CHUNKED_CE_STATS["sm120_fp8_fwd_fallback_hits"] += 1
+        _FUSED_CHUNKED_CE_STATS["sm120_fp8_fwd_last_fallback_reason"] = reason
+        if cfg.require:
+            raise RuntimeError(
+                f"SM120_REQUIRE_FP8_CE_FWD=1 but SM120 FP8 CE forward cannot run: {reason}"
+            )
+        return False, reason, cfg
+
+    if fp8_fwd:
+        return _reject("sm120_ce_fwd_conflicts_with_te_full_fp8_fwd")
+    if not TRITON_AVAILABLE:
+        return _reject(f"triton_unavailable:{TRITON_IMPORT_ERROR}")
+    if device.type != "cuda":
+        return _reject(f"non_cuda_device:{device}")
+    cc = torch.cuda.get_device_capability(device) if _device_cc_fn is None else _device_cc_fn(device)
+    if cc < (12, 0):
+        return _reject(f"requires_sm120_got_sm{cc[0]}{cc[1]}")
+    if V <= 0 or (V % 64) != 0 or D <= 0 or (D % 64) != 0:
+        return _reject(f"unaligned_dims:V={V},D={D}")
+    return True, None, cfg
+
+
 def _check_fp8_ce_eligibility(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -210,8 +255,12 @@ def _prepare_fp8_ce_workspace(
     inline_bwd = bool(need_dh or need_dw)
     sm120_ok, _, sm120_cfg = _check_sm120_ce_eligibility(w_mat.device, V, D, fp8_fwd=fp8_fwd)
     use_sm120_ce = bool(sm120_ok and inline_bwd and not fp8_fwd)
+    sm120_fwd_ok, _, sm120_fwd_cfg = _check_sm120_ce_fwd_eligibility(
+        w_mat.device, V, D, fp8_fwd=fp8_fwd
+    )
+    use_sm120_ce_fwd = bool(sm120_fwd_ok and not fp8_fwd)
 
-    pad_align = 64 if use_sm120_ce else 16
+    pad_align = 64 if (use_sm120_ce or use_sm120_ce_fwd) else 16
     chunk_cap = min(
         ((max(max_n, 1) + pad_align - 1) // pad_align) * pad_align,
         max(pad_align, ((int(chunk_size) + pad_align - 1) // pad_align) * pad_align),
@@ -244,6 +293,7 @@ def _prepare_fp8_ce_workspace(
                 num_stages=1,
             )
         sm120_ce = {
+            "bwd_enabled": True,
             "cfg": sm120_cfg,
             "w_col": w_col,
             "w_scale_inv": w_scale_inv,
@@ -257,7 +307,9 @@ def _prepare_fp8_ce_workspace(
                 columnwise=bool(need_dh),
             )
             w_fp8 = w_q(w_mat)
-            if not fp8_fwd:
+            if not fp8_fwd and not (
+                use_sm120_ce_fwd and sm120_fwd_cfg is not None and sm120_fwd_cfg.mode == MODE_F32_CTRL
+            ):
                 w_fp8.update_usage(rowwise_usage=False, columnwise_usage=bool(need_dh))
         else:
             w_fp8 = None
@@ -281,6 +333,57 @@ def _prepare_fp8_ce_workspace(
             if inline_bwd
             else None
         )
+
+    if use_sm120_ce_fwd:
+        assert sm120_fwd_cfg is not None
+        fwd_max_val = (
+            448.0
+            if sm120_fwd_cfg.mode == MODE_F32_CTRL
+            else (28.0 if sm120_fwd_cfg.mode == MODE_P2_K64 else SM120_CE_E4M3_MAX_VAL)
+        )
+        w_row = None
+        w_row_scale_inv = None
+        if w_fp8 is not None and fwd_max_val == 448.0:
+            raw_d = getattr(w_fp8, "_data", None)
+            raw_sc = getattr(w_fp8, "_scale_inv", None)
+            if (
+                isinstance(raw_d, torch.Tensor)
+                and isinstance(raw_sc, torch.Tensor)
+                and raw_d.ndim == 2
+                and tuple(raw_d.shape) == (V, D)
+                and raw_d.is_contiguous()
+                and (raw_d.data_ptr() & 15) == 0
+                and raw_sc.numel() == 1
+            ):
+                w_row = raw_d.view(torch.float8_e4m3fn)
+                w_row_scale_inv = raw_sc.reshape(1).to(torch.float32).contiguous()
+        if w_row is None or w_row_scale_inv is None:
+            w_amax_f = w_mat.abs().amax().clamp_min(1e-12).to(torch.float32)
+            w_sc_f = (fwd_max_val / w_amax_f).view(1).contiguous()
+            w_row_scale_inv = (w_amax_f / fwd_max_val).view(1).contiguous()
+            w_row = torch.empty((V, D), device=w_mat.device, dtype=torch.float8_e4m3fn)
+            _fused_ce_quant_w_row_e4m3_kernel[(triton.cdiv(V, 64), triton.cdiv(D, 64))](
+                w_mat,
+                w_sc_f,
+                w_row,
+                V,
+                D,
+                w_mat.stride(0),
+                w_mat.stride(1),
+                BV=64,
+                BD=64,
+                MAX_VAL=fwd_max_val,
+                num_warps=4,
+                num_stages=1,
+            )
+        if sm120_ce is None:
+            sm120_ce = {"bwd_enabled": False}
+        sm120_ce["fwd_enabled"] = True
+        sm120_ce["fwd_cfg"] = sm120_fwd_cfg
+        sm120_ce["fwd_max_val"] = fwd_max_val
+        sm120_ce["w_row"] = w_row
+        sm120_ce["w_row_scale_inv"] = w_row_scale_inv
+
     dgrad_sacc, wgrad_sacc = _get_fp8_ce_gemm_accum_flags()
     alloc_dh_pad = bool(inline_bwd and need_dh and (need_dh_pad or (max_n % pad_align != 0)))
     return {
@@ -296,8 +399,8 @@ def _prepare_fp8_ce_workspace(
         "zero_scalar": torch.zeros((), device=w_mat.device, dtype=torch.bfloat16),
         "drow_buf": torch.empty((chunk_cap, V), device=w_mat.device, dtype=torch.float8_e5m2) if inline_bwd else None,
         "dcol_flat": torch.empty((V * chunk_cap,), device=w_mat.device, dtype=torch.float8_e5m2) if inline_bwd else None,
-        "hrow_buf": torch.empty((chunk_cap, D), device=w_mat.device, dtype=torch.float8_e4m3fn) if fp8_fwd else None,
-        "hcol_flat": torch.empty((D * chunk_cap,), device=w_mat.device, dtype=torch.float8_e4m3fn) if (fp8_fwd or (inline_bwd and (not use_sm120_ce or need_dw))) else None,
+        "hrow_buf": torch.empty((chunk_cap, D), device=w_mat.device, dtype=torch.float8_e4m3fn) if (fp8_fwd or use_sm120_ce_fwd) else None,
+        "hcol_flat": torch.empty((D * chunk_cap,), device=w_mat.device, dtype=torch.float8_e4m3fn) if (fp8_fwd or use_sm120_ce_fwd or (inline_bwd and (not use_sm120_ce or need_dw))) else None,
         "dh_pad_buf": torch.empty((chunk_cap, D), device=w_mat.device, dtype=torch.bfloat16) if alloc_dh_pad else None,
         "dgrad_sacc": dgrad_sacc,
         "wgrad_sacc": wgrad_sacc,
@@ -344,10 +447,14 @@ def _fp8_run_head_inline(
 ):
     N, D = h_flat.shape
     V = w_t.shape[1]
-    use_sm120_ce = bool(sm120_ce is not None and not fp8_fwd)
+    use_sm120_ce = bool(sm120_ce is not None and sm120_ce.get("bwd_enabled", False) and not fp8_fwd)
+    use_sm120_ce_fwd = bool(sm120_ce is not None and sm120_ce.get("fwd_enabled", False) and not fp8_fwd)
     Q_E5M2_CONST = SM120_CE_E5M2_Q_SCALE if use_sm120_ce else 16384.0
     H_E4M3_MAX = SM120_CE_E4M3_MAX_VAL if use_sm120_ce else 448.0
-    pad_align = 64 if use_sm120_ce else 16
+    if use_sm120_ce_fwd:
+        assert sm120_ce is not None
+        H_E4M3_MAX = min(H_E4M3_MAX, float(sm120_ce["fwd_max_val"]))
+    pad_align = 64 if (use_sm120_ce or use_sm120_ce_fwd) else 16
     inv_q_const = 1.0 / Q_E5M2_CONST
     inline_bwd = need_dh or need_dw
     block_v, lse_warps, single_tile = _select_block_v_and_warps(V)
@@ -384,7 +491,10 @@ def _fp8_run_head_inline(
         else:
             h_safe_c = h_c
 
-        need_h_quant = bool(fp8_fwd or (inline_bwd and (not use_sm120_ce or need_dw)))
+        need_h_quant = bool(
+            fp8_fwd or use_sm120_ce_fwd or (inline_bwd and (not use_sm120_ce or need_dw))
+        )
+        hrow_c = None
         hcol_c = None
         h_sc_inv = None
         if need_h_quant:
@@ -392,7 +502,7 @@ def _fp8_run_head_inline(
             h_amax = h_safe_c.abs().amax().clamp_min(1e-12).to(torch.float32)
             h_sc = (H_E4M3_MAX / h_amax).view(1).contiguous()
             h_sc_inv = (h_amax / H_E4M3_MAX).view(1).contiguous()
-            hrow_c = hrow_buf[:m_pad] if (fp8_fwd and hrow_buf is not None) else None
+            hrow_c = hrow_buf[:m_pad] if ((fp8_fwd or use_sm120_ce_fwd) and hrow_buf is not None) else None
             hcol_c = hcol_flat[: D * m_pad].view(D, m_pad)
             _fused_ce_mask_quant_e4m3_kernel[(triton.cdiv(m_pad, 32), triton.cdiv(D, 64))](
                 h_safe_c,
@@ -410,17 +520,43 @@ def _fp8_run_head_inline(
                 num_warps=4,
                 num_stages=1,
             )
-            if not use_sm120_ce:
-                assert h_q is not None
+            if not use_sm120_ce and h_q is not None:
                 h_fp8 = _wrap_fp8_ce_storage(
-                    hrow_c, hcol_c, h_q, h_sc_inv, _te_tex.DType.kFloat8E4M3
+                    hrow_c if fp8_fwd else None,
+                    hcol_c,
+                    h_q,
+                    h_sc_inv,
+                    _te_tex.DType.kFloat8E4M3,
                 )
             else:
                 h_fp8 = None
         else:
             h_fp8 = None
 
-        if fp8_fwd:
+        if use_sm120_ce_fwd:
+            assert sm120_ce is not None and hrow_c is not None and h_sc_inv is not None
+            fwd_cfg = sm120_ce["fwd_cfg"]
+            w_row = sm120_ce["w_row"]
+            w_row_sc_inv = sm120_ce["w_row_scale_inv"]
+            logits_pad = logits_buf[:m_pad]
+            tile_fwd = _select_sm120_ce_tile(m_pad, V, D, tile_pref=fwd_cfg.tile_pref)
+            fp8_sm120_gemm_tn_devscale(
+                hrow_c,
+                w_row,
+                h_sc_inv,
+                w_row_sc_inv,
+                out=logits_pad,
+                mode=fwd_cfg.mode,
+                tile=tile_fwd,
+                out_dtype=torch.bfloat16,
+                accumulate=False,
+                a_e5m2=False,
+                b_e5m2=False,
+            )
+            logits_c = logits_pad[:m]
+            _FUSED_CHUNKED_CE_STATS["sm120_fp8_fwd_hits"] += 1
+            record_sm120_fp8_gemm_hit("TN", tile_fwd, e5m2=False, tag="ce_fwd_hits")
+        elif fp8_fwd:
             logits_pad = logits_buf[:m_pad]
             w_fp8.update_usage(rowwise_usage=True)
             _te_general_gemm(

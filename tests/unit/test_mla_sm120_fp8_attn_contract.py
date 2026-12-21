@@ -24,6 +24,8 @@ def test_mla_sm120_fp8_env_registry_and_defaults():
     saved = dict(os.environ)
     try:
         for k in (
+            "FP8_ENABLED",
+            "SM120_FP8_GEMM",
             "MLA_SM120_FP8_ATTN",
             "MLA_SM120_FP8_ACCUM",
             "MLA_REQUIRE_SM120_FP8_ATTN",
@@ -31,17 +33,18 @@ def test_mla_sm120_fp8_env_registry_and_defaults():
         ):
             os.environ.pop(k, None)
         apply_production_defaults()
-        assert os.environ["MLA_SM120_FP8_ATTN"] == "0"
-        assert os.environ["MLA_SM120_FP8_ACCUM"] == "f16_safe"
+        # Gate-2 verified RTX 5090 defaults: MLA FP8 attn enabled with full FP32 accumulation
+        assert os.environ["MLA_SM120_FP8_ATTN"] == "all"
+        assert os.environ["MLA_SM120_FP8_ACCUM"] == "f32"
         assert os.environ["MLA_REQUIRE_SM120_FP8_ATTN"] == "0"
 
         # Caller overrides must survive apply_production_defaults()
         os.environ["MLA_SM120_FP8_ATTN"] = "fwd"
-        os.environ["MLA_SM120_FP8_ACCUM"] = "f32"
+        os.environ["MLA_SM120_FP8_ACCUM"] = "f16_safe"
         os.environ["MLA_REQUIRE_SM120_FP8_ATTN"] = "1"
         apply_production_defaults()
         assert os.environ["MLA_SM120_FP8_ATTN"] == "fwd"
-        assert os.environ["MLA_SM120_FP8_ACCUM"] == "f32"
+        assert os.environ["MLA_SM120_FP8_ACCUM"] == "f16_safe"
         assert os.environ["MLA_REQUIRE_SM120_FP8_ATTN"] == "1"
     finally:
         os.environ.clear()

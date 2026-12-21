@@ -18,7 +18,22 @@ def _apply_cli_overrides() -> None:
         prog="train.py",
         description="Turnkey RTX 5090 Loop2 (GDN-2 + MLA Landmark + TE FP8 SM120) trainer.",
     )
-    parser.add_argument("--preset", type=str, default=None, choices=("250b_2m", "250b_4m"), help="Apply verified 250B long-train preset (sets TRAIN_PRESET)")
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default=None,
+        choices=(
+            "250b_2m",
+            "250b_4m",
+            "250b_2m_s1_4k",
+            "250b_2m_s2_64k",
+            "250b_4m_s1_4k",
+            "250b_4m_s2_64k",
+        ),
+        help="Apply verified 250B long-train preset (incl. progressive 4K->64K stages; sets TRAIN_PRESET)",
+    )
+    parser.add_argument("--block-size", type=int, default=None, help="Physical chunk model positions (sets BLOCK_SIZE, e.g. 4096 or 16384)")
+    parser.add_argument("--logical-ctx", type=int, default=None, help="Total logical context model positions (sets LOGICAL_CONTEXT_SIZE, e.g. 4096 or 65536)")
     parser.add_argument("--steps", type=int, default=None, help="Optimizer steps (sets MAX_STEPS / LONG_TRAIN_TOTAL_STEPS)")
     parser.add_argument("--micro-batch", type=int, default=None, help="Micro-batch size per forward pass (sets MICRO_BATCH_SIZE)")
     parser.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation micro-steps (multiple of 4 for 64K logical ctx)")
@@ -42,6 +57,10 @@ def _apply_cli_overrides() -> None:
 
     if args.preset is not None:
         _os.environ["TRAIN_PRESET"] = args.preset
+    if args.block_size is not None:
+        _os.environ["BLOCK_SIZE"] = str(args.block_size)
+    if args.logical_ctx is not None:
+        _os.environ["LOGICAL_CONTEXT_SIZE"] = str(args.logical_ctx)
     if args.long_train:
         _os.environ["LONG_TRAIN"] = "1"
     is_lt = _os.environ.get("LONG_TRAIN", "0") == "1"

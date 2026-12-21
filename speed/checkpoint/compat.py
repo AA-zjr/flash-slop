@@ -367,6 +367,57 @@ def validate_resume_config(
         )
         return
 
+    if os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1":
+        # Progressive sequence-length stage transition (e.g. 4K -> 16K/64K):
+        # allow ONLY context-geometry, batching, and schedule-tail fields to change
+        # while strictly preserving every model-architecture / weight-shape / tokenizer check.
+        saved_ext = _r29_normalize_resume_config(saved)
+        current_ext = _r29_normalize_resume_config(current)
+        _ctx_top_keys = (
+            "block_size",
+            "training_real_context_size",
+            "logical_context_size",
+            "logical_context_chunks",
+            "logical_real_context_size",
+            "logical_history_model_positions",
+            "landmark_num_blocks",
+            "landmark_remote_top_m",
+            "hisa_enabled",
+            "hisa_block_top_m",
+            "mtp_pad_to_multiple",
+        )
+        _ctx_training_keys = (
+            "micro_batch_size",
+            "grad_accum_steps",
+            "gradient_accumulation_steps",
+            "max_steps",
+            "long_train_total_steps",
+            "lr_schedule",
+            "lr_decay_frac",
+            "lr_decay_steps",
+            "warmup_steps",
+            "checkpoint_path",
+        )
+        for cfg in (saved_ext, current_ext):
+            for k in _ctx_top_keys:
+                cfg.pop(k, None)
+            tr = cfg.get("training")
+            if isinstance(tr, dict):
+                for k in _ctx_training_keys:
+                    tr.pop(k, None)
+            rs = cfg.get("runtime_signature")
+            if isinstance(rs, dict):
+                rs.pop("hisa_enabled", None)
+                rs.pop("hisa_block_top_m", None)
+                rs.pop("landmark_remote_top_m", None)
+        if saved_ext == current_ext:
+            print(
+                "🔄 Long-train progressive context extension accepted "
+                f"(block_size={saved.get('block_size')}->{current.get('block_size')}, "
+                f"logical_ctx={saved.get('logical_context_size')}->{current.get('logical_context_size')})."
+            )
+            return
+
     if os.environ.get("LONG_TRAIN_ALLOW_LEGACY_RESUME", "0") == "1":
         saved_legacy = copy.deepcopy(saved)
         current_legacy = copy.deepcopy(current)
