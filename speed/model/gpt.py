@@ -107,7 +107,16 @@ class GPT(nn.Module):
         FusedLinearCE / CutCE / fallback chunked CE do not trigger Inductor autotune
         on huge vocab matmuls.
         """
-        if int(getattr(self.config, "loop_steps", 1)) > 1:
+        loops = int(getattr(self.config, "loop_steps", 1))
+        ckpt_mode = str(getattr(self.config, "activation_checkpoint_mode", "block")).lower()
+        use_unified_logical = loops > 1 or (
+            bool(getattr(self.config, "landmark_enabled", False))
+            and bool(getattr(self.config, "mla_use_nope", False))
+            and str(getattr(self.config, "kda_mixer", "gdn2")).lower() == "gdn2"
+            and len(self.transformer.h) % 4 == 0
+            and ckpt_mode in ("block", "off", "none", "false", "0")
+        )
+        if use_unified_logical:
             hidden, _ = self.forward_logical_chunk(
                 idx, state=None, is_first_microbatch=is_first_microbatch
             )
@@ -228,8 +237,8 @@ class GPT(nn.Module):
             set_te_first_microbatch(bool(is_first_microbatch))
         chunks = int(getattr(self.config, "logical_context_chunks", 1))
         loops = int(getattr(self.config, "loop_steps", 1))
-        if chunks <= 1 and loops == 1:
-            raise RuntimeError("forward_logical_chunk requires LOGICAL_CONTEXT_SIZE > BLOCK_SIZE")
+        if chunks < 1:
+            raise RuntimeError(f"forward_logical_chunk requires logical_context_chunks >= 1, got {chunks}")
         core_start, core_end = resolve_loop_core_bounds(
             len(self.transformer.h),
             getattr(self.config, "loop_core_start", 0),
