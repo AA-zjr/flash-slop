@@ -205,7 +205,7 @@ def sync_step_metric_packet(
         *chunk_main_metrics,
         *chunk_mtp_metrics,
     ))
-    if device == "cuda":
+    if str(device).startswith("cuda"):
         prefetch_r17_muon_h2d(optimizer)
     metric_host = metric_packet.cpu()
     step_bad_state = bool(metric_host[0].item())
@@ -269,7 +269,7 @@ def log_step_interval(
     timing_tracker: StepTimingTracker,
 ) -> tuple[dict[str, Any], float]:
     """Print periodic console status line, reset CUDA peak stats/timing, return (interval_metrics, new_last_log_time)."""
-    if device == "cuda":
+    if str(device).startswith("cuda"):
         torch.cuda.synchronize()
     now = time.time()
     dt = now - last_log_time
@@ -280,7 +280,7 @@ def log_step_interval(
 
     driver_free_gib = None
     driver_used_gib = None
-    if device == "cuda":
+    if str(device).startswith("cuda"):
         mem_alloc = torch.cuda.memory_allocated() / 1024**3
         mem_reserved = torch.cuda.memory_reserved() / 1024**3
         max_mem_alloc = torch.cuda.max_memory_allocated() / 1024**3
@@ -345,7 +345,7 @@ def log_step_interval(
         interval_metrics["timing_seconds_per_step"] = timing_breakdown
 
     new_last_log_time = time.time()
-    if device == "cuda":
+    if str(device).startswith("cuda"):
         torch.cuda.reset_peak_memory_stats()
     return interval_metrics, new_last_log_time
 

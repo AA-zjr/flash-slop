@@ -14,6 +14,7 @@ from .context import (
     _LOOP_DEPTH_CONTEXT,
     _loop_depth_scope,
     _loop_slot_plan,
+    resolve_loop_core_bounds,
 )
 
 
@@ -89,27 +90,62 @@ def loop_checkpoint_metadata(config: Any) -> dict[str, Any]:
     """Return checkpoint config metadata describing the active Loop architecture."""
     loops = int(getattr(config, "loop_steps", 1))
     n_layer = int(getattr(config, "n_layer", 0))
-    return {
+    core_start, core_end = resolve_loop_core_bounds(
+        n_layer,
+        getattr(config, "loop_core_start", 0),
+        getattr(config, "loop_core_end", None),
+    )
+    eff_layers = n_layer + (loops - 1) * (core_end - core_start)
+    meta: dict[str, Any] = {
         "loop_steps": loops,
         "loop_superblock_size": LOOP_SUPERBLOCK_SIZE,
         "loop_runtime_schema": LOOP_RUNTIME_SCHEMA,
-        "loop_effective_layers": n_layer * loops,
+        "loop_effective_layers": eff_layers,
     }
+    if core_start > 0 or core_end < n_layer or bool(getattr(config, "loop_residual_gate", False)):
+        meta["loop_core_start"] = core_start
+        meta["loop_core_end"] = core_end
+        meta["loop_residual_gate"] = bool(getattr(config, "loop_residual_gate", False))
+    return meta
 
 
 def loop_validate_resume_architecture(saved_config: Any, config: Any) -> None:
     saved = saved_config or {}
     wanted = int(getattr(config, "loop_steps", 1))
     old = int(saved.get("loop_steps", 1))
+    allow_loop_exp = os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
     if old != wanted:
+        if allow_loop_exp and old == 1 and wanted == 2:
+            print(
+                "🔄 Loop expansion resume accepted (LONG_TRAIN_ALLOW_LOOP_EXPANSION=1): "
+                f"LOOP_STEPS={old}->{wanted} "
+                f"core=[{getattr(config, 'loop_core_start', 0)}:{getattr(config, 'loop_core_end', config.n_layer)}) "
+                f"residual_gate={bool(getattr(config, 'loop_residual_gate', False))}"
+            )
+            return
         raise RuntimeError(
             f"Cannot resume LOOP_STEPS={old} checkpoint as LOOP_STEPS={wanted}. "
-            "Use a NEW RUN_DIR; MODEL_WARMSTART allows explicit weights-only initialization."
+            "Set LONG_TRAIN_ALLOW_LOOP_EXPANSION=1 for gated Stage-1->Stage-2 loop upcycling, "
+            "or use MODEL_WARMSTART for explicit weights-only initialization."
         )
     if wanted == 2 and saved.get("loop_runtime_schema") != LOOP_RUNTIME_SCHEMA:
         raise RuntimeError(
             "Loop2 resume requires matching effective-depth/runtime schema"
         )
+    if wanted == 2 and not allow_loop_exp:
+        n_layer = int(getattr(config, "n_layer", 0))
+        old_start = int(saved.get("loop_core_start", 0))
+        old_end = int(saved.get("loop_core_end", n_layer))
+        cur_start, cur_end = resolve_loop_core_bounds(
+            n_layer,
+            getattr(config, "loop_core_start", 0),
+            getattr(config, "loop_core_end", None),
+        )
+        if (old_start, old_end) != (cur_start, cur_end):
+            raise RuntimeError(
+                f"Cannot resume loop core [{old_start}:{old_end}) as [{cur_start}:{cur_end}) "
+                "without LONG_TRAIN_ALLOW_LOOP_EXPANSION=1."
+            )
 
 
 _loop_validate_resume_architecture = loop_validate_resume_architecture
@@ -120,19 +156,31 @@ def loop_validate_config(
     *,
     uses_sm120_fp4: bool | None = None,
 ) -> None:
-    """Validate Loop2 Score architecture and runtime constraints (fail-closed)."""
+    """Validate Loop2 architecture and runtime constraints (fail-closed, capability-based)."""
     loops = int(getattr(config, "loop_steps", 1))
-    _loop_slot_plan(int(config.n_layer), loops)
+    n_layer = int(config.n_layer)
+    core_start, core_end = resolve_loop_core_bounds(
+        n_layer,
+        getattr(config, "loop_core_start", 0),
+        getattr(config, "loop_core_end", None),
+    )
+    whole_core = bool(getattr(config, "loop_residual_gate", False))
+    _loop_slot_plan(n_layer, loops, core_start=core_start, core_end=core_end, whole_core=whole_core)
     if loops == 1:
         return
+    n_head = int(config.n_head)
+    n_embd = int(config.n_embd)
     if (
-        int(config.n_layer) < LOOP_SUPERBLOCK_SIZE
-        or int(config.n_layer) % LOOP_SUPERBLOCK_SIZE != 0
-        or (int(config.n_head), int(config.n_embd)) != (20, 1280)
+        n_layer < LOOP_SUPERBLOCK_SIZE
+        or n_layer % LOOP_SUPERBLOCK_SIZE != 0
+        or n_head <= 0
+        or n_embd % n_head != 0
+        or (n_embd // n_head) != 64
+        or n_embd % 128 != 0
     ):
         raise RuntimeError(
-            f"Loop2 Score requires n_layer divisible by {LOOP_SUPERBLOCK_SIZE} (>= {LOOP_SUPERBLOCK_SIZE}) "
-            f"and H20/D1280, got L={config.n_layer} H={config.n_head} D={config.n_embd}"
+            f"Loop2 requires n_layer divisible by {LOOP_SUPERBLOCK_SIZE} (>= {LOOP_SUPERBLOCK_SIZE}), "
+            f"head_dim=64, and n_embd divisible by 128, got L={n_layer} H={n_head} D={n_embd}"
         )
     if not bool(config.landmark_enabled) or not bool(config.mla_use_nope):
         raise RuntimeError("Loop2 Score requires the NoPE Landmark backend")

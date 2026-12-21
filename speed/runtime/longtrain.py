@@ -164,6 +164,7 @@ def save_training_checkpoint(
     dataset: Any = None,
     checkpoint_config: dict[str, Any] | None = None,
     *,
+    dataset_state: dict[str, Any] | None = None,
     repo_root: Path | None = None,
 ) -> None:
     _save_checkpoint_impl(
@@ -172,6 +173,7 @@ def save_training_checkpoint(
         step,
         path,
         dataset=dataset,
+        dataset_state=dataset_state,
         checkpoint_config=checkpoint_config,
         long_train=bool(is_long_train()),
         capture_runtime_state=lambda s, opt, _raw: capture_longtrain_runtime_state(
@@ -255,13 +257,15 @@ def resume_or_warmstart(
                     "or use MODEL_WARMSTART for cross-shape migration."
                 )
         schema = int(resume_ckpt.get("checkpoint_schema", 1))
+        allow_loop_exp = os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
         load_model_state_for_resume(
             model,
             resume_ckpt["model"],
             require_backend_state=(long_train and schema >= LONGTRAIN_BACKEND_STATE_SCHEMA),
             forbid_fused_mlp_migration=True,
+            allow_new_loop_gate=allow_loop_exp,
         )
-        optimizer.load_state_dict(resume_ckpt["opt"])
+        optimizer.load_state_dict(resume_ckpt["opt"], allow_new_aux_params=allow_loop_exp)
         start_step = int(resume_ckpt["step"])
         if long_train and schema >= LONGTRAIN_BACKEND_STATE_SCHEMA:
             restore_longtrain_runtime_step(start_step, resume_ckpt.get("runtime_state"))
@@ -482,6 +486,14 @@ def build_full_checkpoint_config(
         "long_train_exact_data": True,
         "data_pipeline": StructuredOnlinePacker.PIPELINE_ID,
     }
+    if int(getattr(opts, "world_size", 1)) > 1:
+        checkpoint_config["training"]["world_size"] = int(opts.world_size)
+        checkpoint_config["training"]["global_gradient_accumulation_steps"] = int(
+            opts.global_gradient_accumulation_steps
+        )
+    if int(getattr(opts, "lr_rewarmup_steps", 0)) > 0:
+        checkpoint_config["training"]["lr_rewarmup_start_step"] = int(opts.lr_rewarmup_start_step)
+        checkpoint_config["training"]["lr_rewarmup_steps"] = int(opts.lr_rewarmup_steps)
     data_pipeline_seed = int(os.environ.get("LONG_TRAIN_DATA_SEED", os.environ.get("SEED", "42")))
     checkpoint_config["training"]["data_pipeline_seed"] = int(data_pipeline_seed)
     checkpoint_config["tokenizer_runtime"] = dict(tok_info.runtime_signature)

@@ -328,6 +328,102 @@ TRAIN_PRESETS: dict[str, dict[str, str]] = {
         "FP32_GRAD_FLUSH_INTERVAL": "16",
         "LONG_TRAIN_ALLOW_CONTEXT_EXTENSION": "1",
     },
+    # 1.96B (32L, d=2048, H=32) progressive-recurrence presets tuned for 4x RTX 5090
+    # 2-week budget (~82.5B tokens @ 2.06M tok/step):
+    #   Stage 1 (0 -> 33K steps, ~68.1B tok): 4K + loop=1 (32 eff layers, fast knowledge base)
+    #   Stage 2 (33K -> 37K steps, +8.2B tok): 4K + Sandwich Core[8:24] Loop-2 (48 eff layers,
+    #           zero-init residual gate + 300-step LR re-warmup on Math/Code reasoning data)
+    #   Stage 3 (37K -> 40K steps, +6.2B tok): 16K/64K + Sandwich Core[8:24] Loop-2 + cosine decay
+    "2b_s1_4k_loop1": {
+        "N_LAYER": "32",
+        "N_EMBD": "2048",
+        "N_HEAD": "32",
+        "LOOP_STEPS": "1",
+        "LOOP_CORE_START": "0",
+        "LOOP_CORE_END": "32",
+        "LOOP_RESIDUAL_GATE": "0",
+        "BLOCK_SIZE": "4096",
+        "LOGICAL_CONTEXT_SIZE": "4096",
+        "MTP_PAD_TO_MULTIPLE": "4096",
+        "HISA_ENABLED": "0",
+        "MICRO_BATCH_SIZE": "2",
+        "GRAD_ACCUM_STEPS": "256",
+        "MAX_STEPS": "33000",
+        "LONG_TRAIN_TOTAL_STEPS": "33000",
+        "MUON_LR": "0.012",
+        "LEARNING_RATE": "1.2e-4",
+        "MIN_LR": "1.2e-5",
+        "MUON_WEIGHT_DECAY": "0.05",
+        "MUON_AUX_WEIGHT_DECAY": "0.02",
+        "WARMUP_STEPS": "800",
+        "LR_SCHEDULE": "wsd",
+        "LR_DECAY_FRAC": "0.0",
+        "LR_DECAY_SHAPE": "cosine",
+        "GRAD_CLIP_NORM": "1.0",
+        "FP32_GRAD_FLUSH_INTERVAL": "16",
+    },
+    "2b_s2_4k_loop2": {
+        "N_LAYER": "32",
+        "N_EMBD": "2048",
+        "N_HEAD": "32",
+        "LOOP_STEPS": "2",
+        "LOOP_CORE_START": "8",
+        "LOOP_CORE_END": "24",
+        "LOOP_RESIDUAL_GATE": "1",
+        "BLOCK_SIZE": "4096",
+        "LOGICAL_CONTEXT_SIZE": "4096",
+        "MTP_PAD_TO_MULTIPLE": "4096",
+        "HISA_ENABLED": "0",
+        "MICRO_BATCH_SIZE": "2",
+        "GRAD_ACCUM_STEPS": "256",
+        "MAX_STEPS": "37000",
+        "LONG_TRAIN_TOTAL_STEPS": "37000",
+        "MUON_LR": "0.012",
+        "LEARNING_RATE": "1.2e-4",
+        "MIN_LR": "1.2e-5",
+        "MUON_WEIGHT_DECAY": "0.05",
+        "MUON_AUX_WEIGHT_DECAY": "0.02",
+        "WARMUP_STEPS": "800",
+        "LR_SCHEDULE": "wsd",
+        "LR_DECAY_FRAC": "0.0",
+        "LR_DECAY_SHAPE": "cosine",
+        "LR_REWARMUP_START_STEP": "33000",
+        "LR_REWARMUP_STEPS": "300",
+        "GRAD_CLIP_NORM": "1.0",
+        "FP32_GRAD_FLUSH_INTERVAL": "16",
+        "LONG_TRAIN_ALLOW_LOOP_EXPANSION": "1",
+    },
+    "2b_s3_64k_loop2": {
+        "N_LAYER": "32",
+        "N_EMBD": "2048",
+        "N_HEAD": "32",
+        "LOOP_STEPS": "2",
+        "LOOP_CORE_START": "8",
+        "LOOP_CORE_END": "24",
+        "LOOP_RESIDUAL_GATE": "1",
+        "BLOCK_SIZE": "16384",
+        "LOGICAL_CONTEXT_SIZE": "65536",
+        "MTP_PAD_TO_MULTIPLE": "16384",
+        "HISA_ENABLED": "1",
+        "MICRO_BATCH_SIZE": "1",
+        "GRAD_ACCUM_STEPS": "128",
+        "MAX_STEPS": "40000",
+        "LONG_TRAIN_TOTAL_STEPS": "40000",
+        "MUON_LR": "0.012",
+        "LEARNING_RATE": "1.2e-4",
+        "MIN_LR": "1.2e-5",
+        "MUON_WEIGHT_DECAY": "0.05",
+        "MUON_AUX_WEIGHT_DECAY": "0.02",
+        "WARMUP_STEPS": "800",
+        "LR_SCHEDULE": "wsd",
+        "LR_DECAY_STEPS": "3000",
+        "LR_DECAY_FRAC": "0.08",
+        "LR_DECAY_SHAPE": "cosine",
+        "GRAD_CLIP_NORM": "1.0",
+        "FP32_GRAD_FLUSH_INTERVAL": "16",
+        "LONG_TRAIN_ALLOW_CONTEXT_EXTENSION": "1",
+        "LONG_TRAIN_ALLOW_LOOP_EXPANSION": "1",
+    },
 }
 
 FORBIDDEN_RUNTIME_ENV: set[str] = {
@@ -422,8 +518,9 @@ def apply_production_defaults(root: Path | None = None) -> None:
     except importlib_metadata.PackageNotFoundError:
         fla_req_ver_default = ""
 
+    is_multi_gpu = int(os.environ.get("WORLD_SIZE", "1")) > 1
     fixed: dict[str, str] = {
-        "CUDA_VISIBLE_DEVICES": "0",
+        **({} if is_multi_gpu else {"CUDA_VISIBLE_DEVICES": "0"}),
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "CUDA_GRAPH_MODEL": "0",
         "MICRO_BATCH_SIZE": "1",
@@ -433,6 +530,9 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "LOGICAL_CONTEXT_SIZE": "65536",
         "N_LAYER": "32",
         "LOOP_STEPS": "2",
+        "LOOP_CORE_START": "0",
+        "LOOP_CORE_END": "",
+        "LOOP_RESIDUAL_GATE": "0",
         "N_EMBD": "1280",
         "N_HEAD": "20",
         "KDA_HEAD_DIM": "128",
@@ -600,6 +700,10 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "SM120_REQUIRE_FP8_CE_FWD": "0",
         "LOCAL_COMPILE_GLUE": "0",
         "LONG_TRAIN_ALLOW_CONTEXT_EXTENSION": "0",
+        "LONG_TRAIN_ALLOW_LOOP_EXPANSION": "0",
+        "LR_REWARMUP_START_STEP": "-1",
+        "LR_REWARMUP_STEPS": "0",
+        "DDP_BUCKET_MB": "64",
         "GDN2_CUDA_RMSNORM_GATE_BWD": "auto",
         "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": "0",
         "GDN2_CUDA_CONV_LOWRANK_INTRA_WY": "auto",
@@ -792,14 +896,19 @@ def apply_production_defaults(root: Path | None = None) -> None:
     fixed.setdefault("STRUCTURED_DATA_PATH", resolve_default_structured_data_path(resolved_root))
 
     caller_overrides = {
+        "CUDA_VISIBLE_DEVICES",
         "PYTORCH_CUDA_ALLOC_CONF",
         "STRUCTURED_DATA_PATH", "TOKENIZER",
         "RAW_DATA_SOURCES", "DATALOADER_NUM_WORKERS", "DATALOADER_PREFETCH_FACTOR",
-        "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY", "N_LAYER", "LOOP_STEPS", "LOG_INTERVAL",
+        "KDA_STRICT_AUDIT", "KDA_RUNTIME_FILE_VERIFY",
+        "N_LAYER", "N_EMBD", "N_HEAD",
+        "LOOP_STEPS", "LOOP_CORE_START", "LOOP_CORE_END", "LOOP_RESIDUAL_GATE",
+        "LOG_INTERVAL",
         "MUON_LR", "MUON_MOMENTUM", "MUON_NS_STEPS", "MUON_NESTEROV",
         "MUON_WEIGHT_DECAY", "MUON_AUX_WEIGHT_DECAY",
         "LEARNING_RATE", "MIN_LR", "WARMUP_STEPS",
         "LR_SCHEDULE", "LR_DECAY_FRAC", "LR_DECAY_STEPS", "LR_DECAY_SHAPE",
+        "LR_REWARMUP_START_STEP", "LR_REWARMUP_STEPS", "DDP_BUCKET_MB",
         "GRAD_CLIP_NORM", "LION_BETA1", "LION_BETA2", "BNB_MIN_8BIT_SIZE",
         "MICRO_BATCH_SIZE", "GRAD_ACCUM_STEPS", "MTP_LOSS_WEIGHT", "INIT_STD", "SEED",
         "SWANLAB_ENABLED", "SWANLAB_PROJECT", "SWANLAB_EXPERIMENT_NAME",
@@ -820,7 +929,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "TRAIN_NCU_MLA_TORCH_PROFILE",
         "LANDMARK_BWD_IMPL", "LANDMARK_REMOTE_ROUTE_TILE", "CUTCE_DENSE_IGNORE",
         "BLOCK_SIZE", "LOGICAL_CONTEXT_SIZE", "MTP_PAD_TO_MULTIPLE",
-        "LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "LOCAL_COMPILE_GLUE",
+        "LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "LONG_TRAIN_ALLOW_LOOP_EXPANSION", "LOCAL_COMPILE_GLUE",
         "LOSS_BACKEND", "FUSED_CHUNKED_CE_CHUNK_SIZE", "FUSED_CHUNKED_CE_REQUIRE_TRITON",
         "FUSED_CHUNKED_CE_FP8", "FUSED_CHUNKED_CE_REQUIRE_FP8", "CUTCE_FUSE_MAIN_MTP",
         "CUTCE_ZERO_SPILL", "CUTCE_REQUIRE_ZERO_SPILL",
@@ -1005,7 +1114,8 @@ def acquire_gpu_lock() -> None:
         print("R24 GPU lock disabled by KDA_DISABLE_GPU_LOCK=1")
         return
 
-    lock_path = os.environ.get("KDA_GPU_LOCK_FILE", "/tmp/kda-sm120-exclusive-gpu0.lock")
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    lock_path = os.environ.get("KDA_GPU_LOCK_FILE", f"/tmp/kda-sm120-exclusive-gpu{local_rank}.lock")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

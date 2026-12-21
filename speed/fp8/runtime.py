@@ -187,13 +187,31 @@ def reset_fp8_runtime_state() -> None:
     _notify_first_microbatch_listeners(None)
 
 
-def te_fp8_autocast_context():
-    """Version-compatible TE quantization autocast context."""
+def te_fp8_autocast_context(*, local_only: bool = False):
+    """Version-compatible TE quantization autocast context.
+
+    When ``local_only=True`` (e.g. rank-0-only external evaluation under DDP), disables
+    cross-rank amax reduction and calibrates locally so non-zero ranks waiting at a barrier
+    cannot deadlock NCCL.
+    """
     if not (USE_TE and _fp8_runtime_enabled):
         return contextlib.nullcontext()
+    recipe = _fp8_recipe_object
+    if local_only and recipe is not None:
+        import copy as _copy
+
+        try:
+            recipe = _copy.copy(recipe)
+            if hasattr(recipe, "reduce_amax"):
+                object.__setattr__(recipe, "reduce_amax", False)
+        except Exception:
+            recipe = _fp8_recipe_object
     if hasattr(te, "autocast"):
-        return te.autocast(enabled=True, recipe=_fp8_recipe_object)
-    return te.fp8_autocast(enabled=True, fp8_recipe=_fp8_recipe_object)
+        kwargs: dict[str, Any] = {"enabled": True, "recipe": recipe}
+        if local_only:
+            kwargs["calibrating"] = True
+        return te.autocast(**kwargs)
+    return te.fp8_autocast(enabled=True, fp8_recipe=recipe)
 
 
 def in_te_fp8_recompute_phase() -> bool:

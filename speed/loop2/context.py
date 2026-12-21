@@ -116,16 +116,78 @@ def print_loop_graph_probe_verdict(*, enabled: bool | None = None) -> None:
     )
 
 
-def loop_slot_plan(stored_layers: int, loop_steps: int) -> tuple[tuple[int, int, int], ...]:
-    """Return (parameter-bank layer, pass, effective layer) in causal depth order."""
-    stored_layers, loop_steps = int(stored_layers), int(loop_steps)
-    if stored_layers <= 0 or stored_layers % LOOP_SUPERBLOCK_SIZE:
+def resolve_loop_core_bounds(
+    stored_layers: int,
+    core_start: int | None = 0,
+    core_end: int | None = None,
+) -> tuple[int, int]:
+    """Validate and normalize Sandwich/full-stack recurrent core bounds [start, end)."""
+    n_layer = int(stored_layers)
+    if n_layer <= 0 or n_layer % LOOP_SUPERBLOCK_SIZE:
         raise ValueError(
             "Looped KKKM requires a positive multiple of four stored layers"
         )
+    start = 0 if core_start is None else int(core_start)
+    end = n_layer if core_end is None or int(core_end) <= 0 else int(core_end)
+    if not (0 <= start < end <= n_layer):
+        raise ValueError(
+            f"LOOP_CORE_START/END must satisfy 0 <= start < end <= n_layer ({n_layer}), "
+            f"got [{start}, {end})"
+        )
+    if start % LOOP_SUPERBLOCK_SIZE != 0 or end % LOOP_SUPERBLOCK_SIZE != 0:
+        raise ValueError(
+            f"LOOP_CORE_START/END must be multiples of {LOOP_SUPERBLOCK_SIZE} "
+            f"(3:1 GDN2+MLA superblock alignment), got [{start}, {end})"
+        )
+    return start, end
+
+
+def is_sandwich_loop(
+    stored_layers: int,
+    core_start: int | None = 0,
+    core_end: int | None = None,
+) -> bool:
+    """Return True iff only a proper interior sub-stack [core_start, core_end) is looped."""
+    start, end = resolve_loop_core_bounds(stored_layers, core_start, core_end)
+    return start > 0 or end < int(stored_layers)
+
+
+def loop_slot_plan(
+    stored_layers: int,
+    loop_steps: int,
+    *,
+    core_start: int | None = 0,
+    core_end: int | None = None,
+    whole_core: bool = False,
+) -> tuple[tuple[int, int, int], ...]:
+    """Return (parameter-bank layer, pass, effective layer) in causal depth order.
+
+    - ``loop_steps == 1``: linear pass 0..L-1.
+    - Legacy full-stack (``core_start=0, core_end=L, whole_core=False``): repeats each
+      4-layer superblock ``loop_steps`` times in place (exact backward compatibility).
+    - Sandwich / whole-core (``core_start > 0`` or ``core_end < L`` or ``whole_core=True``):
+      Prelude ``0..core_start-1`` (once) -> Core ``core_start..core_end-1`` (``loop_steps``
+      coherent passes) -> Coda ``core_end..L-1`` (once).
+    """
+    stored_layers, loop_steps = int(stored_layers), int(loop_steps)
+    start, end = resolve_loop_core_bounds(stored_layers, core_start, core_end)
     if loop_steps not in (1, 2):
         raise ValueError("LOOP_STEPS must be 1 (baseline) or 2 (score candidate)")
+    if loop_steps == 1:
+        return tuple((idx, 0, idx) for idx in range(stored_layers))
+
+    use_core_schedule = bool(whole_core) or (start > 0 or end < stored_layers)
     result: list[tuple[int, int, int]] = []
+    if use_core_schedule:
+        for bank_index in range(0, start):
+            result.append((bank_index, 0, len(result)))
+        for pass_index in range(loop_steps):
+            for bank_index in range(start, end):
+                result.append((bank_index, pass_index, len(result)))
+        for bank_index in range(end, stored_layers):
+            result.append((bank_index, 0, len(result)))
+        return tuple(result)
+
     for first in range(0, stored_layers, LOOP_SUPERBLOCK_SIZE):
         for pass_index in range(loop_steps):
             for bank_index in range(first, first + LOOP_SUPERBLOCK_SIZE):

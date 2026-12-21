@@ -257,6 +257,8 @@ def plan_fine_grained_recompute_schedule(
     mla_fp8_slim_act: bool = False,
     fp8_mlp_checkpoint: str = "auto",
     sm120_fp8_mlp_epilogue: bool = False,
+    loop_core_start: int = 0,
+    loop_core_end: int | None = None,
 ) -> dict[str, object]:
     """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
 
@@ -320,6 +322,25 @@ def plan_fine_grained_recompute_schedule(
     n_lin = max(0, int(n_layer) - n_mla)
     n_mtp = 1 if bool(mtp_enabled) else 0
     n_mlp = int(n_layer) + n_mtp
+    c_start = max(0, int(loop_core_start))
+    c_end = (
+        int(n_layer)
+        if (loop_core_end is None or int(loop_core_end) <= 0)
+        else min(int(n_layer), int(loop_core_end))
+    )
+    if c_start >= c_end:
+        c_start, c_end = 0, int(n_layer)
+    block_passes: list[int] = [
+        (loops if (c_start <= i < c_end) else 1) for i in range(int(n_layer))
+    ]
+    lin_passes: list[int] = [
+        block_passes[i] for i in range(int(n_layer)) if ((i + 1) % interval) != 0
+    ]
+    eff_trunk_layers = sum(block_passes)
+    eff_mla_layers = sum(
+        block_passes[i] for i in range(int(n_layer)) if ((i + 1) % interval) == 0
+    )
+    eff_lin_layers = sum(lin_passes)
 
     explicit_outer = parse_recompute_layer_selection(
         gdn2_outer_ckpt_layers, n_lin, flag_name="GDN2_OUTER_CKPT_LAYERS"
@@ -350,42 +371,46 @@ def plan_fine_grained_recompute_schedule(
     scale = (b * s_len) / 8192.0
     nt = max(1, (s_len + 63) // 64)
 
-    # Calibrated to empirical L4 measurements across 8L (10.63 / 18.62 GiB) and 32L 1.07B (20.28 GiB).
-    # Weights/grads/optimizer states scale with physical n_layer (Loop-2 shares all parameters),
-    # while trunk activations scale with effective depth (n_layer * loops; MTP always runs once).
-    # Offloading Muon momentum buffers to pinned CPU RAM (R17) saves ~0.060 GiB/layer (~1.92 GiB on 32L).
-    eff_mlp = int(n_layer) * loops + n_mtp
-    eff_mla = n_mla * loops
+    # Calibrated to empirical L4 / RTX 5090 measurements across 8L, 16L, and 32L.
+    # Weights/grads/optimizer states scale with physical n_layer and (n_embd/1280)^2
+    # (Loop-2 shares all parameters), while trunk activations scale with effective depth
+    # (Sandwich Prelude/Coda execute once; Core executes `loops` times; MTP always runs once).
+    # Offloading Muon momentum buffers to pinned CPU RAM (R17) saves ~0.060 GiB/layer @ d=1280.
+    eff_mlp = eff_trunk_layers + n_mtp
+    eff_mla = eff_mla_layers
+    emb_width_scale = float(n_embd) / 1280.0
+    layer_width_scale = emb_width_scale * emb_width_scale
+    mla_head_scale = 0.35 + 0.65 * (float(max(1, int(n_head))) / 20.0)
+    ws_width_scale = 0.55 + 0.45 * emb_width_scale
     if bool(fp8_mlp_compress_act):
         # Empirically calibrated from RTX 5090 TE v2.10 FP8 16Lx2 (W+G=1.71G, Saved=16.82G, Peak=23.30G)
         # and 32Lx2 (24 outer_full: Peak=21.42G/Drv=22.77G; 24 outer_no_o+4 save_o: Peak=23.62G/Drv=24.72G;
         # 22 outer_no_o+2 h_only: Drv=27.09G):
-        #   - static W+G with pinned-host Muon: ~0.088 GiB/L + 0.36 GiB (3.18 GiB on 32L; measured 3.2 GiB)
+        #   - static W+G with pinned-host Muon: ~0.088*(d/1280)^2 GiB/L + 0.36*(d/1280) GiB (3.18 GiB @32L d1280)
         #   - compressed FP8 MLP: 7.125 * C * B * T (142.5 MiB/eff @16K); outer ckpt frees 5.125 * C * B * T
-        #   - Wave 24 slim MLA: ~230 MiB/eff @16K (118 MiB @8K)
-        #   - Transient peak above SavedAct+W+G (CE + backward scratch ~5.30 GiB @16K, matching 27.14G vs 27.09G
-        #     measured DriverUsed on 22 outer_no_o + 2 h_only while staying safely below the ~29 GiB cuMemUnmap cliff).
-        static_per_layer_gib = 0.088 if bool(muon_offload_cpu) else 0.148
-        static_b = int((static_per_layer_gib * int(n_layer) + 0.36) * (1 << 30))
+        #   - Wave 24 slim MLA: ~230 MiB/eff @16K H=20 (scaled by head count for wider models)
+        #   - Transient peak above SavedAct+W+G (CE + backward scratch ~5.30 GiB @16K d=1280).
+        static_per_layer_gib = (0.088 if bool(muon_offload_cpu) else 0.148) * layer_width_scale
+        static_b = int((static_per_layer_gib * int(n_layer) + 0.36 * emb_width_scale) * (1 << 30))
         mlp_per_eff_mib = 7.125 * int(n_embd) * 8192.0 / float(1 << 20)
         fp8_mlp_outer_save_b = int(5.125 * b * s_len * int(n_embd))
-        mla_per_eff_mib = 118.0 if bool(mla_fp8_slim_act) else 215.0
-        non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 120) * scale * (1 << 20))
-        ws_b = int(2.65 * scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
+        mla_per_eff_mib = (118.0 if bool(mla_fp8_slim_act) else 215.0) * mla_head_scale
+        non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 120 * emb_width_scale) * scale * (1 << 20))
+        ws_b = int(2.65 * scale * ws_width_scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
     else:
-        static_per_layer_gib = 0.115 if bool(muon_offload_cpu) else 0.175
-        static_b = int((static_per_layer_gib * int(n_layer) + 0.50) * (1 << 30))
-        mlp_per_eff_mib = 140.0
+        static_per_layer_gib = (0.115 if bool(muon_offload_cpu) else 0.175) * layer_width_scale
+        static_b = int((static_per_layer_gib * int(n_layer) + 0.50 * emb_width_scale) * (1 << 30))
+        mlp_per_eff_mib = 140.0 * emb_width_scale
         fp8_mlp_outer_save_b = 0
-        mla_per_eff_mib = 150.0 if bool(mla_fp8_slim_act) else 215.0
-        non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 160) * scale * (1 << 20))
-        ws_b = int(1.65 * scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
+        mla_per_eff_mib = (150.0 if bool(mla_fp8_slim_act) else 215.0) * mla_head_scale
+        non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 160 * emb_width_scale) * scale * (1 << 20))
+        ws_b = int(1.65 * scale * ws_width_scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
     # P1a fused SM120 MLP epilogue eliminates the transient BF16 fc1_out buffer (~160 MiB @ 16K).
     if bool(sm120_fp8_mlp_epilogue):
         p1a_ws_save_b = int(4 * b * s_len * int(n_embd) * 2)
         ws_b = max(0, ws_b - min(ws_b, p1a_ws_save_b))
     extra_loop_mem_b = (
-        (loops - 1) * n_lin * (4 * b * int(n_head) * int(head_dim) * head_v_dim)
+        max(0, eff_lin_layers - n_lin) * (4 * b * int(n_head) * int(head_dim) * head_v_dim)
         if (loops > 1 and int(logical_chunks) > 1)
         else 0
     )
@@ -518,8 +543,8 @@ def plan_fine_grained_recompute_schedule(
             tot = static_b + non_gdn2_b + extra_loop_mem_b + ws_b
             if not mla_recomp:
                 tot += mla_prefix_b
-            for t in trunk_tiers:
-                tot += loops * g_map[t]
+            for lp, t in zip(lin_passes, trunk_tiers):
+                tot += lp * g_map[t]
             if n_mtp:
                 # Under compressed FP8 MLP, charge real MTP forward-peak activations so
                 # chunk-forward peak never crosses the caching-allocator thrash cliff.
@@ -529,10 +554,10 @@ def plan_fine_grained_recompute_schedule(
                     tot += t3_b if mtp_outer_ckpt else g_map[mtp_tier]
             for idx, fl in enumerate(mlp_flags):
                 if fl:
-                    tot -= (loops if idx < int(n_layer) else 1) * mlp_fc1_save_b
-            for fl in fp8_mlp_flags:
+                    tot -= (block_passes[idx] if idx < int(n_layer) else 1) * mlp_fc1_save_b
+            for idx, fl in enumerate(fp8_mlp_flags):
                 if fl:
-                    tot -= loops * fp8_mlp_outer_save_b
+                    tot -= block_passes[idx] * fp8_mlp_outer_save_b
             return tot
 
         # Step 1: large MLA prefix (>=16K) first (6.4 ms/GiB)
@@ -629,10 +654,12 @@ def plan_fine_grained_recompute_schedule(
                             for idx_so in outer_no_o_idxs:
                                 trunk_tiers[idx_so] = "outer_no_o_save_o"
                         else:
-                            slack_b = max(0, budget - _est_bytes())
-                            k_save_o = min(len(outer_no_o_idxs), slack_b // max(1, loops * save_o_extra_b))
-                            for pick_j in _evenly_spaced_indices(k_save_o, len(outer_no_o_idxs)):
-                                trunk_tiers[outer_no_o_idxs[pick_j]] = "outer_no_o_save_o"
+                            for pick_j in _evenly_spaced_indices(len(outer_no_o_idxs), len(outer_no_o_idxs)):
+                                idx_so = outer_no_o_idxs[pick_j]
+                                trunk_tiers[idx_so] = "outer_no_o_save_o"
+                                if _est_bytes() > budget:
+                                    trunk_tiers[idx_so] = "outer_no_o"
+                                    break
                 for i in range(n_lin):
                     if trunk_tiers[i] == "h_only":
                         trunk_tiers[i] = "none"
@@ -663,22 +690,19 @@ def plan_fine_grained_recompute_schedule(
                             for idx_so in outer_no_o_idxs:
                                 trunk_tiers[idx_so] = "outer_no_o_save_o"
                         else:
-                            slack_b = max(0, budget - _est_bytes())
-                            k_save_o = min(len(outer_no_o_idxs), slack_b // max(1, loops * save_o_extra_b))
-                            for pick_j in _evenly_spaced_indices(k_save_o, len(outer_no_o_idxs)):
-                                trunk_tiers[outer_no_o_idxs[pick_j]] = "outer_no_o_save_o"
+                            for pick_j in _evenly_spaced_indices(len(outer_no_o_idxs), len(outer_no_o_idxs)):
+                                idx_so = outer_no_o_idxs[pick_j]
+                                trunk_tiers[idx_so] = "outer_no_o_save_o"
+                                if _est_bytes() > budget:
+                                    trunk_tiers[idx_so] = "outer_no_o"
+                                    break
 
         # Step 7: MLP fc1_only (~29.4 ms/GiB measured on L4 BF16 — bypassed when TE LayerNormMLP fuses norm+MLP)
         if explicit_mlp is None and mlp_req == "auto" and bool(mlp_fc1_supported) and _est_bytes() > budget:
-            need_trunk_mlp = 0
-            cur_est = _est_bytes()
-            save_per_trunk_mlp = max(1, loops * mlp_fc1_save_b)
-            for _ in range(int(n_layer)):
-                if cur_est <= budget:
+            cand_order = sorted(range(int(n_layer)), key=lambda i: (-block_passes[i], i))
+            for blk_i in cand_order:
+                if _est_bytes() <= budget:
                     break
-                need_trunk_mlp += 1
-                cur_est -= save_per_trunk_mlp
-            for blk_i in _evenly_spaced_indices(need_trunk_mlp, int(n_layer)):
                 mlp_flags[blk_i] = True
             if _est_bytes() > budget and n_mtp:
                 mlp_flags[int(n_layer)] = True
@@ -693,22 +717,33 @@ def plan_fine_grained_recompute_schedule(
                 ]
 
         # Step 9: per-layer TE compressed FP8 MLP outer checkpointing (~52.7 ms/GiB), only if still over budget.
+        # In Sandwich mode, prioritize high-pass Core blocks first (2x VRAM saved per block).
         if (
             fp8_mlp_req == "auto"
             and bool(fp8_mlp_compress_act)
             and fp8_mlp_outer_save_b > 0
             and _est_bytes() > budget
         ):
-            need_fp8_mlp = 0
-            cur_est = _est_bytes()
-            save_per_fp8_mlp = max(1, loops * fp8_mlp_outer_save_b)
-            for _ in range(int(n_layer)):
-                if cur_est <= budget:
-                    break
-                need_fp8_mlp += 1
-                cur_est -= save_per_fp8_mlp
-            for blk_i in _evenly_spaced_indices(need_fp8_mlp, int(n_layer)):
-                fp8_mlp_flags[blk_i] = True
+            high_pass_blocks = [i for i in range(int(n_layer)) if block_passes[i] > 1]
+            low_pass_blocks = [i for i in range(int(n_layer)) if block_passes[i] <= 1]
+            for pool in (high_pass_blocks, low_pass_blocks):
+                if not pool or _est_bytes() <= budget:
+                    continue
+                p_mult = block_passes[pool[0]]
+                cur_est = _est_bytes()
+                save_each = max(1, p_mult * fp8_mlp_outer_save_b)
+                need_k = 0
+                for _ in range(len(pool)):
+                    if cur_est <= budget:
+                        break
+                    need_k += 1
+                    cur_est -= save_each
+                for pick_j in _evenly_spaced_indices(need_k, len(pool)):
+                    fp8_mlp_flags[pool[pick_j]] = True
+                for blk_i in pool:
+                    if _est_bytes() <= budget:
+                        break
+                    fp8_mlp_flags[blk_i] = True
 
         est_peak_gib = round(_est_bytes() / (1 << 30), 2)
         budget_gib = round(budget / (1 << 30), 2)
@@ -754,7 +789,9 @@ def plan_fine_grained_recompute_schedule(
             "budget_gib": budget_gib,
             "est_peak_gib": est_peak_gib,
             "loop_steps": loops,
-            "effective_layers": int(n_layer) * loops,
+            "loop_core_start": c_start,
+            "loop_core_end": c_end,
+            "effective_layers": eff_trunk_layers,
             "trunk_gdn2_tiers": tier_counts,
             "outer_ckpt_count": len(outer_ordinals),
             "outer_save_o_count": len(outer_save_o_ordinals),

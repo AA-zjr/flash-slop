@@ -212,25 +212,38 @@ def load_model_state_for_resume(
     *,
     require_backend_state: bool = False,
     forbid_fused_mlp_migration: bool = False,
+    allow_new_loop_gate: bool = False,
 ):
     """Load a resume checkpoint; schema-v2+ long training requires backend state too."""
     state = migrate_legacy_mlp_state_for_fusion(model, state)
     missing, unexpected = model.load_state_dict(state, strict=False)
+    allowed_new_keys: set[str] = set()
+    if allow_new_loop_gate and "loop_residual_gate" in missing:
+        gate_param = getattr(model, "loop_residual_gate", None)
+        if gate_param is not None:
+            with torch.no_grad():
+                gate_param.zero_()
+            allowed_new_keys.add("loop_residual_gate")
+            print(
+                "🔄 Loop expansion resume: initialized new 'loop_residual_gate' to exact zeros "
+                "(alpha=tanh(0)=0 -> bitwise Stage-1 identity at step 0)."
+            )
+    eff_missing = [k for k in missing if k not in allowed_new_keys]
     if require_backend_state:
-        if missing or unexpected:
+        if eff_missing or unexpected:
             raise RuntimeError(
                 "Long-train checkpoint model/backend state is incomplete: "
-                f"missing={missing[:20]}, unexpected={unexpected[:20]}"
+                f"missing={eff_missing[:20]}, unexpected={unexpected[:20]}"
             )
     else:
-        bad_missing = [key for key in missing if not key.endswith("._extra_state")]
+        bad_missing = [key for key in eff_missing if not key.endswith("._extra_state")]
         bad_unexpected = [key for key in unexpected if not key.endswith("._extra_state")]
         if bad_missing or bad_unexpected:
             raise RuntimeError(
                 "Checkpoint model state is incompatible with the current architecture: "
                 f"missing={bad_missing[:20]}, unexpected={bad_unexpected[:20]}"
             )
-        te_metadata_missing = [key for key in missing if key.endswith("._extra_state")]
+        te_metadata_missing = [key for key in eff_missing if key.endswith("._extra_state")]
         if te_metadata_missing:
             print(
                 f"⚠️ Checkpoint has no Transformer Engine metadata for {len(te_metadata_missing)} modules; "

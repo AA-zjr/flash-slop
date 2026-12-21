@@ -22,6 +22,7 @@ def save_checkpoint(
     path: str = "checkpoint.pt",
     *,
     dataset: Any = None,
+    dataset_state: dict[str, Any] | None = None,
     checkpoint_config: dict[str, Any] | None = None,
     long_train: bool = False,
     prepare_optimizer: Callable[[Any], None] | None = None,
@@ -69,7 +70,9 @@ def save_checkpoint(
         payload["runtime_state"] = runtime_state
         payload["code_sha256"] = code_sha256() if callable(code_sha256) else code_sha256
         payload["saved_unix_time"] = time.time()
-    if dataset is not None:
+    if dataset_state is not None:
+        payload["dataset"] = dataset_state
+    elif dataset is not None:
         payload["dataset"] = dataset.state_dict()
     if checkpoint_config is not None:
         payload["config"] = checkpoint_config

@@ -65,6 +65,8 @@ def open_train_stream(
     resume_state: Mapping[str, Any] | None = None,
     require_resume_state: bool = False,
     register_atexit: bool = True,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> TrainStream:
     """Open the SBSTRUCT1 online-FIM training stream."""
     _ = raw_weights
@@ -94,6 +96,8 @@ def open_train_stream(
         fim_debug_samples=fim_debug_samples,
         logical_continuation=logical_continuation,
         logical_chunks=logical_chunks,
+        rank=rank,
+        world_size=world_size,
     )
     dataloader: Any = dataset
     manifest_sha256: str | None = dataset.index.manifest_sha256

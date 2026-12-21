@@ -295,7 +295,7 @@ def evaluate_external_val(
     fp8_active = bool(use_fp8 and use_cuda and getattr(config, "fp8_enabled", False))
     if fp8_active:
         from speed.fp8 import set_te_first_microbatch, te_fp8_autocast_context
-        fp8_ctx_factory = te_fp8_autocast_context
+        fp8_ctx_factory = lambda: te_fp8_autocast_context(local_only=True)
     else:
         set_te_first_microbatch = None
         fp8_ctx_factory = contextlib.nullcontext

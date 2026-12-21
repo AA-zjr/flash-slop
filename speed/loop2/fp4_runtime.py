@@ -9,6 +9,8 @@ from torch import nn
 
 from .context import (
     _loop_slot_plan,
+    is_sandwich_loop,
+    resolve_loop_core_bounds,
 )
 
 _LOOP_FP4_CUDA_SELFTEST_DONE: bool = False
@@ -23,9 +25,29 @@ def reset_loop_fp4_cuda_selftest_state() -> None:
     _LOOP_FP4_CUDA_SELFTEST_DONE = False
 
 
+def _model_loop_plan(model: Any) -> tuple[tuple[int, int, int], ...]:
+    cfg = getattr(model, "config", None)
+    n_stored = len(model.transformer.h)
+    loops = int(getattr(cfg, "loop_steps", 1))
+    core_start, core_end = resolve_loop_core_bounds(
+        n_stored,
+        getattr(cfg, "loop_core_start", 0),
+        getattr(cfg, "loop_core_end", None),
+    )
+    whole_core = bool(getattr(cfg, "loop_residual_gate", False))
+    return _loop_slot_plan(
+        n_stored,
+        loops,
+        core_start=core_start,
+        core_end=core_end,
+        whole_core=whole_core,
+    )
+
+
 def _loop_install_runtime(model: Any) -> int:
     loops = int(getattr(model.config, "loop_steps", 1))
-    model._loop_execution_plan = _loop_slot_plan(len(model.transformer.h), loops)
+    plan = _model_loop_plan(model)
+    model._loop_execution_plan = plan
     if loops == 1:
         return 0
     if getattr(model, "_loop_runtime_installed", False):
@@ -55,13 +77,27 @@ def _loop_install_runtime(model: Any) -> int:
         raise RuntimeError("Loop2 installation changed unique model Parameters")
 
     n_stored = len(model.transformer.h)
-    n_linear = sum(1 for blk in model.transformer.h if getattr(blk, "is_kda_layer", False))
-    n_mla = n_stored - n_linear
+    core_start, core_end = resolve_loop_core_bounds(
+        n_stored,
+        getattr(cfg, "loop_core_start", 0),
+        getattr(cfg, "loop_core_end", None),
+    )
+    eff_linear = sum(
+        1 for bank_idx, _, _ in plan if getattr(model.transformer.h[bank_idx], "is_kda_layer", False)
+    )
+    eff_mla = len(plan) - eff_linear
     _loop_audit_runtime(model, check_buffers=False)
     linear_tag = "GDN2" if use_gdn2 else "KDA"
+    mode_tag = (
+        f"sandwich[{core_start}:{core_end}]"
+        if is_sandwich_loop(n_stored, core_start, core_end)
+        else "full_stack"
+    )
+    gate_tag = "on" if (getattr(model, "loop_residual_gate", None) is not None) else "off"
     print(
-        f"Loop2 runtime installed | stored={n_stored} effective={n_stored * loops} | "
-        f"{linear_tag}={n_linear * loops} MLA={n_mla * loops} | "
+        f"Loop2 runtime installed | mode={mode_tag} gate={gate_tag} | "
+        f"stored={n_stored} effective={len(plan)} | "
+        f"{linear_tag}={eff_linear} MLA={eff_mla} | "
         "weight_banks=0 execution_owners=0 | "
         "unique_parameters_unchanged=True | "
         "shared_weight_cache=False shared_grad_accumulator=False"
@@ -80,7 +116,8 @@ def _loop_audit_runtime(model: Any, *, check_buffers: bool) -> None:
         raise RuntimeError("Loop2 was configured but its runtime was not installed")
     n_stored = len(model.transformer.h)
     plan = model._loop_execution_plan
-    if plan != _loop_slot_plan(n_stored, loops):
+    expected_plan = _model_loop_plan(model)
+    if plan != expected_plan:
         raise RuntimeError(
             f"Loop2 effective-depth schedule drifted (stored={n_stored}, loops={loops})"
         )
@@ -96,7 +133,9 @@ def _loop_audit_optimizer_boundary(model: Any, microbatches: int) -> None:
         return
     count = int(microbatches)
     if model._loop_forward_chunks - model._loop_audited_forward_chunks != count:
-        eff_depth = len(model.transformer.h) * int(getattr(model.config, "loop_steps", 1))
+        eff_depth = len(getattr(model, "_loop_execution_plan", ())) or (
+            len(model.transformer.h) * int(getattr(model.config, "loop_steps", 1))
+        )
         raise RuntimeError(
             f"Loop2 did not execute exactly one {eff_depth}-depth trunk per microbatch"
         )

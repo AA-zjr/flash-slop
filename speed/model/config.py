@@ -43,6 +43,10 @@ class GPTConfig:
     n_head = int(os.environ.get("N_HEAD", "16"))
     n_embd = int(os.environ.get("N_EMBD", "1024"))
     loop_steps = int(os.environ.get("LOOP_STEPS", "2"))
+    loop_core_start = int(os.environ.get("LOOP_CORE_START", "0"))
+    _loop_core_end_env = os.environ.get("LOOP_CORE_END", "").strip()
+    loop_core_end: int | None = int(_loop_core_end_env) if _loop_core_end_env else None
+    loop_residual_gate = os.environ.get("LOOP_RESIDUAL_GATE", "0") == "1"
     # Stored-layer count stays 32; this flag changes executed depth only.
     dropout = 0.0
     bias = False
@@ -403,6 +407,8 @@ class GPTConfig:
             mla_fp8_slim_act=_eff_mla_fp8_slim_act,
             fp8_mlp_checkpoint=fp8_mlp_checkpoint,
             sm120_fp8_mlp_epilogue=(os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "1"),
+            loop_core_start=loop_core_start,
+            loop_core_end=loop_core_end,
         )
         _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
         gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None

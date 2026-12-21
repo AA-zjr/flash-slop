@@ -212,8 +212,13 @@ def build_checkpoint_config(
 
 
 def _r29_normalize_resume_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Add schema-compatible defaults for checkpoints written before R29 / SM120 FP8 extensions."""
+    """Add schema-compatible defaults for checkpoints written before R29 / SM120 FP8 / Sandwich extensions."""
     out = copy.deepcopy(cfg)
+    n_layer = int(out.get("n_layer", 0) or 0)
+    if n_layer > 0:
+        out.setdefault("loop_core_start", 0)
+        out.setdefault("loop_core_end", n_layer)
+        out.setdefault("loop_residual_gate", False)
     if bool(out.get("fp8_enabled", False)):
         if str(out.get("kda_mixer", "kda")).lower() == "gdn2":
             out.setdefault("gdn2_fgbw_down_precision", "bf16")
@@ -367,10 +372,13 @@ def validate_resume_config(
         )
         return
 
-    if os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1":
-        # Progressive sequence-length stage transition (e.g. 4K -> 16K/64K):
-        # allow ONLY context-geometry, batching, and schedule-tail fields to change
-        # while strictly preserving every model-architecture / weight-shape / tokenizer check.
+    allow_ctx_ext = os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
+    allow_loop_exp = os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
+    if allow_ctx_ext or allow_loop_exp:
+        # Progressive stage transitions (context extension 4K -> 16K/64K and/or Stage-1 loop=1 ->
+        # Stage-2 Sandwich Loop-2 upcycling): allow ONLY stage-transition keys (context geometry,
+        # loop topology/gate, recompute planner knobs, batching, LR schedule tail/re-warmup) to
+        # change while strictly failing closed on ANY n_layer/n_embd/n_head/vocab/tokenizer/data drift.
         saved_ext = _r29_normalize_resume_config(saved)
         current_ext = _r29_normalize_resume_config(current)
         _ctx_top_keys = (
@@ -386,36 +394,67 @@ def validate_resume_config(
             "hisa_block_top_m",
             "mtp_pad_to_multiple",
         )
-        _ctx_training_keys = (
+        _loop_top_keys = (
+            "loop_steps",
+            "loop_core_start",
+            "loop_core_end",
+            "loop_effective_layers",
+            "loop_residual_gate",
+        )
+        _recomp_top_keys = (
+            "kda_block_checkpoint",
+            "kda_block_checkpoint_stride",
+            "kda_block_checkpoint_offset",
+            "mtp_checkpoint_block",
+        )
+        _stage_training_keys = (
             "micro_batch_size",
             "grad_accum_steps",
             "gradient_accumulation_steps",
+            "global_gradient_accumulation_steps",
+            "world_size",
             "max_steps",
             "long_train_total_steps",
             "lr_schedule",
             "lr_decay_frac",
             "lr_decay_steps",
             "warmup_steps",
+            "lr_rewarmup_start_step",
+            "lr_rewarmup_steps",
             "checkpoint_path",
         )
         for cfg in (saved_ext, current_ext):
-            for k in _ctx_top_keys:
+            if allow_ctx_ext:
+                for k in _ctx_top_keys:
+                    cfg.pop(k, None)
+            if allow_loop_exp:
+                for k in _loop_top_keys:
+                    cfg.pop(k, None)
+            for k in _recomp_top_keys:
                 cfg.pop(k, None)
             tr = cfg.get("training")
             if isinstance(tr, dict):
-                for k in _ctx_training_keys:
+                for k in _stage_training_keys:
                     tr.pop(k, None)
             rs = cfg.get("runtime_signature")
-            if isinstance(rs, dict):
+            if isinstance(rs, dict) and allow_ctx_ext:
                 rs.pop("hisa_enabled", None)
                 rs.pop("hisa_block_top_m", None)
                 rs.pop("landmark_remote_top_m", None)
         if saved_ext == current_ext:
-            print(
-                "🔄 Long-train progressive context extension accepted "
-                f"(block_size={saved.get('block_size')}->{current.get('block_size')}, "
-                f"logical_ctx={saved.get('logical_context_size')}->{current.get('logical_context_size')})."
-            )
+            tags = []
+            if allow_ctx_ext:
+                tags.append(
+                    f"context({saved.get('block_size')}->{current.get('block_size')}, "
+                    f"logical={saved.get('logical_context_size')}->{current.get('logical_context_size')})"
+                )
+            if allow_loop_exp:
+                tags.append(
+                    f"loop({saved.get('loop_steps', 1)}->{current.get('loop_steps', 1)}, "
+                    f"core=[{current.get('loop_core_start', 0)}:{current.get('loop_core_end', current.get('n_layer'))}), "
+                    f"gate={current.get('loop_residual_gate', False)})"
+                )
+            print("🔄 Long-train progressive stage transition accepted: " + " + ".join(tags) + ".")
             return
 
     if os.environ.get("LONG_TRAIN_ALLOW_LEGACY_RESUME", "0") == "1":

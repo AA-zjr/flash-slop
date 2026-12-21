@@ -371,6 +371,8 @@ class StructuredOnlinePacker:
         fim_debug_samples=0,
         logical_continuation=False,
         logical_chunks=1,
+        rank=0,
+        world_size=1,
     ):
         self._closed = False
         self._pending: deque = deque()
@@ -397,6 +399,13 @@ class StructuredOnlinePacker:
         self.pin_memory = bool(pin_memory)
         self.logical_continuation = bool(logical_continuation)
         self.logical_chunks = max(1, int(logical_chunks))
+        self.rank = int(rank)
+        self.world_size = int(world_size)
+        if self.world_size < 1 or not (0 <= self.rank < self.world_size):
+            raise ValueError(
+                f"StructuredOnlinePacker requires 0 <= rank < world_size (>=1), "
+                f"got rank={self.rank}, world_size={self.world_size}"
+            )
         self.data_root = str(Path(data_root).expanduser().resolve())
         self.index = StructuredTrainpackIndex(
             self.data_root, expected_tokenizer_sha256=tokenizer_sha256
@@ -506,13 +515,15 @@ class StructuredOnlinePacker:
 
         g_counts = tuple(len(arr) for arr in self.index.group_indices)
         g_means = tuple(round(x, 1) for x in self.index.group_mean_tokens)
-        print(
-            f"📦 SBSTRUCT1 online-FIM pipeline | records={len(self.index):,} "
-            f"(code={g_counts[0]:,}, nl={g_counts[1]:,}, math={g_counts[2]:,} | avg_tok={g_means}) | "
-            f"sampling={self.curriculum_source_sampling} phases={len(self.curriculum_phase_weights)} | "
-            f"files={len(self.index.files)} workers={self.worker_count} "
-            f"backend={worker_backend} prefetch={self.prefetch_factor} exact_resume=1"
-        )
+        if self.rank == 0:
+            ddp_tag = f" ddp={self.world_size}x" if self.world_size > 1 else ""
+            print(
+                f"📦 SBSTRUCT1 online-FIM pipeline | records={len(self.index):,} "
+                f"(code={g_counts[0]:,}, nl={g_counts[1]:,}, math={g_counts[2]:,} | avg_tok={g_means}) | "
+                f"sampling={self.curriculum_source_sampling} phases={len(self.curriculum_phase_weights)} | "
+                f"files={len(self.index.files)} workers={self.worker_count} "
+                f"backend={worker_backend} prefetch={self.prefetch_factor}{ddp_tag} exact_resume=1"
+            )
 
     def __iter__(self):
         return self
@@ -582,16 +593,18 @@ class StructuredOnlinePacker:
 
     def _logical_ref(self, doc_no: int) -> tuple[int, int]:
         n = len(self.index)
-        epoch = int(doc_no // n)
-        pos = int(doc_no % n)
+        global_doc = int(doc_no) * self.world_size + self.rank
+        epoch = int(global_doc // n)
+        pos = int(global_doc % n)
         return epoch, int(self._permutation(epoch)[pos])
 
     def _group_logical_ref(self, group: int, cursor: int) -> tuple[int, int]:
         n = len(self.index.group_indices[group])
         if n <= 0:
             raise RuntimeError(f"SBSTRUCT1 source group {group} is empty")
-        epoch = int(cursor // n)
-        pos = int(cursor % n)
+        global_cursor = int(cursor) * self.world_size + self.rank
+        epoch = int(global_cursor // n)
+        pos = int(global_cursor % n)
         return epoch, int(self._group_permutation(group, epoch)[pos])
 
     def _select_next_group(self, phase: int, phase_tokens: Sequence[float]) -> int:
@@ -790,6 +803,8 @@ class StructuredOnlinePacker:
             "block_size": self.block_size,
             "logical_continuation": self.logical_continuation,
             "logical_chunks": self.logical_chunks,
+            "rank": self.rank,
+            "world_size": self.world_size,
             "train_step": self.train_step,
             "data_seed": self.data_seed,
             "documents_consumed": self.documents_consumed,
@@ -830,6 +845,14 @@ class StructuredOnlinePacker:
         ):
             raise RuntimeError("structured dataset changed across resume")
         allow_ctx_ext = os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
+        allow_loop_exp = os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
+        saved_ws = int(state.get("world_size", 1))
+        saved_rank = int(state.get("rank", 0))
+        if (saved_ws != self.world_size or saved_rank != self.rank) and not (allow_ctx_ext or allow_loop_exp):
+            raise RuntimeError(
+                f"structured data DDP rank/world_size changed across resume: "
+                f"saved=({saved_rank}/{saved_ws}) current=({self.rank}/{self.world_size})"
+            )
         ctx_geometry_changed = (
             int(state.get("block_size", -1)) != self.block_size
             or bool(state.get("logical_continuation", False)) != self.logical_continuation
@@ -891,11 +914,12 @@ class StructuredOnlinePacker:
         self.mode_docs = Counter(c.get("mode_docs", {}))
         self._logical_batch_queue.clear()
         self._reset_prefetch()
-        print(
-            f"✅ SBSTRUCT1 data state restored exactly | "
-            f"docs={self.documents_consumed:,} sampling={self.curriculum_source_sampling} "
-            f"cursors={self._committed_group_cursors} buffer={len(self.tokens):,}"
-        )
+        if self.rank == 0:
+            print(
+                f"✅ SBSTRUCT1 data state restored exactly | "
+                f"docs={self.documents_consumed:,} sampling={self.curriculum_source_sampling} "
+                f"cursors={self._committed_group_cursors} buffer={len(self.tokens):,}"
+            )
 
     def close(self) -> None:
         if getattr(self, "_closed", True):

@@ -142,6 +142,11 @@ class TrainOptions:
     effective_kda_conv_backend: str
     effective_mla_attention_backend: str
     effective_rmsnorm_backend: str
+    world_size: int = 1
+    global_gradient_accumulation_steps: int = 1
+    lr_rewarmup_start_step: int = -1
+    lr_rewarmup_steps: int = 0
+    ddp_bucket_mb: float = 64.0
 
 
 def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
@@ -331,9 +336,25 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         raise RuntimeError("MTP_PAD_TO_MULTIPLE must be >= 1")
 
     micro_batch_size = int(os.environ.get("MICRO_BATCH_SIZE", "2"))
-    gradient_accumulation_steps = int(os.environ.get("GRAD_ACCUM_STEPS", "32"))
+    world_size = max(1, int(os.environ.get("WORLD_SIZE", "1")))
+    global_gradient_accumulation_steps = int(os.environ.get("GRAD_ACCUM_STEPS", "32"))
+    if global_gradient_accumulation_steps < 1:
+        raise RuntimeError(f"GRAD_ACCUM_STEPS must be >= 1, got {global_gradient_accumulation_steps!r}")
+    if global_gradient_accumulation_steps % world_size != 0:
+        raise RuntimeError(
+            f"GRAD_ACCUM_STEPS={global_gradient_accumulation_steps} must be divisible by "
+            f"WORLD_SIZE={world_size} so every rank executes the same number of microbatches."
+        )
+    gradient_accumulation_steps = global_gradient_accumulation_steps // world_size
     max_steps = int(os.environ.get("MAX_STEPS", "50"))
     warmup_steps = int(os.environ.get("WARMUP_STEPS", "10"))
+    lr_rewarmup_start_step = int(os.environ.get("LR_REWARMUP_START_STEP", "-1"))
+    lr_rewarmup_steps = int(os.environ.get("LR_REWARMUP_STEPS", "0"))
+    ddp_bucket_mb = float(os.environ.get("DDP_BUCKET_MB", "64"))
+    if lr_rewarmup_steps < 0:
+        raise RuntimeError(f"LR_REWARMUP_STEPS must be >= 0, got {lr_rewarmup_steps!r}")
+    if not (math.isfinite(ddp_bucket_mb) and ddp_bucket_mb > 0.0):
+        raise RuntimeError(f"DDP_BUCKET_MB must be finite and > 0, got {ddp_bucket_mb!r}")
     checkpoint_interval = int(os.environ.get("CHECKPOINT_INTERVAL", "25"))
     save_final_checkpoint = os.environ.get("SAVE_FINAL_CHECKPOINT", "1") == "1"
     log_interval = int(os.environ.get("LOG_INTERVAL", "10"))
@@ -647,7 +668,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         grad_accum_steps=gradient_accumulation_steps,
         model_dtype_label=model_dtype_label,
     )
-    tokens_per_step = micro_batch_size * gradient_accumulation_steps * int(
+    tokens_per_step = micro_batch_size * global_gradient_accumulation_steps * int(
         getattr(config, "training_real_context_size", config.block_size)
     )
 
@@ -750,15 +771,30 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         effective_kda_conv_backend=effective_kda_conv_backend,
         effective_mla_attention_backend=effective_mla_attention_backend,
         effective_rmsnorm_backend=effective_rmsnorm_backend,
+        world_size=world_size,
+        global_gradient_accumulation_steps=global_gradient_accumulation_steps,
+        lr_rewarmup_start_step=lr_rewarmup_start_step,
+        lr_rewarmup_steps=lr_rewarmup_steps,
+        ddp_bucket_mb=ddp_bucket_mb,
     )
 
 
 def print_startup_summary(config: Any, opts: TrainOptions) -> None:
     """Print pre-model-build configuration and backend summary banners."""
     logical_geometry = opts.logical_geometry
+    ddp_s = (
+        f" (global={opts.global_gradient_accumulation_steps} across {opts.world_size} GPUs)"
+        if opts.world_size > 1
+        else ""
+    )
+    rw_s = (
+        f", ReWarmup={opts.lr_rewarmup_steps}@{opts.lr_rewarmup_start_step}"
+        if opts.lr_rewarmup_steps > 0 and opts.lr_rewarmup_start_step >= 0
+        else ""
+    )
     print(
         f"🔧 Config: MicroBatch={opts.micro_batch_size}, "
-        f"GradAccum={opts.gradient_accumulation_steps}, "
+        f"GradAccum={opts.gradient_accumulation_steps}{ddp_s}, "
         f"FP32GradFlush={opts.fp32_grad_flush_interval}, "
         f"LR={opts.learning_rate}, MinLR={opts.min_lr}, "
         f"Schedule={opts.lr_schedule}"
@@ -767,7 +803,7 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
             if opts.lr_schedule == "wsd"
             else ""
         )
-        + f", Warmup={opts.warmup_steps}, GradClip={opts.grad_clip_norm}"
+        + f", Warmup={opts.warmup_steps}{rw_s}, GradClip={opts.grad_clip_norm}"
     )
     print(
         "🧠 Logical context: "

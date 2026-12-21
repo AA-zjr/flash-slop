@@ -21,6 +21,7 @@ from speed.loop2 import (
     activation_checkpoint,
     finalize_loop_logical_state,
     require_non_looped_cached_decode,
+    resolve_loop_core_bounds,
     run_loop_logical_blocks,
     validate_loop_logical_state,
 )
@@ -76,6 +77,16 @@ class GPT(nn.Module):
         # Weight tying: saves ~vocab_size * n_embd parameters and optimizer state.
         if config.tie_embeddings:
             self.lm_head.weight = self.transformer.wte.weight
+
+        # Zero-initialized per-channel residual gate for Stage-1->Stage-2 loop expansion
+        # (UpLoop / LoopUS): alpha = tanh(gate) starts at 0 so pass 1 is an exact identity
+        # at step 0 and smoothly opens as gradients flow through subsequent loop passes.
+        if bool(getattr(config, "loop_residual_gate", False)) and int(getattr(config, "loop_steps", 1)) > 1:
+            self.loop_residual_gate: nn.Parameter | None = nn.Parameter(
+                torch.zeros(int(config.n_embd))
+            )
+        else:
+            self.loop_residual_gate = None
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
@@ -219,7 +230,18 @@ class GPT(nn.Module):
         loops = int(getattr(self.config, "loop_steps", 1))
         if chunks <= 1 and loops == 1:
             raise RuntimeError("forward_logical_chunk requires LOGICAL_CONTEXT_SIZE > BLOCK_SIZE")
-        plan = _loop_slot_plan(len(self.transformer.h), loops)
+        core_start, core_end = resolve_loop_core_bounds(
+            len(self.transformer.h),
+            getattr(self.config, "loop_core_start", 0),
+            getattr(self.config, "loop_core_end", None),
+        )
+        plan = _loop_slot_plan(
+            len(self.transformer.h),
+            loops,
+            core_start=core_start,
+            core_end=core_end,
+            whole_core=(self.loop_residual_gate is not None),
+        )
         if not bool(getattr(self.config, "landmark_enabled", False)):
             raise RuntimeError("logical-context training requires Landmark Attention")
         expected_real = int(getattr(self.config, "training_real_context_size", idx.size(1)))
@@ -263,6 +285,9 @@ class GPT(nn.Module):
             loops=loops,
             max_history_tokens=max_history_tokens,
             output_final_state=not is_final_logical_chunk,
+            core_start=core_start,
+            core_end=core_end,
+            loop_residual_gate=self.loop_residual_gate,
         )
 
         out_state = finalize_loop_logical_state(

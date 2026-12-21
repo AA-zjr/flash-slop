@@ -57,13 +57,39 @@ class CompositeOptimizer:
     def state_dict(self):
         return {name: opt.state_dict() for name, opt in self.named_optimizers}
 
-    def load_state_dict(self, state_dict):
+    def load_state_dict(self, state_dict, *, allow_new_aux_params: bool = False):
         if not isinstance(state_dict, dict):
             raise RuntimeError("CompositeOptimizer expected a dict state_dict")
         for name, opt in self.named_optimizers:
             if name not in state_dict:
                 raise RuntimeError(f"CompositeOptimizer state missing sub-optimizer {name!r}")
-            opt.load_state_dict(state_dict[name])
+            sub_sd = state_dict[name]
+            if allow_new_aux_params and name == "aux_lion8bit" and isinstance(sub_sd, dict):
+                saved_groups = sub_sd.get("param_groups")
+                if (
+                    isinstance(saved_groups, list)
+                    and len(saved_groups) == len(opt.param_groups)
+                    and len(saved_groups) > 0
+                ):
+                    cur_last_n = len(opt.param_groups[-1]["params"])
+                    saved_last_params = list(saved_groups[-1].get("params", ()))
+                    if cur_last_n > len(saved_last_params):
+                        import copy as _copy
+
+                        sub_sd = _copy.deepcopy(sub_sd)
+                        max_id = -1
+                        for grp in sub_sd["param_groups"]:
+                            for pid in grp.get("params", ()):
+                                if isinstance(pid, int) and pid > max_id:
+                                    max_id = pid
+                        extra_n = cur_last_n - len(saved_last_params)
+                        for offset in range(1, extra_n + 1):
+                            sub_sd["param_groups"][-1]["params"].append(max_id + offset)
+                        print(
+                            f"🔄 CompositeOptimizer ({name}): preserved all existing states and "
+                            f"initialized {extra_n} new trailing no-decay aux param(s) fresh."
+                        )
+            opt.load_state_dict(sub_sd)
 
 
 def _param_count(params) -> int:
@@ -129,8 +155,11 @@ def get_lr(
     decay_steps: int | None = None,
     decay_frac: float = 0.20,
     decay_shape: str = "cosine",
+    rewarmup_start_step: int = -1,
+    rewarmup_steps: int = 0,
 ):
-    """Learning rate schedule supporting ``cosine``, ``wsd`` (Warmup-Stable-Decay), and ``constant``."""
+    """Learning rate schedule supporting ``cosine``, ``wsd`` (Warmup-Stable-Decay), and ``constant``,
+    plus optional mid-training LR re-warmup for Stage-1->Stage-2 loop expansion."""
     sched = str(schedule or "cosine").strip().lower()
     if sched not in ("cosine", "wsd", "constant"):
         raise ValueError(f"Unsupported LR schedule {schedule!r}; expected 'cosine', 'wsd', or 'constant'")
@@ -148,42 +177,48 @@ def get_lr(
         return lr_max * (it + 1) / eff_warmup
 
     if sched == "constant":
-        return lr_max
-
-    if it >= max_steps:
-        return lr_min
-
-    if sched == "cosine":
+        base_lr = lr_max
+    elif it >= max_steps:
+        base_lr = lr_min
+    elif sched == "cosine":
         eff_decay = max(1, int(max_steps) - eff_warmup)
         decay_ratio = min(1.0, max(0.0, (it - eff_warmup) / eff_decay))
         coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
-        return lr_min + coeff * (lr_max - lr_min)
-
-    # WSD: Warmup -> Stable plateau -> Tail decay (cosine / linear / 1 - sqrt(progress))
-    post_warmup = max(0, int(max_steps) - eff_warmup)
-    if decay_steps is not None and int(decay_steps) > 0:
-        eff_decay = min(post_warmup, int(decay_steps))
+        base_lr = lr_min + coeff * (lr_max - lr_min)
     else:
-        frac = float(decay_frac)
-        if not (0.0 <= frac <= 1.0):
-            raise ValueError(f"decay_frac must be in [0, 1], got {decay_frac!r}")
-        eff_decay = int(round(post_warmup * frac))
+        # WSD: Warmup -> Stable plateau -> Tail decay (cosine / linear / 1 - sqrt(progress))
+        post_warmup = max(0, int(max_steps) - eff_warmup)
+        if decay_steps is not None and int(decay_steps) > 0:
+            eff_decay = min(post_warmup, int(decay_steps))
+        else:
+            frac = float(decay_frac)
+            if not (0.0 <= frac <= 1.0):
+                raise ValueError(f"decay_frac must be in [0, 1], got {decay_frac!r}")
+            eff_decay = int(round(post_warmup * frac))
 
-    if eff_decay <= 0:
-        return lr_max
+        if eff_decay <= 0:
+            base_lr = lr_max
+        else:
+            stable_end = int(max_steps) - eff_decay
+            if it < stable_end:
+                base_lr = lr_max
+            else:
+                progress = min(1.0, max(0.0, (it - stable_end) / max(1, eff_decay)))
+                if shape == "cosine":
+                    coeff = 0.5 * (1.0 + math.cos(math.pi * progress))
+                elif shape == "linear":
+                    coeff = 1.0 - progress
+                else:
+                    coeff = max(0.0, 1.0 - math.sqrt(progress))
+                base_lr = lr_min + coeff * (lr_max - lr_min)
 
-    stable_end = int(max_steps) - eff_decay
-    if it < stable_end:
-        return lr_max
-
-    progress = min(1.0, max(0.0, (it - stable_end) / max(1, eff_decay)))
-    if shape == "cosine":
-        coeff = 0.5 * (1.0 + math.cos(math.pi * progress))
-    elif shape == "linear":
-        coeff = 1.0 - progress
-    else:
-        coeff = max(0.0, 1.0 - math.sqrt(progress))
-    return lr_min + coeff * (lr_max - lr_min)
+    rw_start = int(rewarmup_start_step)
+    rw_steps = int(rewarmup_steps)
+    if rw_steps > 0 and rw_start >= 0 and rw_start <= int(it) < rw_start + rw_steps:
+        frac = float(int(it) - rw_start + 1) / float(rw_steps)
+        floor_lr = min(base_lr, max(lr_min, 0.1 * base_lr))
+        return floor_lr + frac * (base_lr - floor_lr)
+    return base_lr
 
 
 def build_optimizer(

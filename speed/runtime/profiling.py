@@ -65,7 +65,7 @@ class StepTimingTracker:
         self.accum: dict[str, float] = {k: 0.0 for k in self._KEYS}
 
     def now(self) -> float:
-        if self.enabled and self.device == "cuda":
+        if self.enabled and str(self.device).startswith("cuda"):
             torch.cuda.synchronize()
         return time.perf_counter()
 

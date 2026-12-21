@@ -4,10 +4,27 @@ from __future__ import annotations
 
 from typing import Any, Callable, Sequence
 
+import torch
+
 from speed.common import detach_state_tree, nvtx_range
 
 from .checkpoint import _loop_check_temporal_slots
-from .context import LOOP_RUNTIME_SCHEMA, _loop_depth_scope
+from .context import (
+    LOOP_RUNTIME_SCHEMA,
+    _loop_depth_scope,
+    is_sandwich_loop,
+    resolve_loop_core_bounds,
+)
+
+_LOOP_GATE_STATS: dict[str, int] = {"gate_hits": 0}
+
+
+def reset_loop_gate_stats() -> None:
+    _LOOP_GATE_STATS["gate_hits"] = 0
+
+
+def get_loop_gate_stats() -> dict[str, int]:
+    return {"gate_hits": int(_LOOP_GATE_STATS["gate_hits"])}
 
 
 def validate_loop_logical_state(
@@ -45,10 +62,13 @@ def run_loop_logical_blocks(
     loops: int,
     max_history_tokens: int,
     output_final_state: bool = True,
+    core_start: int = 0,
+    core_end: int | None = None,
+    loop_residual_gate: torch.Tensor | None = None,
     set_te_first_microbatch_fn: Callable[..., None] | None = None,
     get_te_root_first_microbatch_fn: Callable[[], bool | None] | None = None,
 ) -> tuple[Any, list[Any]]:
-    """Execute one physical chunk across baseline or Loop2 superblock depth passes."""
+    """Execute one physical chunk across baseline, full-stack Loop2, or Sandwich Core Loop2."""
     new_memories: list[Any] = []
     if loops == 1:
         for layer_idx, (block, memory) in enumerate(zip(blocks, layer_memories)):
@@ -61,6 +81,10 @@ def run_loop_logical_blocks(
             new_memories.append(detach_state_tree(new_memory))
             layer_memories[layer_idx] = None
         return x, new_memories
+
+    _, resolved_core_end = resolve_loop_core_bounds(len(blocks), core_start, core_end)
+    gate_active = loop_residual_gate is not None
+    core_prev_x: Any = None
 
     if set_te_first_microbatch_fn is None or get_te_root_first_microbatch_fn is None:
         from speed.fp8 import get_te_root_first_microbatch, set_te_first_microbatch
@@ -96,6 +120,18 @@ def run_loop_logical_blocks(
                         max_history_tokens=max_history_tokens,
                         output_final_state=output_final_state,
                     )
+            if gate_active and bank_index == resolved_core_end - 1:
+                if pass_index == 0:
+                    core_prev_x = x
+                else:
+                    if core_prev_x is None:
+                        raise RuntimeError(
+                            "Sandwich Loop2 residual gate reached pass>=1 without pass 0 anchor"
+                        )
+                    alpha = torch.tanh(loop_residual_gate).to(device=x.device, dtype=x.dtype)
+                    x = core_prev_x + alpha * (x - core_prev_x)
+                    core_prev_x = x
+                    _LOOP_GATE_STATS["gate_hits"] += 1
             new_memories.append(detach_state_tree(new_memory))
             # Release each old MLA prefix immediately after its layer consumes it
             # to avoid doubling logical peak memory on later chunks.
@@ -141,8 +177,28 @@ def format_loop_architecture_summary(
     """Format the startup Loop architecture summary banner."""
     loops = int(getattr(config, "loop_steps", 1))
     n_layer = int(getattr(config, "n_layer", 0))
+    core_start, core_end = resolve_loop_core_bounds(
+        n_layer,
+        getattr(config, "loop_core_start", 0),
+        getattr(config, "loop_core_end", None),
+    )
+    core_len = core_end - core_start
+    eff_layers = n_layer + (loops - 1) * core_len
+    ratio = int(getattr(config, "kda_to_mla_ratio", 3))
+    core_mla = sum(1 for i in range(core_start, core_end) if ((i + 1) % (ratio + 1) == 0))
+    core_kda = core_len - core_mla
+    eff_kda = kda_layers + (loops - 1) * core_kda
+    eff_mla = mla_layers + (loops - 1) * core_mla
+    sandwich = loops > 1 and is_sandwich_loop(n_layer, core_start, core_end)
+    gate_on = bool(getattr(config, "loop_residual_gate", False)) and loops > 1
+    topo = (
+        f"sandwich[{core_start}:{core_end}]"
+        if sandwich
+        else ("full_stack" if loops > 1 else "linear")
+    )
     return (
-        f"Loop architecture | stored_layers={n_layer} | loop_steps={loops} | "
-        f"effective_layers={n_layer * loops} | KDA={kda_layers * loops} | "
-        f"MLA={mla_layers * loops} | MTP_calls=1 | depth_gradient=full | time_gradient=chunk_TBPTT"
+        f"Loop architecture | mode={topo} | stored_layers={n_layer} | loop_steps={loops} | "
+        f"effective_layers={eff_layers} | KDA={eff_kda} | MLA={eff_mla} | "
+        f"residual_gate={'on' if gate_on else 'off'} | "
+        f"MTP_calls=1 | depth_gradient=full | time_gradient=chunk_TBPTT"
     )
