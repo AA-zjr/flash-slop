@@ -70,6 +70,7 @@ from scripts.bench import (  # noqa: E402,F401
     categorize_kernel_name,
     check_parity,
     classify_roofline,
+    compute_mixed_precision_roofline,
     compute_occupancy,
     diagnose_bottlenecks,
     estimate_model_flops_per_step,
@@ -204,12 +205,34 @@ def main(argv: list[str] | None = None) -> int:
         prefix_len = max(args.block_size, (prefix_len // args.block_size) * args.block_size)
     e2e_layers = int(args.e2e_layers) if args.e2e_layers > 0 else int(preset["layers"])
     os.environ.setdefault("N_LAYER", str(e2e_layers))
+    umolt_on = os.environ.get("UMOLT_ENABLED", "0").strip() == "1"
+    if umolt_on:
+        if int(args.loop_steps) > 1:
+            raise RuntimeError(
+                "UMOLT_ENABLED=1 is mutually exclusive with --loop-steps > 1; "
+                "pass --loop-steps 1 and configure UMOLT_NUM_LOOPS instead."
+            )
+        # GPTConfig validates UMOLT_ENABLED=1 against LOOP_STEPS (default "2") at class-body import time.
+        os.environ["LOOP_STEPS"] = "1"
+    else:
+        os.environ.setdefault("LOOP_STEPS", str(max(1, int(args.loop_steps))))
     logical_chunks = int(args.logical_chunks) if args.logical_chunks > 0 else int(preset["logical_chunks"])
     ckpt_mode = preset["checkpoint_mode"] if args.checkpoint_mode == "auto" else args.checkpoint_mode
     eff_batch_size = int(args.batch_size)
     eff_grad_accum = int(args.grad_accum)
     eff_muon_offload = str(args.muon_offload)
-    eff_layers = e2e_layers * max(1, int(args.loop_steps))
+    if umolt_on:
+        _u_enc = int(os.environ.get("UMOLT_ENCODER_LAYERS", "0") or "0") or (e2e_layers // 2)
+        _u_loops = max(2, int(os.environ.get("UMOLT_NUM_LOOPS", "2") or "2"))
+        _u_w_raw = os.environ.get("UMOLT_LOOP_LOSS_WEIGHTS", "1,2").strip()
+        _u_ws = tuple(float(tok.strip()) for tok in _u_w_raw.split(",") if tok.strip())
+        _u_dec_passes = sum(
+            1 for r in range(_u_loops)
+            if (r < len(_u_ws) and _u_ws[r] > 0.0) or ((r == _u_loops - 1) and bool(args.mtp))
+        )
+        eff_layers = _u_enc * _u_loops + (e2e_layers - _u_enc) * _u_dec_passes
+    else:
+        eff_layers = e2e_layers * max(1, int(args.loop_steps))
     if args.aggressive:
         os.environ.setdefault("MUON_NS_ALGO", "turbo_aol")
         os.environ.setdefault("MUON_TURBO_STEPS", "3")
@@ -276,7 +299,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # [2] Full End-to-End Training Step Anatomy
     if want("e2e"):
-        print(f"[profiler] [2/9] Running E2E training step anatomy ({args.mixer}, {e2e_layers}L x loop={args.loop_steps} = {eff_layers}L eff, T={seq_len}x{logical_chunks}, ckpt={ckpt_mode})...")
+        _loop_banner = (
+            f"U-MoLT enc={os.environ.get('UMOLT_ENCODER_LAYERS', e2e_layers // 2)} x loops={os.environ.get('UMOLT_NUM_LOOPS', 2)}"
+            if umolt_on
+            else f"loop={args.loop_steps}"
+        )
+        print(f"[profiler] [2/9] Running E2E training step anatomy ({args.mixer}, {e2e_layers}L {_loop_banner} = {eff_layers}L eff, T={seq_len}x{logical_chunks}, ckpt={ckpt_mode})...")
         report["e2e"] = run_e2e_anatomy(
             torch, gpu, calib, env_diag,
             mixer=args.mixer,

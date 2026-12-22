@@ -34,17 +34,19 @@ class GpuSpec:
     sm_count: int
     vram_gib: float
     peak_bw_gbs: float
-    peak_bf16_tflops: float   # Dense TC with FP32 accumulation (training standard)
-    peak_fp16_tflops: float   # Dense TC with FP32 accumulation
-    peak_fp8_tflops: float    # Dense FP8 TC
+    peak_bf16_tflops: float      # Dense TC with FP32 accumulation (training standard)
+    peak_fp16_tflops: float      # Dense TC with FP32 accumulation
+    peak_fp8_tflops: float       # Dense FP8 TC with FP32 accumulation (TE/cuBLASLt standard)
     tdp_w: float
-    pcie_gen_bw_gbs: float    # Practical single-dir PCIe ceiling
+    pcie_gen_bw_gbs: float       # Practical single-dir PCIe ceiling
     max_warps_per_sm: int
     regs_per_sm: int
     max_regs_per_thread: int
     max_smem_per_sm: int
     max_smem_per_cta: int
     max_ctas_per_sm: int
+    peak_fp8_f16_tflops: float = 0.0  # Dense FP8 TC with FP16 accumulation (4x BF16-FP32 on GeForce 4090/5090)
+    peak_nvfp4_tflops: float = 0.0    # Dense NVFP4 TC (Blackwell SM120)
 
 
 SM120_REF = GpuSpec(
@@ -54,27 +56,36 @@ SM120_REF = GpuSpec(
     sm_count=170,
     vram_gib=32.0,
     peak_bw_gbs=1792.0,
-    peak_bf16_tflops=209.5,   # FP32-accum dense BF16 TC (419.0 with FP16 accum)
+    peak_bf16_tflops=209.5,      # FP32-accum dense BF16 TC (419.0 with FP16 accum)
     peak_fp16_tflops=209.5,
-    peak_fp8_tflops=838.0,
+    peak_fp8_tflops=419.0,       # FP32-accum dense FP8 TC (2x BF16-FP32; TE/cuBLASLt standard)
     tdp_w=575.0,
-    pcie_gen_bw_gbs=56.0,     # PCIe 5.0 x16 practical ceiling
+    pcie_gen_bw_gbs=56.0,        # PCIe 5.0 x16 practical ceiling
     max_warps_per_sm=48,
     regs_per_sm=65536,
     max_regs_per_thread=255,
-    max_smem_per_sm=131072,   # 128 KiB unified L1+SMEM
-    max_smem_per_cta=101376,  # 99 KiB max dynamic SMEM/CTA
+    max_smem_per_sm=131072,      # 128 KiB unified L1+SMEM
+    max_smem_per_cta=101376,     # 99 KiB max dynamic SMEM/CTA
     max_ctas_per_sm=24,
+    peak_fp8_f16_tflops=838.0,   # FP16-accum dense FP8 TC (SM120_FP8_GEMM / mla_sm120_fp8 f16_safe)
+    peak_nvfp4_tflops=1676.0,    # Dense NVFP4 TC (3352 sparse / 2)
 )
 
 
 def _lookup_gpu_spec(name: str, cc_major: int, cc_minor: int, sm_count: int, vram_gib: float) -> GpuSpec:
     u = name.upper()
-    if "5090" in u or (cc_major == 12 and cc_minor == 0):
-        bw, bf16, fp16, fp8, tdp, pcie = 1792.0, 209.5, 209.5, 838.0, 575.0, 56.0
+    fp8_f16 = 0.0
+    nvfp4 = 0.0
+    if "PRO 6000" in u or ("6000" in u and cc_major == 12):
+        # RTX PRO 6000 Blackwell Workstation (GB202, 188 SMs, 96 GiB GDDR7 ECC, 600W)
+        bw, bf16, fp16, fp8, fp8_f16, nvfp4, tdp, pcie = 1792.0, 252.0, 252.0, 504.0, 1008.0, 2016.0, 600.0, 56.0
+        warps, smem_sm, smem_cta, ctas = 48, 131072, 101376, 24
+    elif "5090" in u or (cc_major == 12 and cc_minor == 0):
+        bw, bf16, fp16, fp8, fp8_f16, nvfp4, tdp, pcie = 1792.0, 209.5, 209.5, 419.0, 838.0, 1676.0, 575.0, 56.0
         warps, smem_sm, smem_cta, ctas = 48, 131072, 101376, 24
     elif "H200" in u:
         bw, bf16, fp16, fp8, tdp, pcie = 4800.0, 989.0, 989.0, 1979.0, 700.0, 56.0
+        fp8_f16 = fp8
         warps, smem_sm, smem_cta, ctas = 64, 233472, 232448, 32
     elif "H100" in u or (cc_major == 9 and cc_minor == 0):
         is_sxm = ("SXM" in u) or (vram_gib >= 78.0 and sm_count >= 128)
@@ -82,6 +93,7 @@ def _lookup_gpu_spec(name: str, cc_major: int, cc_minor: int, sm_count: int, vra
         bf16 = 989.0 if is_sxm else 756.0
         fp16 = bf16
         fp8 = 1979.0 if is_sxm else 1513.0
+        fp8_f16 = fp8
         tdp = 700.0 if is_sxm else 350.0
         pcie = 56.0
         warps, smem_sm, smem_cta, ctas = 64, 233472, 232448, 32
@@ -90,13 +102,16 @@ def _lookup_gpu_spec(name: str, cc_major: int, cc_minor: int, sm_count: int, vra
         bf16, fp16, fp8, tdp, pcie = 312.0, 312.0, 0.0, (400.0 if vram_gib >= 70.0 else 250.0), 26.0
         warps, smem_sm, smem_cta, ctas = 64, 167936, 166912, 32
     elif "4090" in u:
-        bw, bf16, fp16, fp8, tdp, pcie = 1008.0, 165.2, 165.2, 660.6, 450.0, 26.0
+        # RTX 4090 (Ada consumer): FP32-accum is half-rate of FP16-accum (330.3 vs 660.6 TF FP8)
+        bw, bf16, fp16, fp8, fp8_f16, tdp, pcie = 1008.0, 165.2, 165.2, 330.3, 660.6, 450.0, 26.0
         warps, smem_sm, smem_cta, ctas = 48, 102400, 101376, 24
     elif "L40" in u:
         bw, bf16, fp16, fp8, tdp, pcie = 864.0, 362.0, 362.0, 724.0, 350.0, 26.0
+        fp8_f16 = fp8
         warps, smem_sm, smem_cta, ctas = 48, 102400, 101376, 24
     elif "L4" in u or (cc_major == 8 and cc_minor == 9):
         bw, bf16, fp16, fp8, tdp, pcie = 300.0, 121.0, 121.0, 242.0, 72.0, 24.0
+        fp8_f16 = fp8
         warps, smem_sm, smem_cta, ctas = 48, 102400, 101376, 24
     elif "T4" in u or (cc_major == 7 and cc_minor == 5):
         bw, bf16, fp16, fp8, tdp, pcie = 320.0, 0.0, 65.0, 0.0, 70.0, 12.0
@@ -128,16 +143,126 @@ def _lookup_gpu_spec(name: str, cc_major: int, cc_minor: int, sm_count: int, vra
         max_smem_per_sm=smem_sm,
         max_smem_per_cta=smem_cta,
         max_ctas_per_sm=ctas,
+        peak_fp8_f16_tflops=fp8_f16,
+        peak_nvfp4_tflops=nvfp4,
     )
 
 
 def _gpu_peak_tflops_for_dtype(spec: GpuSpec, dtype_str: str) -> float:
     d = str(dtype_str).lower()
+    if ("nvfp4" in d or "fp4" in d) and spec.peak_nvfp4_tflops > 0:
+        return spec.peak_nvfp4_tflops
+    if ("fp8_f16" in d or "fp8_fp16" in d):
+        if spec.peak_fp8_f16_tflops > 0:
+            return spec.peak_fp8_f16_tflops
+        if spec.peak_fp8_tflops > 0:
+            return spec.peak_fp8_tflops
     if "fp8" in d and spec.peak_fp8_tflops > 0:
         return spec.peak_fp8_tflops
     if "bf16" in d or "bfloat16" in d:
         return spec.peak_bf16_tflops if spec.peak_bf16_tflops > 0 else spec.peak_fp16_tflops
     return spec.peak_fp16_tflops if spec.peak_fp16_tflops > 0 else spec.peak_bf16_tflops
+
+
+def compute_mixed_precision_roofline(
+    spec: GpuSpec,
+    flops_by_precision: dict[str, float],
+    calib: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute exact time-weighted harmonic datasheet & calibrated TFLOPS ceilings for mixed precision.
+
+    For FLOP buckets {p: F_p} with hardware ceilings P(p), the minimum compute time is
+    sum(F_p / P(p)), so the true effective mixed-precision ceiling is
+    P_mixed = sum(F_p) / sum(F_p / P(p)).
+    """
+    active = {k: float(v) for k, v in flops_by_precision.items() if float(v) > 0.0}
+    total_f = sum(active.values())
+    if total_f <= 0.0:
+        return {
+            "mixed_peak_tflops": 0.0,
+            "mixed_calib_tflops": 0.0,
+            "mixed_calib_source": "none",
+            "flops_share_pct": {},
+            "bucket_peak_tflops": {},
+            "bucket_calib_tflops": {},
+        }
+
+    calib_d = calib or {}
+    base_calib_bf16 = float(calib_d.get("gemm_tflops") or 0.0)
+    base_peak_bf16 = _gpu_peak_tflops_for_dtype(spec, str(calib_d.get("dtype") or "bf16"))
+    calib_eff_ratio = (
+        (base_calib_bf16 / base_peak_bf16)
+        if (base_calib_bf16 > 0.0 and base_peak_bf16 > 0.0)
+        else 0.0
+    )
+    meas_fp8_f32 = float(calib_d.get("gemm_fp8_f32_tflops") or 0.0)
+    meas_fp8_f16 = float(calib_d.get("gemm_fp8_f16_tflops") or 0.0)
+
+    min_t_peak = 0.0
+    min_t_calib = 0.0
+    calib_complete = True
+    used_measured_fp8 = False
+    used_scaled_est = False
+    bucket_peaks: dict[str, float] = {}
+    bucket_calibs: dict[str, float] = {}
+
+    for bucket, fl in active.items():
+        p_peak = _gpu_peak_tflops_for_dtype(spec, bucket)
+        if p_peak <= 0.0:
+            p_peak = _gpu_peak_tflops_for_dtype(spec, "bf16")
+        bucket_peaks[bucket] = round(p_peak, 2)
+        min_t_peak += fl / max(1e-6, p_peak)
+
+        p_cal = 0.0
+        if bucket in ("bf16", "fp16"):
+            p_cal = base_calib_bf16
+        elif bucket == "fp8_f32":
+            if meas_fp8_f32 > 0.0:
+                p_cal = meas_fp8_f32
+                used_measured_fp8 = True
+            elif calib_eff_ratio > 0.0:
+                p_cal = p_peak * calib_eff_ratio
+                used_scaled_est = True
+        elif bucket == "fp8_f16":
+            if meas_fp8_f16 > 0.0:
+                p_cal = meas_fp8_f16
+                used_measured_fp8 = True
+            elif meas_fp8_f32 > 0.0 and spec.peak_fp8_tflops > 0.0:
+                p_cal = meas_fp8_f32 * (p_peak / spec.peak_fp8_tflops)
+                used_scaled_est = True
+            elif calib_eff_ratio > 0.0:
+                p_cal = p_peak * calib_eff_ratio
+                used_scaled_est = True
+        else:
+            if calib_eff_ratio > 0.0:
+                p_cal = p_peak * calib_eff_ratio
+                used_scaled_est = True
+
+        if p_cal > 0.0:
+            bucket_calibs[bucket] = round(p_cal, 2)
+            min_t_calib += fl / p_cal
+        else:
+            calib_complete = False
+
+    mixed_peak = total_f / max(1e-9, min_t_peak)
+    mixed_calib = (total_f / min_t_calib) if (calib_complete and min_t_calib > 0.0) else 0.0
+    if not calib_complete or mixed_calib <= 0.0:
+        calib_source = "unavailable"
+    elif used_scaled_est and used_measured_fp8:
+        calib_source = "mixed_measured_and_scaled"
+    elif used_scaled_est:
+        calib_source = "efficiency_scaled"
+    else:
+        calib_source = "measured"
+
+    return {
+        "mixed_peak_tflops": round(mixed_peak, 2),
+        "mixed_calib_tflops": round(mixed_calib, 2),
+        "mixed_calib_source": calib_source,
+        "flops_share_pct": {k: round(100.0 * v / total_f, 1) for k, v in active.items()},
+        "bucket_peak_tflops": bucket_peaks,
+        "bucket_calib_tflops": bucket_calibs,
+    }
 
 
 def _align_up(val: int, align: int) -> int:
@@ -323,11 +448,35 @@ def estimate_model_flops_per_step(
     mlp_fc1_recompute_trunk_count: int = 0,
     mlp_fc1_recompute_mtp: bool = False,
     grad_accum: int = 1,
+    effective_precision: str = "bf16",
+    fp8_scope: str = "mlp_mla_kda_qkv_o",
+    fp8_include_mtp: bool = False,
+    mla_qkv_a_precision: str = "bf16",
+    gdn2_bw_precision: str = "fp8",
+    gdn2_decay_precision: str = "bf16",
+    gdn2_out_gate_precision: str = "bf16",
+    gdn2_fgbw_down_precision: str = "bf16",
+    sm120_fp8_gemm_scope: str = "0",
+    sm120_fp8_gemm_mode: str = "p8_k256",
+    mla_sm120_fp8_scope: str = "0",
+    mla_sm120_fp8_accum: str = "f16_safe",
+    ce_fp8_mode: str = "0",
+    sm120_fp8_ce_bwd: bool = False,
+    sm120_fp8_ce_fwd: bool = False,
+    sm120_fp8_ce_fwd_mode: str = "f32_ctrl",
+    umolt_enabled: bool = False,
+    umolt_encoder_layers: int = 0,
+    umolt_num_loops: int = 1,
+    umolt_loop_weights: tuple[float, ...] | list[float] | None = None,
+    umolt_depth_sources: str = "all",
+    umolt_detach_loop_feedback: bool = True,
 ) -> dict[str, Any]:
-    """Analytical FLOPs model per optimizer step (separating useful 3x from recompute +1x)."""
+    """Analytical FLOPs model per optimizer step (separating useful 3x from recompute +1x,
+    and bucketing exact FLOPs by execution precision for mixed-precision MFU/HFU)."""
     # Count layer split matching is_kimi_kda_layer: (i + 1) % (ratio + 1) != 0 -> linear, else MLA
     stride = max(1, int(kda_to_mla_ratio) + 1)
-    n_mla = sum(1 for i in range(n_layer) if (i + 1) % stride == 0)
+    mla_layer_idxs = [i for i in range(n_layer) if (i + 1) % stride == 0]
+    n_mla = len(mla_layer_idxs)
     n_lin = n_layer - n_mla
     eff_passes = max(1, int(loop_steps))
     n_tok_chunk = batch_size * seq_len
@@ -339,25 +488,130 @@ def estimate_model_flops_per_step(
     kd = H * Dk
     vd = H * V_lin
 
+    eff_prec = str(effective_precision or "bf16").strip().lower()
+    base_prec = "fp16" if eff_prec == "fp16" else "bf16"
+    is_fp8 = (eff_prec == "fp8")
+    is_nvfp4 = (eff_prec == "nvfp4")
+    scope_l = str(fp8_scope or "mlp_mla_kda_qkv_o").strip().lower()
+    mlp_in_fp8 = is_fp8 and (scope_l in ("mlp", "mlp_mla", "mlp_kda_qkv_o", "mlp_mla_kda_qkv_o", "all_linear"))
+    lin_in_fp8 = is_fp8 and (scope_l in ("kda_qkv_o", "mlp_kda_qkv_o", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear"))
+    mla_in_fp8 = is_fp8 and (scope_l in ("mla_proj", "mlp_mla", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear"))
+    mtp_in_fp8 = is_fp8 and bool(fp8_include_mtp)
+
+    sm120_scope = str(sm120_fp8_gemm_scope or "0").strip().lower()
+    sm120_mode = str(sm120_fp8_gemm_mode or "p8_k256").strip().lower()
+    sm120_gemm_bucket = "fp8_f32" if sm120_mode == "f32_ctrl" else "fp8_f16"
+    mla_sm120_sc = str(mla_sm120_fp8_scope or "0").strip().lower()
+    mla_sm120_acc = str(mla_sm120_fp8_accum or "f16_safe").strip().lower()
+    ce_fp8 = str(ce_fp8_mode or "0").strip().lower()
+    ce_fwd_mode = str(sm120_fp8_ce_fwd_mode or "f32_ctrl").strip().lower()
+
+    useful_by_prec: dict[str, float] = {}
+    recomp_by_prec: dict[str, float] = {}
+
+    def _add_u(bucket: str, val: float) -> None:
+        if val > 0.0:
+            useful_by_prec[bucket] = useful_by_prec.get(bucket, 0.0) + val
+
+    def _add_r(bucket: str, val: float) -> None:
+        if val > 0.0:
+            recomp_by_prec[bucket] = recomp_by_prec.get(bucket, 0.0) + val
+
+    def _add_linear_fb(fwd_fl: float, *, fp8_covered: bool, nvfp4_covered: bool = False) -> None:
+        if fwd_fl <= 0.0:
+            return
+        if nvfp4_covered:
+            _add_u("nvfp4", 3.0 * fwd_fl)
+            return
+        if not fp8_covered:
+            _add_u(base_prec, 3.0 * fwd_fl)
+            return
+        fwd_b = sm120_gemm_bucket if sm120_scope in ("fprop", "fprop_dgrad", "all") else "fp8_f32"
+        dg_b = sm120_gemm_bucket if sm120_scope in ("fprop_dgrad", "all") else "fp8_f32"
+        wg_b = sm120_gemm_bucket if sm120_scope == "all" else "fp8_f32"
+        _add_u(fwd_b, fwd_fl)
+        _add_u(dg_b, fwd_fl)
+        _add_u(wg_b, fwd_fl)
+
+    def _linear_fwd_bucket(*, fp8_covered: bool, nvfp4_covered: bool = False) -> str:
+        if nvfp4_covered:
+            return "nvfp4"
+        if not fp8_covered:
+            return base_prec
+        return sm120_gemm_bucket if sm120_scope in ("fprop", "fprop_dgrad", "all") else "fp8_f32"
+
+    def _add_mla_attn_fb(attn_fwd_fl: float) -> None:
+        if attn_fwd_fl <= 0.0:
+            return
+        # Forward: 1x fwd_fl
+        if is_fp8 and mla_sm120_sc in ("fwd", "all"):
+            _add_u("fp8_f32" if mla_sm120_acc == "f32" else "fp8_f16", attn_fwd_fl)
+        else:
+            _add_u(base_prec, attn_fwd_fl)
+        # Backward: 2x fwd_fl useful (4 matmuls: dP, dQ, dV, dK).
+        # Under mla_sm120_fp8 f16_safe, dP uses FP8-F16 (1/4) while dQ/dV/dK use FP8-F32 (3/4).
+        if is_fp8 and mla_sm120_sc == "all":
+            if mla_sm120_acc == "f32":
+                _add_u("fp8_f32", 2.0 * attn_fwd_fl)
+            else:
+                _add_u("fp8_f16", 0.5 * attn_fwd_fl)
+                _add_u("fp8_f32", 1.5 * attn_fwd_fl)
+        else:
+            _add_u(base_prec, 2.0 * attn_fwd_fl)
+
+    def _add_lm_head_fb(lm_fwd_fl: float) -> None:
+        if lm_fwd_fl <= 0.0:
+            return
+        # Forward (1x)
+        if is_fp8 and sm120_fp8_ce_fwd:
+            _add_u("fp8_f32" if ce_fwd_mode == "f32_ctrl" else "fp8_f16", lm_fwd_fl)
+        elif is_fp8 and ce_fp8 == "full":
+            _add_u("fp8_f32", lm_fwd_fl)
+        else:
+            _add_u(base_prec, lm_fwd_fl)
+        # Backward (2x: dgrad + wgrad)
+        if is_fp8 and sm120_fp8_ce_bwd:
+            _add_u(sm120_gemm_bucket, 2.0 * lm_fwd_fl)
+        elif is_fp8 and ce_fp8 in ("hybrid", "full"):
+            _add_u("fp8_f32", 2.0 * lm_fwd_fl)
+        else:
+            _add_u(base_prec, 2.0 * lm_fwd_fl)
+
     # Forward FLOPs per chunk (1 pass)
-    # 1) Linear attention layer (GDN-2 or KDA)
+    # 1) Linear attention layer (GDN-2 or KDA), split by FP8-covered vs BF16 projections
     if mixer.lower() == "gdn2":
         bw_r = max(0, int(gdn2_bw_rank))
         if bw_r > 0:
-            # in_proj (Q,K,V): 2*kd+vd; f_down/g_down: 2*V_lin; b_down/w_down: 2*bw_r; ups; o_proj
-            lin_proj_params = (
-                D * (2 * kd + vd + 2 * V_lin + 2 * bw_r)
-                + V_lin * (kd + vd)
-                + bw_r * (kd + vd)
-                + vd * D
+            p_qkv_o = D * (2 * kd + vd) + vd * D
+            p_fgbw_down = D * (2 * V_lin + 2 * bw_r)
+            p_bw_up = bw_r * (kd + vd)
+            p_f_up = V_lin * kd
+            p_g_up = V_lin * vd
+            lin_proj_params = p_qkv_o + p_fgbw_down + p_bw_up + p_f_up + p_g_up
+            lin_proj_fp8_params = (
+                (p_qkv_o if lin_in_fp8 else 0)
+                + (p_fgbw_down if (lin_in_fp8 and str(gdn2_fgbw_down_precision).lower() == "fp8") else 0)
+                + (p_bw_up if (lin_in_fp8 and str(gdn2_bw_precision).lower() == "fp8") else 0)
+                + (p_f_up if (lin_in_fp8 and str(gdn2_decay_precision).lower() == "fp8") else 0)
+                + (p_g_up if (lin_in_fp8 and str(gdn2_out_gate_precision).lower() == "fp8") else 0)
             )
+            lin_proj_bf16_params = lin_proj_params - lin_proj_fp8_params
         else:
-            # in_proj: D -> 3*kd + 2*vd + 2*V_lin; f_up: V_lin->kd; g_up: V_lin->vd; o_proj: vd->D
-            lin_proj_params = D * (3 * kd + 2 * vd + 2 * V_lin) + V_lin * (kd + vd) + vd * D
+            p_qkv_o = D * (3 * kd + 2 * vd) + vd * D
+            p_fg = D * (2 * V_lin) + V_lin * (kd + vd)
+            lin_proj_params = p_qkv_o + p_fg
+            lin_proj_fp8_params = p_qkv_o if lin_in_fp8 else 0
+            lin_proj_bf16_params = lin_proj_params - lin_proj_fp8_params
     else:
-        # KDA: q,k,v (3*kd), f_a/f_b, beta, g_a/g_b, o_proj
-        lin_proj_params = D * (3 * kd + 2 * V_lin + H) + V_lin * (kd + vd) + vd * D
+        p_qkv_o = D * (3 * kd) + vd * D
+        p_gate = D * (2 * V_lin + H) + V_lin * (kd + vd)
+        lin_proj_params = p_qkv_o + p_gate
+        lin_proj_fp8_params = p_qkv_o if lin_in_fp8 else 0
+        lin_proj_bf16_params = lin_proj_params - lin_proj_fp8_params
+
     lin_proj_fwd = 2.0 * n_tok_chunk * lin_proj_params
+    lin_proj_fp8_fwd = 2.0 * n_tok_chunk * lin_proj_fp8_params
+    lin_proj_bf16_fwd = 2.0 * n_tok_chunk * lin_proj_bf16_params
     # Chunk recurrence core (BT=64): intra-chunk QK/KV + inter-chunk state matmuls ~ 4*B*T*H*Dk*(Dk + V_lin)
     lin_core_fwd = 4.0 * n_tok_chunk * H * Dk * (Dk + V_lin)
     one_lin_fwd = lin_proj_fwd + lin_core_fwd
@@ -365,13 +619,30 @@ def estimate_model_flops_per_step(
     # 2) MLA layer
     mla_dqk = mla_nope_dim + mla_rope_dim
     eff_mla_gate_dim = H if mla_gate_dim is None else max(0, int(mla_gate_dim))
-    mla_proj_params = (
-        D * (mla_q_rank + mla_kv_rank + mla_rope_dim + eff_mla_gate_dim)
-        + mla_q_rank * (H * mla_dqk)
+    mla_qkv_a_params = D * (mla_q_rank + mla_kv_rank + mla_rope_dim + eff_mla_gate_dim)
+    mla_bo_params = (
+        mla_q_rank * (H * mla_dqk)
         + mla_kv_rank * (H * (mla_nope_dim + mla_v_dim))
         + (H * mla_v_dim) * D
     )
+    mla_proj_params = mla_qkv_a_params + mla_bo_params
+    mla_proj_fp8_params = (
+        (mla_bo_params if mla_in_fp8 else 0)
+        + (mla_qkv_a_params if (mla_in_fp8 and str(mla_qkv_a_precision).lower() == "fp8") else 0)
+    )
+    mla_proj_bf16_params = mla_proj_params - mla_proj_fp8_params
     mla_proj_fwd = 2.0 * n_tok_chunk * mla_proj_params
+    mla_proj_fp8_fwd = 2.0 * n_tok_chunk * mla_proj_fp8_params
+    mla_proj_bf16_fwd = 2.0 * n_tok_chunk * mla_proj_bf16_params
+    # U-MoLT Encoder Memory-KV projection (loop_r >= 1):
+    # kv_mem_a (D -> kv_rank + rope_dim) + kv_mem_b (kv_rank -> H * (nope + v))
+    mla_mem_kv_a_params = D * (mla_kv_rank + mla_rope_dim)
+    mla_mem_kv_b_params = mla_kv_rank * (H * (mla_nope_dim + mla_v_dim))
+    mla_mem_kv_fp8_fwd = 2.0 * n_tok_chunk * (
+        (mla_mem_kv_b_params if mla_in_fp8 else 0)
+        + (mla_mem_kv_a_params if (mla_in_fp8 and str(mla_qkv_a_precision).lower() == "fp8") else 0)
+    )
+    mla_mem_kv_bf16_fwd = 2.0 * n_tok_chunk * (mla_mem_kv_a_params + mla_mem_kv_b_params) - mla_mem_kv_fp8_fwd
     # Causal local attention: 2 * (1/2) * 2 * B * H * T^2 * D_qk = 2 * B * H * T^2 * D_qk (QK^T + PV)
     mla_local_attn_fwd = 2.0 * batch_size * H * (seq_len ** 2) * mla_dqk
     # Remote sparse Landmark attention (for chunks > 0): 4 * B * H * T * (top_m * BLK) * D_qk
@@ -383,52 +654,231 @@ def estimate_model_flops_per_step(
 
     # 4) LM head (+ MTP)
     lm_head_fwd = 2.0 * n_real_chunk * D * vocab_size
+    mtp_eh_fwd = 2.0 * n_real_chunk * (2 * D * D)
     mtp_fwd = 0.0
     if mtp_enabled:
         # 1 MTP block (linear attn + MLP) + eh_proj (2D->D) + MTP lm_head
-        mtp_fwd = one_lin_fwd + one_mlp_fwd + 2.0 * n_real_chunk * (2 * D * D) + lm_head_fwd
+        mtp_fwd = one_lin_fwd + one_mlp_fwd + mtp_eh_fwd + lm_head_fwd
+
+    def _add_one_lin_fb(count: float, *, fp8_ok: bool) -> None:
+        if count <= 0.0:
+            return
+        if fp8_ok:
+            _add_linear_fb(count * lin_proj_fp8_fwd, fp8_covered=True, nvfp4_covered=is_nvfp4)
+            _add_linear_fb(count * lin_proj_bf16_fwd, fp8_covered=False)
+        else:
+            _add_linear_fb(count * lin_proj_fwd, fp8_covered=False, nvfp4_covered=is_nvfp4)
+        _add_u(base_prec, 3.0 * count * lin_core_fwd)
+
+    def _add_one_lin_recomp(count: float, *, fp8_ok: bool) -> None:
+        if count <= 0.0:
+            return
+        if fp8_ok:
+            _add_r(_linear_fwd_bucket(fp8_covered=True, nvfp4_covered=is_nvfp4), count * lin_proj_fp8_fwd)
+            _add_r(base_prec, count * lin_proj_bf16_fwd)
+        else:
+            _add_r(_linear_fwd_bucket(fp8_covered=False, nvfp4_covered=is_nvfp4), count * lin_proj_fwd)
+        _add_r(base_prec, count * lin_core_fwd)
+
+    def _add_one_mlp_fb(count: float, *, fp8_ok: bool) -> None:
+        if count <= 0.0:
+            return
+        _add_linear_fb(count * one_mlp_fwd, fp8_covered=fp8_ok, nvfp4_covered=is_nvfp4)
+
+    def _add_one_mlp_recomp(count: float, *, fp8_ok: bool) -> None:
+        if count <= 0.0:
+            return
+        _add_r(_linear_fwd_bucket(fp8_covered=fp8_ok, nvfp4_covered=is_nvfp4), count * one_mlp_fwd)
+
+    def _add_mtp_fb() -> None:
+        if not mtp_enabled:
+            return
+        _add_one_lin_fb(1.0, fp8_ok=(mtp_in_fp8 and lin_in_fp8))
+        _add_one_mlp_fb(1.0, fp8_ok=(mtp_in_fp8 and mlp_in_fp8))
+        _add_linear_fb(mtp_eh_fwd, fp8_covered=(mtp_in_fp8 and mlp_in_fp8), nvfp4_covered=is_nvfp4)
+        _add_lm_head_fb(lm_head_fwd)
+
+    # Resolve checkpointed layer counts (for recompute FLOPs)
+    if checkpoint_linear_attn:
+        if checkpoint_linear_attn_count is not None:
+            _n_lin_ckpt = max(0, min(n_lin, int(checkpoint_linear_attn_count)))
+        else:
+            _l_stride = max(1, int(checkpoint_linear_attn_stride))
+            _l_off = int(checkpoint_linear_attn_offset) % _l_stride
+            _n_lin_ckpt = sum(1 for _k in range(n_lin) if (_k % _l_stride) == _l_off)
+    else:
+        _n_lin_ckpt = 0
+
+    if checkpoint_fp8_mlp_count is not None:
+        _n_mlp_ckpt = max(0, min(n_layer, int(checkpoint_fp8_mlp_count)))
+    elif checkpoint_mla_mlp:
+        _n_mlp_ckpt = n_mla
+    else:
+        _n_mlp_ckpt = 0
+
+    _n_mlp_fc1_recomp = min(n_layer, int(mlp_fc1_recompute_trunk_count)) if mlp_fc1_recompute_trunk_count > 0 else 0
 
     total_useful_fwd = 0.0
     total_recompute_fwd = 0.0
-    for c_idx in range(logical_chunks):
-        has_remote = (c_idx > 0) and (logical_chunks > 1)
-        prefix_len = min(c_idx * seq_len, max(0, (logical_chunks - 1) * seq_len))
-        # Prefix expansion GEMM on remote chunks: B * NP * kv_rank * H * (nope + v) * 2
-        mla_prefix_expand_fwd = (
-            2.0 * batch_size * prefix_len * mla_kv_rank * H * (mla_nope_dim + mla_v_dim)
-            if has_remote else 0.0
+
+    if umolt_enabled:
+        enc_l = int(umolt_encoder_layers) if int(umolt_encoder_layers) > 0 else (n_layer // 2)
+        dec_l = max(0, n_layer - enc_l)
+        num_loops = max(2, int(umolt_num_loops))
+        weights = (
+            tuple(float(w) for w in umolt_loop_weights)
+            if umolt_loop_weights is not None and len(umolt_loop_weights) == num_loops
+            else tuple(float(i + 1) for i in range(num_loops))
         )
-        chunk_lin = eff_passes * n_lin * one_lin_fwd
-        chunk_mla = eff_passes * n_mla * (
-            one_mla_local_fwd + (mla_remote_attn_fwd + mla_prefix_expand_fwd if has_remote else 0.0)
+        n_enc_mla = sum(1 for i in mla_layer_idxs if i < enc_l)
+        n_enc_lin = enc_l - n_enc_mla
+        n_dec_mla = n_mla - n_enc_mla
+        n_dec_lin = dec_l - n_dec_mla
+        dec_runs = sum(
+            1 for r in range(num_loops)
+            if (weights[r] > 0.0) or ((r == num_loops - 1) and mtp_enabled)
         )
-        chunk_mlp = eff_passes * n_layer * one_mlp_fwd
-        total_useful_fwd += chunk_lin + chunk_mla + chunk_mlp + lm_head_fwd + mtp_fwd
-        if checkpoint_linear_attn:
-            if checkpoint_linear_attn_count is not None:
-                _n_lin_ckpt = max(0, min(n_lin, int(checkpoint_linear_attn_count)))
-            else:
-                _l_stride = max(1, int(checkpoint_linear_attn_stride))
-                _l_off = int(checkpoint_linear_attn_offset) % _l_stride
-                _n_lin_ckpt = sum(1 for _k in range(n_lin) if (_k % _l_stride) == _l_off)
-            total_recompute_fwd += eff_passes * _n_lin_ckpt * one_lin_fwd
-        if checkpoint_fp8_mlp_count is not None:
-            total_recompute_fwd += (
-                eff_passes * max(0, min(n_layer, int(checkpoint_fp8_mlp_count))) * one_mlp_fwd
+        lm_runs = sum(1 for r in range(num_loops) if weights[r] > 0.0)
+        # Under Loop Forcing (detach=True), any loop with zero decoder/loss weight runs Encoder
+        # under torch.no_grad() (1x fwd FLOPs only, zero 2x backward FLOPs).
+        enc_bwd_loops = dec_runs if umolt_detach_loop_feedback else num_loops
+        enc_nograd_loops = max(0, num_loops - enc_bwd_loops)
+        # Effective 3x-equivalent multiplier for encoder passes (1x fwd + 2x bwd for grad loops,
+        # 1x fwd only for no_grad loops -> total_flops = 3 * fwd_equiv).
+        enc_grad_mult = float(enc_bwd_loops) + (float(enc_nograd_loops) / 3.0)
+        dsrc = str(umolt_depth_sources or "all").strip().lower()
+        # MoLA executes EXACTLY 1x O(T^2) sequence attention per MLA layer per loop
+        # (over k_loc on loop 0, or over k_mem on loop >= 1 — NEVER both).
+        # Same-position depth slots execute O(T * L_depth * (D_qk + D_v)) linear-in-T merge!
+        if dsrc == "first":
+            depth_slots_per_loop = n_enc_mla
+            # For loop >= 1, encoder MLA k>=1 sets skip_local_kv=True, replacing kv_a/b with kv_mem_a/b.
+            extra_mem_kv_per_extra_loop = min(1, n_enc_mla)
+        else:
+            # Encoder MLA ordinal k attends to own_kv + k earlier encoder MLA banks => L_depth = k + 1.
+            depth_slots_per_loop = (n_enc_mla * (n_enc_mla + 1)) // 2
+            extra_mem_kv_per_extra_loop = n_enc_mla
+        extra_mem_kv_loops_bwd = sum(
+            1 for r in range(1, num_loops)
+            if (not umolt_detach_loop_feedback) or (weights[r] > 0.0) or ((r == num_loops - 1) and mtp_enabled)
+        )
+        extra_mem_kv_loops_nograd = max(0, (num_loops - 1) - extra_mem_kv_loops_bwd)
+        mem_kv_passes_equiv = (float(extra_mem_kv_loops_bwd) + float(extra_mem_kv_loops_nograd) / 3.0) * extra_mem_kv_per_extra_loop
+        # Proportional recompute counts across backward-active encoder + decoder passes
+        enc_lin_ckpt_frac = (float(_n_lin_ckpt) / max(1, n_lin)) if n_lin > 0 else 0.0
+        eff_lin_ckpt_passes = (enc_bwd_loops * n_enc_lin + dec_runs * n_dec_lin) * enc_lin_ckpt_frac
+        mlp_ckpt_frac = (float(_n_mlp_ckpt) / max(1, n_layer)) if n_layer > 0 else 0.0
+        eff_mlp_ckpt_passes = (enc_bwd_loops * enc_l + dec_runs * dec_l) * mlp_ckpt_frac
+        fc1_recomp_frac = (float(_n_mlp_fc1_recomp) / max(1, n_layer)) if n_layer > 0 else 0.0
+        eff_fc1_recomp_passes = (enc_bwd_loops * enc_l + dec_runs * dec_l) * fc1_recomp_frac
+
+        mla_depth_merge_fwd_per_loop = (
+            2.0 * batch_size * H * seq_len * float(depth_slots_per_loop) * (mla_dqk + mla_v_dim)
+        )
+
+        for c_idx in range(logical_chunks):
+            has_remote = (c_idx > 0) and (logical_chunks > 1)
+            prefix_len = min(c_idx * seq_len, max(0, (logical_chunks - 1) * seq_len))
+            mla_prefix_expand_fwd = (
+                2.0 * batch_size * prefix_len * mla_kv_rank * H * (mla_nope_dim + mla_v_dim)
+                if has_remote else 0.0
             )
-        elif checkpoint_mla_mlp:
-            total_recompute_fwd += eff_passes * n_mla * one_mlp_fwd
-        if mlp_fc1_recompute_trunk_count > 0:
-            total_recompute_fwd += eff_passes * min(n_layer, int(mlp_fc1_recompute_trunk_count)) * 0.5 * one_mlp_fwd
-        if mtp_enabled and mlp_fc1_recompute_mtp:
-            total_recompute_fwd += 0.5 * one_mlp_fwd
+            lin_passes = float(enc_grad_mult * n_enc_lin + dec_runs * n_dec_lin)
+            mla_passes = float(enc_grad_mult * n_enc_mla + dec_runs * n_dec_mla)
+            mlp_passes = float(enc_grad_mult * enc_l + dec_runs * dec_l)
+
+            chunk_lin = lin_passes * one_lin_fwd
+            chunk_mla_proj = mla_passes * mla_proj_fwd + float(mem_kv_passes_equiv) * (mla_mem_kv_fp8_fwd + mla_mem_kv_bf16_fwd)
+            chunk_mla_attn = mla_passes * (mla_local_attn_fwd + (mla_remote_attn_fwd if has_remote else 0.0))
+            chunk_mla_depth_merge = enc_grad_mult * mla_depth_merge_fwd_per_loop
+            chunk_mla_pexp = mla_passes * mla_prefix_expand_fwd if has_remote else 0.0
+            chunk_mlp = mlp_passes * one_mlp_fwd
+            chunk_lm = float(lm_runs) * lm_head_fwd
+
+            total_useful_fwd += (
+                chunk_lin + chunk_mla_proj + chunk_mla_attn + chunk_mla_depth_merge + chunk_mla_pexp + chunk_mlp + chunk_lm + mtp_fwd
+            )
+
+            _add_one_lin_fb(lin_passes, fp8_ok=True)
+            _add_linear_fb(mla_passes * mla_proj_fp8_fwd + float(mem_kv_passes_equiv) * mla_mem_kv_fp8_fwd, fp8_covered=True, nvfp4_covered=is_nvfp4)
+            _add_linear_fb(mla_passes * mla_proj_bf16_fwd + float(mem_kv_passes_equiv) * mla_mem_kv_bf16_fwd, fp8_covered=False)
+            _add_mla_attn_fb(chunk_mla_attn)
+            _add_u(base_prec, 3.0 * chunk_mla_depth_merge)
+            _add_u(base_prec, 3.0 * chunk_mla_pexp)
+            _add_one_mlp_fb(mlp_passes, fp8_ok=mlp_in_fp8)
+            for _ in range(lm_runs):
+                _add_lm_head_fb(lm_head_fwd)
+            _add_mtp_fb()
+
+            if eff_lin_ckpt_passes > 0.0:
+                total_recompute_fwd += eff_lin_ckpt_passes * one_lin_fwd
+                _add_one_lin_recomp(eff_lin_ckpt_passes, fp8_ok=True)
+            if eff_mlp_ckpt_passes > 0.0:
+                total_recompute_fwd += eff_mlp_ckpt_passes * one_mlp_fwd
+                _add_one_mlp_recomp(eff_mlp_ckpt_passes, fp8_ok=mlp_in_fp8)
+            if eff_fc1_recomp_passes > 0.0:
+                total_recompute_fwd += eff_fc1_recomp_passes * 0.5 * one_mlp_fwd
+                _add_one_mlp_recomp(eff_fc1_recomp_passes * 0.5, fp8_ok=mlp_in_fp8)
+            if mtp_enabled and mlp_fc1_recompute_mtp:
+                total_recompute_fwd += 0.5 * one_mlp_fwd
+                _add_one_mlp_recomp(0.5, fp8_ok=(mtp_in_fp8 and mlp_in_fp8))
+    else:
+        for c_idx in range(logical_chunks):
+            has_remote = (c_idx > 0) and (logical_chunks > 1)
+            prefix_len = min(c_idx * seq_len, max(0, (logical_chunks - 1) * seq_len))
+            # Prefix expansion GEMM on remote chunks: B * NP * kv_rank * H * (nope + v) * 2
+            mla_prefix_expand_fwd = (
+                2.0 * batch_size * prefix_len * mla_kv_rank * H * (mla_nope_dim + mla_v_dim)
+                if has_remote else 0.0
+            )
+            lin_passes = float(eff_passes * n_lin)
+            mla_passes = float(eff_passes * n_mla)
+            mlp_passes = float(eff_passes * n_layer)
+            chunk_lin = lin_passes * one_lin_fwd
+            chunk_mla_attn = mla_passes * (mla_local_attn_fwd + (mla_remote_attn_fwd if has_remote else 0.0))
+            chunk_mla_pexp = mla_passes * mla_prefix_expand_fwd if has_remote else 0.0
+            chunk_mla = mla_passes * mla_proj_fwd + chunk_mla_attn + chunk_mla_pexp
+            chunk_mlp = mlp_passes * one_mlp_fwd
+            total_useful_fwd += chunk_lin + chunk_mla + chunk_mlp + lm_head_fwd + mtp_fwd
+
+            _add_one_lin_fb(lin_passes, fp8_ok=True)
+            _add_linear_fb(mla_passes * mla_proj_fp8_fwd, fp8_covered=True, nvfp4_covered=is_nvfp4)
+            _add_linear_fb(mla_passes * mla_proj_bf16_fwd, fp8_covered=False)
+            _add_mla_attn_fb(chunk_mla_attn)
+            _add_u(base_prec, 3.0 * chunk_mla_pexp)
+            _add_one_mlp_fb(mlp_passes, fp8_ok=mlp_in_fp8)
+            _add_lm_head_fb(lm_head_fwd)
+            _add_mtp_fb()
+
+            if _n_lin_ckpt > 0:
+                total_recompute_fwd += eff_passes * _n_lin_ckpt * one_lin_fwd
+                _add_one_lin_recomp(float(eff_passes * _n_lin_ckpt), fp8_ok=True)
+            if _n_mlp_ckpt > 0:
+                total_recompute_fwd += eff_passes * _n_mlp_ckpt * one_mlp_fwd
+                _add_one_mlp_recomp(float(eff_passes * _n_mlp_ckpt), fp8_ok=mlp_in_fp8)
+            if _n_mlp_fc1_recomp > 0:
+                total_recompute_fwd += eff_passes * _n_mlp_fc1_recomp * 0.5 * one_mlp_fwd
+                _add_one_mlp_recomp(float(eff_passes * _n_mlp_fc1_recomp) * 0.5, fp8_ok=mlp_in_fp8)
+            if mtp_enabled and mlp_fc1_recompute_mtp:
+                total_recompute_fwd += 0.5 * one_mlp_fwd
+                _add_one_mlp_recomp(0.5, fp8_ok=(mtp_in_fp8 and mlp_in_fp8))
 
     ga = max(1, int(grad_accum))
     total_useful_fwd *= ga
     total_recompute_fwd *= ga
+    useful_tflops_by_prec = {k: round((v * ga) / 1e12, 4) for k, v in useful_by_prec.items() if v > 0.0}
+    exec_by_prec: dict[str, float] = dict(useful_by_prec)
+    for k, v in recomp_by_prec.items():
+        exec_by_prec[k] = exec_by_prec.get(k, 0.0) + v
+    executed_tflops_by_prec = {k: round((v * ga) / 1e12, 4) for k, v in exec_by_prec.items() if v > 0.0}
     # Standard training FLOPs (MFU convention): 3x forward (1x fwd + 2x bwd)
     useful_total_flops = 3.0 * total_useful_fwd
     executed_total_flops = useful_total_flops + total_recompute_fwd
+    useful_share_pct = {
+        k: round(100.0 * (v * ga) / max(1.0, useful_total_flops), 1)
+        for k, v in useful_by_prec.items()
+        if v > 0.0
+    }
     return {
         "n_linear_layers": n_lin,
         "n_mla_layers": n_mla,
@@ -438,6 +888,9 @@ def estimate_model_flops_per_step(
         "recompute_tflops": round(total_recompute_fwd / 1e12, 4),
         "executed_total_tflops": round(executed_total_flops / 1e12, 4),
         "recompute_overhead_pct": round(100.0 * total_recompute_fwd / max(1.0, useful_total_flops), 1),
+        "useful_tflops_by_precision": useful_tflops_by_prec,
+        "executed_tflops_by_precision": executed_tflops_by_prec,
+        "useful_share_by_precision_pct": useful_share_pct,
     }
 
 
@@ -751,6 +1204,68 @@ def run_hardware_calibration(torch_mod, gpu: GpuSpec, dtype) -> dict[str, Any]:
         med32_ms = _time_cuda_fn(lambda: torch_mod.mm(a32, b32), warmup=4, iters=10)
         calib["gemm_fp32_tf32_tflops"] = round((2.0 * (N ** 3)) / (med32_ms * 1e-3) / 1e12, 1)
         del a32, b32
+
+        # FP8-FP32 (cuBLASLt _scaled_mm) calibration on SM89+ so mixed-precision MFU
+        # has a true empirical FP8 denominator instead of dividing by BF16 GEMM.
+        if gpu.peak_fp8_tflops > 0 and (gpu.cc_major, gpu.cc_minor) >= (8, 9) and hasattr(torch_mod, "_scaled_mm"):
+            try:
+                a8 = torch_mod.randn((N, N), device="cuda", dtype=torch_mod.bfloat16).to(torch_mod.float8_e4m3fn)
+                b8 = torch_mod.randn((N, N), device="cuda", dtype=torch_mod.bfloat16).to(torch_mod.float8_e4m3fn).t()
+                sc = torch_mod.ones((), device="cuda", dtype=torch_mod.float32)
+                med8_ms = _time_cuda_fn(
+                    lambda: torch_mod._scaled_mm(
+                        a8, b8, scale_a=sc, scale_b=sc, out_dtype=torch_mod.bfloat16, use_fast_accum=True
+                    ),
+                    warmup=6,
+                    iters=15,
+                )
+                tf8 = (2.0 * (N ** 3)) / (med8_ms * 1e-3) / 1e12
+                calib["gemm_fp8_f32_4096_ms"] = round(med8_ms, 3)
+                calib["gemm_fp8_f32_tflops"] = round(tf8, 1)
+                calib["gemm_fp8_f32_pct_of_peak"] = round(100.0 * tf8 / max(1e-6, gpu.peak_fp8_tflops), 1)
+                del a8, b8, sc
+            except Exception as exc_fp8:
+                calib["errors"].append(f"gemm_fp8_f32_calib: {exc_fp8!r}")
+
+        # Optional SM120 FP8-FP16-accum calibration when the custom SM120 GEMM extension is ready.
+        if (
+            gpu.peak_fp8_f16_tflops > gpu.peak_fp8_tflops
+            and (gpu.cc_major, gpu.cc_minor) == (12, 0)
+            and os.environ.get("SM120_FP8_GEMM", "0").strip().lower() != "0"
+        ):
+            try:
+                from speed.fp8.sm120_gemm import (
+                    MODE_P8_K256,
+                    TILE_128x128_BK128_S2_TMA,
+                    fp8_sm120_gemm_tn_devscale,
+                )
+
+                a8 = torch_mod.randn((N, N), device="cuda", dtype=torch_mod.bfloat16).clamp(-14.0, 14.0).to(torch_mod.float8_e4m3fn)
+                b8 = torch_mod.randn((N, N), device="cuda", dtype=torch_mod.bfloat16).clamp(-14.0, 14.0).to(torch_mod.float8_e4m3fn)
+                sc = torch_mod.ones((1,), device="cuda", dtype=torch_mod.float32)
+                out8 = torch_mod.empty((N, N), device="cuda", dtype=torch_mod.bfloat16)
+                med8_f16_ms = _time_cuda_fn(
+                    lambda: fp8_sm120_gemm_tn_devscale(
+                        a8,
+                        b8,
+                        sc,
+                        sc,
+                        out=out8,
+                        mode=MODE_P8_K256,
+                        tile=TILE_128x128_BK128_S2_TMA,
+                        out_dtype=torch_mod.bfloat16,
+                    ),
+                    warmup=6,
+                    iters=15,
+                )
+                tf8_f16 = (2.0 * (N ** 3)) / (med8_f16_ms * 1e-3) / 1e12
+                calib["gemm_fp8_f16_4096_ms"] = round(med8_f16_ms, 3)
+                calib["gemm_fp8_f16_tflops"] = round(tf8_f16, 1)
+                calib["gemm_fp8_f16_pct_of_peak"] = round(100.0 * tf8_f16 / max(1e-6, gpu.peak_fp8_f16_tflops), 1)
+                del a8, b8, sc, out8
+            except Exception:
+                pass
+
         _cleanup_cuda(torch_mod)
     except Exception as exc:
         calib["errors"].append(f"gemm_calib: {exc!r}")

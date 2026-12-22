@@ -19,6 +19,7 @@ from .hardware import (
     categorize_kernel_name,
     check_parity,
     classify_roofline,
+    compute_mixed_precision_roofline,
     compute_occupancy,
     estimate_model_flops_per_step,
     inspect_triton_kernels,

@@ -1130,3 +1130,177 @@ def test_cuobjdump_cli_main_end_to_end(
         agc.main(["--so", str(so_cuda), "--max-shared", "gdn2_fwd_h_o_rmsnorm_kernel"])
     with pytest.raises(ValueError, match=">= 0"):
         agc.main(["--so", str(so_cuda), "--max-shared", "gdn2_fwd_h_o_rmsnorm_kernel=-1"])
+
+
+@pytest.mark.cpu
+def test_mixed_precision_gpu_specs_and_harmonic_mfu_denominators() -> None:
+    """Verify FP8 FP32-accum vs FP16-accum GPU ceilings and mixed-precision harmonic MFU math."""
+    rtx5090 = prof._lookup_gpu_spec("NVIDIA GeForce RTX 5090", 12, 0, 170, 32.0)
+    assert rtx5090.peak_bf16_tflops == pytest.approx(209.5)
+    assert rtx5090.peak_fp8_tflops == pytest.approx(419.0)
+    assert rtx5090.peak_fp8_f16_tflops == pytest.approx(838.0)
+    assert rtx5090.peak_nvfp4_tflops == pytest.approx(1676.0)
+
+    rtx4090 = prof._lookup_gpu_spec("NVIDIA GeForce RTX 4090", 8, 9, 128, 24.0)
+    assert rtx4090.peak_bf16_tflops == pytest.approx(165.2)
+    assert rtx4090.peak_fp8_tflops == pytest.approx(330.3)
+    assert rtx4090.peak_fp8_f16_tflops == pytest.approx(660.6)
+
+    pro6000 = prof._lookup_gpu_spec("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 12, 0, 188, 96.0)
+    assert pro6000.peak_bf16_tflops == pytest.approx(252.0)
+    assert pro6000.peak_fp8_tflops == pytest.approx(504.0)
+    assert pro6000.peak_fp8_f16_tflops == pytest.approx(1008.0)
+
+    l40s = _l40s_gpu()
+    assert l40s.peak_fp8_tflops == pytest.approx(724.0)
+    assert l40s.peak_fp8_f16_tflops == pytest.approx(724.0)
+
+    # 1) Pure BF16 ceiling matches exact BF16 peak & BF16 calibration
+    fl_bf16 = prof.estimate_model_flops_per_step(
+        batch_size=1, seq_len=16384, real_seq_len=16128, logical_chunks=2, loop_steps=2,
+        n_layer=16, n_embd=1280, n_head=20, vocab_size=65536, mixer="gdn2",
+        linear_head_dim=64, linear_expand_v=2.0, gdn2_bw_rank=128,
+        effective_precision="bf16",
+    )
+    calib_bf16_only = {"dtype": "bfloat16", "gemm_tflops": 180.2}
+    r_bf16 = prof.compute_mixed_precision_roofline(rtx5090, fl_bf16["useful_tflops_by_precision"], calib=calib_bf16_only)
+    assert r_bf16["mixed_peak_tflops"] == pytest.approx(209.5, rel=1e-3)
+    assert r_bf16["mixed_calib_tflops"] == pytest.approx(180.2, rel=1e-3)
+    assert r_bf16["mixed_calib_source"] == "measured"
+
+    # 2) Pure TE FP8 on RTX 5090 (SM120_FP8_GEMM=0, MLA_SM120_FP8_ATTN=0):
+    #    harmonic ceiling must lie strictly between BF16 (209.5) and FP8-FP32 (419.0), NEVER 838.0!
+    fl_te_fp8 = prof.estimate_model_flops_per_step(
+        batch_size=1, seq_len=16384, real_seq_len=16128, logical_chunks=2, loop_steps=2,
+        n_layer=16, n_embd=1280, n_head=20, vocab_size=65536, mixer="gdn2",
+        linear_head_dim=64, linear_expand_v=2.0, gdn2_bw_rank=128,
+        effective_precision="fp8", fp8_scope="mlp_mla_kda_qkv_o", fp8_include_mtp=True,
+        sm120_fp8_gemm_scope="0", mla_sm120_fp8_scope="0", ce_fp8_mode="hybrid",
+    )
+    assert fl_te_fp8["useful_total_tflops"] == pytest.approx(fl_bf16["useful_total_tflops"], rel=1e-4)
+    assert "fp8_f16" not in fl_te_fp8["useful_tflops_by_precision"]
+    assert fl_te_fp8["useful_tflops_by_precision"].get("bf16", 0.0) > 0.0
+    assert fl_te_fp8["useful_tflops_by_precision"].get("fp8_f32", 0.0) > 0.0
+    r_te = prof.compute_mixed_precision_roofline(rtx5090, fl_te_fp8["useful_tflops_by_precision"], calib=calib_bf16_only)
+    assert 209.5 < r_te["mixed_peak_tflops"] < 419.0
+    # Calibrated denominator must scale with efficiency ratio (~0.86 * mixed_peak), never stay at BF16 180.2 TF
+    assert r_te["mixed_calib_source"] == "efficiency_scaled"
+    assert r_te["mixed_calib_tflops"] == pytest.approx(r_te["mixed_peak_tflops"] * (180.2 / 209.5), rel=1e-2)
+    assert 100.0 * 185.36 / r_te["mixed_calib_tflops"] < 100.0
+
+    # 3) SM120 FP8-FP16-accum enabled (SM120_FP8_GEMM=all, MLA_SM120_FP8_ATTN=all, SM120_FP8_CE=1):
+    #    mixed peak is above FP8-FP32 (419) and strictly below pure FP8-FP16 (838) because
+    #    BF16 core/LM-fwd and FP8-F32 attention dQ/dK/dV remain present.
+    fl_sm120 = prof.estimate_model_flops_per_step(
+        batch_size=1, seq_len=16384, real_seq_len=16128, logical_chunks=2, loop_steps=2,
+        n_layer=32, n_embd=1280, n_head=20, vocab_size=65536, mixer="gdn2",
+        linear_head_dim=64, linear_expand_v=2.0, gdn2_bw_rank=128,
+        effective_precision="fp8", fp8_scope="mlp_mla_kda_qkv_o", fp8_include_mtp=True,
+        sm120_fp8_gemm_scope="all", sm120_fp8_gemm_mode="p8_k256",
+        mla_sm120_fp8_scope="all", mla_sm120_fp8_accum="f16_safe",
+        ce_fp8_mode="hybrid", sm120_fp8_ce_bwd=True,
+    )
+    calib_full = {
+        "dtype": "bfloat16",
+        "gemm_tflops": 178.3,
+        "gemm_fp8_f32_tflops": 360.0,
+        "gemm_fp8_f16_tflops": 700.0,
+    }
+    r_sm120 = prof.compute_mixed_precision_roofline(rtx5090, fl_sm120["useful_tflops_by_precision"], calib=calib_full)
+    assert 419.0 < r_sm120["mixed_peak_tflops"] < 838.0
+    assert r_sm120["mixed_calib_source"] == "measured"
+    assert 350.0 < r_sm120["mixed_calib_tflops"] < 700.0
+
+    # 4) U-MoLT-CT1 FLOPs accounting:
+    #    - Must NOT overcount O(T^2) attention by depth_slots (depth merge is O(T * L_depth * D), not O(T^2))!
+    #    - Must respond truthfully to zero-skip weights (0,1) vs (1,2) under detach=True.
+    fl_legacy_16k = prof.estimate_model_flops_per_step(
+        batch_size=1, seq_len=16384, real_seq_len=16128, logical_chunks=2, loop_steps=2,
+        n_layer=32, n_embd=1280, n_head=20, vocab_size=65536, mixer="gdn2",
+        linear_head_dim=64, linear_expand_v=2.0, gdn2_bw_rank=128,
+        effective_precision="fp8", sm120_fp8_gemm_scope="all", mla_sm120_fp8_scope="all",
+        ce_fp8_mode="hybrid", sm120_fp8_ce_bwd=True, grad_accum=2,
+    )
+    fl_umolt_16k = prof.estimate_model_flops_per_step(
+        batch_size=1, seq_len=16384, real_seq_len=16128, logical_chunks=2, loop_steps=1,
+        n_layer=32, n_embd=1280, n_head=20, vocab_size=65536, mixer="gdn2",
+        linear_head_dim=64, linear_expand_v=2.0, gdn2_bw_rank=128,
+        effective_precision="fp8", sm120_fp8_gemm_scope="all", mla_sm120_fp8_scope="all",
+        ce_fp8_mode="hybrid", sm120_fp8_ce_bwd=True, grad_accum=2,
+        umolt_enabled=True, umolt_encoder_layers=16, umolt_num_loops=2,
+        umolt_loop_weights=(1.0, 2.0), umolt_depth_sources="all", umolt_detach_loop_feedback=True,
+    )
+    # Extra FLOPs over Legacy Loop-2 is ONLY +1 LM-head pass (~32.5 TF) + kv_mem_a/b (~4.2 TF) + O(T*L) depth merge (<0.1 TF),
+    # i.e. ~4-5% above Legacy (~802 -> ~839 TF), NEVER +20% (+166 TF fake O(T^2) inflation).
+    ratio_umolt_legacy = fl_umolt_16k["useful_total_tflops"] / fl_legacy_16k["useful_total_tflops"]
+    assert 1.03 < ratio_umolt_legacy < 1.07
+
+    fl_umolt_12 = prof.estimate_model_flops_per_step(
+        batch_size=1, seq_len=4096, real_seq_len=4032, logical_chunks=1, loop_steps=1,
+        n_layer=32, n_embd=2048, n_head=32, vocab_size=65536, mixer="gdn2",
+        linear_head_dim=64, linear_expand_v=2.0, gdn2_bw_rank=128,
+        effective_precision="fp8", umolt_enabled=True, umolt_encoder_layers=16,
+        umolt_num_loops=2, umolt_loop_weights=(1.0, 2.0), umolt_depth_sources="all",
+    )
+    fl_umolt_01 = prof.estimate_model_flops_per_step(
+        batch_size=1, seq_len=4096, real_seq_len=4032, logical_chunks=1, loop_steps=1,
+        n_layer=32, n_embd=2048, n_head=32, vocab_size=65536, mixer="gdn2",
+        linear_head_dim=64, linear_expand_v=2.0, gdn2_bw_rank=128,
+        effective_precision="fp8", umolt_enabled=True, umolt_encoder_layers=16,
+        umolt_num_loops=2, umolt_loop_weights=(0.0, 1.0), umolt_depth_sources="all",
+    )
+    assert fl_umolt_01["useful_total_tflops"] < fl_umolt_12["useful_total_tflops"]
+
+    # 5) Regression guard: e2e.py must normalize gradients by exact total_valid in clip_and_scale_gradients
+    e2e_src = (REPO_ROOT / "scripts" / "bench" / "e2e.py").read_text(encoding="utf-8")
+    assert "grad_denom=max(1, total_valid)" in e2e_src
+    assert "grad_denom=1," not in e2e_src
+
+
+@pytest.mark.cpu
+def test_umolt_e2e_config_builder_with_unset_loop_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _build_e2e_config succeeds under UMOLT_ENABLED=1 even when LOOP_STEPS is unset."""
+    monkeypatch.delenv("LOOP_STEPS", raising=False)
+    monkeypatch.setenv("UMOLT_ENABLED", "1")
+    monkeypatch.setenv("UMOLT_ENCODER_LAYERS", "16")
+    monkeypatch.setenv("UMOLT_NUM_LOOPS", "2")
+    monkeypatch.setenv("UMOLT_LOOP_LOSS_WEIGHTS", "1,2")
+    monkeypatch.setenv("UMOLT_DETACH_LOOP_FEEDBACK", "1")
+    monkeypatch.setenv("UMOLT_DEPTH_SOURCES", "all")
+
+    rtx5090 = prof._lookup_gpu_spec("NVIDIA GeForce RTX 5090", 12, 0, 170, 31.4)
+    for d_model, n_head, seq_len, chunks, bsz in (
+        (1280, 20, 16384, 2, 1),
+        (2048, 32, 4096, 1, 2),
+    ):
+        cfg, meta = prof._build_e2e_config(
+            gpu=rtx5090,
+            mixer="gdn2",
+            n_layer=32,
+            n_embd=d_model,
+            n_head=n_head,
+            batch_size=bsz,
+            seq_len=seq_len,
+            logical_chunks=chunks,
+            loop_steps=1,
+            checkpoint_mode="auto",
+            precision="fp8",
+            mtp_enabled=True,
+            block_size=64,
+            block_top_m=32,
+            hisa_top_k=0,
+            route_tile=64,
+            gdn2_fuse_in_norm=False,
+            use_te=True,
+            use_flash=False,
+            use_cutce=False,
+            use_liger=False,
+            muon_offload_cpu=True,
+        )
+        assert cfg.umolt_enabled is True
+        assert cfg.loop_steps == 1
+        assert cfg.umolt_encoder_layers == 16
+        assert cfg.umolt_num_loops == 2
+        assert cfg.hisa_enabled is (chunks > 1)
+        assert meta["effective_precision"] == "fp8"
+        assert os.environ.get("LOOP_STEPS") == "1"

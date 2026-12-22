@@ -29,6 +29,7 @@ from .hardware import (
     _cleanup_cuda,
     _gpu_peak_tflops_for_dtype,
     categorize_kernel_name,
+    compute_mixed_precision_roofline,
     estimate_model_flops_per_step,
     merge_intervals,
 )
@@ -239,6 +240,9 @@ def _build_e2e_config(
     muon_offload_cpu: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Construct a valid GPTConfig instance adapted cleanly to the active GPU."""
+    if os.environ.get("UMOLT_ENABLED", "0").strip() == "1" and int(loop_steps) <= 1:
+        os.environ["LOOP_STEPS"] = "1"
+    os.environ.setdefault("N_LAYER", str(int(n_layer)))
     from speed.landmark.training import LandmarkTrainingGeometry
     from speed.logical_context import LogicalContextGeometry
     from speed.model.config import GPTConfig
@@ -271,7 +275,34 @@ def _build_e2e_config(
     cfg.n_layer = int(n_layer)
     cfg.n_head = int(n_head)
     cfg.n_embd = int(n_embd)
-    cfg.loop_steps = int(loop_steps)
+    # U-MoLT-CT1 env controls (matching speed/model/config.py)
+    _umolt_on = os.environ.get("UMOLT_ENABLED", "0").strip() == "1"
+    cfg.umolt_enabled = _umolt_on
+    if _umolt_on:
+        _enc_raw = int(os.environ.get("UMOLT_ENCODER_LAYERS", "0") or "0")
+        cfg.umolt_encoder_layers = _enc_raw if _enc_raw > 0 else (cfg.n_layer // 2)
+        if not (1 <= cfg.umolt_encoder_layers < cfg.n_layer):
+            raise ValueError(
+                f"UMOLT_ENCODER_LAYERS={cfg.umolt_encoder_layers} must satisfy 1 <= L_E < n_layer={cfg.n_layer}"
+            )
+        _num_loops_raw = os.environ.get("UMOLT_NUM_LOOPS", "").strip()
+        cfg.umolt_num_loops = int(_num_loops_raw) if _num_loops_raw else max(2, int(loop_steps))
+        if cfg.umolt_num_loops < 2:
+            raise ValueError(f"UMOLT_NUM_LOOPS must be >= 2 when UMOLT_ENABLED=1, got {cfg.umolt_num_loops}")
+        _w_raw = os.environ.get("UMOLT_LOOP_LOSS_WEIGHTS", "1,2").strip()
+        _w_vals = tuple(float(tok.strip()) for tok in _w_raw.split(",") if tok.strip())
+        if len(_w_vals) != cfg.umolt_num_loops or any(w < 0.0 for w in _w_vals) or sum(_w_vals) <= 0.0:
+            raise ValueError(
+                f"UMOLT_LOOP_LOSS_WEIGHTS={_w_raw!r} must have {cfg.umolt_num_loops} non-negative weights with sum > 0"
+            )
+        cfg.umolt_loop_loss_weights = _w_vals
+        cfg.umolt_detach_loop_feedback = os.environ.get("UMOLT_DETACH_LOOP_FEEDBACK", "1").strip() == "1"
+        cfg.umolt_qk_norm = os.environ.get("UMOLT_QK_NORM", "1").strip() == "1"
+        cfg.umolt_depth_sources = os.environ.get("UMOLT_DEPTH_SOURCES", "all").strip().lower()
+        cfg.umolt_decoder_gdn2_mode = os.environ.get("UMOLT_DECODER_GDN2_MODE", "ct1").strip().lower()
+        cfg.loop_steps = 1
+    else:
+        cfg.loop_steps = int(loop_steps)
     cfg.dropout = 0.0
     cfg.bias = False
     cfg.tie_embeddings = True
@@ -309,7 +340,7 @@ def _build_e2e_config(
     )
     cfg.training_real_context_size = int(lm_geom.real_length)
     cfg.landmark_num_blocks = int(lm_geom.num_blocks)
-    cfg.hisa_enabled = True
+    cfg.hisa_enabled = bool(int(logical_chunks) > 1 and int(block_top_m) > 0)
     cfg.hisa_block_top_m = int(block_top_m)
     cfg.hisa_token_top_k = int(hisa_top_k)
     cfg.landmark_remote_top_m = int(block_top_m)
@@ -471,6 +502,22 @@ def _build_e2e_config(
             )
             else 0
         )
+        _planner_loop_steps = (
+            (1 if cfg.umolt_detach_loop_feedback else max(1, int(cfg.umolt_num_loops)))
+            if cfg.umolt_enabled
+            else cfg.loop_steps
+        )
+        import inspect as _inspect
+
+        _plan_params = _inspect.signature(plan_fine_grained_recompute_schedule).parameters
+        _umolt_plan_kw: dict[str, Any] = {}
+        if "umolt_enabled" in _plan_params:
+            _umolt_plan_kw = {
+                "umolt_enabled": bool(cfg.umolt_enabled),
+                "umolt_num_loops": int(getattr(cfg, "umolt_num_loops", 2)),
+                "umolt_detach_loop_feedback": bool(getattr(cfg, "umolt_detach_loop_feedback", True)),
+                "umolt_encoder_layers": int(getattr(cfg, "umolt_encoder_layers", cfg.n_layer // 2)),
+            }
         plan = plan_fine_grained_recompute_schedule(
             kda_mixer=mixer,
             sm120_fp4_enabled=(eff_prec == "nvfp4"),
@@ -482,7 +529,7 @@ def _build_e2e_config(
             batch_size=batch_size,
             seq_len=seq_len,
             logical_chunks=cfg.logical_context_chunks,
-            loop_steps=cfg.loop_steps,
+            loop_steps=_planner_loop_steps,
             mtp_enabled=bool(mtp_enabled),
             total_vram_bytes=int(gpu.vram_gib * (1 << 30)),
             budget_frac=_budget_frac,
@@ -502,9 +549,10 @@ def _build_e2e_config(
             fp8_mlp_compress_act=_eff_fp8_mlp_compress,
             extra_ce_scratch_b=_eff_ce_extra_b,
             gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
-            mla_fp8_slim_act=_eff_mla_fp8_slim_act,
+            mla_fp8_slim_act=(False if cfg.umolt_enabled else _eff_mla_fp8_slim_act),
             fp8_mlp_checkpoint=_fp8_mlp_ckpt_env,
             sm120_fp8_mlp_epilogue=(os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "1"),
+            **_umolt_plan_kw,
         )
         outer_ords = plan["gdn2_outer_ckpt_ordinals"]
         cfg.gdn2_outer_ckpt_ordinals = outer_ords if outer_ords else None
@@ -585,6 +633,12 @@ def _build_e2e_config(
         "kda_block_checkpoint_stride": cfg.kda_block_checkpoint_stride,
         "mtp_checkpoint_block": cfg.mtp_checkpoint_block,
         "recompute_plan": cfg.recompute_plan_summary,
+        "umolt_enabled": bool(cfg.umolt_enabled),
+        "umolt_encoder_layers": int(getattr(cfg, "umolt_encoder_layers", 0)) if cfg.umolt_enabled else 0,
+        "umolt_num_loops": int(getattr(cfg, "umolt_num_loops", 1)) if cfg.umolt_enabled else 1,
+        "umolt_loop_loss_weights": list(getattr(cfg, "umolt_loop_loss_weights", ())) if cfg.umolt_enabled else [],
+        "umolt_detach_loop_feedback": bool(getattr(cfg, "umolt_detach_loop_feedback", True)) if cfg.umolt_enabled else False,
+        "umolt_depth_sources": str(getattr(cfg, "umolt_depth_sources", "all")) if cfg.umolt_enabled else "",
     }
     return cfg, meta
 
@@ -1066,6 +1120,10 @@ def run_e2e_anatomy(
         os.environ.setdefault("GDN2_INTRACARD_CP_PARTITIONS", "auto")
         os.environ.setdefault("GDN2_INTRACARD_CP_REUSE_REPLAY", "1")
 
+    if os.environ.get("UMOLT_ENABLED", "0").strip() == "1" and int(loop_steps) <= 1:
+        os.environ["LOOP_STEPS"] = "1"
+    os.environ.setdefault("N_LAYER", str(int(e2e_layers)))
+
     try:
         from speed.loss.linear_ce import (
             compute_lm_loss_eager,
@@ -1124,7 +1182,22 @@ def run_e2e_anatomy(
             "real_seq_len": cfg.training_real_context_size,
             "logical_chunks": cfg.logical_context_chunks,
             "loop_steps": cfg.loop_steps,
-            "effective_layers": int(cfg.n_layer) * max(1, int(cfg.loop_steps)),
+            "umolt_enabled": bool(cfg.umolt_enabled),
+            "umolt_encoder_layers": int(getattr(cfg, "umolt_encoder_layers", 0)),
+            "umolt_num_loops": int(getattr(cfg, "umolt_num_loops", 1)),
+            "umolt_detach_loop_feedback": bool(getattr(cfg, "umolt_detach_loop_feedback", True)),
+            "umolt_loop_loss_weights": list(getattr(cfg, "umolt_loop_loss_weights", ())),
+            "effective_layers": (
+                int(cfg.umolt_encoder_layers) * int(cfg.umolt_num_loops)
+                + (int(cfg.n_layer) - int(cfg.umolt_encoder_layers))
+                * sum(
+                    1
+                    for r, w in enumerate(cfg.umolt_loop_loss_weights)
+                    if (float(w) > 0.0) or ((r == int(cfg.umolt_num_loops) - 1) and bool(cfg.mtp_enabled))
+                )
+                if cfg.umolt_enabled
+                else int(cfg.n_layer) * max(1, int(cfg.loop_steps))
+            ),
             "mtp_enabled": cfg.mtp_enabled,
             "fp8_format": getattr(cfg, "fp8_format", "hybrid"),
             "fp8_margin": int(getattr(cfg, "fp8_margin", 0)),
@@ -1294,7 +1367,7 @@ def run_e2e_anatomy(
             except Exception:
                 liger_flce_loss = None
 
-        # Compute analytical FLOPs model
+        # Compute analytical FLOPs model (bucketed by actual execution precision for mixed-precision MFU/HFU)
         from speed.mla import compute_sdpa_output_gate_dim
 
         _mla_gate_dim = compute_sdpa_output_gate_dim(
@@ -1304,6 +1377,48 @@ def run_e2e_anatomy(
             int(cfg.n_head),
             int(cfg.mla_v_head_dim),
         )
+        _is_sm120 = (gpu.cc_major, gpu.cc_minor) == (12, 0)
+        _eff_sm120_gemm_scope = (
+            os.environ.get("SM120_FP8_GEMM", "0").strip().lower()
+            if (cfg.fp8_enabled and _is_sm120)
+            else "0"
+        )
+        _eff_sm120_gemm_mode = os.environ.get("SM120_FP8_GEMM_MODE", "p8_k256").strip().lower()
+        _eff_mla_sm120_scope = "0"
+        _eff_mla_sm120_accum = "f16_safe"
+        if cfg.fp8_enabled and _is_sm120:
+            try:
+                from speed.mla.sm120_fp8_attn import parse_mla_sm120_fp8_attn_env
+
+                _mla_env = parse_mla_sm120_fp8_attn_env()
+                _eff_mla_sm120_scope = _mla_env.scope
+                _eff_mla_sm120_accum = _mla_env.accum
+            except Exception:
+                pass
+        _eff_ce_fp8_mode = "0"
+        if cfg.loss_backend == "fused_chunked":
+            try:
+                from speed.loss.ce_fp8 import resolve_fp8_ce_mode
+
+                _eff_ce_fp8_mode = resolve_fp8_ce_mode(None, fp8_runtime_active=bool(cfg.fp8_enabled))
+            except Exception:
+                _eff_ce_fp8_mode = "hybrid" if cfg.fp8_enabled else "0"
+        _eff_sm120_ce_bwd = bool(
+            cfg.fp8_enabled
+            and _is_sm120
+            and cfg.loss_backend == "fused_chunked"
+            and _eff_ce_fp8_mode == "hybrid"
+            and os.environ.get("SM120_FP8_CE", "0").strip() == "1"
+        )
+        _eff_sm120_ce_fwd = bool(
+            cfg.fp8_enabled
+            and _is_sm120
+            and cfg.loss_backend == "fused_chunked"
+            and _eff_ce_fp8_mode != "full"
+            and os.environ.get("SM120_FP8_CE_FWD", "0").strip() == "1"
+        )
+        _eff_sm120_ce_fwd_mode = os.environ.get("SM120_FP8_CE_FWD_MODE", "f32_ctrl").strip().lower()
+
         flops_info = estimate_model_flops_per_step(
             batch_size=batch_size,
             seq_len=cfg.block_size,
@@ -1363,6 +1478,28 @@ def run_e2e_anatomy(
                 int(idx) >= int(cfg.n_layer) for idx in (getattr(cfg, "mlp_recompute_fc1_blocks", None) or ())
             ),
             grad_accum=grad_accum,
+            effective_precision=cfg_meta["effective_precision"],
+            fp8_scope=cfg.fp8_scope,
+            fp8_include_mtp=bool(cfg.fp8_include_mtp),
+            mla_qkv_a_precision=cfg.mla_qkv_a_precision,
+            gdn2_bw_precision=cfg.gdn2_bw_precision,
+            gdn2_decay_precision=cfg.gdn2_decay_precision,
+            gdn2_out_gate_precision=cfg.gdn2_out_gate_precision,
+            gdn2_fgbw_down_precision=cfg.gdn2_fgbw_down_precision,
+            sm120_fp8_gemm_scope=_eff_sm120_gemm_scope,
+            sm120_fp8_gemm_mode=_eff_sm120_gemm_mode,
+            mla_sm120_fp8_scope=_eff_mla_sm120_scope,
+            mla_sm120_fp8_accum=_eff_mla_sm120_accum,
+            ce_fp8_mode=_eff_ce_fp8_mode,
+            sm120_fp8_ce_bwd=_eff_sm120_ce_bwd,
+            sm120_fp8_ce_fwd=_eff_sm120_ce_fwd,
+            sm120_fp8_ce_fwd_mode=_eff_sm120_ce_fwd_mode,
+            umolt_enabled=bool(cfg.umolt_enabled),
+            umolt_encoder_layers=int(getattr(cfg, "umolt_encoder_layers", 0)),
+            umolt_num_loops=int(getattr(cfg, "umolt_num_loops", 1)),
+            umolt_loop_weights=getattr(cfg, "umolt_loop_loss_weights", None),
+            umolt_depth_sources=str(getattr(cfg, "umolt_depth_sources", "all")),
+            umolt_detach_loop_feedback=bool(getattr(cfg, "umolt_detach_loop_feedback", True)),
         )
         res["flops_model"] = flops_info
 
@@ -1415,80 +1552,251 @@ def run_e2e_anatomy(
                         state_flags["in_backward"] = False
 
                     is_first = (_ga_idx == 0 and c_idx == 0)
-                    t_fwd = _mark("trunk_fwd_total")
-                    with fp8_ctx_factory():
-                        if use_logical:
-                            hidden, logical_state = model.forward_logical_chunk(
-                                x_dev, state=logical_state, is_first_microbatch=is_first
-                            )
-                        else:
-                            hidden = model.forward(x_dev, is_first_microbatch=is_first)
-                    _end(t_fwd)
+                    total_valid += chunk_valid
+                    chunk_weight = float(chunk_valid)
 
-                    # MTP + Loss (matching train.py fused main+MTP CutCE when available)
-                    mtp_hidden = None
-                    mtp_targets = None
-                    mtp_valid = None
-                    if cfg.mtp_enabled and getattr(model, "mtp_modules", None):
-                        t_mtp = _mark("mtp_fwd")
+                    if cfg.umolt_enabled:
+                        from speed.fp8.runtime import set_te_first_microbatch, set_te_is_first_fp8_module
+
+                        set_te_first_microbatch(is_first)
+                        umolt_num_loops = int(cfg.umolt_num_loops)
+                        umolt_w_raw = tuple(float(w) for w in cfg.umolt_loop_loss_weights)
+                        umolt_w_sum = sum(umolt_w_raw)
+                        umolt_norm_weights = [w / umolt_w_sum for w in umolt_w_raw]
+                        umolt_detach_fb = bool(cfg.umolt_detach_loop_feedback)
+                        mtp_active = bool(cfg.mtp_enabled and getattr(model, "mtp_modules", None))
+                        mtp_w = float(cfg.mtp_loss_weight)
+
+                        if c_idx == 0 or logical_state is None:
+                            logical_state = [None] * umolt_num_loops
+                        prev_z = None
+                        joint_loss_tensor = None
+                        deferred_final_bwd_loss = None
+                        loop_run_dec = [
+                            (umolt_norm_weights[r] > 0.0) or ((r == umolt_num_loops - 1) and mtp_active)
+                            for r in range(umolt_num_loops)
+                        ]
+                        first_dec_loop = next((r for r, run_d in enumerate(loop_run_dec) if run_d), -1)
+                        last_bwd_loop = max((r for r, run_d in enumerate(loop_run_dec) if run_d), default=-1)
+
                         with fp8_ctx_factory():
-                            mtp_hidden, mtp_targets, mtp_valid = model.compute_mtp_dense_targets(
-                                x_dev, hidden, y_dev, ignore_index=-1, bos_token_id=bos_token_id
-                            )
-                        _end(t_mtp)
+                            for loop_r in range(umolt_num_loops):
+                                is_final_loop = (loop_r == umolt_num_loops - 1)
+                                w_r = umolt_norm_weights[loop_r]
+                                run_dec_r = loop_run_dec[loop_r]
+                                if umolt_detach_fb:
+                                    set_te_is_first_fp8_module(loop_r == last_bwd_loop)
+                                skip_bwd_detached = umolt_detach_fb and (not run_dec_r)
+                                grad_ctx = torch_mod.no_grad() if skip_bwd_detached else torch_mod.enable_grad()
+                                with grad_ctx:
+                                    t_fwd = _mark("trunk_fwd_total")
+                                    hidden_r, z_curr, next_ls = model.forward_umolt_loop(
+                                        x_dev,
+                                        loop_idx=loop_r,
+                                        prev_z=prev_z,
+                                        loop_state=(logical_state[loop_r] if cfg.logical_context_chunks > 1 else None),
+                                        chunks_seen=(c_idx if cfg.logical_context_chunks > 1 else 0),
+                                        total_chunks=cfg.logical_context_chunks,
+                                        is_first_microbatch=is_first,
+                                        run_decoder=run_dec_r,
+                                        is_first_decoder_pass=(loop_r == first_dec_loop),
+                                        cache_tok_emb_for_mtp=(is_final_loop and mtp_active),
+                                    )
+                                    logical_state[loop_r] = (
+                                        next_ls if cfg.logical_context_chunks > 1 else None
+                                    )
+                                    _end(t_fwd)
 
-                    t_loss = _mark("loss_ce_fwd")
-                    if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0 and cfg.loss_backend in ("cut", "fused_chunked"):
-                        loss, main_loss, mtp_loss = compute_main_mtp_cutce_eager(
-                            model,
-                            hidden,
-                            y_dev,
-                            mtp_hidden,
-                            mtp_targets,
-                            loss_backend=cfg.loss_backend,
-                            ignore_index=-1,
-                            sanity_max=cfg.loss_sanity_max,
-                            mtp_loss_weight=float(cfg.mtp_loss_weight),
-                        )
+                                    if not run_dec_r:
+                                        model._mtp_cached_tok_emb = None
+                                        loop_loss = None
+                                    else:
+                                        assert hidden_r is not None
+                                        if not (is_final_loop and mtp_active):
+                                            model._mtp_cached_tok_emb = None
+                                        if (
+                                            is_final_loop
+                                            and mtp_active
+                                            and w_r > 0.0
+                                            and cfg.loss_backend in ("cut", "fused_chunked")
+                                        ):
+                                            t_mtp = _mark("mtp_fwd")
+                                            mtp_hidden, mtp_targets, _ = model.compute_mtp_dense_targets(
+                                                x_dev, hidden_r, y_dev, ignore_index=-1, bos_token_id=bos_token_id
+                                            )
+                                            _end(t_mtp)
+                                            t_loss = _mark("loss_ce_fwd")
+                                            combined_l, _, _ = compute_main_mtp_cutce_eager(
+                                                model,
+                                                hidden_r,
+                                                y_dev,
+                                                mtp_hidden,
+                                                mtp_targets,
+                                                loss_backend=cfg.loss_backend,
+                                                ignore_index=-1,
+                                                sanity_max=cfg.loss_sanity_max,
+                                                mtp_loss_weight=(mtp_w / w_r),
+                                            )
+                                            loop_loss = w_r * combined_l
+                                            _end(t_loss)
+                                        else:
+                                            t_loss = _mark("loss_ce_fwd")
+                                            loop_main = (
+                                                compute_lm_loss_eager(
+                                                    model,
+                                                    hidden_r,
+                                                    y_dev,
+                                                    loss_backend=cfg.loss_backend,
+                                                    liger_flce_loss=liger_flce_loss,
+                                                    ignore_index=-1,
+                                                    sanity_max=cfg.loss_sanity_max,
+                                                )
+                                                if w_r > 0.0
+                                                else hidden_r.new_zeros(())
+                                            )
+                                            _end(t_loss)
+                                            loop_mtp = hidden_r.new_zeros(())
+                                            if is_final_loop and mtp_active:
+                                                t_mtp = _mark("mtp_fwd")
+                                                mtp_hidden, mtp_targets, mtp_valid = model.compute_mtp_dense_targets(
+                                                    x_dev, hidden_r, y_dev, ignore_index=-1, bos_token_id=bos_token_id
+                                                )
+                                                _end(t_mtp)
+                                                if mtp_targets.numel() > 0:
+                                                    t_loss2 = _mark("loss_ce_fwd")
+                                                    mtp_loss_sum = compute_lm_loss_eager(
+                                                        model,
+                                                        mtp_hidden,
+                                                        mtp_targets,
+                                                        loss_backend=cfg.loss_backend,
+                                                        liger_flce_loss=liger_flce_loss,
+                                                        ignore_index=-1,
+                                                        sanity_max=cfg.loss_sanity_max,
+                                                        reduction="sum",
+                                                    )
+                                                    loop_mtp = mtp_loss_sum / mtp_valid.clamp_min(1).to(mtp_loss_sum.dtype)
+                                                    _end(t_loss2)
+                                            loop_loss = (
+                                                (w_r * loop_main if w_r > 0.0 else hidden_r.new_zeros(()))
+                                                + ((mtp_w * loop_mtp) if is_final_loop else 0.0)
+                                            )
+
+                                if umolt_detach_fb:
+                                    prev_z = z_curr.detach()
+                                    del hidden_r, z_curr
+                                    if loop_loss is not None:
+                                        if loop_r == last_bwd_loop:
+                                            deferred_final_bwd_loss = loop_loss * chunk_weight
+                                        else:
+                                            if state_flags is not None:
+                                                state_flags["in_backward"] = True
+                                            t_bwd = _mark("trunk_bwd_total")
+                                            (loop_loss * chunk_weight).backward()
+                                            _end(t_bwd)
+                                            if state_flags is not None:
+                                                state_flags["in_backward"] = False
+                                        del loop_loss
+                                else:
+                                    prev_z = z_curr
+                                    if loop_loss is not None:
+                                        joint_loss_tensor = (
+                                            loop_loss if joint_loss_tensor is None else (joint_loss_tensor + loop_loss)
+                                        )
+
+                        if umolt_detach_fb:
+                            if deferred_final_bwd_loss is not None:
+                                if state_flags is not None:
+                                    state_flags["in_backward"] = True
+                                t_bwd = _mark("trunk_bwd_total")
+                                deferred_final_bwd_loss.backward()
+                                _end(t_bwd)
+                                if state_flags is not None:
+                                    state_flags["in_backward"] = False
+                                del deferred_final_bwd_loss
+                        else:
+                            assert joint_loss_tensor is not None
+                            if state_flags is not None:
+                                state_flags["in_backward"] = True
+                            t_bwd = _mark("trunk_bwd_total")
+                            (joint_loss_tensor * chunk_weight).backward()
+                            _end(t_bwd)
+                            if state_flags is not None:
+                                state_flags["in_backward"] = False
                     else:
-                        main_loss = compute_lm_loss_eager(
-                            model,
-                            hidden,
-                            y_dev,
-                            loss_backend=cfg.loss_backend,
-                            liger_flce_loss=liger_flce_loss,
-                            ignore_index=-1,
-                            sanity_max=cfg.loss_sanity_max,
-                        )
-                        if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0:
-                            mtp_loss_sum = compute_lm_loss_eager(
+                        t_fwd = _mark("trunk_fwd_total")
+                        with fp8_ctx_factory():
+                            if use_logical:
+                                hidden, logical_state = model.forward_logical_chunk(
+                                    x_dev, state=logical_state, is_first_microbatch=is_first
+                                )
+                            else:
+                                hidden = model.forward(x_dev, is_first_microbatch=is_first)
+                        _end(t_fwd)
+
+                        # MTP + Loss (matching train.py fused main+MTP CutCE when available)
+                        mtp_hidden = None
+                        mtp_targets = None
+                        mtp_valid = None
+                        if cfg.mtp_enabled and getattr(model, "mtp_modules", None):
+                            t_mtp = _mark("mtp_fwd")
+                            with fp8_ctx_factory():
+                                mtp_hidden, mtp_targets, mtp_valid = model.compute_mtp_dense_targets(
+                                    x_dev, hidden, y_dev, ignore_index=-1, bos_token_id=bos_token_id
+                                )
+                            _end(t_mtp)
+
+                        t_loss = _mark("loss_ce_fwd")
+                        if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0 and cfg.loss_backend in ("cut", "fused_chunked"):
+                            loss, main_loss, mtp_loss = compute_main_mtp_cutce_eager(
                                 model,
+                                hidden,
+                                y_dev,
                                 mtp_hidden,
                                 mtp_targets,
+                                loss_backend=cfg.loss_backend,
+                                ignore_index=-1,
+                                sanity_max=cfg.loss_sanity_max,
+                                mtp_loss_weight=float(cfg.mtp_loss_weight),
+                            )
+                        else:
+                            main_loss = compute_lm_loss_eager(
+                                model,
+                                hidden,
+                                y_dev,
                                 loss_backend=cfg.loss_backend,
                                 liger_flce_loss=liger_flce_loss,
                                 ignore_index=-1,
                                 sanity_max=cfg.loss_sanity_max,
-                                reduction="sum",
                             )
-                            mtp_loss = mtp_loss_sum / mtp_valid.clamp_min(1).to(mtp_loss_sum.dtype)
-                            loss = main_loss + float(cfg.mtp_loss_weight) * mtp_loss
-                        else:
-                            loss = main_loss
-                    _end(t_loss)
+                            if mtp_hidden is not None and mtp_targets is not None and mtp_targets.numel() > 0:
+                                mtp_loss_sum = compute_lm_loss_eager(
+                                    model,
+                                    mtp_hidden,
+                                    mtp_targets,
+                                    loss_backend=cfg.loss_backend,
+                                    liger_flce_loss=liger_flce_loss,
+                                    ignore_index=-1,
+                                    sanity_max=cfg.loss_sanity_max,
+                                    reduction="sum",
+                                )
+                                mtp_loss = mtp_loss_sum / mtp_valid.clamp_min(1).to(mtp_loss_sum.dtype)
+                                loss = main_loss + float(cfg.mtp_loss_weight) * mtp_loss
+                            else:
+                                loss = main_loss
+                        _end(t_loss)
 
-                    total_valid += chunk_valid
-                    scaled_loss = loss * (
-                        float(chunk_valid) / float(grad_accum * batch_size * real_T * cfg.logical_context_chunks)
-                    )
+                        # Exact train.py mixed-precision scaling: sum-scale per chunk before backward
+                        # to preserve O(1) gradient dynamic range in CE / TE FP8 / BF16, then divide
+                        # once by exact total_valid in FP32 inside clip_and_scale_gradients.
+                        scaled_loss = loss * chunk_weight
 
-                    if state_flags is not None:
-                        state_flags["in_backward"] = True
-                    t_bwd = _mark("trunk_bwd_total")
-                    scaled_loss.backward()
-                    _end(t_bwd)
-                    if state_flags is not None:
-                        state_flags["in_backward"] = False
+                        if state_flags is not None:
+                            state_flags["in_backward"] = True
+                        t_bwd = _mark("trunk_bwd_total")
+                        scaled_loss.backward()
+                        _end(t_bwd)
+                        if state_flags is not None:
+                            state_flags["in_backward"] = False
 
                     if cs_ev is not None:
                         ce_ev = torch_mod.cuda.Event(enable_timing=True)
@@ -1497,7 +1805,12 @@ def run_e2e_anatomy(
 
             logical_state = None
             t_clip = _mark("grad_clip_scale")
-            clip_and_scale_gradients(model, grad_denom=1, device="cuda", will_log_this_step=False)
+            clip_and_scale_gradients(
+                model,
+                grad_denom=max(1, total_valid),
+                device="cuda",
+                will_log_this_step=False,
+            )
             _end(t_clip)
 
             t_opt = _mark("optimizer_step")
@@ -1589,6 +1902,21 @@ def run_e2e_anatomy(
             get_mla_remote_router_stats(reset=True)
         except Exception:
             pass
+        try:
+            from speed.mla.sm120_fp8_attn import get_mla_sm120_fp8_attn_stats
+            get_mla_sm120_fp8_attn_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from speed.mla.mola import get_mola_stats
+            get_mola_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from speed.model.residual_passthrough import get_residual_passthrough_stats
+            get_residual_passthrough_stats(reset=True)
+        except Exception:
+            pass
 
         saved_records: list[tuple[int, int, tuple[int, ...], str]] = []
         seen_ptrs: set[int] = set()
@@ -1616,20 +1944,50 @@ def run_e2e_anatomy(
         torch_mod.cuda.reset_peak_memory_stats()
         x0 = host_batches_x[0].to("cuda", non_blocking=False)
         y0 = host_batches_y[0].to("cuda", non_blocking=False)
-        with torch_mod.autograd.graph.saved_tensors_hooks(_pack_hook, lambda t: t):
-            with fp8_ctx_factory():
-                if use_logical:
-                    h0, _ = model.forward_logical_chunk(x0, state=None, is_first_microbatch=True)
-                else:
-                    h0 = model.forward(x0, is_first_microbatch=True)
-            l0 = compute_lm_loss_eager(
-                model,
-                h0,
-                y0,
-                loss_backend=cfg.loss_backend,
-                liger_flce_loss=liger_flce_loss,
-                ignore_index=-1,
-            )
+        if cfg.umolt_enabled and bool(cfg.umolt_detach_loop_feedback):
+            from speed.fp8.runtime import set_te_first_microbatch, set_te_is_first_fp8_module
+
+            set_te_first_microbatch(True)
+            set_te_is_first_fp8_module(False)
+            with torch_mod.no_grad():
+                with fp8_ctx_factory():
+                    _, z0_probe, _ = model.forward_umolt_loop(
+                        x0, loop_idx=0, prev_z=None, loop_state=None,
+                        chunks_seen=0, total_chunks=cfg.logical_context_chunks,
+                        is_first_microbatch=True, run_decoder=False,
+                    )
+            set_te_is_first_fp8_module(True)
+            with torch_mod.autograd.graph.saved_tensors_hooks(_pack_hook, lambda t: t):
+                with fp8_ctx_factory():
+                    h0, _, _ = model.forward_umolt_loop(
+                        x0, loop_idx=1, prev_z=z0_probe.detach(), loop_state=None,
+                        chunks_seen=0, total_chunks=cfg.logical_context_chunks,
+                        is_first_microbatch=True, run_decoder=True, is_first_decoder_pass=True,
+                    )
+                l0 = compute_lm_loss_eager(
+                    model,
+                    h0,
+                    y0,
+                    loss_backend=cfg.loss_backend,
+                    liger_flce_loss=liger_flce_loss,
+                    ignore_index=-1,
+                )
+            del z0_probe
+        else:
+            with torch_mod.autograd.graph.saved_tensors_hooks(_pack_hook, lambda t: t):
+                with fp8_ctx_factory():
+                    if use_logical:
+                        h0, _ = model.forward_logical_chunk(x0, state=None, is_first_microbatch=True)
+                    else:
+                        h0 = model.forward(x0, is_first_microbatch=True)
+                l0 = compute_lm_loss_eager(
+                    model,
+                    h0,
+                    y0,
+                    loss_backend=cfg.loss_backend,
+                    liger_flce_loss=liger_flce_loss,
+                    ignore_index=-1,
+                )
         fwd_peak_alloc = torch_mod.cuda.max_memory_allocated()
         l0.backward()
         bwd_peak_alloc = torch_mod.cuda.max_memory_allocated()
@@ -1665,7 +2023,13 @@ def run_e2e_anatomy(
             attn_tag = "linear_attn" if is_lin else "mla_attn"
             attn_depth = {"n": 0}
 
-            for mname in ("forward_logical_chunk", "forward_pre_o_logical_chunk", "forward"):
+            for mname in (
+                "forward_logical_chunk",
+                "forward_pre_o_logical_chunk",
+                "forward_umolt_encoder",
+                "forward_umolt_decoder",
+                "forward",
+            ):
                 orig = getattr(blk.attn, mname, None)
                 if orig is None:
                     continue
@@ -1850,8 +2214,24 @@ def run_e2e_anatomy(
         real_tok_s = total_real_tokens / step_sec
         eff_useful_tflops = flops_info["useful_total_tflops"] / step_sec
         eff_exec_tflops = flops_info["executed_total_tflops"] / step_sec
-        peak_t = _gpu_peak_tflops_for_dtype(gpu, cfg_meta["effective_precision"])
-        calib_t = float(calib.get("gemm_tflops") or 0.0)
+        useful_roof = compute_mixed_precision_roofline(
+            gpu,
+            flops_info.get("useful_tflops_by_precision")
+            or {cfg_meta["effective_precision"]: flops_info["useful_total_tflops"]},
+            calib=calib,
+        )
+        exec_roof = compute_mixed_precision_roofline(
+            gpu,
+            flops_info.get("executed_tflops_by_precision")
+            or {cfg_meta["effective_precision"]: flops_info["executed_total_tflops"]},
+            calib=calib,
+        )
+        peak_t = float(useful_roof["mixed_peak_tflops"] or 0.0)
+        exec_peak_t = float(exec_roof["mixed_peak_tflops"] or peak_t)
+        calib_t = float(useful_roof["mixed_calib_tflops"] or 0.0)
+        ref_bf16_t = _gpu_peak_tflops_for_dtype(gpu, "bf16")
+        ref_fp8_f32_t = _gpu_peak_tflops_for_dtype(gpu, "fp8")
+        ref_fp8_f16_t = _gpu_peak_tflops_for_dtype(gpu, "fp8_f16")
 
         res["step_timing"] = {
             "timed_steps": len(step_totals_ms),
@@ -1861,9 +2241,17 @@ def run_e2e_anatomy(
             "real_tok_per_s": round(real_tok_s, 1),
             "eff_useful_tflops": round(eff_useful_tflops, 2),
             "eff_executed_tflops": round(eff_exec_tflops, 2),
+            "mixed_peak_tflops": round(peak_t, 2),
+            "mixed_exec_peak_tflops": round(exec_peak_t, 2),
+            "mixed_calib_tflops": round(calib_t, 2),
+            "mixed_calib_source": useful_roof["mixed_calib_source"],
+            "useful_share_by_precision_pct": useful_roof["flops_share_pct"],
             "e2e_mfu_peak_pct": round(100.0 * eff_useful_tflops / max(1e-6, peak_t), 1) if peak_t > 0 else 0.0,
             "e2e_mfu_calib_pct": round(100.0 * eff_useful_tflops / max(1e-6, calib_t), 1) if calib_t > 0 else 0.0,
-            "e2e_hfu_peak_pct": round(100.0 * eff_exec_tflops / max(1e-6, peak_t), 1) if peak_t > 0 else 0.0,
+            "e2e_hfu_peak_pct": round(100.0 * eff_exec_tflops / max(1e-6, exec_peak_t), 1) if exec_peak_t > 0 else 0.0,
+            "ref_bf16_peak_mfu_pct": round(100.0 * eff_useful_tflops / max(1e-6, ref_bf16_t), 1) if ref_bf16_t > 0 else 0.0,
+            "ref_fp8_f32_peak_mfu_pct": round(100.0 * eff_useful_tflops / max(1e-6, ref_fp8_f32_t), 1) if ref_fp8_f32_t > 0 else 0.0,
+            "ref_fp8_f16_peak_mfu_pct": round(100.0 * eff_useful_tflops / max(1e-6, ref_fp8_f16_t), 1) if ref_fp8_f16_t > 0 else 0.0,
             "phases_ms": phases_ms,
             "phases_pct": {
                 k: round(100.0 * v / max(1e-6, med_step_ms), 1)
@@ -2205,6 +2593,16 @@ def run_e2e_anatomy(
         try:
             from speed.mla.remote_router_triton import get_mla_remote_router_stats
             res["runtime_counters"]["mla_remote_router"] = get_mla_remote_router_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.mla.mola import get_mola_stats
+            res["runtime_counters"]["mola"] = get_mola_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.model.residual_passthrough import get_residual_passthrough_stats
+            res["runtime_counters"]["residual_passthrough"] = get_residual_passthrough_stats(reset=False)
         except Exception:
             pass
 

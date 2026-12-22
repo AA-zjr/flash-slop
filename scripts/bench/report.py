@@ -208,9 +208,14 @@ def format_report(report: dict[str, Any]) -> str:
         f"  GPU        : {gpu['name']} (CC {gpu['cc_major']}.{gpu['cc_minor']}, {gpu['sm_count']} SMs, "
         f"{gpu['vram_gib']:.1f} GiB VRAM, TDP {gpu.get('tdp_w', 0):.0f}W)"
     )
+    fp8_f16_s = (
+        f" | FP8(F16)={gpu.get('peak_fp8_f16_tflops', 0):.1f} TF"
+        if float(gpu.get("peak_fp8_f16_tflops") or 0.0) > float(gpu.get("peak_fp8_tflops") or 0.0)
+        else ""
+    )
     lines.append(
         f"  Datasheet  : Peak BW={gpu['peak_bw_gbs']:.0f} GB/s | BF16={gpu.get('peak_bf16_tflops', 0):.1f} TF | "
-        f"FP16={gpu.get('peak_fp16_tflops', 0):.1f} TF | FP8={gpu.get('peak_fp8_tflops', 0):.1f} TF | "
+        f"FP16={gpu.get('peak_fp16_tflops', 0):.1f} TF | FP8(F32)={gpu.get('peak_fp8_tflops', 0):.1f} TF{fp8_f16_s} | "
         f"SMEM/CTA={gpu['max_smem_per_cta'] // 1024} KiB"
     )
     lines.append(
@@ -231,6 +236,17 @@ def format_report(report: dict[str, Any]) -> str:
             f"  Dense GEMM 4096^3  : {calib.get('gemm_tflops', 0)} TFLOPS ({calib.get('dtype')}, "
             f"{calib.get('gemm_pct_of_peak', 0)}% of datasheet) | TF32/FP32={calib.get('gemm_fp32_tf32_tflops', 0)} TFLOPS"
         )
+        if calib.get("gemm_fp8_f32_tflops") or calib.get("gemm_fp8_f16_tflops"):
+            fp8_parts = []
+            if calib.get("gemm_fp8_f32_tflops"):
+                fp8_parts.append(
+                    f"FP8-F32={calib.get('gemm_fp8_f32_tflops')} TF ({calib.get('gemm_fp8_f32_pct_of_peak', 0)}%)"
+                )
+            if calib.get("gemm_fp8_f16_tflops"):
+                fp8_parts.append(
+                    f"FP8-F16={calib.get('gemm_fp8_f16_tflops')} TF ({calib.get('gemm_fp8_f16_pct_of_peak', 0)}%)"
+                )
+            lines.append("  Dense FP8 4096^3   : " + " | ".join(fp8_parts))
         lines.append(
             f"  PCIe Pinned BW     : H2D={calib.get('pcie_h2d_gbs', 0)} GB/s ({calib.get('pcie_h2d_pct_of_link', 0)}% link) | "
             f"D2H={calib.get('pcie_d2h_gbs', 0)} GB/s"
@@ -267,9 +283,15 @@ def format_report(report: dict[str, Any]) -> str:
             f"  Model    : mixer={cfg.get('mixer')} | L={cfg.get('n_layer')} (lin={fl.get('n_linear_layers')}, mla={fl.get('n_mla_layers')}) | "
             f"D={cfg.get('n_embd')} H={cfg.get('n_head')} | params={cfg.get('total_params_m')}M | prec={cfg.get('effective_precision')}"
         )
+        loop_lbl = (
+            f"umolt=enc{cfg.get('umolt_encoder_layers')}x{cfg.get('umolt_num_loops')}"
+            f"(detach={cfg.get('umolt_detach_loop_feedback')},w={cfg.get('umolt_loop_loss_weights')})"
+            if cfg.get("umolt_enabled")
+            else f"loops={cfg.get('loop_steps')}"
+        )
         lines.append(
             f"  Context  : B={cfg.get('batch_size')} | chunk={cfg.get('seq_len')} (real={cfg.get('real_seq_len')}) x "
-            f"{cfg.get('logical_chunks')} chunks = {cfg.get('logical_context_size')} | loops={cfg.get('loop_steps')} | "
+            f"{cfg.get('logical_chunks')} chunks = {cfg.get('logical_context_size')} | {loop_lbl} | "
             f"ckpt={cfg.get('checkpoint_mode')} | mtp={cfg.get('mtp_enabled')} | top_k={cfg.get('hisa_top_k')} tile={cfg.get('route_tile')}"
         )
         lines.append(
@@ -291,11 +313,27 @@ def format_report(report: dict[str, Any]) -> str:
                 f"  Step     : {st.get('step_ms_median')} ms/step | {st.get('model_tok_per_s')} model tok/s "
                 f"({st.get('real_tok_per_s')} real tok/s)"
             )
+            peak_den = st.get("mixed_peak_tflops")
+            cal_den = st.get("mixed_calib_tflops")
+            peak_lbl = f"mixed_peak={peak_den} TF" if peak_den else "datasheet"
+            cal_lbl = f"mixed_calib={cal_den} TF" if cal_den else "calibrated GEMM"
             lines.append(
-                f"  MFU/HFU  : Useful={st.get('eff_useful_tflops')} TFLOPS => MFU={st.get('e2e_mfu_peak_pct')}% datasheet "
-                f"/ {st.get('e2e_mfu_calib_pct')}% calibrated GEMM | Executed(w/recomp)={st.get('eff_executed_tflops')} TF "
+                f"  MFU/HFU  : Useful={st.get('eff_useful_tflops')} TFLOPS => MFU={st.get('e2e_mfu_peak_pct')}% ({peak_lbl}) "
+                f"/ {st.get('e2e_mfu_calib_pct')}% ({cal_lbl}) | Executed(w/recomp)={st.get('eff_executed_tflops')} TF "
                 f"(HFU={st.get('e2e_hfu_peak_pct')}%, recomp FLOPs=+{fl.get('recompute_overhead_pct', 0)}%)"
             )
+            pmix = st.get("useful_share_by_precision_pct") or {}
+            if pmix:
+                mix_s = ", ".join(f"{k}={v}%" for k, v in pmix.items())
+                ref_parts = []
+                if st.get("ref_bf16_peak_mfu_pct"):
+                    ref_parts.append(f"pure-BF16={st['ref_bf16_peak_mfu_pct']}%")
+                if st.get("ref_fp8_f32_peak_mfu_pct"):
+                    ref_parts.append(f"pure-FP8F32={st['ref_fp8_f32_peak_mfu_pct']}%")
+                if st.get("ref_fp8_f16_peak_mfu_pct"):
+                    ref_parts.append(f"pure-FP8F16={st['ref_fp8_f16_peak_mfu_pct']}%")
+                ref_s = f" | Ref MFU: {', '.join(ref_parts)}" if ref_parts else ""
+                lines.append(f"  PrecMix  : {mix_s}{ref_s}")
             p_ms = st.get("phases_ms", {})
             p_pct = st.get("phases_pct", {})
             lines.append("\n  Phase Breakdown (CUDA Events, forward vs checkpoint-recompute separated):")
