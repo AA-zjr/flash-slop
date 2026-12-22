@@ -694,3 +694,114 @@ def test_gpu_umolt_p0_te_fp8_mem_kv_cache_and_single_amax_reduce():
         set_te_first_microbatch(None)
         os.environ.clear()
         os.environ.update(saved)
+
+
+@pytest.mark.gpu
+def test_gpu_r17_muon_gpu_resident_vs_cpu_offload_bit_exact() -> None:
+    """Verify R17PinnedHostMuon(offload_to_cpu=False) matches CPU-offloaded R17 bit-exact across
+    single and grouped shapes, and round-trips RAW_CHECKPOINT_SCHEMA seamlessly in both directions."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    import torch.nn as nn
+    from speed.optim.muon_offload import R17PinnedHostMuon
+    from speed.optim.newton_schulz import zeropower_via_newtonschulz5
+
+    torch.manual_seed(77)
+    # Mix of large 1280-wide (single-group path) and skinny 256x1280 (batched group=4 path)
+    shapes = [(1280, 1280), (1280, 1280), (256, 1280), (256, 1280), (256, 1280), (256, 1280)]
+    names = [f"layer.{i}.weight" for i in range(len(shapes))]
+    init_w = [torch.randn(s, device="cuda", dtype=torch.bfloat16) * 0.02 for s in shapes]
+    p_cpu = [nn.Parameter(w.clone()) for w in init_w]
+    p_gpu = [nn.Parameter(w.clone()) for w in init_w]
+
+    opt_cpu = R17PinnedHostMuon(
+        p_cpu,
+        param_names=names,
+        ns_callable=zeropower_via_newtonschulz5,
+        lr=0.01,
+        momentum=0.95,
+        weight_decay=0.01,
+        ns_steps=5,
+        nesterov=True,
+        offload_to_cpu=True,
+    )
+    opt_gpu = R17PinnedHostMuon(
+        p_gpu,
+        param_names=names,
+        ns_callable=zeropower_via_newtonschulz5,
+        lr=0.01,
+        momentum=0.95,
+        weight_decay=0.01,
+        ns_steps=5,
+        nesterov=True,
+        offload_to_cpu=False,
+    )
+    for opt in (opt_cpu, opt_gpu):
+        opt.param_groups[0]["role"] = "muon"
+        opt.param_groups[0]["base_lr"] = 0.01
+
+    for step_idx in range(3):
+        grads = [torch.randn(s, device="cuda", dtype=torch.bfloat16) * 0.05 for s in shapes]
+        for p1, p2, g in zip(p_cpu, p_gpu, grads):
+            p1.grad = g.clone()
+            p2.grad = g.clone()
+        opt_cpu.step()
+        opt_gpu.step()
+        torch.cuda.synchronize()
+        for name, a, b in zip(names, p_cpu, p_gpu):
+            diff = float((a.float() - b.float()).abs().max().item())
+            assert diff == 0.0, f"step {step_idx} {name} param drift: max_abs={diff}"
+
+    d_cpu = opt_cpu.diagnostics()
+    d_gpu = opt_gpu.diagnostics()
+    assert d_cpu["offload_to_cpu"] is True and d_cpu["host_pinned_gib"] > 0.0 and d_cpu["gpu_resident_gib"] == 0.0
+    assert d_gpu["offload_to_cpu"] is False and d_gpu["host_pinned_gib"] == 0.0 and d_gpu["gpu_resident_gib"] > 0.0
+    assert opt_gpu.state_vram_bytes() > 0 and opt_cpu.state_vram_bytes() == 0
+
+    sd_cpu = opt_cpu.state_dict()
+    sd_gpu = opt_gpu.state_dict()
+    for r1, r2 in zip(sd_cpu["states"], sd_gpu["states"]):
+        m_diff = float((r1["momentum_buffer_fp32"] - r2["momentum_buffer_fp32"]).abs().max().item())
+        assert m_diff == 0.0, f"momentum state drift on {r1['name']}: max_abs={m_diff}"
+
+    # Cross-resume: load GPU checkpoint into CPU-offloaded optimizer and vice versa, run 1 more step!
+    opt_cpu2 = R17PinnedHostMuon(
+        [nn.Parameter(w.detach().clone()) for w in p_gpu],
+        param_names=names,
+        ns_callable=zeropower_via_newtonschulz5,
+        lr=0.01,
+        momentum=0.95,
+        weight_decay=0.01,
+        ns_steps=5,
+        nesterov=True,
+        offload_to_cpu=True,
+    )
+    opt_cpu2.param_groups[0]["role"] = "muon"
+    opt_cpu2.param_groups[0]["base_lr"] = 0.01
+    opt_cpu2.load_state_dict(sd_gpu)
+
+    opt_gpu2 = R17PinnedHostMuon(
+        [nn.Parameter(w.detach().clone()) for w in p_cpu],
+        param_names=names,
+        ns_callable=zeropower_via_newtonschulz5,
+        lr=0.01,
+        momentum=0.95,
+        weight_decay=0.01,
+        ns_steps=5,
+        nesterov=True,
+        offload_to_cpu=False,
+    )
+    opt_gpu2.param_groups[0]["role"] = "muon"
+    opt_gpu2.param_groups[0]["base_lr"] = 0.01
+    opt_gpu2.load_state_dict(sd_cpu)
+
+    grads_next = [torch.randn(s, device="cuda", dtype=torch.bfloat16) * 0.05 for s in shapes]
+    for p1, p2, g in zip(opt_cpu2._parameters, opt_gpu2._parameters, grads_next):
+        p1.grad = g.clone()
+        p2.grad = g.clone()
+    opt_cpu2.step()
+    opt_gpu2.step()
+    torch.cuda.synchronize()
+    for name, a, b in zip(names, opt_cpu2._parameters, opt_gpu2._parameters):
+        diff = float((a.float() - b.float()).abs().max().item())
+        assert diff == 0.0, f"cross-resumed {name} param drift: max_abs={diff}"

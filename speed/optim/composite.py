@@ -54,6 +54,29 @@ class CompositeOptimizer:
         for group in self.param_groups:
             group["lr"] = float(group.get("base_lr", group.get("lr", scheduled_lr))) * scale
 
+    def state_vram_bytes(self) -> int:
+        import torch
+
+        total = 0
+        for _, opt in self.named_optimizers:
+            if hasattr(opt, "state_vram_bytes"):
+                total += int(opt.state_vram_bytes())
+                continue
+            st_map = getattr(opt, "state", None)
+            if isinstance(st_map, dict):
+                for st in st_map.values():
+                    if isinstance(st, dict):
+                        for v in st.values():
+                            if torch.is_tensor(v) and v.is_cuda:
+                                total += int(v.numel() * v.element_size())
+        return total
+
+    def get_stats(self) -> dict[str, Any]:
+        for name, opt in self.named_optimizers:
+            if name == "muon" and hasattr(opt, "diagnostics"):
+                return dict(opt.diagnostics())
+        return {}
+
     def state_dict(self):
         return {name: opt.state_dict() for name, opt in self.named_optimizers}
 
@@ -282,6 +305,7 @@ def build_optimizer(
         ns_steps=config.muon_ns_steps,
         nesterov=config.muon_nesterov,
         allow_dynamic_inventory=bool(allow_dynamic_inventory),
+        offload_to_cpu=bool(getattr(config, "muon_offload_cpu", True)),
     )
     for group in muon_opt.param_groups:
         group["base_lr"] = config.muon_lr

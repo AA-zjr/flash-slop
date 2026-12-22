@@ -176,11 +176,18 @@ def main(argv: list[str] | None = None) -> int:
     run_all = "all" in selected_suites
     want = lambda name: run_all or (name in selected_suites)
     if want("e2e") and str(args.mixer).strip().lower() == "gdn2":
-        # Match production speed/runtime/bootstrap.py:503-509 defaults without overriding explicit user env vars.
+        # Match production speed/runtime/bootstrap.py defaults without overriding explicit user env vars.
         os.environ.setdefault("GDN2_INTRACARD_CP", "1")
         os.environ.setdefault("GDN2_INTRACARD_CP_CACHE", "1")
         os.environ.setdefault("GDN2_INTRACARD_CP_PARTITIONS", "auto")
         os.environ.setdefault("GDN2_INTRACARD_CP_REUSE_REPLAY", "1")
+        if (
+            (gpu.cc_major, gpu.cc_minor) == (12, 0)
+            and str(args.precision).strip().lower() in ("auto", "fp8")
+            and os.environ.get("SM120_FP8_GEMM", "0").strip().lower() != "0"
+        ):
+            os.environ.setdefault("SM120_FP8_CE_FWD", "1")
+            os.environ.setdefault("SM120_FP8_CE_FWD_MODE", "f32_ctrl")
 
     env_diag = setup_repo_paths(repo_root)
 

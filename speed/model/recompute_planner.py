@@ -393,18 +393,24 @@ def plan_fine_grained_recompute_schedule(
         # and 32Lx2 (24 outer_full: Peak=21.42G/Drv=22.77G; 24 outer_no_o+4 save_o: Peak=23.62G/Drv=24.72G;
         # 22 outer_no_o+2 h_only: Drv=27.09G):
         #   - static W+G with pinned-host Muon: ~0.088*(d/1280)^2 GiB/L + 0.36*(d/1280) GiB (3.18 GiB @32L d1280)
+        #   - GPU-resident FP32 Muon adds +0.088*(d/1280)^2 GiB/L (+2.816 GiB @32L d1280; measured 2.805 GiB)
         #   - compressed FP8 MLP: 7.125 * C * B * T (142.5 MiB/eff @16K); outer ckpt frees 5.125 * C * B * T
         #   - Wave 24 slim MLA: ~230 MiB/eff @16K H=20 (scaled by head count for wider models)
         #   - Transient peak above SavedAct+W+G (CE + backward scratch ~5.30 GiB @16K d=1280).
-        static_per_layer_gib = (0.088 if bool(muon_offload_cpu) else 0.148) * layer_width_scale
+        static_per_layer_gib = (0.088 if bool(muon_offload_cpu) else 0.176) * layer_width_scale
         static_b = int((static_per_layer_gib * int(n_layer) + 0.36 * emb_width_scale) * (1 << 30))
         mlp_per_eff_mib = 7.125 * int(n_embd) * 8192.0 / float(1 << 20)
         fp8_mlp_outer_save_b = int(5.125 * b * s_len * int(n_embd))
         mla_per_eff_mib = (118.0 if bool(mla_fp8_slim_act) else 215.0) * mla_head_scale
         non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 120 * emb_width_scale) * scale * (1 << 20))
-        ws_b = int(2.65 * scale * ws_width_scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
+        # Split fixed CUDA driver/context overhead (~1.20 GiB) from scale- and width-dependent
+        # transient scratch (2.05 * scale * (0.45 + 0.55 * width^2)): preserves exact 5.30 GiB
+        # at 16K d=1280 while preventing 4K/2B wide-model headroom under-estimation.
+        ws_b = int(
+            (1.20 + 2.05 * scale * (0.45 + 0.55 * layer_width_scale)) * (1 << 30)
+        ) + max(0, int(extra_ce_scratch_b))
     else:
-        static_per_layer_gib = (0.115 if bool(muon_offload_cpu) else 0.175) * layer_width_scale
+        static_per_layer_gib = (0.115 if bool(muon_offload_cpu) else 0.203) * layer_width_scale
         static_b = int((static_per_layer_gib * int(n_layer) + 0.50 * emb_width_scale) * (1 << 30))
         mlp_per_eff_mib = 140.0 * emb_width_scale
         fp8_mlp_outer_save_b = 0
@@ -846,7 +852,79 @@ def plan_fine_grained_recompute_schedule(
             "extra_ce_scratch_mib": round(max(0, int(extra_ce_scratch_b)) / float(1 << 20), 1),
             "skip_core_tier": bool(skip_core_active),
             "sm120_fp8_mlp_epilogue": bool(sm120_fp8_mlp_epilogue),
+            "muon_offload_cpu": bool(muon_offload_cpu),
         },
     }
+
+
+def resolve_muon_offload_cpu(
+    raw: str | bool | None,
+    **planner_kwargs: object,
+) -> tuple[bool, dict[str, object]]:
+    """Resolve ``MUON_OFFLOAD_CPU`` (``auto`` | ``0`` | ``1``) jointly with the Pareto recompute plan.
+
+    Empirically verified on RTX 5090 (sm_120a): R17PinnedHostMuon overlaps ~97% of its PCIe
+    H2D/D2H traffic behind the ~120 ms Newton-Schulz BF16 GEMMs (wall delta only ~3.3 ms for
+    2.81 GiB VRAM = ~1.2 ms/GiB), whereas GDN-2 outer_no_o / save_o recomputation costs
+    ~19-55 ms/GiB. Therefore ``auto`` keeps Muon GPU-resident (``False``) ONLY when it fits
+    within budget WITHOUT adding any activation checkpointing / recomputation over CPU offload
+    (e.g. 80-96 GiB GPUs or smaller models), and keeps R17 pinned offload (``True``) whenever
+    the 2.81 GiB VRAM buys back GDN-2/MLP recomputation.
+    """
+    kw = dict(planner_kwargs)
+    kw.pop("muon_offload_cpu", None)
+
+    if isinstance(raw, bool):
+        mode = "1" if raw else "0"
+    else:
+        mode = str("auto" if raw is None else raw).strip().lower()
+        if mode == "":
+            mode = "auto"
+
+    if mode in ("1", "true", "yes"):
+        return True, plan_fine_grained_recompute_schedule(muon_offload_cpu=True, **kw)
+    if mode in ("0", "false", "no"):
+        return False, plan_fine_grained_recompute_schedule(muon_offload_cpu=False, **kw)
+    if mode != "auto":
+        raise RuntimeError(f"MUON_OFFLOAD_CPU must be auto|0|1, got {raw!r}")
+
+    plan_cpu = plan_fine_grained_recompute_schedule(muon_offload_cpu=True, **kw)
+    vram_b = kw.get("total_vram_bytes")
+    if vram_b is None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                vram_b = int(torch.cuda.get_device_properties(0).total_memory)
+        except Exception:
+            vram_b = None
+    if vram_b is None or int(vram_b) < (24 << 30):
+        return True, plan_cpu
+
+    plan_gpu = plan_fine_grained_recompute_schedule(muon_offload_cpu=False, **kw)
+    s_cpu = plan_cpu["summary"]
+    s_gpu = plan_gpu["summary"]
+    if not isinstance(s_cpu, dict) or not isinstance(s_gpu, dict):
+        return True, plan_cpu
+    budget_gib = s_gpu.get("budget_gib")
+    est_gpu = s_gpu.get("est_peak_gib")
+    if budget_gib is None or est_gpu is None or float(est_gpu) > float(budget_gib):
+        return True, plan_cpu
+    if int(s_gpu.get("fp8_mlp_outer_ckpt_count", 0)) > int(s_cpu.get("fp8_mlp_outer_ckpt_count", 0)):
+        return True, plan_cpu
+    if plan_gpu.get("gdn2_exclude_o_proj") == "0" and plan_cpu.get("gdn2_exclude_o_proj") != "0":
+        return True, plan_cpu
+    if bool(s_gpu.get("mtp_checkpoint_block")) and not bool(s_cpu.get("mtp_checkpoint_block")):
+        return True, plan_cpu
+    if int(s_gpu.get("outer_ckpt_count", 0)) > int(s_cpu.get("outer_ckpt_count", 0)):
+        return True, plan_cpu
+    if int(s_gpu.get("outer_save_o_count", 0)) < int(s_cpu.get("outer_save_o_count", 0)):
+        return True, plan_cpu
+    t_cpu = s_cpu.get("trunk_gdn2_tiers") or {}
+    t_gpu = s_gpu.get("trunk_gdn2_tiers") or {}
+    if isinstance(t_cpu, dict) and isinstance(t_gpu, dict):
+        if int(t_gpu.get("none", 0)) < int(t_cpu.get("none", 0)):
+            return True, plan_cpu
+    return False, plan_gpu
 
 

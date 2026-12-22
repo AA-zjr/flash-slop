@@ -237,7 +237,7 @@ def _build_e2e_config(
     use_flash: bool,
     use_cutce: bool,
     use_liger: bool,
-    muon_offload_cpu: bool = False,
+    muon_offload_cpu: bool | str = "auto",
 ) -> tuple[Any, dict[str, Any]]:
     """Construct a valid GPTConfig instance adapted cleanly to the active GPU."""
     if os.environ.get("UMOLT_ENABLED", "0").strip() == "1" and int(loop_steps) <= 1:
@@ -485,6 +485,10 @@ def _build_e2e_config(
         and eff_prec != "nvfp4"
     ):
         from speed.model.config import plan_fine_grained_recompute_schedule
+        try:
+            from speed.model.recompute_planner import resolve_muon_offload_cpu as _resolve_muon_offload_cpu
+        except Exception:
+            _resolve_muon_offload_cpu = None
 
         _eff_fp8_mlp_compress = bool(
             cfg.fp8_enabled
@@ -518,7 +522,7 @@ def _build_e2e_config(
                 "umolt_detach_loop_feedback": bool(getattr(cfg, "umolt_detach_loop_feedback", True)),
                 "umolt_encoder_layers": int(getattr(cfg, "umolt_encoder_layers", cfg.n_layer // 2)),
             }
-        plan = plan_fine_grained_recompute_schedule(
+        _planner_common = dict(
             kda_mixer=mixer,
             sm120_fp4_enabled=(eff_prec == "nvfp4"),
             n_layer=cfg.n_layer,
@@ -543,17 +547,28 @@ def _build_e2e_config(
             gdn2_exclude_o_proj=_excl_o_env,
             gdn2_recompute_lowrank_gates=_lr_gates_env,
             gdn2_outer_save_o=_save_o_env,
-            muon_offload_cpu=bool(muon_offload_cpu),
             expand_v=cfg.gdn2_expand_v,
             gdn2_bw_rank=cfg.gdn2_bw_rank,
             fp8_mlp_compress_act=_eff_fp8_mlp_compress,
             extra_ce_scratch_b=_eff_ce_extra_b,
             gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
-            mla_fp8_slim_act=(False if cfg.umolt_enabled else _eff_mla_fp8_slim_act),
+            mla_fp8_slim_act=_eff_mla_fp8_slim_act,
             fp8_mlp_checkpoint=_fp8_mlp_ckpt_env,
             sm120_fp8_mlp_epilogue=(os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "1"),
             **_umolt_plan_kw,
         )
+        if _resolve_muon_offload_cpu is not None:
+            resolved_offload, plan = _resolve_muon_offload_cpu(muon_offload_cpu, **_planner_common)
+        else:
+            resolved_offload = (
+                bool(muon_offload_cpu)
+                if isinstance(muon_offload_cpu, bool)
+                else (str(muon_offload_cpu).strip().lower() not in ("0", "false", "no"))
+            )
+            plan = plan_fine_grained_recompute_schedule(
+                muon_offload_cpu=resolved_offload, **_planner_common
+            )
+        cfg.muon_offload_cpu = bool(resolved_offload)
         outer_ords = plan["gdn2_outer_ckpt_ordinals"]
         cfg.gdn2_outer_ckpt_ordinals = outer_ords if outer_ords else None
         save_o_ords = plan["gdn2_outer_save_o_ordinals"]
@@ -1138,9 +1153,10 @@ def run_e2e_anatomy(
 
         reset_loss_backend_state()
 
-        use_muon_offload = (
-            (muon_offload == "1")
-            or (muon_offload == "auto" and (gpu.cc_major, gpu.cc_minor) == (12, 0))
+        _muon_offload_arg: bool | str = (
+            os.environ.get("MUON_OFFLOAD_CPU", "auto").strip().lower()
+            if muon_offload == "auto"
+            else muon_offload
         )
         grad_accum = max(1, int(grad_accum))
 
@@ -1166,7 +1182,14 @@ def run_e2e_anatomy(
             use_flash=use_flash,
             use_cutce=use_cutce,
             use_liger=use_liger,
-            muon_offload_cpu=use_muon_offload,
+            muon_offload_cpu=_muon_offload_arg,
+        )
+        use_muon_offload = bool(
+            getattr(
+                cfg,
+                "muon_offload_cpu",
+                (muon_offload == "1") or (muon_offload == "auto" and (gpu.cc_major, gpu.cc_minor) == (12, 0)),
+            )
         )
         res["config"] = {
             "mixer": cfg.kda_mixer,
@@ -1232,11 +1255,11 @@ def run_e2e_anatomy(
         param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
         vram_after_model = torch_mod.cuda.memory_allocated()
 
-        # Build optimizer (real R17PinnedHostMuon + Lion8bit on SM120 if available, else portable GPU Muon + Lion8bit/fused AdamW)
+        # Build optimizer (production R17PinnedHostMuon in pinned-CPU or GPU-resident FP32 mode + Lion8bit)
         muon_params, aux_params, muon_names, _aux_names = split_muon_aux_params(model)
         opt_kind = "gpu_muon_triton_ns5_aux"
         opt_pinned_host_bytes = 0
-        if use_muon_offload:
+        if (gpu.cc_major, gpu.cc_minor) >= (8, 0):
             try:
                 from speed.optim.composite import CompositeOptimizer
                 from speed.optim.muon_offload import R17PinnedHostMuon
@@ -1251,18 +1274,22 @@ def run_e2e_anatomy(
                     ns_steps=cfg.muon_ns_steps,
                     nesterov=cfg.muon_nesterov,
                     allow_dynamic_inventory=True,
+                    offload_to_cpu=use_muon_offload,
                 )
                 r17.param_groups[0]["role"] = "muon"
                 r17.param_groups[0]["base_lr"] = float(cfg.muon_lr)
+                mode_lbl = "r17_pinned_host_muon" if use_muon_offload else "r17_gpu_fp32_muon"
                 try:
                     import bitsandbytes as bnb  # type: ignore[import-not-found]
                     aux_opt = bnb.optim.Lion8bit(aux_params, lr=1e-4, betas=(0.9, 0.99), min_8bit_size=4096)
-                    opt_kind = "r17_pinned_host_muon_lion8bit"
+                    opt_kind = f"{mode_lbl}_lion8bit"
                 except Exception:
                     aux_opt = torch_mod.optim.AdamW(aux_params, lr=1e-4, betas=(0.9, 0.95), fused=True)
-                    opt_kind = "r17_pinned_host_muon_adamw_fused_fallback"
+                    opt_kind = f"{mode_lbl}_adamw_fused_fallback"
                 optimizer = CompositeOptimizer([("muon", r17), ("aux_lion8bit", aux_opt)])
-                opt_pinned_host_bytes = sum(p.numel() * p.element_size() for p in muon_params)
+                opt_pinned_host_bytes = (
+                    sum(int(p.numel()) * 4 for p in muon_params) if use_muon_offload else 0
+                )
             except Exception as exc:
                 if muon_offload == "1":
                     raise RuntimeError(f"--muon-offload 1 requested but R17PinnedHostMuon failed: {exc!r}") from exc
@@ -1274,6 +1301,7 @@ def run_e2e_anatomy(
             opt_kind = f"gpu_muon_triton_ns5_{optimizer.aux_opt_kind}"
 
         res["config"]["optimizer"] = opt_kind
+        res["config"]["muon_offload_cpu"] = bool(use_muon_offload)
         res["config"]["total_params_m"] = round(total_params / 1e6, 2)
 
         # Data source: real SBSTRUCT1 stream (with optional online ModelScope fetch) OR synthetic pinned batches

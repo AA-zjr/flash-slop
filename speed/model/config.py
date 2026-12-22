@@ -12,6 +12,7 @@ from .recompute_planner import (
     plan_fine_grained_recompute_schedule,
     resolve_default_gdn2_checkpoint_policy,
     resolve_default_gdn2_checkpoint_stride,
+    resolve_muon_offload_cpu,
     resolve_recompute_vram_budget_frac,
 )
 
@@ -418,13 +419,15 @@ class GPTConfig:
         and (_mla_in_fp8 or _mla_slim_act_env in ("1", "true", "on"))
     )
     mla_fp8_slim_act = _eff_mla_fp8_slim_act
+    _muon_offload_raw = os.environ.get("MUON_OFFLOAD_CPU", "auto").strip().lower()
     if _use_fine_grained_auto:
         _planner_loop_steps = (
             (1 if umolt_detach_loop_feedback else max(1, umolt_num_loops))
             if umolt_enabled
             else loop_steps
         )
-        _fg_plan = plan_fine_grained_recompute_schedule(
+        muon_offload_cpu, _fg_plan = resolve_muon_offload_cpu(
+            _muon_offload_raw,
             kda_mixer=kda_mixer,
             sm120_fp4_enabled=sm120_fp4_enabled,
             n_layer=n_layer,
@@ -448,13 +451,12 @@ class GPTConfig:
             gdn2_exclude_o_proj=gdn2_checkpoint_exclude_o_proj,
             gdn2_recompute_lowrank_gates=gdn2_recompute_lowrank_gates,
             gdn2_outer_save_o=gdn2_outer_save_o_for_replay,
-            muon_offload_cpu=True,
             expand_v=gdn2_expand_v,
             gdn2_bw_rank=gdn2_bw_rank,
             fp8_mlp_compress_act=_eff_fp8_mlp_compress,
             extra_ce_scratch_b=_eff_ce_extra_b,
             gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
-            mla_fp8_slim_act=(False if umolt_enabled else _eff_mla_fp8_slim_act),
+            mla_fp8_slim_act=_eff_mla_fp8_slim_act,
             fp8_mlp_checkpoint=fp8_mlp_checkpoint,
             sm120_fp8_mlp_epilogue=(os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "1"),
             loop_core_start=(0 if umolt_enabled else loop_core_start),
@@ -493,6 +495,7 @@ class GPTConfig:
         kda_block_checkpoint_stride = 1
         mtp_checkpoint_block = bool(_fg_plan["mtp_checkpoint_block"])
     else:
+        muon_offload_cpu = False if _muon_offload_raw in ("0", "false", "no") else True
         _auto_gdn2_policy = resolve_default_gdn2_checkpoint_policy(
             kda_mixer=kda_mixer,
             sm120_fp4_enabled=sm120_fp4_enabled,

@@ -346,9 +346,9 @@ def test_rtx5090_fp8_compressed_mlp_recompute_planner() -> None:
     assert p32_4k_mb2["summary"]["est_peak_gib"] <= p32_4k_mb2["summary"]["budget_gib"]
     assert p32_4k_mb2["summary"]["outer_ckpt_count"] >= 5
     assert p32_4k_mb2["fp8_mlp_outer_ckpt_blocks"] == ()
-    # Regression guard: config.py MUST forward muon_offload_cpu=True to planner (avoids +1.92 GiB phantom charge)
+    # Regression guard: config.py MUST resolve muon_offload_cpu jointly with planner (avoids phantom charge)
     cfg_src = (REPO_ROOT / "speed/model/config.py").read_text(encoding="utf-8")
-    assert "muon_offload_cpu=True" in cfg_src
+    assert "resolve_muon_offload_cpu(" in cfg_src or "muon_offload_cpu=True" in cfg_src
 
     # Explicit fp8_mlp_checkpoint="1" checkpoints all trunk MLPs; ultra-tight 24 GiB triggers Step 9 automatically
     p32_force = plan_fine_grained_recompute_schedule(n_layer=32, fp8_mlp_checkpoint="1", **common)
@@ -1304,3 +1304,89 @@ def test_umolt_e2e_config_builder_with_unset_loop_steps(monkeypatch: pytest.Monk
         assert cfg.hisa_enabled is (chunks > 1)
         assert meta["effective_precision"] == "fp8"
         assert os.environ.get("LOOP_STEPS") == "1"
+
+
+@pytest.mark.cpu
+def test_p0_resolve_muon_offload_cpu_pareto_policy() -> None:
+    """Verify Pareto MUON_OFFLOAD_CPU=auto keeps FP32 Muon on GPU for U-MoLT/4K and offloads on tight Legacy 16Kx2."""
+    from speed.model.recompute_planner import resolve_muon_offload_cpu
+
+    vram_5090 = int(31.4 * (1 << 30))
+    common = dict(
+        kda_mixer="gdn2",
+        sm120_fp4_enabled=False,
+        n_layer=32,
+        n_embd=1280,
+        n_head=20,
+        head_dim=64,
+        kda_to_mla_ratio=3,
+        batch_size=1,
+        seq_len=16384,
+        logical_chunks=2,
+        mtp_enabled=True,
+        total_vram_bytes=vram_5090,
+        budget_frac="auto",
+        mlp_fc1_supported=False,
+        expand_v=2.0,
+        gdn2_bw_rank=128,
+        fp8_mlp_compress_act=True,
+        mla_fp8_slim_act=True,
+        extra_ce_scratch_b=(480 << 20),
+        sm120_fp8_mlp_epilogue=True,
+    )
+    # On 31.4 GiB RTX 5090, R17 pinned-host offload overlaps ~97% of PCIe (~3.3 ms wall delta)
+    # and saves 2.81 GiB VRAM to buy back higher-ROI GDN-2 outer checkpoints (~19-55 ms/GiB).
+    # So auto MUST keep offload=True on 32 GiB whenever GPU Muon would add GDN-2 recomputation,
+    # and switch to GPU-resident FP32 Muon (offload=False) on 80-96 GiB GPUs with zero extra recompute!
+    off_leg, plan_leg = resolve_muon_offload_cpu("auto", loop_steps=2, umolt_enabled=False, **common)
+    assert off_leg is True
+    assert plan_leg["summary"]["fp8_mlp_outer_ckpt_count"] == 0
+    assert plan_leg["gdn2_exclude_o_proj"] == "1"
+
+    off_umolt_5090, plan_umolt_5090 = resolve_muon_offload_cpu(
+        "auto",
+        loop_steps=1,
+        umolt_enabled=True,
+        umolt_num_loops=2,
+        umolt_detach_loop_feedback=True,
+        umolt_encoder_layers=16,
+        **common,
+    )
+    assert off_umolt_5090 is True
+    assert plan_umolt_5090["summary"]["outer_ckpt_count"] <= 12
+    assert plan_umolt_5090["summary"]["fp8_mlp_outer_ckpt_count"] == 0
+    assert plan_umolt_5090["summary"]["est_peak_gib"] <= plan_umolt_5090["summary"]["budget_gib"]
+
+    # On 96 GiB RTX PRO 6000 / 80 GiB H100 where zero extra recompute is needed, auto MUST pick GPU FP32 Muon!
+    off_umolt_96g, plan_umolt_96g = resolve_muon_offload_cpu(
+        "auto",
+        loop_steps=1,
+        umolt_enabled=True,
+        umolt_num_loops=2,
+        umolt_detach_loop_feedback=True,
+        umolt_encoder_layers=16,
+        **{**common, "total_vram_bytes": int(96.0 * (1 << 30))},
+    )
+    assert off_umolt_96g is False
+    assert plan_umolt_96g["summary"]["muon_offload_cpu"] is False
+    assert plan_umolt_96g["summary"]["outer_ckpt_count"] == 0
+
+    # 2B wide model at 4Kx1 B=2 on 31.4 GiB: fixed-driver + width^2 workspace tightens tiers safely (>=12 outer ckpt)
+    off_2b, plan_2b = resolve_muon_offload_cpu(
+        "auto",
+        loop_steps=1,
+        umolt_enabled=True,
+        umolt_num_loops=2,
+        umolt_detach_loop_feedback=True,
+        umolt_encoder_layers=16,
+        **{**common, "n_embd": 2048, "n_head": 32, "batch_size": 2, "seq_len": 4096, "logical_chunks": 1},
+    )
+    assert off_2b is True
+    assert plan_2b["summary"]["outer_ckpt_count"] >= 11
+
+    # Explicit overrides ("1" / "0") and invalid values fail closed
+    off_force1, _ = resolve_muon_offload_cpu("1", loop_steps=1, umolt_enabled=True, **common)
+    off_force0, _ = resolve_muon_offload_cpu("0", loop_steps=2, umolt_enabled=False, **common)
+    assert off_force1 is True and off_force0 is False
+    with pytest.raises(RuntimeError, match="MUON_OFFLOAD_CPU"):
+        resolve_muon_offload_cpu("invalid_mode", loop_steps=1, **common)

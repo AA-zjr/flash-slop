@@ -90,7 +90,7 @@ def muon_group_size_for_shape(
 
 
 class R17PinnedHostMuon(Optimizer):
-    """Fail-closed production Muon whose momentum is never GPU-resident at rest."""
+    """Fail-closed production Muon with FP32 momentum (pinned-CPU offload or GPU-resident)."""
 
     _batched_zeropower_via_newtonschulz5 = staticmethod(batched_zeropower_via_newtonschulz5)
 
@@ -106,6 +106,7 @@ class R17PinnedHostMuon(Optimizer):
         ns_steps: int = 5,
         nesterov: bool = True,
         allow_dynamic_inventory: bool = True,
+        offload_to_cpu: bool = True,
     ) -> None:
         _ = allow_dynamic_inventory
         lr_f = float(lr)
@@ -190,9 +191,12 @@ class R17PinnedHostMuon(Optimizer):
         self._group_size = int(R22_MUON_GROUP_SIZE)
         self._groups = self._build_group_schedule()
         self._ns_callable = ns_callable
+        self._offload_to_cpu = bool(offload_to_cpu)
         self._host_states: list[torch.Tensor] | None = None
+        self._gpu_states: list[torch.Tensor] | None = None
         self._slabs: tuple[torch.Tensor, ...] | None = None
         self._views: tuple[torch.Tensor, ...] = ()
+        self._group_mom_slab: torch.Tensor | None = None
         self._group_grad_slab: torch.Tensor | None = None
         self._grad_scratch: torch.Tensor | None = None
         self._h2d_stream: torch.cuda.Stream | None = None
@@ -371,6 +375,38 @@ class R17PinnedHostMuon(Optimizer):
             raise RuntimeError(f"R17 Muon parameters span devices: {devices}")
 
     def _ensure_storage(self) -> None:
+        if not self._offload_to_cpu:
+            if self._gpu_states is not None:
+                return
+            device = self._parameters[0].device
+            cap = torch.cuda.get_device_capability(device)
+            if not self._allow_dynamic_inventory and cap != (12, 0):
+                raise RuntimeError("R17 Muon is restricted to SM120")
+            if cap[0] < 8:
+                raise RuntimeError(f"R17 Muon requires SM80+, got {cap}")
+            gpu_states: list[torch.Tensor] = []
+            for spec in self._specs:
+                state = torch.zeros(spec.shape, dtype=torch.float32, device=device)
+                if state.dtype != torch.float32 or not state.is_cuda:
+                    raise RuntimeError("R17 Muon failed to allocate GPU FP32 state")
+                gpu_states.append(state)
+            self._gpu_states = gpu_states
+            if self._group_size <= 1:
+                max_numel = max(spec.numel for spec in self._specs)
+                self._grad_scratch = torch.empty(max_numel, dtype=torch.float32, device=device)
+            else:
+                batched_slab_numel = max(
+                    (len(group) * self._specs[group[0]].numel for group in self._groups if len(group) > 1),
+                    default=0,
+                )
+                if batched_slab_numel > 0:
+                    self._group_mom_slab = torch.empty(
+                        batched_slab_numel, dtype=torch.float32, device=device
+                    )
+                    self._group_grad_slab = torch.empty(
+                        batched_slab_numel, dtype=torch.float32, device=device
+                    )
+            return
         if self._host_states is not None:
             return
         device = self._parameters[0].device
@@ -498,6 +534,8 @@ class R17PinnedHostMuon(Optimizer):
     def prefetch_next_step_h2d(self) -> None:
         """Enqueue the first 3 slabs' H2D transfers on _h2d_stream ahead of step()."""
         self._ensure_storage()
+        if not self._offload_to_cpu:
+            return
         if self._h2d_prefetched_step == self._steps:
             return
         assert self._host_states is not None
@@ -581,6 +619,42 @@ class R17PinnedHostMuon(Optimizer):
                     self._h2d_ready[next_pos].record(self._h2d_stream)
 
     @torch.no_grad()
+    def _step_gpu_resident(
+        self, grads: tuple[torch.Tensor, ...], group: dict[str, Any]
+    ) -> None:
+        """Execute Muon directly against GPU-resident FP32 momentum buffers (zero PCIe traffic)."""
+        assert self._gpu_states is not None
+        if self._group_size > 1:
+            for group_indices in self._groups:
+                if len(group_indices) == 1:
+                    index = group_indices[0]
+                    self._update_one(
+                        self._parameters[index],
+                        grads[index],
+                        self._gpu_states[index],
+                        group,
+                    )
+                else:
+                    assert self._group_mom_slab is not None
+                    spec = self._specs[group_indices[0]]
+                    count = len(group_indices)
+                    numel = spec.numel
+                    momentum_batch = self._group_mom_slab[: count * numel].view(count, *spec.shape)
+                    for lane, index in enumerate(group_indices):
+                        momentum_batch[lane].copy_(self._gpu_states[index])
+                    self._update_group(group_indices, momentum_batch, grads, group)
+                    for lane, index in enumerate(group_indices):
+                        self._gpu_states[index].copy_(momentum_batch[lane])
+            return
+        for index in self._schedule:
+            self._update_one(
+                self._parameters[index],
+                grads[index],
+                self._gpu_states[index],
+                group,
+            )
+
+    @torch.no_grad()
     def step(self, closure: Callable[[], Any] | None = None):
         loss = None
         if closure is not None:
@@ -588,10 +662,14 @@ class R17PinnedHostMuon(Optimizer):
                 loss = closure()
         group = self._require_runtime_recipe()
         self._ensure_storage()
+        grads = self._require_step_grads()
+        if not self._offload_to_cpu:
+            self._step_gpu_resident(grads, group)
+            self._steps += 1
+            return loss
         assert self._host_states is not None
         assert self._h2d_stream is not None
         assert self._d2h_stream is not None
-        grads = self._require_step_grads()
         if self._group_size > 1:
             self._step_grouped(grads, group)
             self._pending_d2h = True
@@ -638,6 +716,8 @@ class R17PinnedHostMuon(Optimizer):
 
     def synchronize_all_d2h(self) -> None:
         self._ensure_storage()
+        if not self._offload_to_cpu:
+            return
         if not self._pending_d2h:
             return
         final_event = (
@@ -651,6 +731,16 @@ class R17PinnedHostMuon(Optimizer):
         self._pending_d2h = False
 
     def prepare_checkpoint(self) -> None:
+        if not self._offload_to_cpu:
+            self._ensure_storage()
+            assert self._gpu_states is not None
+            if not all(state.dtype == torch.float32 and state.is_cuda for state in self._gpu_states):
+                raise RuntimeError("R17 Muon pre-save GPU state is not raw CUDA FP32")
+            if self._parameters and self._parameters[0].is_cuda:
+                torch.cuda.current_stream(self._parameters[0].device).synchronize()
+            self._checkpoint_prepares += 1
+            self._checkpoint_prepared_step = self._steps
+            return
         if self._checkpoint_prepared_step == self._steps and not self._pending_d2h:
             return
         self.synchronize_all_d2h()
@@ -667,7 +757,8 @@ class R17PinnedHostMuon(Optimizer):
         # Intentionally bypass the generic Optimizer serializer, which may
         # cast/move state according to parameter dtype/device.
         self.prepare_checkpoint()
-        assert self._host_states is not None
+        states_src = self._host_states if self._offload_to_cpu else self._gpu_states
+        assert states_src is not None
         group = self.param_groups[0]
         return {
             "schema": RAW_CHECKPOINT_SCHEMA,
@@ -695,11 +786,15 @@ class R17PinnedHostMuon(Optimizer):
                     "ordinal": spec.ordinal,
                     "name": spec.name,
                     "shape": list(spec.shape),
-                    # A detached view remains pinned and raw FP32. torch.save
-                    # reads it only after prepare_checkpoint synchronized D2H.
-                    "momentum_buffer_fp32": state.detach(),
+                    # Always serialize raw CPU FP32 so GPU-resident and CPU-offloaded
+                    # checkpoints are 100% bit-exact interchangeable.
+                    "momentum_buffer_fp32": (
+                        state.detach()
+                        if self._offload_to_cpu
+                        else state.detach().to(device="cpu", dtype=torch.float32)
+                    ),
                 }
-                for spec, state in zip(self._specs, self._host_states)
+                for spec, state in zip(self._specs, states_src)
             ],
         }
 
@@ -726,8 +821,9 @@ class R17PinnedHostMuon(Optimizer):
             if len(rows) != self._expected_tensor_count:
                 raise RuntimeError("R17 Muon raw checkpoint state count mismatch")
             self._ensure_storage()
-            assert self._host_states is not None
-            for expected, target, row in zip(self._specs, self._host_states, rows):
+            states_dst = self._host_states if self._offload_to_cpu else self._gpu_states
+            assert states_dst is not None
+            for expected, target, row in zip(self._specs, states_dst, rows):
                 if not isinstance(row, dict):
                     raise RuntimeError(
                         f"R17 Muon raw checkpoint row is not a dict at {expected.ordinal}"
@@ -755,14 +851,15 @@ class R17PinnedHostMuon(Optimizer):
             # Explicit stage adaptation (e.g. Stage-1 -> U-MoLT-CT1): match all unchanged
             # 2D matrices by exact (name, shape) and zero-init newly added/split projections.
             self._ensure_storage()
-            assert self._host_states is not None
+            states_dst = self._host_states if self._offload_to_cpu else self._gpu_states
+            assert states_dst is not None
             by_name: dict[str, dict[str, Any]] = {}
             for row in rows:
                 if isinstance(row, dict) and isinstance(row.get("name"), str):
                     by_name[row["name"]] = row
             matched = 0
             fresh = 0
-            for expected, target in zip(self._specs, self._host_states):
+            for expected, target in zip(self._specs, states_dst):
                 row = by_name.get(expected.name)
                 raw = row.get("momentum_buffer_fp32") if isinstance(row, dict) else None
                 if (
@@ -793,27 +890,55 @@ class R17PinnedHostMuon(Optimizer):
         self._h2d_prefetched_step = -1
         self._checkpoint_prepared_step = -1
 
+    def state_vram_bytes(self) -> int:
+        if self._offload_to_cpu or self._gpu_states is None:
+            return 0
+        total = sum(int(s.numel() * s.element_size()) for s in self._gpu_states)
+        if self._group_mom_slab is not None:
+            total += int(self._group_mom_slab.numel() * self._group_mom_slab.element_size())
+        if self._group_grad_slab is not None:
+            total += int(self._group_grad_slab.numel() * self._group_grad_slab.element_size())
+        if self._grad_scratch is not None:
+            total += int(self._grad_scratch.numel() * self._grad_scratch.element_size())
+        return total
+
     def diagnostics(self) -> dict[str, Any]:
         self._require_runtime_recipe()
         self._ensure_storage()
-        assert self._host_states is not None and self._slabs is not None
         batched_min_dims = [
             min(self._specs[group[0]].shape)
             for group in self._groups
             if len(group) > 1
         ]
+        if self._offload_to_cpu:
+            assert self._host_states is not None and self._slabs is not None
+            host_pinned_gib = (
+                sum(int(value.numel() * value.element_size()) for value in self._host_states)
+                / 1024**3
+            )
+            gpu_resident_gib = 0.0
+            slab_count = len(self._slabs)
+            slab_mib_each = (
+                self._slabs[0].numel() * self._slabs[0].element_size() / 1024**2
+            )
+        else:
+            assert self._gpu_states is not None
+            host_pinned_gib = 0.0
+            gpu_resident_gib = (
+                sum(int(value.numel() * value.element_size()) for value in self._gpu_states)
+                / 1024**3
+            )
+            slab_count = 0
+            slab_mib_each = 0.0
         return {
             "schema": RAW_CHECKPOINT_SCHEMA,
+            "offload_to_cpu": self._offload_to_cpu,
             "tensor_count": len(self._parameters),
             "parameter_numel": sum(int(value.numel()) for value in self._parameters),
-            "host_pinned_gib": sum(
-                int(value.numel() * value.element_size()) for value in self._host_states
-            )
-            / 1024**3,
-            "slab_count": len(self._slabs),
-            "slab_mib_each": self._slabs[0].numel()
-            * self._slabs[0].element_size()
-            / 1024**2,
+            "host_pinned_gib": host_pinned_gib,
+            "gpu_resident_gib": gpu_resident_gib,
+            "slab_count": slab_count,
+            "slab_mib_each": slab_mib_each,
             "group_size": self._group_size,
             "group_max_min_dim": int(R22_MUON_GROUP_MAX_MIN_DIM),
             "group_count": len(self._groups),
@@ -879,10 +1004,12 @@ def verify_r17_optimizer_topology(composite_optimizer: Any) -> dict[str, Any]:
                 f"R17 Lion8bit aux_lion8bit_no_decay must have weight_decay=0.0, got {wd}"
             )
     diagnostics = mapping["muon"].diagnostics()
+    mode_tag = "cpu_pinned" if diagnostics.get("offload_to_cpu", True) else "gpu_fp32"
     print(
-        "R17 optimizer verified | keys=muon,aux_lion8bit | "
+        f"R17 optimizer verified | mode={mode_tag} | keys=muon,aux_lion8bit | "
         f"aux_groups={len(aux_groups)} | "
         f"raw_host_fp32={diagnostics['host_pinned_gib']:.3f}GiB | "
+        f"gpu_fp32={diagnostics.get('gpu_resident_gib', 0.0):.3f}GiB | "
         f"slabs={diagnostics['slab_count']}x{diagnostics['slab_mib_each']:.3f}MiB | "
         f"ns_group={diagnostics['group_size']} max_min_dim={diagnostics['group_max_min_dim']} "
         f"groups={diagnostics['group_count']}"
