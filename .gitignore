@@ -24,10 +24,22 @@ build.ninja
 .ninja_deps
 .ninja_log
 
-# Local tool scratch/memory & cloud CLI instance state (keep .agents/skills/ tracked)
+# Local tool/IDE scratch & cloud CLI instance state (keep .agents/skills/ tracked)
 /.workbuddy/
+/.cursor/
+/.claude/
+/.codex/
+/.vscode/
+/.idea/
 .openbayesgear
 .openbayesignore
+
+# Local secrets & credentials
+.env
+.env.*
+*.pem
+*.key
+.netrc
 
 # Local build/transfer tarballs
 /dist/

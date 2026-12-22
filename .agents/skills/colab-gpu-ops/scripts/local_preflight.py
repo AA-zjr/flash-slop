@@ -854,8 +854,8 @@ def _check_openbayes_r1_discipline(repo_root: Path) -> list[str]:
             errors.append(f"{rel}: missing `TRITON_CACHE_DIR=/output/train/.triton_cache`")
         if "/output/train/speed/build" not in text:
             errors.append(f"{rel}: missing `/output/train/speed/build` persistent CUDA build dir")
-        if ("严禁" not in text) or (".cu" not in text) or ("bayes gear stop a2jm6r9klmpu" not in text):
-            errors.append(f"{rel}: missing no-online-`.cu`-edit ban & immediate `bayes gear stop a2jm6r9klmpu` rule")
+        if ("严禁" not in text) or (".cu" not in text) or ("bayes gear stop " not in text):
+            errors.append(f"{rel}: missing no-online-`.cu`-edit ban & immediate `bayes gear stop <id>` rule")
         if ("5–8" not in text) and ("5-8" not in text):
             errors.append(f"{rel}: missing 5-8 min single-boot time cap")
         if "以后问问题用中文" not in text:
@@ -865,10 +865,10 @@ def _check_openbayes_r1_discipline(repo_root: Path) -> list[str]:
                 f"{rel}: forbidden multi-file/wrong-glob `cuobjdump --dump-resource-usage /output/train/speed/build/*.so` "
                 "(must invoke `cuobjdump -res-usage` once per `.so` under `/output/train/speed/build/*/*.so`)"
             )
-        if "bayes gear status a2jm6r9klmpu" in text:
+        if re.search(r"bayes gear status\s+(?!with\b)[A-Za-z0-9_<-]+", text):
             errors.append(
-                f"{rel}: invalid `bayes gear status a2jm6r9klmpu` (`bayes gear status` takes no positional job ID; "
-                "use `bayes gear info a2jm6r9klmpu` or `bayes gear status`)"
+                f"{rel}: invalid positional argument on `bayes gear status` (`bayes gear status` takes no positional job ID; "
+                "use `bayes gear info <id>` or `bayes gear status`)"
             )
     return errors
 

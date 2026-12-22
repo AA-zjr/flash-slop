@@ -7,16 +7,16 @@ description: Mandatory OpenBayes RTX 5090-first remote GPU discipline, persisten
 Whenever running remote GPU builds, kernel checks, or benchmarks, read `.agents/skills/colab-gpu-ops/SKILL.md` and strictly obey these rules:
 
 1. **Primary Remote Target — OpenBayes RTX 5090 Only (Modal & Colab: Explicit-Request Fallback Only)**:
-   - All remote GPU builds, static `cuobjdump` checks, `compute-sanitizer` runs, targeted `pytest` runs, micro-benchmarks, and `--real-data` E2E benchmarks MUST run **exclusively** on **OpenBayes RTX 5090 (`sm_120a`, workspace `a2jm6r9klmpu`, workdir `/output/train`)**.
+   - All remote GPU builds, static `cuobjdump` checks, `compute-sanitizer` runs, targeted `pytest` runs, micro-benchmarks, and `--real-data` E2E benchmarks MUST run **exclusively** on **OpenBayes RTX 5090 (`sm_120a`, workspace `<OPENBAYES_WORKSPACE_ID>`, workdir `/output/train`)**.
    - **Do NOT launch Modal L40S (`sm_89`) or Google Colab (`colab_cli`) unless the user explicitly asks.** Modal and Colab workflows remain **Explicit-Request Fallback Only**.
 
 2. **User Communication Preference（用户语言偏好）**:
    - **“以后问问题用中文”**：All questions, options, confirmations, progress updates, and final reports/summaries directed to the user MUST be written in **Chinese（中文）**.
 
 3. **Hard Rule — 严禁在 OpenBayes 开机状态下在线修改 `.cu` 或循环重编**:
-   - **严禁在 OpenBayes RTX 5090 (`a2jm6r9klmpu`) 开机状态下在线修改 `.cu`/`.cuh`/`.cpp` 或进行循环重编调试。**
-   - All `.cu`/`.cuh`/`.cpp` edits, static checks, CPU contract tests, and `local_preflight.py` (**7/7**) MUST complete locally before running `bayes gear restart a2jm6r9klmpu -f`.
-   - If a remote build, `cuobjdump` gate, `compute-sanitizer`, or test fails, **immediately** run `bayes gear stop a2jm6r9klmpu` (verify `CANCELLED`) and fix locally — never iterate on `.cu`/`.cuh`/`.cpp` over SSH on a running instance.
+   - **严禁在 OpenBayes RTX 5090 (`<OPENBAYES_WORKSPACE_ID>`) 开机状态下在线修改 `.cu`/`.cuh`/`.cpp` 或进行循环重编调试。**
+   - All `.cu`/`.cuh`/`.cpp` edits, static checks, CPU contract tests, and `local_preflight.py` (**7/7**) MUST complete locally before running `bayes gear restart <OPENBAYES_WORKSPACE_ID> -f`.
+   - If a remote build, `cuobjdump` gate, `compute-sanitizer`, or test fails, **immediately** run `bayes gear stop <OPENBAYES_WORKSPACE_ID>` (verify `CANCELLED`) and fix locally — never iterate on `.cu`/`.cuh`/`.cpp` over SSH on a running instance.
 
 4. **Persistent `/output/train` Triton & CUDA Build Cache Paths**:
    - Every OpenBayes remote run template MUST persist Triton and CUDA extension caches under `/output/train` so restarts never trigger cold recompilation:
@@ -43,11 +43,11 @@ Whenever running remote GPU builds, kernel checks, or benchmarks, read `.agents/
 
 7. **5–8 分钟单次开机总时长上限 & Single-Boot RTX 5090 Checklist** (only after `local_preflight.py` passes **7/7**):
    Keep the entire remote session within **5–8 分钟单次开机总时长上限** (`5–8 min single-boot cap`) in one uninterrupted run:
-   - **Step 1 — Restart, Sync & One-Line Deps**: Run `bayes gear restart a2jm6r9klmpu -f` and `bayes gear info a2jm6r9klmpu`; note that OpenBayes containers do **not** pre-install `rsync` server by default, so prefer `COPYFILE_DISABLE=1 tar czf - ... | ssh ... 'tar xzf - -C /output/train'` (or `scp`) to cleanly sync files into `/output/train` (and if `rsync` is ever used, always anchor `--exclude '/data/'`); run `python3 -m pip install -q pytest bitsandbytes --upgrade pandas transformers` (restarts preserve `/output/train` and `/output/train/data` while resetting rootfs packages).
+   - **Step 1 — Restart, Sync & One-Line Deps**: Run `bayes gear restart <OPENBAYES_WORKSPACE_ID> -f` and `bayes gear info <OPENBAYES_WORKSPACE_ID>`; note that OpenBayes containers do **not** pre-install `rsync` server by default, so prefer `COPYFILE_DISABLE=1 tar czf - ... | ssh ... 'tar xzf - -C /output/train'` (or `scp`) to cleanly sync files into `/output/train` (and if `rsync` is ever used, always anchor `--exclude '/data/'`); run `python3 -m pip install -q pytest bitsandbytes --upgrade pandas transformers` (restarts preserve `/output/train` and `/output/train/data` while resetting rootfs packages).
    - **Step 2 — Persistent Cache Env + Build & `cuobjdump` Gate**: Set `TRITON_CACHE_DIR=/output/train/.triton_cache`, `GDN2_CUDA_BUILD_DIR=/output/train/speed/build`, `GDN2_INTRACARD_CP_BUILD_DIR=/output/train/speed/build`, keep `GDN2_CUDA_PTXAS_VERBOSE` consistent across Steps 2–5 (toggling `1 <-> 0` invalidates `build.ninja` and triggers a full rebuild), and run `python3 scripts/audit_gdn2_cuobjdump.py --build-extensions --default-phase3-targets` (which invokes `cuobjdump -res-usage` **once per `.so` file** under `/output/train/speed/build/*/*.so`, prints raw output on parse failure, and verifies `0 B` stack, `0` spills, `0` LOCAL, and `sm_120a` SMEM ceilings). (Optional single-boot preamble: Python-only `sm120.csv` timing calibration — zero `.cu` edits/rebuilds.)
    - **Step 3 — Targeted `pytest` + Direct `compute-sanitizer`**: Run targeted `pytest tests/kernels/gdn2/ tests/integration/test_block_fwd_bwd.py -q` (per `.agents/rules/unified-independent-testing.md`; GDN-2 Phase 2/3 block CUDA tests live in `tests/integration/test_block_fwd_bwd.py`, not `test_gdn2_block_cuda.py`), and run `compute-sanitizer` (`--tool memcheck`, `--tool initcheck`, `--tool racecheck` with `--error-exitcode 1`) on minimal `B=1..2, T=64..65` invocations directly against compiled CUDA variants. **Never wrap full `pytest` in `compute-sanitizer`.**
    - **Step 4 — 1-Step Real-Model `runtime_counters` Smoke Check**: Before full `--real-data` E2E, run a 1-step real-model forward+backward smoke check (`checkpoint_mode="block"`, covering strided slicing, `GDN2_REQUIRE_CUDA_*=1`) proving modified/new kernels achieve `hits > 0, fallback == 0`.
-   - **Step 5 — `--real-data` E2E, Download & Immediate Teardown (`CANCELLED`)**: Run `colab_profile_gdn2_landmark.py --suite e2e ... --real-data --json-out runs/...`, download JSON/logs/`sm120.csv` into local `runs/`, immediately run `bayes gear stop a2jm6r9klmpu`, and verify `CANCELLED` via `bayes gear info a2jm6r9klmpu` (or `bayes gear status` with no positional job ID).
+   - **Step 5 — `--real-data` E2E, Download & Immediate Teardown (`CANCELLED`)**: Run `colab_profile_gdn2_landmark.py --suite e2e ... --real-data --json-out runs/...`, download JSON/logs/`sm120.csv` into local `runs/`, immediately run `bayes gear stop <OPENBAYES_WORKSPACE_ID>`, and verify `CANCELLED` via `bayes gear info <OPENBAYES_WORKSPACE_ID>` (or `bayes gear status` with no positional job ID).
 
 8. **Strict Debug Isolation & Print-Before-Assert**:
    - When fixing a single failing gate or kernel, stop OpenBayes first, fix locally, pass `local_preflight.py` (7/7), and run **only** the targeted check before running the full targeted verification + E2E **once** after isolated paths are green.
@@ -59,5 +59,5 @@ Whenever running remote GPU builds, kernel checks, or benchmarks, read `.agents/
 
 10. **Explicit-Request Fallback Only (Modal L40S `sm_89` & Google Colab `colab_cli`)**:
     - Use Modal or Colab **only** when explicitly requested by the user.
-    - **Modal**: Prefix every `modal` command with `HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890`, mount a persistent Triton Volume, keep changing tarballs/drivers at the end, and verify `modal app list` shows `0` active tasks on exit.
+    - **Modal**: Prefix every `modal` command with `HTTPS_PROXY=<PROXY_URL> HTTP_PROXY=<PROXY_URL>` when a local proxy is required, mount a persistent Triton Volume, keep changing tarballs/drivers at the end, and verify `modal app list` shows `0` active tasks on exit.
     - **Colab**: Never chain `colab upload && colab exec`; invoke remote drivers via `.agents/skills/colab-gpu-ops/scripts/colab_exec_safe.py --restart-first` with a 20s heartbeat, upload untracked `fla/fla` up front, run in fresh `subprocess.Popen` processes, and run `colab stop -s <id> && colab sessions` on exit (leaving unrelated `[?]` sessions untouched).

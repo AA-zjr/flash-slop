@@ -2,7 +2,7 @@
 name: colab-gpu-ops
 description: >-
   Fast, hang-proof remote GPU operational runbook prioritizing OpenBayes RTX 5090
-  (`sm_120a`, workspace `a2jm6r9klmpu`) single-boot verification and E2E profiling,
+  (`sm_120a`, workspace `<OPENBAYES_WORKSPACE_ID>`) single-boot verification and E2E profiling,
   with Modal L40S (`sm_89`) and Google Colab (`colab_cli`) as explicit-request
   fallbacks only. Use whenever designing `sm_120a` CUDA kernels, running local
   preflight, uploading to, executing on, or tearing down a remote GPU session.
@@ -10,16 +10,16 @@ description: >-
 
 # Remote GPU Fast & Hang-Proof Operations (OpenBayes RTX 5090 Primary)
 
-**Primary Mandatory Target**: All remote GPU builds, static `cuobjdump` gates, `compute-sanitizer` checks, targeted `pytest` runs, micro-benchmarks, and `--real-data` E2E benchmarks MUST run **exclusively on OpenBayes RTX 5090 (`sm_120a`, workspace `a2jm6r9klmpu`, workdir `/output/train`)**. Do **not** launch Modal L40S (`sm_89`) or Google Colab (`colab_cli`) unless the user explicitly asks (Sections 6–7 are **Explicit-Request Fallback Only**).
+**Primary Mandatory Target**: All remote GPU builds, static `cuobjdump` gates, `compute-sanitizer` checks, targeted `pytest` runs, micro-benchmarks, and `--real-data` E2E benchmarks MUST run **exclusively on OpenBayes RTX 5090 (`sm_120a`, workspace `<OPENBAYES_WORKSPACE_ID>`, workdir `/output/train`)**. Do **not** launch Modal L40S (`sm_89`) or Google Colab (`colab_cli`) unless the user explicitly asks (Sections 6–7 are **Explicit-Request Fallback Only**).
 
 ## 0. Mandatory Operational Hard Rules & User Preferences
 
 - **User Communication Preference（用户语言偏好）**: **“以后问问题用中文”** — all questions, options, confirmations, progress updates, and final reports/summaries directed to the user MUST be written in **Chinese（中文）**.
 - **Hard Rule — 严禁在线修改 `.cu` 或循环重编调试**:
-  **严禁在 OpenBayes RTX 5090 (`a2jm6r9klmpu`) 开机状态下在线修改 `.cu`/`.cuh`/`.cpp` 或进行循环重编调试。**
-  All `.cu`/`.cuh`/`.cpp` edits, static checks, CPU contract tests, and `local_preflight.py` (**7/7**) MUST complete locally before running `bayes gear restart a2jm6r9klmpu -f`. If any remote build or test fails, immediately run `bayes gear stop a2jm6r9klmpu` (verify `CANCELLED`) and fix locally.
+  **严禁在 OpenBayes RTX 5090 (`<OPENBAYES_WORKSPACE_ID>`) 开机状态下在线修改 `.cu`/`.cuh`/`.cpp` 或进行循环重编调试。**
+  All `.cu`/`.cuh`/`.cpp` edits, static checks, CPU contract tests, and `local_preflight.py` (**7/7**) MUST complete locally before running `bayes gear restart <OPENBAYES_WORKSPACE_ID> -f`. If any remote build or test fails, immediately run `bayes gear stop <OPENBAYES_WORKSPACE_ID>` (verify `CANCELLED`) and fix locally.
 - **5–8 分钟单次开机总时长上限 (`5–8 min Single-Boot Cap`)**:
-  All remote GPU steps in a single boot MUST complete within **5–8 minutes** total, ending with artifact download and immediate `bayes gear stop a2jm6r9klmpu`.
+  All remote GPU steps in a single boot MUST complete within **5–8 minutes** total, ending with artifact download and immediate `bayes gear stop <OPENBAYES_WORKSPACE_ID>`.
 - **Persistent `/output/train` Caches Across Restarts**:
   Every OpenBayes remote command block MUST initialize and export:
   ```bash
@@ -65,12 +65,12 @@ Design pure CUDA kernels directly for Blackwell (`sm_120a`, RTX 5090: `170` SMs,
 
 ## 3. Single-Boot 5–8 Min OpenBayes RTX 5090 End-to-End Checklist
 
-Execute all remote RTX 5090 verification and benchmarking in a single boot (`a2jm6r9klmpu`, remote workdir `/output/train`, **5–8 分钟单次开机总时长上限**) ONLY after `local_preflight.py` passes **7/7**:
+Execute all remote RTX 5090 verification and benchmarking in a single boot (`<OPENBAYES_WORKSPACE_ID>`, remote workdir `/output/train`, **5–8 分钟单次开机总时长上限**) ONLY after `local_preflight.py` passes **7/7**:
 
 - **Step 1 — Restart, Sync & One-Line Deps**:
   ```bash
-  bayes gear restart a2jm6r9klmpu -f
-  bayes gear info a2jm6r9klmpu
+  bayes gear restart <OPENBAYES_WORKSPACE_ID> -f
+  bayes gear info <OPENBAYES_WORKSPACE_ID>
   ```
   - OpenBayes containers do **not** pre-install `rsync` server by default; prefer `COPYFILE_DISABLE=1 tar czf - <files...> | ssh ... 'tar xzf - -C /output/train'` (or `scp`) for clean synchronization into `/output/train` (and if `rsync` is ever used, always anchor `--exclude '/data/'`, never `--exclude 'data/'`, which would accidentally skip `speed/data/` or nested paths).
   - Run the one-line container package setup on the remote container (OpenBayes restarts preserve `/output/train` and `/output/train/data` while resetting rootfs Python packages):
@@ -93,7 +93,7 @@ Execute all remote RTX 5090 verification and benchmarking in a single boot (`a2j
   - Assert **`max_STACK == 0`**, **`0` spills**, **`max_LOCAL == 0`**, and **`max_SHARED <= ceiling`** (`<= 49,152` for 48 KiB / `<= 32,768` for 32 KiB / `<= 99,840` for opt-in dynamic SMEM).
   - Always invoke `cuobjdump -res-usage` **once per `.so` file** (and print raw stdout/stderr on parse failure). Compiled `.so` binaries live in `/output/train/speed/build/*/*.so` (not `/output/train/speed/build/*.so`).
   - Optional single-boot preamble: run automated Python-only `sm120.csv` calibration (zero `.cu` edits / zero rebuild).
-  - If build or `cuobjdump` fails, immediately run `bayes gear stop a2jm6r9klmpu` and fix locally.
+  - If build or `cuobjdump` fails, immediately run `bayes gear stop <OPENBAYES_WORKSPACE_ID>` and fix locally.
 
 - **Step 3 — Targeted `pytest` + Direct `compute-sanitizer` (`memcheck` + `initcheck` + `racecheck`)**:
   ```bash
@@ -126,8 +126,8 @@ Execute all remote RTX 5090 verification and benchmarking in a single boot (`a2j
   ```
   - Download JSON/logs/`sm120.csv` into local `runs/`, then **immediately** stop the workspace and verify `CANCELLED`:
     ```bash
-    bayes gear stop a2jm6r9klmpu
-    bayes gear info a2jm6r9klmpu   # (or `bayes gear status` with NO positional job ID)
+    bayes gear stop <OPENBAYES_WORKSPACE_ID>
+    bayes gear info <OPENBAYES_WORKSPACE_ID>   # (or `bayes gear status` with NO positional job ID)
     ```
 
 ## 4. Fast Targeted Iteration, Print-Before-Assert & Cache Hygiene
@@ -148,21 +148,21 @@ GPUs exhibit thermal and power-cap clock drift between cold compilation pauses a
 
 ## 6. Modal L40S (`sm_89`) Runbook — Explicit-Request Fallback Only
 
-> **Explicit-Request Fallback Only**: Do **not** run Modal unless the user explicitly asks. Default remote target is OpenBayes RTX 5090 (`a2jm6r9klmpu`).
+> **Explicit-Request Fallback Only**: Do **not** run Modal unless the user explicitly asks. Default remote target is OpenBayes RTX 5090 (`<OPENBAYES_WORKSPACE_ID>`).
 
-- **Proxy (macOS local environment)**: Prefix every `modal` CLI command with:
+- **Proxy (optional local proxy environment)**: Prefix `modal` CLI commands with your proxy variables when needed:
   ```bash
-  HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 modal ...
+  HTTPS_PROXY=<PROXY_URL> HTTP_PROXY=<PROXY_URL> modal ...
   ```
 - **Cached image + persistent Triton Volume**: Keep OS/PyTorch/deps fixed at the top of `modal.Image` and mount `modal.Volume.from_name("train-fg-triton36-cache", create_if_missing=True)` at `/root/.triton/cache` (calling `triton_vol.commit()` before return). Put changing tarballs (`COPYFILE_DISABLE=1 git ls-files -z | xargs -0 tar -czf /tmp/train_fg.tar.gz`) and driver scripts at the end via `.add_local_file(...)`.
 - **Auto-teardown verification**: Confirm zero active containers after exit:
   ```bash
-  HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 modal app list
+  HTTPS_PROXY=<PROXY_URL> HTTP_PROXY=<PROXY_URL> modal app list
   ```
 
 ## 7. Google Colab (`colab_cli`) Runbook — Explicit-Request Fallback Only
 
-> **Explicit-Request Fallback Only**: Do **not** use Colab unless the user explicitly asks. Default remote target is OpenBayes RTX 5090 (`a2jm6r9klmpu`).
+> **Explicit-Request Fallback Only**: Do **not** use Colab unless the user explicitly asks. Default remote target is OpenBayes RTX 5090 (`<OPENBAYES_WORKSPACE_ID>`).
 
 - **One-shot initial upload (include untracked `fla/fla`)**:
   ```bash
