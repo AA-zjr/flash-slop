@@ -9,3 +9,4 @@
 | `archive/nvfp4/` | 9 | R22–R29 期间锁死 32L KDA + TE 2.17.1 + 无源码 Python 3.12 `.so` 的 SM120 NVFP4 方案。 |
 | `archive/gdn2_legacy/` | 5 | 已被 6 个纯 CUDA 内核全面取代的 GDN-2 TileLang 实现（`conv_norm_tilelang.py`、`wy_intra_gate_tilelang.py` 及对应 2 个 TileLang 测试）与被 `GDN2_FUSED_BW_IN_KERNEL=1` / CUDA M3a 旁路的 `fused_gates.py`。 |
 | `archive/data_legacy/` | 1 | 硬编码本地私盘路径的旧版原生多源数据读取器（`raw.py`，生产统一走 `speed/data/sbstruct.py` 在线 FIM 流）。 |
+| `archive/loop2_legacy/` | 7 | 旧版 Sandwich Core / Full-Stack Loop2 运行时整包（`__init__.py`、`context.py`、`checkpoint.py`、`execution.py`、`fp4_runtime.py` 及对应测试 `test_sandwich_loop_and_ddp.py`、`test_gpt_and_loop2_smoke.py`），已被主线单遍 `loop=1` 与 U-MoLT-CT1（`arXiv:2611.34923`）全面取代。活跃的 `activation_checkpoint` 封装已迁入主线 `speed/model/checkpoint.py`。 |
