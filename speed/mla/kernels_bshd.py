@@ -941,6 +941,8 @@ def _build_remote_routes_and_active_mask_bshd(
     top_m: int,
     route_tile: int,
     query_chunk: int,
+    k_norm_weight: torch.Tensor | None = None,
+    k_norm_eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Zero-copy strided BSHD remote router returning (routes_i32 [B,H,NRQ,TOPM], active_mask [BH,NR])."""
     B, NQ, H, D = q_bshd.shape
@@ -957,6 +959,8 @@ def _build_remote_routes_and_active_mask_bshd(
             n_head=n_head,
             qk_nope_head_dim=qk_nope_head_dim,
             v_head_dim=v_head_dim,
+            k_norm_weight=k_norm_weight,
+            k_norm_eps=k_norm_eps,
         )
         routers_bshd = q_bshd[:, ::route_tile, :, :].detach()
         rt_api = _get_remote_router_api()

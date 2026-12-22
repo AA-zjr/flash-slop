@@ -60,6 +60,7 @@ from .runtime import (
     register_first_microbatch_listener,
     reset_fp8_runtime_state,
     set_te_first_microbatch,
+    set_te_is_first_fp8_module,
     te,
     te_fp8_autocast_context,
 )
@@ -134,6 +135,7 @@ __all__ = [
     "require_te_fp8_state_export",
     "reset_fp8_runtime_state",
     "set_te_first_microbatch",
+    "set_te_is_first_fp8_module",
     "summarize_fp8_coverage",
     "te",
     "te_fp8_autocast_context",

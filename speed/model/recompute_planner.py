@@ -259,6 +259,10 @@ def plan_fine_grained_recompute_schedule(
     sm120_fp8_mlp_epilogue: bool = False,
     loop_core_start: int = 0,
     loop_core_end: int | None = None,
+    umolt_enabled: bool = False,
+    umolt_num_loops: int = 1,
+    umolt_detach_loop_feedback: bool = True,
+    umolt_encoder_layers: int = 0,
 ) -> dict[str, object]:
     """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
 
@@ -274,8 +278,10 @@ def plan_fine_grained_recompute_schedule(
     """
     bf = resolve_recompute_vram_budget_frac(budget_frac, total_vram_bytes)
     loops = int(loop_steps)
-    if loops not in (1, 2):
+    if (not bool(umolt_enabled)) and loops not in (1, 2):
         raise RuntimeError(f"loop_steps must be 1 or 2, got {loop_steps!r}")
+    if loops < 1:
+        raise RuntimeError(f"loop_steps must be >= 1, got {loop_steps!r}")
 
     int_mode_req = str(gdn2_internal_recompute_mode or "auto").strip().lower()
     if int_mode_req not in ("auto", "none", "h_only", "core"):
@@ -416,6 +422,36 @@ def plan_fine_grained_recompute_schedule(
     )
     prefix_len = max(0, (max(1, int(logical_chunks)) - 1) * s_len)
     mla_prefix_b = eff_mla * (2 * b * int(n_head) * prefix_len * 64 * 2)
+    umolt_extra_b = 0
+    if bool(umolt_enabled):
+        u_loops = max(1, int(umolt_num_loops))
+        enc_l = int(umolt_encoder_layers) if int(umolt_encoder_layers) > 0 else (int(n_layer) // 2)
+        n_enc_mla = sum(1 for i in range(min(int(n_layer), enc_l)) if ((i + 1) % interval) == 0)
+        # Active loop activations beyond single-KV MLA baseline (after zero-stack depth_kv & fused gate/k-pack):
+        #   - prev_z + enc_residual + z_curr (3 * B * T * C * 2B)
+        #   - depth_kv_bank unique own_kv pairs held alongside Memory KV in Loop 2 (n_enc_mla * 2 * B * T * H * 64 * 2B)
+        #   - extra Encoder Memory-KV projections & QK-norm saved buffers (~2 * n_enc_mla * B * T * C * 2B)
+        #   - extra kv_mem static params/grads (~8 MiB/enc_mla * layer_width_scale)
+        act_mult = 1 if bool(umolt_detach_loop_feedback) else u_loops
+        umolt_loop_bufs_b = 3 * b * s_len * int(n_embd) * 2
+        umolt_depth_bank_b = act_mult * n_enc_mla * (2 * b * s_len * max(1, int(n_head)) * 64 * 2)
+        umolt_mem_kv_act_b = act_mult * n_enc_mla * (b * s_len * int(n_embd) * 3)
+        umolt_static_b = int(n_enc_mla * 8 * layer_width_scale * (1 << 20))
+        umolt_logical_state_b = (
+            u_loops * (
+                n_lin * (4 * b * max(1, int(n_head)) * int(head_dim) * head_v_dim)
+                + n_mla * (b * prefix_len * (256 + 16) * 2)
+            )
+            if int(logical_chunks) > 1
+            else 0
+        )
+        umolt_extra_b = (
+            umolt_loop_bufs_b
+            + umolt_depth_bank_b
+            + umolt_mem_kv_act_b
+            + umolt_static_b
+            + umolt_logical_state_b
+        )
 
     h_b = 2 * b * nt * max(1, int(n_head)) * max(1, int(head_dim)) * head_v_dim
     h_only_save_b = 2 * bthv + h_b
@@ -540,7 +576,7 @@ def plan_fine_grained_recompute_schedule(
                 mtp_outer_ckpt = True
 
         def _est_bytes() -> int:
-            tot = static_b + non_gdn2_b + extra_loop_mem_b + ws_b
+            tot = static_b + non_gdn2_b + extra_loop_mem_b + umolt_extra_b + ws_b
             if not mla_recomp:
                 tot += mla_prefix_b
             for lp, t in zip(lin_passes, trunk_tiers):

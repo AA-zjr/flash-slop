@@ -402,11 +402,24 @@ class NativeMLASelfAttention(nn.Module):
             v_head_dim=self.v_head_dim,
         )
 
-    def _compute_q_kv_rope(self, x):
+    def _compute_q_kv_rope(
+        self,
+        x,
+        *,
+        skip_local_kv: bool = False,
+        in_norm: nn.Module | None = None,
+    ):
         B, T, _ = x.size()
         gate_score = None
         if self.q_rank > 0:
-            qkv_latent = self.qkv_a_proj(x)
+            if in_norm is not None:
+                from speed.fp8.modules import fused_rmsnorm_te_linear
+
+                qkv_latent = fused_rmsnorm_te_linear(
+                    x, in_norm, self.qkv_a_proj, owner="umolt_enc_mla"
+                )
+            else:
+                qkv_latent = self.qkv_a_proj(x)
             if self.sdpa_output_gate_dim > 0:
                 q_latent, kv_plus_rope, gate_score = qkv_latent.split(
                     [
@@ -424,12 +437,16 @@ class NativeMLASelfAttention(nn.Module):
                 )
             q = self.q_b_proj(self.q_a_layernorm(q_latent))
         else:
-            q = self.q_proj(x)
+            x_in = in_norm(x) if in_norm is not None else x
+            q = self.q_proj(x_in)
             if self.sdpa_output_gate_dim > 0:
                 q, gate_score = q.split([self.q_size, self.sdpa_output_gate_dim], dim=-1)
                 gate_score = self._shape_sdpa_output_gate_score(gate_score, B, T)
-            kv_plus_rope = self.kv_a_proj_with_mqa(x)
+            kv_plus_rope = None if skip_local_kv else self.kv_a_proj_with_mqa(x_in)
         q = q.view(B, T, self.n_head, self.q_head_dim)
+        if skip_local_kv:
+            return q, None, None, gate_score
+        assert kv_plus_rope is not None
         compressed_kv, k_rope = kv_plus_rope.split(
             [self.kv_rank, self.qk_rope_head_dim], dim=-1
         )
@@ -778,6 +795,12 @@ class NativeMLASelfAttention(nn.Module):
     # U-MoLT-CT1 Encoder (MoLA) & Decoder (re-proj Cross-Attention) Methods
     # =========================================================================
 
+    def _get_umolt_in_norm(self) -> nn.Module | None:
+        holder = getattr(self, "_in_norm_holder", None)
+        if isinstance(holder, tuple) and len(holder) == 1 and holder[0] is not None:
+            return holder[0]
+        return None
+
     def _apply_umolt_qk_norm(self, x: torch.Tensor, norm_mod: nn.Module | None) -> torch.Tensor:
         if norm_mod is None:
             return x
@@ -814,21 +837,60 @@ class NativeMLASelfAttention(nn.Module):
         k_rope_rot = self._apply_rope(k_rope, cos, sin)
         return torch.cat((kn_part, kr_part), dim=-1).contiguous(), k_rope_rot
 
+    def _pack_umolt_kv_from_proj(
+        self,
+        kv_proj: torch.Tensor,
+        k_rope: torch.Tensor,
+        k_norm_mod: nn.Module | None,
+        start_pos: int,
+        B: int,
+        T: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        kv = kv_proj.view(B, T, self.n_head, self.qk_nope_head_dim + self.v_head_dim)
+        if self.use_nope:
+            from .mola import umolt_pack_kv_qknorm
+
+            fused = umolt_pack_kv_qknorm(
+                kv,
+                k_rope,
+                k_norm_mod,
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                v_head_dim=self.v_head_dim,
+            )
+            if fused is not None:
+                k_out, v_out = fused
+                return k_out, v_out, k_rope
+        k_nope, v = kv.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+        k_packed, k_rope_rot = self._pack_umolt_k(
+            k_nope, k_rope, k_norm_mod, start_pos=start_pos, T=T
+        )
+        return k_packed, v.contiguous(), k_rope_rot
+
     def project_umolt_local_qkv(
-        self, x: torch.Tensor, *, start_pos: int = 0
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
-        """Project Q, gate, and Local KV (k_loc, v_loc) from Encoder layer input X^{r,l}."""
+        self, x: torch.Tensor, *, start_pos: int = 0, skip_local_kv: bool = False
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Project Q, gate, and optional Local KV (k_loc, v_loc) from Encoder layer input X^{r,l}."""
         B, T, _ = x.size()
-        q_raw, compressed_kv, k_rope, gate_score = self._compute_q_kv_rope(x)
-        kv = self.kv_b_proj(compressed_kv).view(
-            B, T, self.n_head, self.qk_nope_head_dim + self.v_head_dim
+        in_norm = self._get_umolt_in_norm()
+        q_raw, compressed_kv, k_rope, gate_score = self._compute_q_kv_rope(
+            x, skip_local_kv=skip_local_kv, in_norm=in_norm
         )
-        k_nope, v_loc = kv.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
         q_packed = self._pack_umolt_q(q_raw, start_pos=start_pos, T=T)
-        k_loc, k_rope_rot = self._pack_umolt_k(
-            k_nope, k_rope, self.k_loc_qk_norm, start_pos=start_pos, T=T
+        if skip_local_kv:
+            return q_packed, None, None, gate_score, None, None
+        assert compressed_kv is not None and k_rope is not None
+        kv_proj = self.kv_b_proj(compressed_kv)
+        k_loc, v_loc, k_rope_rot = self._pack_umolt_kv_from_proj(
+            kv_proj, k_rope, self.k_loc_qk_norm, start_pos=start_pos, B=B, T=T
         )
-        return q_packed, k_loc, v_loc.contiguous(), gate_score, compressed_kv, k_rope_rot
+        return q_packed, k_loc, v_loc, gate_score, compressed_kv, k_rope_rot
 
     def project_umolt_memory_kv(
         self, z_prev: torch.Tensor, *, start_pos: int = 0
@@ -849,27 +911,32 @@ class NativeMLASelfAttention(nn.Module):
         )
         compressed_mem = self.kv_mem_a_layernorm(compressed_mem)
         k_rope = k_rope.view(B, T, 1, self.qk_rope_head_dim)
-        kv = self.kv_mem_b_proj(compressed_mem).view(
-            B, T, self.n_head, self.qk_nope_head_dim + self.v_head_dim
+        kv_proj = self.kv_mem_b_proj(compressed_mem)
+        k_mem, v_mem, k_rope_rot = self._pack_umolt_kv_from_proj(
+            kv_proj, k_rope, self.k_mem_qk_norm, start_pos=start_pos, B=B, T=T
         )
-        k_nope, v_mem = kv.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-        k_mem, k_rope_rot = self._pack_umolt_k(
-            k_nope, k_rope, self.k_mem_qk_norm, start_pos=start_pos, T=T
-        )
-        return k_mem, v_mem.contiguous(), compressed_mem, k_rope_rot
+        return k_mem, v_mem, compressed_mem, k_rope_rot
 
     def project_umolt_decoder_q(
         self, y: torch.Tensor, *, start_pos: int = 0
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Project Decoder cross-attention Q + gate from decoder residual Y^{r,d}."""
         B, T, _ = y.size()
+        in_norm = self._get_umolt_in_norm()
         gate_score = None
         if self.q_rank > 0:
             if self.q_a_proj is None or self.q_a_layernorm is None or self.q_b_proj is None:
                 raise RuntimeError(
                     f"project_umolt_decoder_q requires split q_a_proj on decoder layer {self.layer_idx}"
                 )
-            q_a_out = self.q_a_proj(y)
+            if in_norm is not None:
+                from speed.fp8.modules import fused_rmsnorm_te_linear
+
+                q_a_out = fused_rmsnorm_te_linear(
+                    y, in_norm, self.q_a_proj, owner="umolt_dec_mla"
+                )
+            else:
+                q_a_out = self.q_a_proj(y)
             if self.sdpa_output_gate_dim > 0:
                 q_latent, gate_raw = q_a_out.split(
                     [self.q_rank, self.sdpa_output_gate_dim], dim=-1
@@ -880,7 +947,8 @@ class NativeMLASelfAttention(nn.Module):
             q_raw = self.q_b_proj(self.q_a_layernorm(q_latent))
         else:
             assert self.q_proj is not None
-            q_raw = self.q_proj(y)
+            y_in = in_norm(y) if in_norm is not None else y
+            q_raw = self.q_proj(y_in)
             if self.sdpa_output_gate_dim > 0:
                 q_raw, gate_raw = q_raw.split([self.q_size, self.sdpa_output_gate_dim], dim=-1)
                 gate_score = self._shape_sdpa_output_gate_score(gate_raw, B, T)
@@ -903,37 +971,53 @@ class NativeMLASelfAttention(nn.Module):
         )
         compressed_enc = self.kv_a_layernorm(compressed_enc)
         k_rope = k_rope.view(B, T, 1, self.qk_rope_head_dim)
-        kv = self.kv_b_proj(compressed_enc).view(
-            B, T, self.n_head, self.qk_nope_head_dim + self.v_head_dim
+        kv_proj = self.kv_b_proj(compressed_enc)
+        k_enc, v_enc, k_rope_rot = self._pack_umolt_kv_from_proj(
+            kv_proj, k_rope, self.k_enc_qk_norm, start_pos=start_pos, B=B, T=T
         )
-        k_nope, v_enc = kv.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-        k_enc, k_rope_rot = self._pack_umolt_k(
-            k_nope, k_rope, self.k_enc_qk_norm, start_pos=start_pos, T=T
-        )
-        return k_enc, v_enc.contiguous(), compressed_enc, k_rope_rot
+        return k_enc, v_enc, compressed_enc, k_rope_rot
 
-    def _expand_umolt_remote_prefix(
+    def _prepare_umolt_remote_prefix(
         self,
         q_packed: torch.Tensor,
         memory: dict[str, Any] | None,
         kv_b_mod: nn.Module,
         k_norm_mod: nn.Module | None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, int]:
+    ) -> tuple[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, int] | None,
+        torch.Tensor | None,
+        int,
+        bool,
+    ]:
         if memory is None:
-            return None, None, None, 0
+            return None, None, 0, False
         pc = memory.get("compressed_kv")
         pr = memory.get("k_rope")
         if pc is None or pr is None or int(pc.size(1)) == 0:
-            return None, None, None, 0
-        from speed.landmark.mla_prefix import expand_mla_k_only, expand_mla_prefix
+            return None, None, 0, False
+        if not self.use_nope:
+            raise RuntimeError(
+                "U-MoLT logical-context remote prefix requires MLA_USE_NOPE=1; "
+                "remote RoPE position remapping is not qualified"
+            )
         from speed.mla.config import _effective_remote_top_m
+        from speed.mla.optimize import resolve_mla_recompute_prefix
 
         B, T, H, D = q_packed.shape
         NP = int(pc.size(1))
-        w_kv_b = logical_linear_weight(kv_b_mod)
+        w_kv_b = logical_linear_weight(kv_b_mod).detach()
+        if w_kv_b.dtype != q_packed.dtype:
+            w_kv_b = w_kv_b.to(dtype=q_packed.dtype)
+        w_kv_b = w_kv_b.contiguous()
         pr_4d = pr.unsqueeze(2) if pr.ndim == 3 else pr
         pc_c = pc.to(dtype=q_packed.dtype).contiguous()
         pr_c = pr_4d.to(dtype=q_packed.dtype).contiguous()
+        k_norm_w = (
+            k_norm_mod.weight.detach().contiguous()
+            if (k_norm_mod is not None and hasattr(k_norm_mod, "weight"))
+            else None
+        )
+        k_norm_eps = float(getattr(k_norm_mod, "eps", 1e-6)) if k_norm_mod is not None else 1e-6
 
         with torch.no_grad():
             eff_top_m = 0
@@ -946,6 +1030,11 @@ class NativeMLASelfAttention(nn.Module):
                 and (NP % self.landmark_block_size) == 0
                 and (T % self.landmark_block_size) == 0
             ):
+                if int(self.remote_route_tile) != int(self.landmark_block_size):
+                    raise RuntimeError(
+                        f"U-MoLT remote routing requires LANDMARK_REMOTE_ROUTE_TILE==LANDMARK_BLOCK_SIZE "
+                        f"({self.remote_route_tile} != {self.landmark_block_size})"
+                    )
                 eff_top_m = _effective_remote_top_m(
                     self.hisa_enabled, self.hisa_block_top_m, self.remote_top_m
                 )
@@ -954,44 +1043,41 @@ class NativeMLASelfAttention(nn.Module):
                     raise RuntimeError(
                         f"U-MoLT effective remote top_m={eff_top_m} exceeds remote blocks={num_remote_blocks}"
                     )
-                lm_c = pc_c[:, self.landmark_block_size - 1 :: self.landmark_block_size]
-                lm_r = pr_c[:, self.landmark_block_size - 1 :: self.landmark_block_size]
-                lm_k = expand_mla_k_only(
-                    lm_c,
-                    lm_r,
+                from speed.mla.kernels_bshd import _build_remote_routes_and_active_mask_bshd
+
+                routes, active_mask = _build_remote_routes_and_active_mask_bshd(
+                    q_packed,
+                    pc_c,
+                    pr_c,
                     w_kv_b,
                     n_head=H,
                     qk_nope_head_dim=self.qk_nope_head_dim,
                     v_head_dim=self.v_head_dim,
-                )  # [B, H, NR, D]
-                if k_norm_mod is not None:
-                    lm_k = self._apply_umolt_qk_norm(lm_k.transpose(1, 2), k_norm_mod).transpose(1, 2).contiguous()
-                q_route = q_packed[:, :: self.remote_route_tile, :, :].detach()  # [B, NQ, H, D]
-                scores = torch.einsum("bqhd,bhnd->bhqn", q_route.float(), lm_k.float())
-                ids = torch.topk(scores, k=eff_top_m, dim=-1, largest=True, sorted=True).indices
-                routes = ids.to(dtype=torch.int32).contiguous()
-                if num_remote_blocks > eff_top_m:
-                    active_mask = torch.zeros(
-                        (B * H, num_remote_blocks), device=q_packed.device, dtype=torch.uint8
-                    )
-                    active_mask.scatter_(1, ids.reshape(B * H, -1), 1)
-
-            prefix_k, prefix_v = expand_mla_prefix(
-                pc_c,
-                pr_c,
-                w_kv_b,
-                n_head=H,
-                qk_nope_head_dim=self.qk_nope_head_dim,
-                v_head_dim=self.v_head_dim,
-                active_block_mask=active_mask,
-            )  # [B, H, NP, D]
-            if k_norm_mod is not None:
-                prefix_k = (
-                    self._apply_umolt_qk_norm(prefix_k.transpose(1, 2), k_norm_mod)
-                    .transpose(1, 2)
-                    .contiguous()
+                    block_size=self.landmark_block_size,
+                    top_m=eff_top_m,
+                    route_tile=self.remote_route_tile,
+                    query_chunk=self.remote_route_query_chunk,
+                    k_norm_weight=k_norm_w,
+                    k_norm_eps=k_norm_eps,
                 )
-        return prefix_k, prefix_v, routes, int(eff_top_m)
+
+        prefix_bytes = 2 * B * H * NP * D * q_packed.element_size()
+        recompute_prefix = resolve_mla_recompute_prefix(
+            self.recompute_prefix_policy,
+            device=q_packed.device,
+            prefix_bytes=prefix_bytes,
+            n_mla_layers=int(getattr(self, "_total_mla_layers", 1)),
+        )
+        prefix_compressed = (
+            pc_c,
+            pr_c,
+            w_kv_b,
+            active_mask,
+            k_norm_w,
+            k_norm_eps,
+            int(self.qk_nope_head_dim),
+        )
+        return prefix_compressed, routes, int(eff_top_m), bool(recompute_prefix)
 
     def forward_umolt_encoder(
         self,
@@ -1003,22 +1089,37 @@ class NativeMLASelfAttention(nn.Module):
         memory: dict[str, Any] | None = None,
         max_history_tokens: int = 0,
         start_pos: int = 0,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], dict[str, torch.Tensor]]:
+        is_first_mem_kv: bool | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, dict[str, torch.Tensor]]:
         """Run U-MoLT Encoder MoLA (strict-prefix sequence KV + current-loop depth KV)."""
         from .config import _retain_detached_compressed_mla_tail
         from .mola import mola_attention
 
+        skip_local_kv = bool(depth_sources == "first" and prev_depth_kv and prev_z is not None)
         q, k_loc, v_loc, gate_score, c_loc, kr_loc = self.project_umolt_local_qkv(
-            x, start_pos=start_pos
+            x, start_pos=start_pos, skip_local_kv=skip_local_kv
         )
-        own_kv = (k_loc, v_loc)
+        own_kv = None if skip_local_kv else (k_loc, v_loc)
         if prev_z is not None:
-            k_seq, v_seq, c_seq, kr_seq = self.project_umolt_memory_kv(
-                prev_z, start_pos=start_pos
-            )
+            prev_te_first = None
+            set_te_fn = None
+            if is_first_mem_kv is not None:
+                from speed.fp8.runtime import get_te_first_microbatch, set_te_first_microbatch
+
+                prev_te_first = get_te_first_microbatch()
+                set_te_fn = set_te_first_microbatch
+                set_te_fn(bool(is_first_mem_kv), update_root=False)
+            try:
+                k_seq, v_seq, c_seq, kr_seq = self.project_umolt_memory_kv(
+                    prev_z, start_pos=start_pos
+                )
+            finally:
+                if set_te_fn is not None:
+                    set_te_fn(prev_te_first, update_root=False)
             kv_b_pref = self.kv_mem_b_proj
             knorm_pref = self.k_mem_qk_norm
         else:
+            assert k_loc is not None and v_loc is not None and c_loc is not None and kr_loc is not None
             k_seq, v_seq, c_seq, kr_seq = k_loc, v_loc, c_loc, kr_loc
             kv_b_pref = self.kv_b_proj
             knorm_pref = self.k_loc_qk_norm
@@ -1026,9 +1127,10 @@ class NativeMLASelfAttention(nn.Module):
         if depth_sources == "first":
             effective_depth_kv = [prev_depth_kv[0]] if prev_depth_kv else [own_kv]
         else:
+            assert own_kv is not None
             effective_depth_kv = [*prev_depth_kv, own_kv]
 
-        prefix_k, prefix_v, routes, eff_top_m = self._expand_umolt_remote_prefix(
+        prefix_compressed, routes, eff_top_m, recompute_prefix = self._prepare_umolt_remote_prefix(
             q, memory, kv_b_pref, knorm_pref
         )
         y = mola_attention(
@@ -1039,8 +1141,8 @@ class NativeMLASelfAttention(nn.Module):
             strict=True,
             landmark_enabled=self.landmark_enabled,
             landmark_block_size=self.landmark_block_size,
-            prefix_k=prefix_k,
-            prefix_v=prefix_v,
+            prefix_compressed=prefix_compressed,
+            recompute_prefix=recompute_prefix,
             routes=routes,
             top_m=eff_top_m,
         )
@@ -1073,7 +1175,7 @@ class NativeMLASelfAttention(nn.Module):
         k_enc, v_enc, c_enc, kr_enc = self.project_umolt_decoder_kv(
             z_curr, start_pos=start_pos
         )
-        prefix_k, prefix_v, routes, eff_top_m = self._expand_umolt_remote_prefix(
+        prefix_compressed, routes, eff_top_m, recompute_prefix = self._prepare_umolt_remote_prefix(
             q, memory, self.kv_b_proj, self.k_enc_qk_norm
         )
         attn_out = mola_attention(
@@ -1084,8 +1186,8 @@ class NativeMLASelfAttention(nn.Module):
             strict=False,
             landmark_enabled=self.landmark_enabled,
             landmark_block_size=self.landmark_block_size,
-            prefix_k=prefix_k,
-            prefix_v=prefix_v,
+            prefix_compressed=prefix_compressed,
+            recompute_prefix=recompute_prefix,
             routes=routes,
             top_m=eff_top_m,
         )
@@ -1110,22 +1212,25 @@ class NativeMLASelfAttention(nn.Module):
         depth_sources: str = "all",
         start_pos: int,
         first_loop: bool = False,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None]:
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, tuple[torch.Tensor, torch.Tensor] | None]:
         """Cached prefill / single-token MoL decode for Encoder MLA."""
-        from .mola import mola_joint_attention_eager
+        from .mola import mola_attention, mola_joint_attention_eager
 
+        skip_local_kv = bool((not first_loop) and depth_sources == "first" and prev_depth_kv)
         q, k_loc, v_loc, gate_score, _, _ = self.project_umolt_local_qkv(
-            x, start_pos=start_pos
+            x, start_pos=start_pos, skip_local_kv=skip_local_kv
         )
-        own_kv = (k_loc, v_loc)
+        own_kv = None if skip_local_kv else (k_loc, v_loc)
         if depth_sources == "first":
             effective_depth_kv = [prev_depth_kv[0]] if prev_depth_kv else [own_kv]
         else:
+            assert own_kv is not None
             effective_depth_kv = [*prev_depth_kv, own_kv]
 
         if first_loop:
+            assert k_loc is not None and v_loc is not None
             if seq_cache is None:
-                seq_kv = own_kv
+                seq_kv = (k_loc, v_loc)
             else:
                 seq_kv = (
                     torch.cat((seq_cache[0], k_loc), dim=1),
@@ -1134,20 +1239,32 @@ class NativeMLASelfAttention(nn.Module):
             new_cache: tuple[torch.Tensor, torch.Tensor] | None = seq_kv
         else:
             if seq_cache is None:
-                seq_kv = (k_loc[:, :0], v_loc[:, :0])
+                ref_k = prev_depth_kv[0][0] if prev_depth_kv else k_loc
+                assert ref_k is not None
+                seq_kv = (ref_k[:, :0], ref_k[:, :0])
             else:
                 seq_kv = seq_cache
             new_cache = seq_cache
 
-        y = mola_joint_attention_eager(
-            q,
-            seq_kv[0],
-            seq_kv[1],
-            depth_kv=effective_depth_kv,
-            strict=True,
-            landmark_enabled=False,
-            query_start=int(start_pos),
-        )
+        if int(start_pos) == 0 and int(q.size(1)) > 1 and int(seq_kv[0].size(1)) == int(q.size(1)):
+            y = mola_attention(
+                q,
+                seq_kv[0],
+                seq_kv[1],
+                depth_kv=effective_depth_kv,
+                strict=True,
+                landmark_enabled=False,
+            )
+        else:
+            y = mola_joint_attention_eager(
+                q,
+                seq_kv[0],
+                seq_kv[1],
+                depth_kv=effective_depth_kv,
+                strict=True,
+                landmark_enabled=False,
+                query_start=int(start_pos),
+            )
         return self._project_gated_output(y, gate_score), own_kv, new_cache
 
     def forward_umolt_decoder_cached(
@@ -1161,7 +1278,7 @@ class NativeMLASelfAttention(nn.Module):
         project_only: bool = False,
     ) -> tuple[torch.Tensor | None, tuple[torch.Tensor, torch.Tensor]]:
         """Cached prefill / single-token decode for Decoder re-proj cross-attention."""
-        from .mola import mola_joint_attention_eager
+        from .mola import mola_attention, mola_joint_attention_eager
 
         k_enc, v_enc, _, _ = self.project_umolt_decoder_kv(z_curr, start_pos=start_pos)
         if dec_cache is None:
@@ -1181,13 +1298,23 @@ class NativeMLASelfAttention(nn.Module):
             q_start = int(start_pos)
             y_q = y
         q, gate_score = self.project_umolt_decoder_q(y_q, start_pos=q_start)
-        attn_out = mola_joint_attention_eager(
-            q,
-            new_cache[0],
-            new_cache[1],
-            depth_kv=(),
-            strict=False,
-            landmark_enabled=False,
-            query_start=q_start,
-        )
+        if q_start == 0 and int(q.size(1)) > 1 and int(new_cache[0].size(1)) == int(q.size(1)):
+            attn_out = mola_attention(
+                q,
+                new_cache[0],
+                new_cache[1],
+                depth_kv=(),
+                strict=False,
+                landmark_enabled=False,
+            )
+        else:
+            attn_out = mola_joint_attention_eager(
+                q,
+                new_cache[0],
+                new_cache[1],
+                depth_kv=(),
+                strict=False,
+                landmark_enabled=False,
+                query_start=q_start,
+            )
         return self._project_gated_output(attn_out, gate_score), new_cache

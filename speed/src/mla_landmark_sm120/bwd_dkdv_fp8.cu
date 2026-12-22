@@ -32,7 +32,7 @@ __device__ __forceinline__ uint32_t load_bf16x2_safe(const __nv_bfloat16* ptr, b
 // - Exact FP32 4-warp s_dk_lm[4][64] accumulator for Landmark col-63 gradient dK[63, :] (zero quantization!).
 // - Transpose-free exact BF16 Phase 3 diagonal causal block (qb == kb) reusing 18.9 KiB SMEM.
 // - Direct BSHD writeback into DKV [B, T, H, 112] + DKR_partial [B, H, T, 16] (zero atomics!).
-template <bool USE_F32_MMA>
+template <bool USE_F32_MMA, bool BSHD_KV = false, bool STRICT_CAUSAL = false>
 __global__ __launch_bounds__(128, 3)
 void mla_landmark_bwd_dkdv_fp8_sm120_kernel(
     const __grid_constant__ CUtensorMap tma_q,
@@ -791,7 +791,7 @@ void mla_landmark_bwd_dkdv_fp8_sm120_kernel(
     const int half_c = (tid_cta & 1) << 5;
     const int t_abs = (kb << 6) + row;
     const int64_t q_off = (static_cast<int64_t>(b) * T + t_abs) * H * 64 + h * 64 + half_c;
-    const int64_t do_off = (static_cast<int64_t>(bh) * T + t_abs) * 64 + half_c;
+    const int64_t do_off = BSHD_KV ? q_off : ((static_cast<int64_t>(bh) * T + t_abs) * 64 + half_c);
     __nv_bfloat16* sq_dst = s_Q_bf16 + row * kDiagStride + half_c;
     __nv_bfloat16* sdo_dst = s_DO_bf16 + row * kDiagStride + half_c;
 #pragma unroll
@@ -813,10 +813,10 @@ void mla_landmark_bwd_dkdv_fp8_sm120_kernel(
   const int k1_abs = k0_abs + 8;
   const int64_t bt_k0 = static_cast<int64_t>(b) * T + k0_abs;
   const int64_t bt_k1 = static_cast<int64_t>(b) * T + k1_abs;
-  const __nv_bfloat16* kv_row0 = KV_bf16 + (bt_k0 * H + h) * 112;
-  const __nv_bfloat16* kv_row1 = KV_bf16 + (bt_k1 * H + h) * 112;
-  const __nv_bfloat16* kr_row0 = A_bf16 + bt_k0 * L_phys + (2 * R);
-  const __nv_bfloat16* kr_row1 = A_bf16 + bt_k1 * L_phys + (2 * R);
+  const __nv_bfloat16* kv_row0 = BSHD_KV ? (KV_bf16 + (bt_k0 * H + h) * 64) : (KV_bf16 + (bt_k0 * H + h) * 112);
+  const __nv_bfloat16* kv_row1 = BSHD_KV ? (KV_bf16 + (bt_k1 * H + h) * 64) : (KV_bf16 + (bt_k1 * H + h) * 112);
+  const __nv_bfloat16* kr_row0 = BSHD_KV ? (A_bf16 + (bt_k0 * H + h) * 64) : (A_bf16 + bt_k0 * L_phys + (2 * R));
+  const __nv_bfloat16* kr_row1 = BSHD_KV ? (A_bf16 + (bt_k1 * H + h) * 64) : (A_bf16 + bt_k1 * L_phys + (2 * R));
 
   // Stream 16-query tiles (ks_q = 0..3): only 16 temp FP32 regs (saves 48 regs -> 0 spills!) with exact BF16 math!
 #pragma unroll 1
@@ -831,22 +831,33 @@ void mla_landmark_bwd_dkdv_fp8_sm120_kernel(
     for (int kd = 0; kd < 4; ++kd) {
       const int k0 = kd << 4;
       uint32_t ka[4];
-      if (kd < 3) {
+      uint32_t va[4];
+      if constexpr (BSHD_KV) {
         ka[0] = *reinterpret_cast<const uint32_t*>(kv_row0 + k0 + (tid << 1));
         ka[1] = *reinterpret_cast<const uint32_t*>(kv_row1 + k0 + (tid << 1));
         ka[2] = *reinterpret_cast<const uint32_t*>(kv_row0 + k0 + 8 + (tid << 1));
         ka[3] = *reinterpret_cast<const uint32_t*>(kv_row1 + k0 + 8 + (tid << 1));
+        va[0] = *reinterpret_cast<const uint32_t*>(kr_row0 + k0 + (tid << 1));
+        va[1] = *reinterpret_cast<const uint32_t*>(kr_row1 + k0 + (tid << 1));
+        va[2] = *reinterpret_cast<const uint32_t*>(kr_row0 + k0 + 8 + (tid << 1));
+        va[3] = *reinterpret_cast<const uint32_t*>(kr_row1 + k0 + 8 + (tid << 1));
       } else {
-        ka[0] = load_bf16x2_safe(kr_row0 + (tid << 1), a_vec_ok);
-        ka[1] = load_bf16x2_safe(kr_row1 + (tid << 1), a_vec_ok);
-        ka[2] = load_bf16x2_safe(kr_row0 + 8 + (tid << 1), a_vec_ok);
-        ka[3] = load_bf16x2_safe(kr_row1 + 8 + (tid << 1), a_vec_ok);
+        if (kd < 3) {
+          ka[0] = *reinterpret_cast<const uint32_t*>(kv_row0 + k0 + (tid << 1));
+          ka[1] = *reinterpret_cast<const uint32_t*>(kv_row1 + k0 + (tid << 1));
+          ka[2] = *reinterpret_cast<const uint32_t*>(kv_row0 + k0 + 8 + (tid << 1));
+          ka[3] = *reinterpret_cast<const uint32_t*>(kv_row1 + k0 + 8 + (tid << 1));
+        } else {
+          ka[0] = load_bf16x2_safe(kr_row0 + (tid << 1), a_vec_ok);
+          ka[1] = load_bf16x2_safe(kr_row1 + (tid << 1), a_vec_ok);
+          ka[2] = load_bf16x2_safe(kr_row0 + 8 + (tid << 1), a_vec_ok);
+          ka[3] = load_bf16x2_safe(kr_row1 + 8 + (tid << 1), a_vec_ok);
+        }
+        va[0] = *reinterpret_cast<const uint32_t*>(kv_row0 + 48 + k0 + (tid << 1));
+        va[1] = *reinterpret_cast<const uint32_t*>(kv_row1 + 48 + k0 + (tid << 1));
+        va[2] = *reinterpret_cast<const uint32_t*>(kv_row0 + 48 + k0 + 8 + (tid << 1));
+        va[3] = *reinterpret_cast<const uint32_t*>(kv_row1 + 48 + k0 + 8 + (tid << 1));
       }
-      uint32_t va[4];
-      va[0] = *reinterpret_cast<const uint32_t*>(kv_row0 + 48 + k0 + (tid << 1));
-      va[1] = *reinterpret_cast<const uint32_t*>(kv_row1 + 48 + k0 + (tid << 1));
-      va[2] = *reinterpret_cast<const uint32_t*>(kv_row0 + 48 + k0 + 8 + (tid << 1));
-      va[3] = *reinterpret_cast<const uint32_t*>(kv_row1 + 48 + k0 + 8 + (tid << 1));
       const int q_idx0 = ((n0 << 3) + group) * kDiagStride + k0;
       const int q_idx1 = ((n1 << 3) + group) * kDiagStride + k0;
       mma_m16n8k16_bf16_f32(
@@ -870,16 +881,18 @@ void mla_landmark_bwd_dkdv_fp8_sm120_kernel(
     auto make_causal_p_ds = [&](float (&st)[4], float (&dpt)[4], int n_idx) {
       const int c0 = (n_idx << 3) + (tid << 1);
       const int c1 = c0 + 1;
-      const int eff_c0 = (c0 == 63) ? 62 : c0;
-      const int eff_c1 = (c1 == 63) ? 62 : c1;
+      const int eff_c0 = STRICT_CAUSAL ? (c0 - 1) : ((c0 == 63) ? 62 : c0);
+      const int eff_c1 = STRICT_CAUSAL ? (c1 - 1) : ((c1 == 63) ? 62 : c1);
       const float lse_c0 = s_lse_diag[c0];
       const float lse_c1 = s_lse_diag[c1];
+      const bool ok_c0 = (!STRICT_CAUSAL) || (lse_c0 > -INFINITY);
+      const bool ok_c1 = (!STRICT_CAUSAL) || (lse_c1 > -INFINITY);
       const float del_c0 = s_del_diag[c0];
       const float del_c1 = s_del_diag[c1];
-      const float p0 = (eff_c0 >= k0_local) ? ex2_approx_ftz(fmaf(st[0], scale_log2, -lse_c0)) : 0.0f;
-      const float p1 = (eff_c1 >= k0_local) ? ex2_approx_ftz(fmaf(st[1], scale_log2, -lse_c1)) : 0.0f;
-      const float p2 = (eff_c0 >= k1_local) ? ex2_approx_ftz(fmaf(st[2], scale_log2, -lse_c0)) : 0.0f;
-      const float p3 = (eff_c1 >= k1_local) ? ex2_approx_ftz(fmaf(st[3], scale_log2, -lse_c1)) : 0.0f;
+      const float p0 = (ok_c0 && eff_c0 >= k0_local) ? ex2_approx_ftz(fmaf(st[0], scale_log2, -lse_c0)) : 0.0f;
+      const float p1 = (ok_c1 && eff_c1 >= k0_local) ? ex2_approx_ftz(fmaf(st[1], scale_log2, -lse_c1)) : 0.0f;
+      const float p2 = (ok_c0 && eff_c0 >= k1_local) ? ex2_approx_ftz(fmaf(st[2], scale_log2, -lse_c0)) : 0.0f;
+      const float p3 = (ok_c1 && eff_c1 >= k1_local) ? ex2_approx_ftz(fmaf(st[3], scale_log2, -lse_c1)) : 0.0f;
       st[0] = p0;
       st[1] = p1;
       st[2] = p2;
@@ -925,30 +938,48 @@ void mla_landmark_bwd_dkdv_fp8_sm120_kernel(
   }
 
   // Final direct BSHD writeback:
-  //   DKV_out[..., 0:48]  = dk * scale
-  //   DKV_out[..., 48:112] = dv
-  //   DKR_partial_out     = dk[..., 48:64] * scale
-  __nv_bfloat16* dkv_row0 = DKV_out + (bt_k0 * H + h) * 112;
-  __nv_bfloat16* dkv_row1 = DKV_out + (bt_k1 * H + h) * 112;
-  __nv_bfloat16* dkr_row0 = DKR_partial_out + (static_cast<int64_t>(bh) * T + k0_abs) * 16;
-  __nv_bfloat16* dkr_row1 = DKR_partial_out + (static_cast<int64_t>(bh) * T + k1_abs) * 16;
+  //   BSHD_KV=true:  DK_out [B,T,H,64] in DKV_out, DV_out [B,T,H,64] in DKR_partial_out
+  //   BSHD_KV=false: DKV_out[..., 0:48]=dk*scale, [..., 48:112]=dv, DKR_partial_out=dk[..., 48:64]*scale
+  if constexpr (BSHD_KV) {
+    __nv_bfloat16* dk_row0 = DKV_out + (bt_k0 * H + h) * 64;
+    __nv_bfloat16* dk_row1 = DKV_out + (bt_k1 * H + h) * 64;
+    __nv_bfloat16* dv_row0 = DKR_partial_out + (bt_k0 * H + h) * 64;
+    __nv_bfloat16* dv_row1 = DKR_partial_out + (bt_k1 * H + h) * 64;
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+      const int c0 = (n << 3) + (tid << 1);
+      *reinterpret_cast<uint32_t*>(dk_row0 + c0) =
+          f32x2_to_bf16x2_u32(dk_f32[n][0] * scale, dk_f32[n][1] * scale);
+      *reinterpret_cast<uint32_t*>(dk_row1 + c0) =
+          f32x2_to_bf16x2_u32(dk_f32[n][2] * scale, dk_f32[n][3] * scale);
+      *reinterpret_cast<uint32_t*>(dv_row0 + c0) =
+          f32x2_to_bf16x2_u32(dv_f32[n][0], dv_f32[n][1]);
+      *reinterpret_cast<uint32_t*>(dv_row1 + c0) =
+          f32x2_to_bf16x2_u32(dv_f32[n][2], dv_f32[n][3]);
+    }
+  } else {
+    __nv_bfloat16* dkv_row0 = DKV_out + (bt_k0 * H + h) * 112;
+    __nv_bfloat16* dkv_row1 = DKV_out + (bt_k1 * H + h) * 112;
+    __nv_bfloat16* dkr_row0 = DKR_partial_out + (static_cast<int64_t>(bh) * T + k0_abs) * 16;
+    __nv_bfloat16* dkr_row1 = DKR_partial_out + (static_cast<int64_t>(bh) * T + k1_abs) * 16;
 
 #pragma unroll
-  for (int n = 0; n < 8; ++n) {
-    const int c0 = (n << 3) + (tid << 1);
-    *reinterpret_cast<uint32_t*>(dkv_row0 + 48 + c0) =
-        f32x2_to_bf16x2_u32(dv_f32[n][0], dv_f32[n][1]);
-    *reinterpret_cast<uint32_t*>(dkv_row1 + 48 + c0) =
-        f32x2_to_bf16x2_u32(dv_f32[n][2], dv_f32[n][3]);
-    const uint32_t dk0_u32 = f32x2_to_bf16x2_u32(dk_f32[n][0] * scale, dk_f32[n][1] * scale);
-    const uint32_t dk1_u32 = f32x2_to_bf16x2_u32(dk_f32[n][2] * scale, dk_f32[n][3] * scale);
-    if (n < 6) {
-      *reinterpret_cast<uint32_t*>(dkv_row0 + c0) = dk0_u32;
-      *reinterpret_cast<uint32_t*>(dkv_row1 + c0) = dk1_u32;
-    } else {
-      const int r_off = c0 - 48;
-      *reinterpret_cast<uint32_t*>(dkr_row0 + r_off) = dk0_u32;
-      *reinterpret_cast<uint32_t*>(dkr_row1 + r_off) = dk1_u32;
+    for (int n = 0; n < 8; ++n) {
+      const int c0 = (n << 3) + (tid << 1);
+      *reinterpret_cast<uint32_t*>(dkv_row0 + 48 + c0) =
+          f32x2_to_bf16x2_u32(dv_f32[n][0], dv_f32[n][1]);
+      *reinterpret_cast<uint32_t*>(dkv_row1 + 48 + c0) =
+          f32x2_to_bf16x2_u32(dv_f32[n][2], dv_f32[n][3]);
+      const uint32_t dk0_u32 = f32x2_to_bf16x2_u32(dk_f32[n][0] * scale, dk_f32[n][1] * scale);
+      const uint32_t dk1_u32 = f32x2_to_bf16x2_u32(dk_f32[n][2] * scale, dk_f32[n][3] * scale);
+      if (n < 6) {
+        *reinterpret_cast<uint32_t*>(dkv_row0 + c0) = dk0_u32;
+        *reinterpret_cast<uint32_t*>(dkv_row1 + c0) = dk1_u32;
+      } else {
+        const int r_off = c0 - 48;
+        *reinterpret_cast<uint32_t*>(dkr_row0 + r_off) = dk0_u32;
+        *reinterpret_cast<uint32_t*>(dkr_row1 + r_off) = dk1_u32;
+      }
     }
   }
 #else
@@ -960,7 +991,7 @@ void mla_landmark_bwd_dkdv_fp8_sm120_kernel(
 #endif
 }
 
-template <bool USE_F32_MMA>
+template <bool USE_F32_MMA, bool BSHD_KV = false, bool STRICT_CAUSAL = false>
 cudaError_t launch_bwd_dkdv_impl(
     const CUtensorMap& tma_q,
     const CUtensorMap& tma_qt,
@@ -992,7 +1023,7 @@ cudaError_t launch_bwd_dkdv_impl(
   constexpr int kSmemBytes = 31232;  // 30.5 KiB (+1 KiB overhead = 31.5 KiB -> 3 CTAs/SM <= 100 KiB)
   dim3 grid(static_cast<unsigned int>(T >> 6), static_cast<unsigned int>(B * H), 1u);
   dim3 block(128u, 1u, 1u);
-  mla_landmark_bwd_dkdv_fp8_sm120_kernel<USE_F32_MMA><<<grid, block, kSmemBytes, stream>>>(
+  mla_landmark_bwd_dkdv_fp8_sm120_kernel<USE_F32_MMA, BSHD_KV, STRICT_CAUSAL><<<grid, block, kSmemBytes, stream>>>(
       tma_q, tma_qt, tma_k, tma_v, tma_do, tma_dot,
       Q_bf16, KV_bf16, A_bf16, DO_bhtd,
       scale_q, scale_k, scale_v, scale_do,
@@ -1068,6 +1099,82 @@ cudaError_t launch_landmark_bwd_dkdv_fp8_sm120(
       scale_q, scale_k, scale_v, scale_do,
       LSE_in, Delta_bf16, Delta_fp8, DKV_out, DKR_partial_out,
       B, T, H, R, L_phys, scale, a_vec_ok, stream);
+}
+
+cudaError_t launch_mola_landmark_bwd_dkdv_fp8_sm120(
+    const __nv_bfloat16* Q_bf16,
+    const __nv_bfloat16* K_bf16,
+    const __nv_bfloat16* V_bf16,
+    const __nv_bfloat16* DO_bshd,
+    const uint8_t* Q_fp8,
+    const uint8_t* Q_T_fp8,
+    const uint8_t* K_fp8,
+    const uint8_t* V_fp8,
+    const uint8_t* DO_fp8,
+    const uint8_t* DO_T_fp8,
+    const float* scale_q,
+    const float* scale_k,
+    const float* scale_v,
+    const float* scale_do,
+    const float* LSE_in,
+    const float* Delta_bf16,
+    const float* Delta_fp8,
+    __nv_bfloat16* DK_out,
+    __nv_bfloat16* DV_out,
+    int B,
+    int T,
+    int H,
+    float scale,
+    bool strict_causal,
+    bool use_f32_mma,
+    cudaStream_t stream) {
+  if (B <= 0 || T <= 0 || (T & 63) != 0 || H <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  const int64_t local_rows = static_cast<int64_t>(B) * H * T;
+  CUtensorMap tma_q{}, tma_qt{}, tma_k{}, tma_v{}, tma_do{}, tma_dot{};
+
+  cudaError_t err = encode_fp8_tma_64x64(&tma_q, Q_fp8, local_rows);
+  if (err != cudaSuccess) return err;
+  err = encode_fp8_tma_64x64(&tma_qt, Q_T_fp8, local_rows);
+  if (err != cudaSuccess) return err;
+  err = encode_fp8_tma_64x64(&tma_k, K_fp8, local_rows);
+  if (err != cudaSuccess) return err;
+  err = encode_fp8_tma_64x64(&tma_v, V_fp8, local_rows);
+  if (err != cudaSuccess) return err;
+  err = encode_fp8_tma_64x64(&tma_do, DO_fp8, local_rows);
+  if (err != cudaSuccess) return err;
+  err = encode_fp8_tma_64x64(&tma_dot, DO_T_fp8, local_rows);
+  if (err != cudaSuccess) return err;
+
+  if (use_f32_mma) {
+    return strict_causal
+        ? launch_bwd_dkdv_impl<true, true, true>(
+              tma_q, tma_qt, tma_k, tma_v, tma_do, tma_dot,
+              Q_bf16, K_bf16, V_bf16, DO_bshd,
+              scale_q, scale_k, scale_v, scale_do,
+              LSE_in, Delta_bf16, Delta_fp8, DK_out, DV_out,
+              B, T, H, 0, 0, scale, true, stream)
+        : launch_bwd_dkdv_impl<true, true, false>(
+              tma_q, tma_qt, tma_k, tma_v, tma_do, tma_dot,
+              Q_bf16, K_bf16, V_bf16, DO_bshd,
+              scale_q, scale_k, scale_v, scale_do,
+              LSE_in, Delta_bf16, Delta_fp8, DK_out, DV_out,
+              B, T, H, 0, 0, scale, true, stream);
+  }
+  return strict_causal
+      ? launch_bwd_dkdv_impl<false, true, true>(
+            tma_q, tma_qt, tma_k, tma_v, tma_do, tma_dot,
+            Q_bf16, K_bf16, V_bf16, DO_bshd,
+            scale_q, scale_k, scale_v, scale_do,
+            LSE_in, Delta_bf16, Delta_fp8, DK_out, DV_out,
+            B, T, H, 0, 0, scale, true, stream)
+      : launch_bwd_dkdv_impl<false, true, false>(
+            tma_q, tma_qt, tma_k, tma_v, tma_do, tma_dot,
+            Q_bf16, K_bf16, V_bf16, DO_bshd,
+            scale_q, scale_k, scale_v, scale_do,
+            LSE_in, Delta_bf16, Delta_fp8, DK_out, DV_out,
+            B, T, H, 0, 0, scale, true, stream);
 }
 
 }  // namespace mla_landmark_sm120

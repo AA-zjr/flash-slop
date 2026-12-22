@@ -691,6 +691,503 @@ std::tuple<torch::Tensor, torch::Tensor> landmark_bwd_dkdv_fp8_sm120_binding(
   return std::make_tuple(dkv_out, dkr_partial);
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+pack_mola_qkv_fp8_binding(
+    const torch::Tensor& q_bshd,
+    const torch::Tensor& k_bshd,
+    const torch::Tensor& v_bshd,
+    double max_val) {
+  check_bf16_cuda_contig(q_bshd, "q_bshd", 4);
+  check_bf16_cuda_contig(k_bshd, "k_bshd", 4);
+  check_bf16_cuda_contig(v_bshd, "v_bshd", 4);
+  const int64_t B = q_bshd.size(0);
+  const int64_t T = q_bshd.size(1);
+  const int64_t H = q_bshd.size(2);
+  TORCH_CHECK(q_bshd.size(3) == 64 && T > 0 && (T % 64) == 0, "Invalid q_bshd shape");
+  TORCH_CHECK(k_bshd.sizes() == q_bshd.sizes() && v_bshd.sizes() == q_bshd.sizes(), "k/v shape mismatch");
+
+  const c10::cuda::CUDAGuard guard(q_bshd.device());
+  const auto u8_opts = torch::TensorOptions().device(q_bshd.device()).dtype(torch::kUInt8);
+  const auto f32_opts = torch::TensorOptions().device(q_bshd.device()).dtype(torch::kFloat32);
+  const int64_t NT = T / 64;
+
+  auto q_fp8 = torch::empty({B, H, T, 64}, u8_opts);
+  auto k_fp8 = torch::empty({B, H, T, 64}, u8_opts);
+  auto vt_fp8 = torch::empty({B, H, NT, 64, 64}, u8_opts);
+  auto scale_q = torch::empty({B * H, T}, f32_opts);
+  auto scale_k = torch::empty({B * H, NT, 2}, f32_opts);
+  auto scale_v = torch::empty({B * H, NT}, f32_opts);
+
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(q_bshd.get_device()).stream();
+  const cudaError_t err = mla_landmark_sm120::launch_pack_mola_qkv_fp8(
+      reinterpret_cast<const __nv_bfloat16*>(q_bshd.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(k_bshd.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(v_bshd.data_ptr()),
+      q_fp8.data_ptr<uint8_t>(),
+      k_fp8.data_ptr<uint8_t>(),
+      vt_fp8.data_ptr<uint8_t>(),
+      scale_q.data_ptr<float>(),
+      scale_k.data_ptr<float>(),
+      scale_v.data_ptr<float>(),
+      static_cast<int>(B),
+      static_cast<int>(T),
+      static_cast<int>(H),
+      static_cast<float>(max_val),
+      stream);
+  TORCH_CHECK(err == cudaSuccess, "launch_pack_mola_qkv_fp8 failed: ", cudaGetErrorString(err));
+  return std::make_tuple(q_fp8, k_fp8, vt_fp8, scale_q, scale_k, scale_v);
+}
+
+std::tuple<
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor>
+pack_bwd_mola_qkv_do_fp8_binding(
+    const torch::Tensor& q_bshd,
+    const torch::Tensor& k_bshd,
+    const torch::Tensor& v_bshd,
+    const torch::Tensor& do_bshd,
+    const torch::Tensor& out_bshd,
+    double max_val) {
+  check_bf16_cuda_contig(q_bshd, "q_bshd", 4);
+  check_bf16_cuda_contig(k_bshd, "k_bshd", 4);
+  check_bf16_cuda_contig(v_bshd, "v_bshd", 4);
+  check_bf16_cuda_contig(do_bshd, "do_bshd", 4);
+  check_bf16_cuda_contig(out_bshd, "out_bshd", 4);
+  const int64_t B = q_bshd.size(0);
+  const int64_t T = q_bshd.size(1);
+  const int64_t H = q_bshd.size(2);
+  TORCH_CHECK(q_bshd.size(3) == 64 && T > 0 && (T % 64) == 0, "Invalid q_bshd shape");
+  TORCH_CHECK(
+      k_bshd.sizes() == q_bshd.sizes() && v_bshd.sizes() == q_bshd.sizes() &&
+      do_bshd.sizes() == q_bshd.sizes() && out_bshd.sizes() == q_bshd.sizes(),
+      "mola bwd pack tensor shape mismatch");
+
+  const c10::cuda::CUDAGuard guard(q_bshd.device());
+  const auto u8_opts = torch::TensorOptions().device(q_bshd.device()).dtype(torch::kUInt8);
+  const auto f32_opts = torch::TensorOptions().device(q_bshd.device()).dtype(torch::kFloat32);
+  const int64_t NT = T / 64;
+
+  auto q_fp8 = torch::empty({B, H, T, 64}, u8_opts);
+  auto q_t_fp8 = torch::empty({B, H, NT, 64, 64}, u8_opts);
+  auto k_fp8 = torch::empty({B, H, T, 64}, u8_opts);
+  auto k_t_fp8 = torch::empty({B, H, NT, 64, 64}, u8_opts);
+  auto v_fp8 = torch::empty({B, H, T, 64}, u8_opts);
+  auto do_fp8 = torch::empty({B, H, T, 64}, u8_opts);
+  auto do_t_fp8 = torch::empty({B, H, NT, 64, 64}, u8_opts);
+  auto scale_q = torch::empty({B * H, T}, f32_opts);
+  auto scale_k = torch::empty({B * H, NT, 2}, f32_opts);
+  auto scale_v = torch::empty({B * H, NT}, f32_opts);
+  auto scale_do = torch::empty({B * H, T}, f32_opts);
+  auto delta_bf16 = torch::empty({B * H, T}, f32_opts);
+  auto delta_fp8 = torch::empty({B * H, T}, f32_opts);
+
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(q_bshd.get_device()).stream();
+  const cudaError_t err = mla_landmark_sm120::launch_pack_bwd_mola_qkv_do_fp8(
+      reinterpret_cast<const __nv_bfloat16*>(q_bshd.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(k_bshd.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(v_bshd.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(do_bshd.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(out_bshd.data_ptr()),
+      q_fp8.data_ptr<uint8_t>(),
+      q_t_fp8.data_ptr<uint8_t>(),
+      k_fp8.data_ptr<uint8_t>(),
+      k_t_fp8.data_ptr<uint8_t>(),
+      v_fp8.data_ptr<uint8_t>(),
+      do_fp8.data_ptr<uint8_t>(),
+      do_t_fp8.data_ptr<uint8_t>(),
+      scale_q.data_ptr<float>(),
+      scale_k.data_ptr<float>(),
+      scale_v.data_ptr<float>(),
+      scale_do.data_ptr<float>(),
+      delta_bf16.data_ptr<float>(),
+      delta_fp8.data_ptr<float>(),
+      static_cast<int>(B),
+      static_cast<int>(T),
+      static_cast<int>(H),
+      static_cast<float>(max_val),
+      stream);
+  TORCH_CHECK(err == cudaSuccess, "launch_pack_bwd_mola_qkv_do_fp8 failed: ", cudaGetErrorString(err));
+  return std::make_tuple(
+      q_fp8, q_t_fp8, k_fp8, k_t_fp8, v_fp8, do_fp8, do_t_fp8,
+      scale_q, scale_k, scale_v, scale_do, delta_bf16, delta_fp8);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> mola_landmark_fwd_fp8_sm120_binding(
+    const torch::Tensor& q_bf16,
+    const torch::Tensor& k_bf16,
+    const torch::Tensor& v_bf16,
+    const torch::Tensor& q_fp8,
+    const torch::Tensor& k_fp8,
+    const torch::Tensor& vt_fp8,
+    const torch::Tensor& scale_q,
+    const torch::Tensor& scale_k,
+    const torch::Tensor& scale_v,
+    const c10::optional<torch::Tensor>& pk_fp8_opt,
+    const c10::optional<torch::Tensor>& pv_t_fp8_opt,
+    const c10::optional<torch::Tensor>& scale_pk_opt,
+    const c10::optional<torch::Tensor>& scale_pv_opt,
+    const c10::optional<torch::Tensor>& routes_opt,
+    double scale,
+    bool strict_causal,
+    bool use_f32_mma) {
+  check_bf16_cuda_contig(q_bf16, "q_bf16", 4);
+  check_bf16_cuda_contig(k_bf16, "k_bf16", 4);
+  check_bf16_cuda_contig(v_bf16, "v_bf16", 4);
+  check_u8_cuda_contig_aligned(q_fp8, "q_fp8");
+  check_u8_cuda_contig_aligned(k_fp8, "k_fp8");
+  check_u8_cuda_contig_aligned(vt_fp8, "vt_fp8");
+  check_f32_cuda_contig(scale_q, "scale_q");
+  check_f32_cuda_contig(scale_k, "scale_k");
+  check_f32_cuda_contig(scale_v, "scale_v");
+
+  const int64_t B = q_bf16.size(0);
+  const int64_t T = q_bf16.size(1);
+  const int64_t H = q_bf16.size(2);
+  const int64_t NT = T / 64;
+  TORCH_CHECK(T > 0 && (T % 64) == 0 && q_bf16.size(3) == 64, "Invalid q_bf16 shape");
+  TORCH_CHECK(k_bf16.sizes() == q_bf16.sizes() && v_bf16.sizes() == q_bf16.sizes(), "k/v shape mismatch");
+  TORCH_CHECK(q_fp8.sizes() == torch::IntArrayRef({B, H, T, 64}), "q_fp8 shape mismatch");
+  TORCH_CHECK(k_fp8.sizes() == torch::IntArrayRef({B, H, T, 64}), "k_fp8 shape mismatch");
+  TORCH_CHECK(vt_fp8.sizes() == torch::IntArrayRef({B, H, NT, 64, 64}), "vt_fp8 shape mismatch");
+  TORCH_CHECK(scale_q.sizes() == torch::IntArrayRef({B * H, T}), "scale_q shape mismatch");
+  TORCH_CHECK(scale_k.sizes() == torch::IntArrayRef({B * H, NT, 2}), "scale_k shape mismatch");
+  TORCH_CHECK(scale_v.sizes() == torch::IntArrayRef({B * H, NT}), "scale_v shape mismatch");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(scale_k.data_ptr()) & 7u) == 0u, "scale_k alignment");
+
+  const bool has_remote =
+      routes_opt.has_value() && routes_opt->defined() &&
+      pk_fp8_opt.has_value() && pk_fp8_opt->defined();
+  const uint8_t* pk_ptr = nullptr;
+  const uint8_t* pv_ptr = nullptr;
+  const float* spk_ptr = nullptr;
+  const float* spv_ptr = nullptr;
+  const int32_t* routes_ptr = nullptr;
+  int64_t NP = 0;
+  int64_t top_m = 0;
+
+  if (has_remote) {
+    TORCH_CHECK(
+        pv_t_fp8_opt.has_value() && pv_t_fp8_opt->defined() &&
+        scale_pk_opt.has_value() && scale_pk_opt->defined() &&
+        scale_pv_opt.has_value() && scale_pv_opt->defined(),
+        "Remote mode requires pk_fp8, pv_t_fp8, scale_pk, scale_pv, and routes");
+    const torch::Tensor& pk = *pk_fp8_opt;
+    const torch::Tensor& pv = *pv_t_fp8_opt;
+    const torch::Tensor& spk = *scale_pk_opt;
+    const torch::Tensor& spv = *scale_pv_opt;
+    const torch::Tensor& rt = *routes_opt;
+    check_u8_cuda_contig_aligned(pk, "pk_fp8");
+    check_u8_cuda_contig_aligned(pv, "pv_t_fp8");
+    check_f32_cuda_contig(spk, "scale_pk");
+    check_f32_cuda_contig(spv, "scale_pv");
+    TORCH_CHECK(rt.is_cuda() && rt.is_contiguous() && rt.scalar_type() == torch::kInt32, "routes must be int32 CUDA");
+    NP = pk.size(2);
+    const int64_t NR = NP / 64;
+    TORCH_CHECK(NP > 0 && (NP % 64) == 0, "NP must be a positive multiple of 64");
+    TORCH_CHECK(pk.sizes() == torch::IntArrayRef({B, H, NP, 64}), "pk_fp8 shape mismatch");
+    TORCH_CHECK(pv.sizes() == torch::IntArrayRef({B, H, NR, 64, 64}), "pv_t_fp8 shape mismatch");
+    TORCH_CHECK(spk.sizes() == torch::IntArrayRef({B * H, NR, 2}), "scale_pk shape mismatch");
+    TORCH_CHECK(spv.sizes() == torch::IntArrayRef({B * H, NR}), "scale_pv shape mismatch");
+    TORCH_CHECK(rt.dim() == 4 && rt.size(0) == B && rt.size(1) == H && rt.size(2) == NT, "routes shape mismatch");
+    top_m = rt.size(3);
+    TORCH_CHECK(top_m > 0, "top_m must be > 0");
+    pk_ptr = reinterpret_cast<const uint8_t*>(pk.data_ptr());
+    pv_ptr = reinterpret_cast<const uint8_t*>(pv.data_ptr());
+    spk_ptr = spk.data_ptr<float>();
+    spv_ptr = spv.data_ptr<float>();
+    routes_ptr = rt.data_ptr<int32_t>();
+  }
+
+  const c10::cuda::CUDAGuard guard(q_bf16.device());
+  auto out_bshd = torch::empty({B, T, H, 64}, q_bf16.options());
+  auto lse_buf = torch::empty({B * H, T}, torch::TensorOptions().device(q_bf16.device()).dtype(torch::kFloat32));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(q_bf16.get_device()).stream();
+  const cudaError_t err = mla_landmark_sm120::launch_mola_landmark_fwd_fp8_sm120(
+      reinterpret_cast<const __nv_bfloat16*>(q_bf16.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(k_bf16.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(v_bf16.data_ptr()),
+      reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(k_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(vt_fp8.data_ptr()),
+      scale_q.data_ptr<float>(),
+      scale_k.data_ptr<float>(),
+      scale_v.data_ptr<float>(),
+      pk_ptr,
+      pv_ptr,
+      spk_ptr,
+      spv_ptr,
+      routes_ptr,
+      reinterpret_cast<__nv_bfloat16*>(out_bshd.data_ptr()),
+      lse_buf.data_ptr<float>(),
+      static_cast<int>(B),
+      static_cast<int>(T),
+      static_cast<int>(NP),
+      static_cast<int>(H),
+      static_cast<int>(top_m),
+      static_cast<float>(scale),
+      has_remote,
+      strict_causal,
+      use_f32_mma,
+      stream);
+  TORCH_CHECK(err == cudaSuccess, "launch_mola_landmark_fwd_fp8_sm120 failed: ", cudaGetErrorString(err));
+  return std::make_tuple(out_bshd, lse_buf);
+}
+
+torch::Tensor mola_landmark_bwd_dq_fp8_sm120_binding(
+    const torch::Tensor& q_bf16,
+    const torch::Tensor& k_bf16,
+    const torch::Tensor& v_bf16,
+    const torch::Tensor& do_bshd,
+    const torch::Tensor& q_fp8,
+    const torch::Tensor& k_fp8,
+    const torch::Tensor& k_t_fp8,
+    const torch::Tensor& v_fp8,
+    const torch::Tensor& do_fp8,
+    const torch::Tensor& scale_q,
+    const torch::Tensor& scale_k,
+    const torch::Tensor& scale_v,
+    const torch::Tensor& scale_do,
+    const c10::optional<torch::Tensor>& pk_fp8_opt,
+    const c10::optional<torch::Tensor>& pk_t_fp8_opt,
+    const c10::optional<torch::Tensor>& pv_fp8_opt,
+    const c10::optional<torch::Tensor>& scale_pk_opt,
+    const c10::optional<torch::Tensor>& scale_pv_opt,
+    const c10::optional<torch::Tensor>& routes_opt,
+    const torch::Tensor& lse_in,
+    const torch::Tensor& delta_bf16,
+    const c10::optional<torch::Tensor>& delta_fp8_opt,
+    double scale,
+    bool strict_causal,
+    bool use_f32_mma) {
+  check_bf16_cuda_contig(q_bf16, "q_bf16", 4);
+  check_bf16_cuda_contig(k_bf16, "k_bf16", 4);
+  check_bf16_cuda_contig(v_bf16, "v_bf16", 4);
+  check_bf16_cuda_contig(do_bshd, "do_bshd", 4);
+  check_u8_cuda_contig_aligned(q_fp8, "q_fp8");
+  check_u8_cuda_contig_aligned(k_fp8, "k_fp8");
+  check_u8_cuda_contig_aligned(k_t_fp8, "k_t_fp8");
+  check_u8_cuda_contig_aligned(v_fp8, "v_fp8");
+  check_u8_cuda_contig_aligned(do_fp8, "do_fp8");
+  check_f32_cuda_contig(scale_q, "scale_q");
+  check_f32_cuda_contig(scale_k, "scale_k");
+  check_f32_cuda_contig(scale_v, "scale_v");
+  check_f32_cuda_contig(scale_do, "scale_do");
+  check_f32_cuda_contig(lse_in, "lse_in");
+  check_f32_cuda_contig(delta_bf16, "delta_bf16");
+
+  const int64_t B = q_bf16.size(0);
+  const int64_t T = q_bf16.size(1);
+  const int64_t H = q_bf16.size(2);
+  const int64_t NT = T / 64;
+  TORCH_CHECK(T > 0 && (T % 64) == 0 && q_bf16.size(3) == 64, "Invalid q_bf16 shape");
+  TORCH_CHECK(k_bf16.sizes() == q_bf16.sizes() && v_bf16.sizes() == q_bf16.sizes() && do_bshd.sizes() == q_bf16.sizes(), "bwd dq input shape mismatch");
+  TORCH_CHECK(q_fp8.sizes() == torch::IntArrayRef({B, H, T, 64}), "q_fp8 shape mismatch");
+  TORCH_CHECK(k_fp8.sizes() == torch::IntArrayRef({B, H, T, 64}), "k_fp8 shape mismatch");
+  TORCH_CHECK(k_t_fp8.sizes() == torch::IntArrayRef({B, H, NT, 64, 64}), "k_t_fp8 shape mismatch");
+  TORCH_CHECK(v_fp8.sizes() == torch::IntArrayRef({B, H, T, 64}), "v_fp8 shape mismatch");
+  TORCH_CHECK(do_fp8.sizes() == torch::IntArrayRef({B, H, T, 64}), "do_fp8 shape mismatch");
+  TORCH_CHECK(scale_q.sizes() == torch::IntArrayRef({B * H, T}), "scale_q shape mismatch");
+  TORCH_CHECK(scale_k.sizes() == torch::IntArrayRef({B * H, NT, 2}), "scale_k shape mismatch");
+  TORCH_CHECK(scale_v.sizes() == torch::IntArrayRef({B * H, NT}), "scale_v shape mismatch");
+  TORCH_CHECK(scale_do.sizes() == torch::IntArrayRef({B * H, T}), "scale_do shape mismatch");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(scale_k.data_ptr()) & 7u) == 0u, "scale_k alignment");
+  TORCH_CHECK(lse_in.sizes() == torch::IntArrayRef({B * H, T}), "lse_in shape mismatch");
+  TORCH_CHECK(delta_bf16.sizes() == torch::IntArrayRef({B * H, T}), "delta_bf16 shape mismatch");
+
+  const float* del_fp8_ptr = nullptr;
+  if (delta_fp8_opt.has_value() && delta_fp8_opt->defined()) {
+    check_f32_cuda_contig(*delta_fp8_opt, "delta_fp8");
+    TORCH_CHECK(delta_fp8_opt->sizes() == torch::IntArrayRef({B * H, T}), "delta_fp8 shape mismatch");
+    del_fp8_ptr = delta_fp8_opt->data_ptr<float>();
+  }
+
+  const bool has_remote =
+      routes_opt.has_value() && routes_opt->defined() &&
+      pk_fp8_opt.has_value() && pk_fp8_opt->defined();
+  const uint8_t* pk_ptr = nullptr;
+  const uint8_t* pkt_ptr = nullptr;
+  const uint8_t* pv_ptr = nullptr;
+  const float* spk_ptr = nullptr;
+  const float* spv_ptr = nullptr;
+  const int32_t* routes_ptr = nullptr;
+  int64_t NP = 0;
+  int64_t top_m = 0;
+  if (has_remote) {
+    TORCH_CHECK(
+        pk_t_fp8_opt.has_value() && pk_t_fp8_opt->defined() &&
+        pv_fp8_opt.has_value() && pv_fp8_opt->defined() &&
+        scale_pk_opt.has_value() && scale_pk_opt->defined() &&
+        scale_pv_opt.has_value() && scale_pv_opt->defined(),
+        "Remote mola bwd_dq requires pk_fp8, pk_t_fp8, pv_fp8, scale_pk, scale_pv, routes");
+    const torch::Tensor& pk = *pk_fp8_opt;
+    const torch::Tensor& pkt = *pk_t_fp8_opt;
+    const torch::Tensor& pv = *pv_fp8_opt;
+    const torch::Tensor& spk = *scale_pk_opt;
+    const torch::Tensor& spv = *scale_pv_opt;
+    const torch::Tensor& rt = *routes_opt;
+    check_u8_cuda_contig_aligned(pk, "pk_fp8");
+    check_u8_cuda_contig_aligned(pkt, "pk_t_fp8");
+    check_u8_cuda_contig_aligned(pv, "pv_fp8");
+    check_f32_cuda_contig(spk, "scale_pk");
+    check_f32_cuda_contig(spv, "scale_pv");
+    TORCH_CHECK(rt.is_cuda() && rt.is_contiguous() && rt.scalar_type() == torch::kInt32, "routes must be int32 CUDA");
+    NP = pk.size(2);
+    const int64_t NR = NP / 64;
+    TORCH_CHECK(NP > 0 && (NP % 64) == 0, "NP must be a positive multiple of 64");
+    TORCH_CHECK(pk.sizes() == torch::IntArrayRef({B, H, NP, 64}), "pk_fp8 shape mismatch");
+    TORCH_CHECK(pkt.sizes() == torch::IntArrayRef({B, H, NR, 64, 64}), "pk_t_fp8 shape mismatch");
+    TORCH_CHECK(pv.sizes() == torch::IntArrayRef({B, H, NP, 64}), "pv_fp8 shape mismatch");
+    TORCH_CHECK(spk.sizes() == torch::IntArrayRef({B * H, NR, 2}), "scale_pk shape mismatch");
+    TORCH_CHECK(spv.sizes() == torch::IntArrayRef({B * H, NR}), "scale_pv shape mismatch");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(spk.data_ptr()) & 7u) == 0u, "scale_pk alignment");
+    TORCH_CHECK(rt.dim() == 4 && rt.size(0) == B && rt.size(1) == H && rt.size(2) == NT, "routes shape mismatch");
+    top_m = rt.size(3);
+    TORCH_CHECK(top_m > 0, "top_m must be > 0");
+    pk_ptr = reinterpret_cast<const uint8_t*>(pk.data_ptr());
+    pkt_ptr = reinterpret_cast<const uint8_t*>(pkt.data_ptr());
+    pv_ptr = reinterpret_cast<const uint8_t*>(pv.data_ptr());
+    spk_ptr = spk.data_ptr<float>();
+    spv_ptr = spv.data_ptr<float>();
+    routes_ptr = rt.data_ptr<int32_t>();
+  }
+
+  const c10::cuda::CUDAGuard guard(q_bf16.device());
+  auto dq_out = torch::empty({B, T, H, 64}, q_bf16.options());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(q_bf16.get_device()).stream();
+  const cudaError_t err = mla_landmark_sm120::launch_mola_landmark_bwd_dq_fp8_sm120(
+      reinterpret_cast<const __nv_bfloat16*>(q_bf16.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(k_bf16.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(v_bf16.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(do_bshd.data_ptr()),
+      reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(k_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(k_t_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(v_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(do_fp8.data_ptr()),
+      scale_q.data_ptr<float>(),
+      scale_k.data_ptr<float>(),
+      scale_v.data_ptr<float>(),
+      scale_do.data_ptr<float>(),
+      pk_ptr,
+      pkt_ptr,
+      pv_ptr,
+      spk_ptr,
+      spv_ptr,
+      routes_ptr,
+      lse_in.data_ptr<float>(),
+      delta_bf16.data_ptr<float>(),
+      del_fp8_ptr,
+      reinterpret_cast<__nv_bfloat16*>(dq_out.data_ptr()),
+      static_cast<int>(B),
+      static_cast<int>(T),
+      static_cast<int>(NP),
+      static_cast<int>(H),
+      static_cast<int>(top_m),
+      static_cast<float>(scale),
+      has_remote,
+      strict_causal,
+      use_f32_mma,
+      stream);
+  TORCH_CHECK(err == cudaSuccess, "launch_mola_landmark_bwd_dq_fp8_sm120 failed: ", cudaGetErrorString(err));
+  return dq_out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> mola_landmark_bwd_dkdv_fp8_sm120_binding(
+    const torch::Tensor& q_bf16,
+    const torch::Tensor& k_bf16,
+    const torch::Tensor& v_bf16,
+    const torch::Tensor& do_bshd,
+    const torch::Tensor& q_fp8,
+    const torch::Tensor& q_t_fp8,
+    const torch::Tensor& k_fp8,
+    const torch::Tensor& v_fp8,
+    const torch::Tensor& do_fp8,
+    const torch::Tensor& do_t_fp8,
+    const torch::Tensor& scale_q,
+    const torch::Tensor& scale_k,
+    const torch::Tensor& scale_v,
+    const torch::Tensor& scale_do,
+    const torch::Tensor& lse_in,
+    const torch::Tensor& delta_bf16,
+    const c10::optional<torch::Tensor>& delta_fp8_opt,
+    double scale,
+    bool strict_causal,
+    bool use_f32_mma) {
+  check_bf16_cuda_contig(q_bf16, "q_bf16", 4);
+  check_bf16_cuda_contig(k_bf16, "k_bf16", 4);
+  check_bf16_cuda_contig(v_bf16, "v_bf16", 4);
+  check_bf16_cuda_contig(do_bshd, "do_bshd", 4);
+  check_u8_cuda_contig_aligned(q_fp8, "q_fp8");
+  check_u8_cuda_contig_aligned(q_t_fp8, "q_t_fp8");
+  check_u8_cuda_contig_aligned(k_fp8, "k_fp8");
+  check_u8_cuda_contig_aligned(v_fp8, "v_fp8");
+  check_u8_cuda_contig_aligned(do_fp8, "do_fp8");
+  check_u8_cuda_contig_aligned(do_t_fp8, "do_t_fp8");
+  check_f32_cuda_contig(scale_q, "scale_q");
+  check_f32_cuda_contig(scale_k, "scale_k");
+  check_f32_cuda_contig(scale_v, "scale_v");
+  check_f32_cuda_contig(scale_do, "scale_do");
+  check_f32_cuda_contig(lse_in, "lse_in");
+  check_f32_cuda_contig(delta_bf16, "delta_bf16");
+
+  const int64_t B = q_bf16.size(0);
+  const int64_t T = q_bf16.size(1);
+  const int64_t H = q_bf16.size(2);
+  TORCH_CHECK(T > 0 && (T % 64) == 0 && q_bf16.size(3) == 64, "Invalid q_bf16 shape");
+  TORCH_CHECK(k_bf16.sizes() == q_bf16.sizes() && v_bf16.sizes() == q_bf16.sizes() && do_bshd.sizes() == q_bf16.sizes(), "bwd dkdv input shape mismatch");
+
+  const float* del_fp8_ptr = nullptr;
+  if (delta_fp8_opt.has_value() && delta_fp8_opt->defined()) {
+    check_f32_cuda_contig(*delta_fp8_opt, "delta_fp8");
+    del_fp8_ptr = delta_fp8_opt->data_ptr<float>();
+  }
+
+  const c10::cuda::CUDAGuard guard(q_bf16.device());
+  auto dk_out = torch::empty({B, T, H, 64}, q_bf16.options());
+  auto dv_out = torch::empty({B, T, H, 64}, q_bf16.options());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(q_bf16.get_device()).stream();
+  const cudaError_t err = mla_landmark_sm120::launch_mola_landmark_bwd_dkdv_fp8_sm120(
+      reinterpret_cast<const __nv_bfloat16*>(q_bf16.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(k_bf16.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(v_bf16.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(do_bshd.data_ptr()),
+      reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(q_t_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(k_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(v_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(do_fp8.data_ptr()),
+      reinterpret_cast<const uint8_t*>(do_t_fp8.data_ptr()),
+      scale_q.data_ptr<float>(),
+      scale_k.data_ptr<float>(),
+      scale_v.data_ptr<float>(),
+      scale_do.data_ptr<float>(),
+      lse_in.data_ptr<float>(),
+      delta_bf16.data_ptr<float>(),
+      del_fp8_ptr,
+      reinterpret_cast<__nv_bfloat16*>(dk_out.data_ptr()),
+      reinterpret_cast<__nv_bfloat16*>(dv_out.data_ptr()),
+      static_cast<int>(B),
+      static_cast<int>(T),
+      static_cast<int>(H),
+      static_cast<float>(scale),
+      strict_causal,
+      use_f32_mma,
+      stream);
+  TORCH_CHECK(err == cudaSuccess, "launch_mola_landmark_bwd_dkdv_fp8_sm120 failed: ", cudaGetErrorString(err));
+  return std::make_tuple(dk_out, dv_out);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -702,4 +1199,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pack_prefix_bwd_fp8", &pack_prefix_bwd_fp8_binding, "Active-masked remote PrefixK/PrefixV backward E4M3 packer");
   m.def("landmark_bwd_dq_fp8_sm120", &landmark_bwd_dq_fp8_sm120_binding, "SM120a TMA FP8 Landmark Attention backward dQ");
   m.def("landmark_bwd_dkdv_fp8_sm120", &landmark_bwd_dkdv_fp8_sm120_binding, "SM120a TMA FP8 Landmark Attention backward dK/dV");
+  m.def("pack_mola_qkv_fp8", &pack_mola_qkv_fp8_binding, "Fused MoLA BSHD Q/K/V^T per-64-block E4M3 packer");
+  m.def("pack_bwd_mola_qkv_do_fp8", &pack_bwd_mola_qkv_do_fp8_binding, "Fused MoLA backward BSHD Q/K/V/dO/delta E4M3 packer");
+  m.def("mola_landmark_fwd_fp8_sm120", &mola_landmark_fwd_fp8_sm120_binding, "SM120a TMA FP8 MoLA Landmark Attention forward");
+  m.def("mola_landmark_bwd_dq_fp8_sm120", &mola_landmark_bwd_dq_fp8_sm120_binding, "SM120a TMA FP8 MoLA Landmark Attention backward dQ");
+  m.def("mola_landmark_bwd_dkdv_fp8_sm120", &mola_landmark_bwd_dkdv_fp8_sm120_binding, "SM120a TMA FP8 MoLA Landmark Attention backward dK/dV");
 }

@@ -93,6 +93,7 @@ __device__ __forceinline__ uint4 quantize_16_to_e4m3_u4(
 //   - scale_q [B*H, T]           FP32  (per-token)
 //   - scale_k [B*H, NT, 2]       FP32  (float2: {sk_norm, sk_lm})
 //   - scale_v [B*H, NT]          FP32  (per-block scalar over tokens 0..62)
+template <bool BSHD_KV = false>
 __global__ __launch_bounds__(256, 3)
 void mla_pack_qkv_fp8_kernel(
     const __nv_bfloat16* __restrict__ Q,
@@ -144,17 +145,21 @@ void mla_pack_qkv_fp8_kernel(
     scale_q[bh_t] = sq;
   }
 
-  // 2) K = [K_nope(48), K_rope(16)]: isolate landmark token 63 from normal tokens 0..62.
+  // 2) K: BSHD [B,T,H,64] (MoLA) or [K_nope(48), K_rope(16)] (legacy MLA).
   float k_f[16];
-  if (c_seg < 48) {
-    const __nv_bfloat16* kn_ptr = KV + (bt * H + h) * 112 + c_seg;
-    load_16_bf16_to_f32_aligned(kn_ptr, k_f);
+  if constexpr (BSHD_KV) {
+    load_16_bf16_to_f32_aligned(KV + (bt * H + h) * 64 + c_seg, k_f);
   } else {
-    const __nv_bfloat16* kr_ptr = A + bt * L_phys + (2 * R);
-    if (a_vec_ok) {
-      load_16_bf16_to_f32_aligned(kr_ptr, k_f);
+    if (c_seg < 48) {
+      const __nv_bfloat16* kn_ptr = KV + (bt * H + h) * 112 + c_seg;
+      load_16_bf16_to_f32_aligned(kn_ptr, k_f);
     } else {
-      load_16_bf16_to_f32_safe(kr_ptr, k_f);
+      const __nv_bfloat16* kr_ptr = A + bt * L_phys + (2 * R);
+      if (a_vec_ok) {
+        load_16_bf16_to_f32_aligned(kr_ptr, k_f);
+      } else {
+        load_16_bf16_to_f32_safe(kr_ptr, k_f);
+      }
     }
   }
   const float k_tok_amax = quad_reduce_max(max_abs_16(k_f));
@@ -170,19 +175,32 @@ void mla_pack_qkv_fp8_kernel(
     }
   }
 
-  // 3) V = KV[..., 48:112]: exclude unused landmark row 63 (zeroed), compute block amax & stage for transpose.
+  // 3) V: BSHD [B,T,H,64] in A (MoLA) or KV[..., 48:112] (legacy MLA); row 63 zeroed.
   float v_local_max = 0.0f;
   if (t_local < 63) {
-    const __nv_bfloat16* v_ptr = KV + (bt * H + h) * 112 + 48 + c_seg;
+    const __nv_bfloat16* v_ptr = BSHD_KV
+        ? (A + (bt * H + h) * 64 + c_seg)
+        : (KV + (bt * H + h) * 112 + 48 + c_seg);
     const uint4 v0 = *reinterpret_cast<const uint4*>(v_ptr);
     const uint4 v1 = *reinterpret_cast<const uint4*>(v_ptr + 8);
-    v_local_max = max_abs_u4x2_bf16(v0, v1);
-    const __nv_bfloat16* vp0 = reinterpret_cast<const __nv_bfloat16*>(&v0);
-    const __nv_bfloat16* vp1 = reinterpret_cast<const __nv_bfloat16*>(&v1);
+    if constexpr (BSHD_KV) {
+      const uint32_t words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      s_v_bf16[t_local][c_seg + i] = vp0[i];
-      s_v_bf16[t_local][c_seg + 8 + i] = vp1[i];
+      for (int i = 0; i < 8; ++i) {
+        const float2 f2 = bf16x2_u32_to_f32x2(words[i]);
+        v_local_max = fmaxf(v_local_max, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+        s_v_bf16[t_local][c_seg + 2 * i] = __ushort_as_bfloat16(static_cast<uint16_t>(words[i] & 0xffffu));
+        s_v_bf16[t_local][c_seg + 2 * i + 1] = __ushort_as_bfloat16(static_cast<uint16_t>(words[i] >> 16));
+      }
+    } else {
+      v_local_max = max_abs_u4x2_bf16(v0, v1);
+      const __nv_bfloat16* vp0 = reinterpret_cast<const __nv_bfloat16*>(&v0);
+      const __nv_bfloat16* vp1 = reinterpret_cast<const __nv_bfloat16*>(&v1);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        s_v_bf16[t_local][c_seg + i] = vp0[i];
+        s_v_bf16[t_local][c_seg + 8 + i] = vp1[i];
+      }
     }
   } else {
     const __nv_bfloat16 zero_bf16 = __ushort_as_bfloat16(0u);
@@ -381,6 +399,7 @@ __device__ __forceinline__ uint4 load_transposed_u4_from_smem_u8(
 //   - V_fp8 (non-transposed, 1-scalar sv_blk over tokens 0..62, row 63 explicitly zeroed!)
 //   - DO_fp8 + DO_T_fp8 + scale_do + matched delta_fp8 = sum(Out * dequant(DO_fp8))!
 //     (When DO_fp8_in != nullptr, reuses fused gating.py DO_fp8/scale_do/delta_fp8 and only transposes DO_T_fp8!)
+template <bool BSHD_KV = false>
 __global__ __launch_bounds__(256, 3)
 void mla_pack_bwd_qkv_do_fp8_kernel(
     const __nv_bfloat16* __restrict__ Q,
@@ -400,6 +419,7 @@ void mla_pack_bwd_qkv_do_fp8_kernel(
     float* __restrict__ scale_k,
     float* __restrict__ scale_v,
     float* __restrict__ scale_do,
+    float* __restrict__ delta_bf16,
     float* __restrict__ delta_fp8,
     int T,
     int H,
@@ -446,14 +466,18 @@ void mla_pack_bwd_qkv_do_fp8_kernel(
 
   // 2) Load K and V in parallel before the first __syncthreads() to overlap amax reductions!
   float k_f[16];
-  if (c_seg < 48) {
-    load_16_bf16_to_f32_aligned(KV + (bt * H + h) * 112 + c_seg, k_f);
+  if constexpr (BSHD_KV) {
+    load_16_bf16_to_f32_aligned(KV + (bt * H + h) * 64 + c_seg, k_f);
   } else {
-    const __nv_bfloat16* kr_ptr = A + bt * L_phys + (2 * R);
-    if (a_vec_ok) {
-      load_16_bf16_to_f32_aligned(kr_ptr, k_f);
+    if (c_seg < 48) {
+      load_16_bf16_to_f32_aligned(KV + (bt * H + h) * 112 + c_seg, k_f);
     } else {
-      load_16_bf16_to_f32_safe(kr_ptr, k_f);
+      const __nv_bfloat16* kr_ptr = A + bt * L_phys + (2 * R);
+      if (a_vec_ok) {
+        load_16_bf16_to_f32_aligned(kr_ptr, k_f);
+      } else {
+        load_16_bf16_to_f32_safe(kr_ptr, k_f);
+      }
     }
   }
   const float k_tok_amax = quad_reduce_max(max_abs_16(k_f));
@@ -472,7 +496,10 @@ void mla_pack_bwd_qkv_do_fp8_kernel(
   float v_f[16];
   float v_local_max = 0.0f;
   if (t_local < 63) {
-    load_16_bf16_to_f32_aligned(KV + (bt * H + h) * 112 + 48 + c_seg, v_f);
+    const __nv_bfloat16* v_ptr = BSHD_KV
+        ? (A + (bt * H + h) * 64 + c_seg)
+        : (KV + (bt * H + h) * 112 + 48 + c_seg);
+    load_16_bf16_to_f32_aligned(v_ptr, v_f);
     v_local_max = max_abs_16(v_f);
   }
   const float v_w = warp_reduce_max(v_local_max);
@@ -526,14 +553,17 @@ void mla_pack_bwd_qkv_do_fp8_kernel(
 
   __syncthreads();
 
-  // 4) DO_fp8 + DO_T_fp8 + matched delta_fp8 = sum(Out * dequant(DO_fp8))
+  // 4) DO_fp8 + DO_T_fp8 + matched delta_bf16 & delta_fp8 = sum(Out * dequant(DO_fp8))
   {
     uint4 do_u4;
-    if (DO_fp8_in != nullptr) {
+    if (!BSHD_KV && DO_fp8_in != nullptr) {
       do_u4 = *reinterpret_cast<const uint4*>(DO_fp8_in + bh_t_off);
     } else {
       float do_f[16];
-      load_16_bf16_to_f32_aligned(DO_bhtd + bh_t_off, do_f);
+      const __nv_bfloat16* do_src = BSHD_KV
+          ? (DO_bhtd + (bt * H + h) * 64 + c_seg)
+          : (DO_bhtd + bh_t_off);
+      load_16_bf16_to_f32_aligned(do_src, do_f);
       const float amax_do = quad_reduce_max(max_abs_16(do_f));
       const float sdo = fmaxf(amax_do, 1.0e-12f) / max_val;
       do_u4 = quantize_16_to_e4m3_u4(do_f, 1.0f / sdo);
@@ -541,24 +571,38 @@ void mla_pack_bwd_qkv_do_fp8_kernel(
       if (lane_q == 0) {
         scale_do[bh_t] = sdo;
       }
-      if (Out_bshd != nullptr && delta_fp8 != nullptr) {
+      if (Out_bshd != nullptr && (delta_fp8 != nullptr || delta_bf16 != nullptr)) {
         float o_f[16];
         load_16_bf16_to_f32_aligned(Out_bshd + (bt * H + h) * 64 + c_seg, o_f);
-        const uint32_t w[4] = {do_u4.x, do_u4.y, do_u4.z, do_u4.w};
-        float part = 0.0f;
+        if (delta_bf16 != nullptr) {
+          float part_b = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          const float2 d01 = e4m3x2_u16_to_f32x2(static_cast<uint16_t>(w[i] & 0xffffu));
-          const float2 d23 = e4m3x2_u16_to_f32x2(static_cast<uint16_t>(w[i] >> 16));
-          part = fmaf(o_f[4 * i + 0], d01.x, part);
-          part = fmaf(o_f[4 * i + 1], d01.y, part);
-          part = fmaf(o_f[4 * i + 2], d23.x, part);
-          part = fmaf(o_f[4 * i + 3], d23.y, part);
+          for (int i = 0; i < 16; ++i) {
+            part_b = fmaf(o_f[i], do_f[i], part_b);
+          }
+          part_b += __shfl_xor_sync(0xffffffffu, part_b, 1);
+          part_b += __shfl_xor_sync(0xffffffffu, part_b, 2);
+          if (lane_q == 0) {
+            delta_bf16[bh_t] = part_b;
+          }
         }
-        part += __shfl_xor_sync(0xffffffffu, part, 1);
-        part += __shfl_xor_sync(0xffffffffu, part, 2);
-        if (lane_q == 0) {
-          delta_fp8[bh_t] = part * sdo;
+        if (delta_fp8 != nullptr) {
+          const uint32_t w[4] = {do_u4.x, do_u4.y, do_u4.z, do_u4.w};
+          float part = 0.0f;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float2 d01 = e4m3x2_u16_to_f32x2(static_cast<uint16_t>(w[i] & 0xffffu));
+            const float2 d23 = e4m3x2_u16_to_f32x2(static_cast<uint16_t>(w[i] >> 16));
+            part = fmaf(o_f[4 * i + 0], d01.x, part);
+            part = fmaf(o_f[4 * i + 1], d01.y, part);
+            part = fmaf(o_f[4 * i + 2], d23.x, part);
+            part = fmaf(o_f[4 * i + 3], d23.y, part);
+          }
+          part += __shfl_xor_sync(0xffffffffu, part, 1);
+          part += __shfl_xor_sync(0xffffffffu, part, 2);
+          if (lane_q == 0) {
+            delta_fp8[bh_t] = part * sdo;
+          }
         }
       }
     }
@@ -691,9 +735,35 @@ cudaError_t launch_pack_qkv_fp8(
       ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u);
   dim3 grid(static_cast<unsigned int>(T >> 6), static_cast<unsigned int>(B * H), 1u);
   dim3 block(256u, 1u, 1u);
-  mla_pack_qkv_fp8_kernel<<<grid, block, 0, stream>>>(
+  mla_pack_qkv_fp8_kernel<false><<<grid, block, 0, stream>>>(
       Q, KV, A, Q_fp8, K_fp8, V_T_fp8, scale_q, scale_k, scale_v,
       T, H, R, L_phys, max_val, a_vec_ok);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_pack_mola_qkv_fp8(
+    const __nv_bfloat16* Q,
+    const __nv_bfloat16* K,
+    const __nv_bfloat16* V,
+    uint8_t* Q_fp8,
+    uint8_t* K_fp8,
+    uint8_t* V_T_fp8,
+    float* scale_q,
+    float* scale_k,
+    float* scale_v,
+    int B,
+    int T,
+    int H,
+    float max_val,
+    cudaStream_t stream) {
+  if (B <= 0 || T <= 0 || (T & 63) != 0 || H <= 0 || max_val <= 0.0f) {
+    return cudaErrorInvalidValue;
+  }
+  dim3 grid(static_cast<unsigned int>(T >> 6), static_cast<unsigned int>(B * H), 1u);
+  dim3 block(256u, 1u, 1u);
+  mla_pack_qkv_fp8_kernel<true><<<grid, block, 0, stream>>>(
+      Q, K, V, Q_fp8, K_fp8, V_T_fp8, scale_q, scale_k, scale_v,
+      T, H, 0, 0, max_val, true);
   return cudaGetLastError();
 }
 
@@ -754,11 +824,48 @@ cudaError_t launch_pack_bwd_qkv_do_fp8(
       ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u);
   dim3 grid(static_cast<unsigned int>(T >> 6), static_cast<unsigned int>(B * H), 1u);
   dim3 block(256u, 1u, 1u);
-  mla_pack_bwd_qkv_do_fp8_kernel<<<grid, block, 0, stream>>>(
+  mla_pack_bwd_qkv_do_fp8_kernel<false><<<grid, block, 0, stream>>>(
       Q, KV, A, DO_bhtd, Out_bshd, DO_fp8_in,
       Q_fp8, Q_T_fp8, K_fp8, K_T_fp8, V_fp8, DO_fp8, DO_T_fp8,
-      scale_q, scale_k, scale_v, scale_do, delta_fp8,
+      scale_q, scale_k, scale_v, scale_do, nullptr, delta_fp8,
       T, H, R, L_phys, max_val, a_vec_ok);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_pack_bwd_mola_qkv_do_fp8(
+    const __nv_bfloat16* Q,
+    const __nv_bfloat16* K,
+    const __nv_bfloat16* V,
+    const __nv_bfloat16* DO_bshd,
+    const __nv_bfloat16* Out_bshd,
+    uint8_t* Q_fp8,
+    uint8_t* Q_T_fp8,
+    uint8_t* K_fp8,
+    uint8_t* K_T_fp8,
+    uint8_t* V_fp8,
+    uint8_t* DO_fp8,
+    uint8_t* DO_T_fp8,
+    float* scale_q,
+    float* scale_k,
+    float* scale_v,
+    float* scale_do,
+    float* delta_bf16,
+    float* delta_fp8,
+    int B,
+    int T,
+    int H,
+    float max_val,
+    cudaStream_t stream) {
+  if (B <= 0 || T <= 0 || (T & 63) != 0 || H <= 0 || max_val <= 0.0f) {
+    return cudaErrorInvalidValue;
+  }
+  dim3 grid(static_cast<unsigned int>(T >> 6), static_cast<unsigned int>(B * H), 1u);
+  dim3 block(256u, 1u, 1u);
+  mla_pack_bwd_qkv_do_fp8_kernel<true><<<grid, block, 0, stream>>>(
+      Q, K, V, DO_bshd, Out_bshd, nullptr,
+      Q_fp8, Q_T_fp8, K_fp8, K_T_fp8, V_fp8, DO_fp8, DO_T_fp8,
+      scale_q, scale_k, scale_v, scale_do, delta_bf16, delta_fp8,
+      T, H, 0, 0, max_val, true);
   return cudaGetLastError();
 }
 

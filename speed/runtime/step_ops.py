@@ -271,6 +271,7 @@ def log_step_interval(
     use_stateless_data_pipeline: bool,
     dataloader_num_workers: int,
     timing_tracker: StepTimingTracker,
+    umolt_loop_losses: tuple[float, ...] | None = None,
 ) -> tuple[dict[str, Any], float]:
     """Print periodic console status line, reset CUDA peak stats/timing, return (interval_metrics, new_last_log_time)."""
     if str(device).startswith("cuda"):
@@ -311,11 +312,17 @@ def log_step_interval(
     curriculum_stats = " | " + dataset.curriculum_status_string()
 
     timing_stats, timing_breakdown = timing_tracker.format_and_reset(opt_steps_since_log)
+    umolt_loop_s = (
+        " | LoopL " + "/".join(f"{v:.4f}" for v in umolt_loop_losses)
+        if umolt_loop_losses
+        else ""
+    )
 
     print(
         f"Step {step}/{max_steps} | "
         f"TrainLoss {train_loss:.4f} | "
-        f"MainLoss {train_main_loss:.4f} | "
+        f"MainLoss {train_main_loss:.4f}"
+        f"{umolt_loop_s} | "
         f"MTPLoss {train_mtp_loss:.4f} | "
         f"EMA {ema_loss:.4f} | "
         f"LR {lr:.2e} | "

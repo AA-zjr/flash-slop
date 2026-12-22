@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn as nn
 
@@ -390,6 +392,7 @@ class Block(nn.Module):
         memory=None,
         max_history_tokens: int = 0,
         output_final_state: bool = True,
+        is_first_mem_kv: bool | None = None,
     ):
         if self.mixer_kind == "GDN2":
             x_out, new_memory = self.forward_logical_chunk(
@@ -400,20 +403,24 @@ class Block(nn.Module):
             )
             return x_out, None, new_memory
         with nvtx_range(self._profile_prefix() + "/UMOLT_ENC_MLA"):
-            inp = x if self.attn_fuses_norm else self.ln_1(x)
-            attn_out, own_kv, new_memory = self.attn.forward_umolt_encoder(
-                inp,
-                prev_z=prev_z,
-                prev_depth_kv=prev_depth_kv,
-                depth_sources=depth_sources,
-                memory=memory,
-                max_history_tokens=max_history_tokens,
-            )
-        if self._should_checkpoint_fp8_mlp(x):
-            x_sum = x + attn_out
+            use_res_pt = self._should_use_residual_passthrough(x)
+            with residual_passthrough_scope(x, enabled=use_res_pt) as res_req:
+                inp = x if self.attn_fuses_norm else self.ln_1(x)
+                attn_out, own_kv, new_memory = self.attn.forward_umolt_encoder(
+                    inp,
+                    prev_z=prev_z,
+                    prev_depth_kv=prev_depth_kv,
+                    depth_sources=depth_sources,
+                    memory=memory,
+                    max_history_tokens=max_history_tokens,
+                    is_first_mem_kv=is_first_mem_kv,
+                )
+            x_for_mlp = resolve_residual(res_req, x, where=f"{self._profile_prefix()}/umolt_enc_mla")
+        if self._should_checkpoint_fp8_mlp(x_for_mlp):
+            x_sum = x_for_mlp + attn_out
             x_out = activation_checkpoint(self._mlp_residual, x_sum)
         else:
-            x_out = self._mlp_residual(x, attn_out)
+            x_out = self._mlp_residual(x_for_mlp, attn_out)
         return x_out, own_kv, new_memory
 
     def forward_umolt_decoder_chunk(
@@ -434,18 +441,21 @@ class Block(nn.Module):
                 output_final_state=output_final_state,
             )
         with nvtx_range(self._profile_prefix() + "/UMOLT_DEC_MLA"):
-            inp = y if self.attn_fuses_norm else self.ln_1(y)
-            attn_out, new_memory = self.attn.forward_umolt_decoder(
-                inp,
-                z_curr,
-                memory=memory,
-                max_history_tokens=max_history_tokens,
-            )
-        if self._should_checkpoint_fp8_mlp(y):
-            y_sum = y + attn_out
+            use_res_pt = self._should_use_residual_passthrough(y)
+            with residual_passthrough_scope(y, enabled=use_res_pt) as res_req:
+                inp = y if self.attn_fuses_norm else self.ln_1(y)
+                attn_out, new_memory = self.attn.forward_umolt_decoder(
+                    inp,
+                    z_curr,
+                    memory=memory,
+                    max_history_tokens=max_history_tokens,
+                )
+            y_for_mlp = resolve_residual(res_req, y, where=f"{self._profile_prefix()}/umolt_dec_mla")
+        if self._should_checkpoint_fp8_mlp(y_for_mlp):
+            y_sum = y_for_mlp + attn_out
             y_out = activation_checkpoint(self._mlp_residual, y_sum)
         else:
-            y_out = self._mlp_residual(y, attn_out)
+            y_out = self._mlp_residual(y_for_mlp, attn_out)
         return y_out, new_memory
 
     def forward_umolt_encoder_cached(

@@ -208,6 +208,12 @@ __device__ __forceinline__ float2 e4m3x2_u16_to_f32x2(uint16_t u) {
   return f16x2_to_f32x2(h2);
 }
 
+__device__ __forceinline__ float2 bf16x2_u32_to_f32x2(uint32_t u) {
+  const __nv_bfloat16 lo = __ushort_as_bfloat16(static_cast<uint16_t>(u & 0xffffu));
+  const __nv_bfloat16 hi = __ushort_as_bfloat16(static_cast<uint16_t>(u >> 16));
+  return make_float2(__bfloat162float(lo), __bfloat162float(hi));
+}
+
 // Pack two adjacent 8-col tiles (e4m3x2 each) from 4-lane quad into mma.m16n8k32 A-operand uint32.
 __device__ __forceinline__ uint32_t pack_quad_16cols_e4m3(
     uint16_t lo16,
@@ -448,6 +454,139 @@ cudaError_t launch_landmark_bwd_dkdv_fp8_sm120(
     int R,
     int L_phys,
     float scale,
+    bool use_f32_mma,
+    cudaStream_t stream);
+
+// U-MoLT MoLA contiguous BSHD Q/K/V [B, T, H, 64] + strict/inclusive causal launchers.
+cudaError_t launch_pack_mola_qkv_fp8(
+    const __nv_bfloat16* Q,
+    const __nv_bfloat16* K,
+    const __nv_bfloat16* V,
+    uint8_t* Q_fp8,
+    uint8_t* K_fp8,
+    uint8_t* V_T_fp8,
+    float* scale_q,
+    float* scale_k,
+    float* scale_v,
+    int B,
+    int T,
+    int H,
+    float max_val,
+    cudaStream_t stream);
+
+cudaError_t launch_pack_bwd_mola_qkv_do_fp8(
+    const __nv_bfloat16* Q,
+    const __nv_bfloat16* K,
+    const __nv_bfloat16* V,
+    const __nv_bfloat16* DO_bshd,
+    const __nv_bfloat16* Out_bshd,
+    uint8_t* Q_fp8,
+    uint8_t* Q_T_fp8,
+    uint8_t* K_fp8,
+    uint8_t* K_T_fp8,
+    uint8_t* V_fp8,
+    uint8_t* DO_fp8,
+    uint8_t* DO_T_fp8,
+    float* scale_q,
+    float* scale_k,
+    float* scale_v,
+    float* scale_do,
+    float* delta_bf16,
+    float* delta_fp8,
+    int B,
+    int T,
+    int H,
+    float max_val,
+    cudaStream_t stream);
+
+cudaError_t launch_mola_landmark_fwd_fp8_sm120(
+    const __nv_bfloat16* Q_bf16,
+    const __nv_bfloat16* K_bf16,
+    const __nv_bfloat16* V_bf16,
+    const uint8_t* Q_fp8,
+    const uint8_t* K_fp8,
+    const uint8_t* V_T_fp8,
+    const float* scale_q,
+    const float* scale_k,
+    const float* scale_v,
+    const uint8_t* PK_fp8,
+    const uint8_t* PV_T_fp8,
+    const float* scale_pk,
+    const float* scale_pv,
+    const int32_t* Routes,
+    __nv_bfloat16* Out,
+    float* LSE_out,
+    int B,
+    int T,
+    int NP,
+    int H,
+    int top_m,
+    float scale,
+    bool has_remote,
+    bool strict_causal,
+    bool use_f32_mma,
+    cudaStream_t stream);
+
+cudaError_t launch_mola_landmark_bwd_dq_fp8_sm120(
+    const __nv_bfloat16* Q_bf16,
+    const __nv_bfloat16* K_bf16,
+    const __nv_bfloat16* V_bf16,
+    const __nv_bfloat16* DO_bshd,
+    const uint8_t* Q_fp8,
+    const uint8_t* K_fp8,
+    const uint8_t* K_T_fp8,
+    const uint8_t* V_fp8,
+    const uint8_t* DO_fp8,
+    const float* scale_q,
+    const float* scale_k,
+    const float* scale_v,
+    const float* scale_do,
+    const uint8_t* PK_fp8,
+    const uint8_t* PK_T_fp8,
+    const uint8_t* PV_fp8,
+    const float* scale_pk,
+    const float* scale_pv,
+    const int32_t* Routes,
+    const float* LSE_in,
+    const float* Delta_bf16,
+    const float* Delta_fp8,
+    __nv_bfloat16* DQ_out,
+    int B,
+    int T,
+    int NP,
+    int H,
+    int top_m,
+    float scale,
+    bool has_remote,
+    bool strict_causal,
+    bool use_f32_mma,
+    cudaStream_t stream);
+
+cudaError_t launch_mola_landmark_bwd_dkdv_fp8_sm120(
+    const __nv_bfloat16* Q_bf16,
+    const __nv_bfloat16* K_bf16,
+    const __nv_bfloat16* V_bf16,
+    const __nv_bfloat16* DO_bshd,
+    const uint8_t* Q_fp8,
+    const uint8_t* Q_T_fp8,
+    const uint8_t* K_fp8,
+    const uint8_t* V_fp8,
+    const uint8_t* DO_fp8,
+    const uint8_t* DO_T_fp8,
+    const float* scale_q,
+    const float* scale_k,
+    const float* scale_v,
+    const float* scale_do,
+    const float* LSE_in,
+    const float* Delta_bf16,
+    const float* Delta_fp8,
+    __nv_bfloat16* DK_out,
+    __nv_bfloat16* DV_out,
+    int B,
+    int T,
+    int H,
+    float scale,
+    bool strict_causal,
     bool use_f32_mma,
     cudaStream_t stream);
 

@@ -167,7 +167,11 @@ import torch
 from speed.checkpoint import restore_rng_state
 from speed.common import nvtx_range
 from speed.data import load_tokenizer, open_train_stream
-from speed.fp8 import set_te_first_microbatch, te_fp8_autocast_context
+from speed.fp8 import (
+    set_te_first_microbatch,
+    set_te_is_first_fp8_module,
+    te_fp8_autocast_context,
+)
 from speed.loop2 import (
     activation_checkpoint,
     audit_loop_optimizer_boundary,
@@ -536,6 +540,7 @@ def main():
     else:
         umolt_norm_weights = (1.0,)
     umolt_logical_states: list[list[object] | None] = [None] * umolt_num_loops
+    umolt_loop_loss_accum: list[torch.Tensor | None] = [None] * umolt_num_loops
 
     try:
         for batch in dataloader:
@@ -590,140 +595,187 @@ def main():
 
             if umolt_enabled:
                 # U-MoLT-CT1 Loop Forcing (Eq. 8):
-                # When UMOLT_DETACH_LOOP_FEEDBACK=1 (default), each loop r runs forward + loss_r +
-                # backward immediately before loop r+1 starts, bounding peak activation VRAM to 1x (32L).
+                # Keep a SINGLE microbatch-wide te_fp8_autocast_context() so DelayedScaling
+                # executes exactly 1 forward and 1 backward amax reduction per microbatch (no
+                # halved amax history, no 0.0 dummy entries for kv_mem_*, no 2x DDP AllReduce,
+                # and no mid-backward scale mutation when UMOLT_DETACH_LOOP_FEEDBACK=0).
                 if logical_chunk_slot == 0:
                     umolt_logical_states = [None] * umolt_num_loops
                 prev_z = None
                 joint_loss_tensor = None
+                deferred_final_bwd_loss = None
                 loss_detached = None
                 main_loss_detached = None
                 mtp_loss_detached = None
                 mtp_valid_tokens = torch.zeros((), device=X.device, dtype=torch.long)
 
-                for loop_r in range(umolt_num_loops):
-                    is_final_loop = (loop_r == umolt_num_loops - 1)
-                    w_r = umolt_norm_weights[loop_r]
-                    with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_cuda):
-                        with te_fp8_autocast_context():
-                            timing_t2 = timing.now()
-                            with nvtx_range(f"TRAIN/UMOLT_LOOP_{loop_r + 1}_FORWARD"):
-                                hidden_r, z_curr, next_ls = model.forward_umolt_loop(
-                                    X,
-                                    loop_idx=loop_r,
-                                    prev_z=prev_z,
-                                    loop_state=(
-                                        umolt_logical_states[loop_r]
-                                        if opts.logical_context_enabled
-                                        else None
-                                    ),
-                                    chunks_seen=(
-                                        logical_chunk_slot if opts.logical_context_enabled else 0
-                                    ),
-                                    total_chunks=(
-                                        logical_geometry.chunks if opts.logical_context_enabled else 1
-                                    ),
-                                    is_first_microbatch=(accum_slot == 0),
-                                    run_decoder=True,
+                loop_run_dec = [
+                    (umolt_norm_weights[r] > 0.0) or ((r == umolt_num_loops - 1) and mtp_active)
+                    for r in range(umolt_num_loops)
+                ]
+                first_dec_loop = next((r for r, run_d in enumerate(loop_run_dec) if run_d), -1)
+                last_bwd_loop = max((r for r, run_d in enumerate(loop_run_dec) if run_d), default=-1)
+
+                with te_fp8_autocast_context():
+                    for loop_r in range(umolt_num_loops):
+                        is_final_loop = (loop_r == umolt_num_loops - 1)
+                        w_r = umolt_norm_weights[loop_r]
+                        run_dec_r = loop_run_dec[loop_r]
+                        if umolt_detach_fb:
+                            # Only arm backward amax reduction on the final backward-executing loop.
+                            set_te_is_first_fp8_module(loop_r == last_bwd_loop)
+
+                        skip_bwd_detached = umolt_detach_fb and (not run_dec_r)
+                        grad_ctx = torch.no_grad() if skip_bwd_detached else torch.enable_grad()
+                        with grad_ctx:
+                            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                                timing_t2 = timing.now()
+                                with nvtx_range(f"TRAIN/UMOLT_LOOP_{loop_r + 1}_FORWARD"):
+                                    hidden_r, z_curr, next_ls = model.forward_umolt_loop(
+                                        X,
+                                        loop_idx=loop_r,
+                                        prev_z=prev_z,
+                                        loop_state=(
+                                            umolt_logical_states[loop_r]
+                                            if opts.logical_context_enabled
+                                            else None
+                                        ),
+                                        chunks_seen=(
+                                            logical_chunk_slot if opts.logical_context_enabled else 0
+                                        ),
+                                        total_chunks=(
+                                            logical_geometry.chunks if opts.logical_context_enabled else 1
+                                        ),
+                                        is_first_microbatch=(accum_slot == 0),
+                                        run_decoder=run_dec_r,
+                                        is_first_decoder_pass=(loop_r == first_dec_loop),
+                                        cache_tok_emb_for_mtp=(is_final_loop and mtp_active),
+                                    )
+                                umolt_logical_states[loop_r] = (
+                                    next_ls if opts.logical_context_enabled else None
                                 )
-                            assert hidden_r is not None
-                            umolt_logical_states[loop_r] = (
-                                next_ls if opts.logical_context_enabled else None
-                            )
-                            timing_t3 = timing.now()
-                            timing.add("forward", timing_t3 - timing_t2)
+                                timing_t3 = timing.now()
+                                timing.add("forward", timing_t3 - timing_t2)
 
-                            loop_mtp_loss = hidden_r.new_zeros(())
-                            if not (mtp_active and is_final_loop):
-                                model._mtp_cached_tok_emb = None
+                                if not run_dec_r:
+                                    # True zero-skip when w_r == 0.0 (and no MTP on this loop).
+                                    model._mtp_cached_tok_emb = None
+                                    loop_loss = None
+                                    loop_main_loss = None
+                                    loop_mtp_loss = None
+                                else:
+                                    assert hidden_r is not None
+                                    loop_mtp_loss = hidden_r.new_zeros(())
+                                    if not (mtp_active and is_final_loop):
+                                        model._mtp_cached_tok_emb = None
 
-                            if is_final_loop and CUTCE_FUSE_MAIN_MTP and w_r > 0.0:
-                                if not mtp_active:
-                                    raise RuntimeError(
-                                        "CUTCE_FUSE_MAIN_MTP=1 requires enabled MTP with positive loss weight"
-                                    )
-                                with nvtx_range("MTP/FORWARD"):
-                                    mtp_hidden, mtp_targets, mtp_valid_tokens = model.compute_mtp_dense_targets(
-                                        X, hidden_r, Y, ignore_index=-1, bos_token_id=tokenizer.bos_token_id
-                                    )
-                                timing_mtp_done = timing.now()
-                                if mtp_targets.numel() == 0:
-                                    raise RuntimeError("CUTCE_FUSE_MAIN_MTP=1 produced empty MTP targets")
-                                with nvtx_range("LOSS/MAIN_MTP_CUTCE"):
-                                    # combined_loss = loop_main_loss + (mtp_w / w_r) * loop_mtp_loss carries the
-                                    # shared-dw autograd graph; scaling by w_r gives exact w_r * main + mtp_w * mtp.
-                                    combined_loss, loop_main_loss, loop_mtp_loss = compute_main_mtp_cutce_eager(
-                                        model,
-                                        hidden_r,
-                                        Y,
-                                        mtp_hidden,
-                                        mtp_targets,
-                                        loss_backend=config.loss_backend,
-                                        liger_flce_loss=liger_flce_loss,
-                                        ignore_index=-1,
-                                        sanity_max=config.loss_sanity_max,
-                                        mtp_loss_weight=(mtp_w / w_r),
-                                    )
-                                loop_loss = w_r * combined_loss
-                                timing_t5 = timing.now()
-                                timing.add("mtp", timing_mtp_done - timing_t3)
-                                timing.add("main_loss", timing_t5 - timing_mtp_done)
-                            else:
-                                with nvtx_range(f"LOSS/UMOLT_LOOP_{loop_r + 1}_CE"):
-                                    loop_main_loss = compute_lm_loss_eager(
-                                        model,
-                                        hidden_r,
-                                        Y,
-                                        loss_backend=config.loss_backend,
-                                        liger_flce_loss=liger_flce_loss,
-                                        ignore_index=-1,
-                                        sanity_max=config.loss_sanity_max,
-                                    )
-                                timing_t4 = timing.now()
-                                timing.add("main_loss", timing_t4 - timing_t3)
-                                if is_final_loop and mtp_active:
-                                    with nvtx_range("MTP/FORWARD"):
-                                        mtp_hidden, mtp_targets, mtp_valid_tokens = model.compute_mtp_dense_targets(
-                                            X, hidden_r, Y, ignore_index=-1, bos_token_id=tokenizer.bos_token_id
-                                        )
-                                    if mtp_targets.numel() > 0:
-                                        with nvtx_range("MTP/CUTCE"):
-                                            mtp_loss_sum = compute_lm_loss_eager(
+                                    if is_final_loop and CUTCE_FUSE_MAIN_MTP and w_r > 0.0:
+                                        if not mtp_active:
+                                            raise RuntimeError(
+                                                "CUTCE_FUSE_MAIN_MTP=1 requires enabled MTP with positive loss weight"
+                                            )
+                                        with nvtx_range("MTP/FORWARD"):
+                                            mtp_hidden, mtp_targets, mtp_valid_tokens = model.compute_mtp_dense_targets(
+                                                X, hidden_r, Y, ignore_index=-1, bos_token_id=tokenizer.bos_token_id
+                                            )
+                                        timing_mtp_done = timing.now()
+                                        if mtp_targets.numel() == 0:
+                                            raise RuntimeError("CUTCE_FUSE_MAIN_MTP=1 produced empty MTP targets")
+                                        with nvtx_range("LOSS/MAIN_MTP_CUTCE"):
+                                            # combined_loss = loop_main_loss + (mtp_w / w_r) * loop_mtp_loss carries the
+                                            # shared-dw autograd graph; scaling by w_r gives exact w_r * main + mtp_w * mtp.
+                                            combined_loss, loop_main_loss, loop_mtp_loss = compute_main_mtp_cutce_eager(
                                                 model,
+                                                hidden_r,
+                                                Y,
                                                 mtp_hidden,
                                                 mtp_targets,
                                                 loss_backend=config.loss_backend,
                                                 liger_flce_loss=liger_flce_loss,
                                                 ignore_index=-1,
                                                 sanity_max=config.loss_sanity_max,
-                                                reduction="sum",
+                                                mtp_loss_weight=(mtp_w / w_r),
                                             )
-                                        loop_mtp_loss = mtp_loss_sum / mtp_valid_tokens.clamp_min(1).to(mtp_loss_sum.dtype)
-                                timing_t5 = timing.now()
-                                timing.add("mtp", timing_t5 - timing_t4)
-                                loop_loss = w_r * loop_main_loss + (
-                                    (mtp_w * loop_mtp_loss) if is_final_loop else 0.0
+                                        loop_loss = w_r * combined_loss
+                                        timing_t5 = timing.now()
+                                        timing.add("mtp", timing_mtp_done - timing_t3)
+                                        timing.add("main_loss", timing_t5 - timing_mtp_done)
+                                    else:
+                                        if w_r > 0.0:
+                                            with nvtx_range(f"LOSS/UMOLT_LOOP_{loop_r + 1}_CE"):
+                                                loop_main_loss = compute_lm_loss_eager(
+                                                    model,
+                                                    hidden_r,
+                                                    Y,
+                                                    loss_backend=config.loss_backend,
+                                                    liger_flce_loss=liger_flce_loss,
+                                                    ignore_index=-1,
+                                                    sanity_max=config.loss_sanity_max,
+                                                )
+                                            timing_t4 = timing.now()
+                                            timing.add("main_loss", timing_t4 - timing_t3)
+                                        else:
+                                            loop_main_loss = hidden_r.new_zeros(())
+                                            timing_t4 = timing_t3
+                                        if is_final_loop and mtp_active:
+                                            with nvtx_range("MTP/FORWARD"):
+                                                mtp_hidden, mtp_targets, mtp_valid_tokens = model.compute_mtp_dense_targets(
+                                                    X, hidden_r, Y, ignore_index=-1, bos_token_id=tokenizer.bos_token_id
+                                                )
+                                            if mtp_targets.numel() > 0:
+                                                with nvtx_range("MTP/CUTCE"):
+                                                    mtp_loss_sum = compute_lm_loss_eager(
+                                                        model,
+                                                        mtp_hidden,
+                                                        mtp_targets,
+                                                        loss_backend=config.loss_backend,
+                                                        liger_flce_loss=liger_flce_loss,
+                                                        ignore_index=-1,
+                                                        sanity_max=config.loss_sanity_max,
+                                                        reduction="sum",
+                                                    )
+                                                loop_mtp_loss = mtp_loss_sum / mtp_valid_tokens.clamp_min(1).to(mtp_loss_sum.dtype)
+                                        timing_t5 = timing.now()
+                                        timing.add("mtp", timing_t5 - timing_t4)
+                                        loop_loss = (
+                                            (w_r * loop_main_loss if w_r > 0.0 else hidden_r.new_zeros(()))
+                                            + ((mtp_w * loop_mtp_loss) if is_final_loop else 0.0)
+                                        )
+
+                        if loop_loss is not None and loop_main_loss is not None:
+                            ld_r = loop_loss.detach().float() * loss_weight
+                            md_r = (w_r * loop_main_loss.detach().float()) * loss_weight
+                            raw_r = loop_main_loss.detach().float() * loss_weight
+                            umolt_loop_loss_accum[loop_r] = (
+                                raw_r
+                                if umolt_loop_loss_accum[loop_r] is None
+                                else (umolt_loop_loss_accum[loop_r] + raw_r)
+                            )
+                            loss_detached = ld_r if loss_detached is None else (loss_detached + ld_r)
+                            main_loss_detached = md_r if main_loss_detached is None else (main_loss_detached + md_r)
+                            if is_final_loop and loop_mtp_loss is not None:
+                                mtp_loss_detached = loop_mtp_loss.detach().float() * loss_weight
+
+                        if umolt_detach_fb:
+                            prev_z = z_curr.detach()
+                            del hidden_r, z_curr
+                            if loop_loss is not None:
+                                if loop_r == last_bwd_loop:
+                                    # Defer final-loop backward until right after te_fp8_autocast_context()
+                                    # exits so forward amax reduction runs cleanly before final backward.
+                                    deferred_final_bwd_loss = loop_loss * loss_weight
+                                else:
+                                    timing_b0 = timing.now()
+                                    with nvtx_range(f"TRAIN/UMOLT_LOOP_{loop_r + 1}_BACKWARD"):
+                                        (loop_loss * loss_weight).backward()
+                                    timing.add("backward", timing.now() - timing_b0)
+                                del loop_loss
+                        else:
+                            prev_z = z_curr
+                            if loop_loss is not None:
+                                joint_loss_tensor = (
+                                    loop_loss if joint_loss_tensor is None else (joint_loss_tensor + loop_loss)
                                 )
-
-                    ld_r = loop_loss.detach().float() * loss_weight
-                    md_r = (w_r * loop_main_loss.detach().float()) * loss_weight
-                    loss_detached = ld_r if loss_detached is None else (loss_detached + ld_r)
-                    main_loss_detached = md_r if main_loss_detached is None else (main_loss_detached + md_r)
-                    if is_final_loop:
-                        mtp_loss_detached = loop_mtp_loss.detach().float() * loss_weight
-
-                    if umolt_detach_fb:
-                        prev_z = z_curr.detach()
-                        del hidden_r, z_curr
-                        timing_b0 = timing.now()
-                        with nvtx_range(f"TRAIN/UMOLT_LOOP_{loop_r + 1}_BACKWARD"):
-                            (loop_loss * loss_weight).backward()
-                        timing.add("backward", timing.now() - timing_b0)
-                    else:
-                        prev_z = z_curr
-                        joint_loss_tensor = (
-                            loop_loss if joint_loss_tensor is None else (joint_loss_tensor + loop_loss)
-                        )
 
                 assert loss_detached is not None and main_loss_detached is not None
                 if mtp_loss_detached is None:
@@ -757,7 +809,14 @@ def main():
                 fim_valid_tokens_accum += batch_fim_valid_tokens
                 normal_valid_tokens_accum += batch_normal_valid_tokens
 
-                if not umolt_detach_fb:
+                if umolt_detach_fb:
+                    if deferred_final_bwd_loss is not None:
+                        timing_b0 = timing.now()
+                        with nvtx_range(f"TRAIN/UMOLT_LOOP_{last_bwd_loop + 1}_BACKWARD"):
+                            deferred_final_bwd_loss.backward()
+                        del deferred_final_bwd_loss
+                        timing.add("backward", timing.now() - timing_b0)
+                else:
                     assert joint_loss_tensor is not None
                     timing_b0 = timing.now()
                     with nvtx_range("TRAIN/UMOLT_JOINT_BACKWARD"):
@@ -905,6 +964,7 @@ def main():
                 audit_loop_optimizer_boundary(model, opts.gradient_accumulation_steps)
 
                 will_log_this_step = ((step + 1) % opts.log_interval == 0)
+                local_valid_loss_tokens = valid_loss_tokens_accum
                 if dist_ctx.enabled:
                     # Flush local accumulated FP32 grads un-normalized, SUM-reduce across ranks,
                     # then divide by the exact global valid token count (mathematically identical
@@ -1041,6 +1101,16 @@ def main():
                 loss_tokens_since_log += step_valid_loss_tokens
                 ema_loss = train_loss if ema_loss is None else ema_beta * ema_loss + (1.0 - ema_beta) * train_loss
 
+                step_umolt_loop_losses: tuple[float, ...] | None = None
+                if umolt_enabled and any(v is not None for v in umolt_loop_loss_accum):
+                    if (step % opts.log_interval == 0) and dist_ctx.is_main:
+                        vals_l: list[float] = []
+                        denom_l = float(max(1, local_valid_loss_tokens))
+                        for v in umolt_loop_loss_accum:
+                            vals_l.append(float(v.item()) / denom_l if v is not None else 0.0)
+                        step_umolt_loop_losses = tuple(vals_l)
+                    umolt_loop_loss_accum = [None] * umolt_num_loops
+
                 just_logged = False
                 interval_metrics = None
                 if step % opts.log_interval == 0:
@@ -1069,6 +1139,7 @@ def main():
                             use_stateless_data_pipeline=use_stateless_data_pipeline,
                             dataloader_num_workers=opts.dataloader_num_workers,
                             timing_tracker=timing,
+                            umolt_loop_losses=step_umolt_loop_losses,
                         )
                     else:
                         last_log_time = time.time()

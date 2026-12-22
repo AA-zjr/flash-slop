@@ -75,10 +75,12 @@ def load_matching_model_weights(model, state, skip_lm_head_if_tied=True):
     some MLA projection shapes changed. Optimizer state is intentionally not loaded
     by this helper.
     """
+    target = model.state_dict()
     old_kda_split_keys = [
         key
         for key in state
-        if any(
+        if key not in target
+        and any(
             marker in key
             for marker in (
                 ".attn.k_proj.",
@@ -96,8 +98,9 @@ def load_matching_model_weights(model, state, skip_lm_head_if_tied=True):
             f"Example keys: {old_kda_split_keys[:8]}"
         )
 
-    target = model.state_dict()
     state = migrate_legacy_mlp_state_for_fusion(model, dict(state))
+    if bool(getattr(model, "umolt_enabled", False)):
+        state, _ = adapt_loop1_state_dict_to_umolt(model, state)
     migrated_fgb = []
     migrated_qkv_a = []
     for key in list(target.keys()):

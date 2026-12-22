@@ -187,6 +187,26 @@ def reset_fp8_runtime_state() -> None:
     _notify_first_microbatch_listeners(None)
 
 
+def set_te_is_first_fp8_module(flag: bool) -> bool | None:
+    """Explicitly set TE's FP8GlobalStateManager.IS_FIRST_FP8_MODULE (returns prior value).
+
+    Used by U-MoLT Loop Forcing (UMOLT_DETACH_LOOP_FEEDBACK=1) so intermediate loops
+    running inside a single microbatch-wide ``te_fp8_autocast_context()`` do not arm
+    premature ``reduce_and_update_fp8_tensors(forward=False)`` calls before the final
+    loop's backward finishes.
+    """
+    if not (USE_TE and _fp8_runtime_enabled):
+        return None
+    try:
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
+        prev = bool(FP8GlobalStateManager.IS_FIRST_FP8_MODULE)
+        FP8GlobalStateManager.IS_FIRST_FP8_MODULE = bool(flag)
+        return prev
+    except Exception:
+        return None
+
+
 def te_fp8_autocast_context(*, local_only: bool = False):
     """Version-compatible TE quantization autocast context.
 

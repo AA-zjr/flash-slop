@@ -1,6 +1,7 @@
 #include "mla_landmark_sm120.h"
 
 #include <cmath>
+#include <type_traits>
 
 namespace mla_landmark_sm120 {
 
@@ -12,7 +13,7 @@ namespace {
 // - Per-row dynamic E4M3 scaling on ds_tilde (factoring gate * dp_scale / sum outside MMA -> zero underflow).
 // - Exact FP32 Landmark col-63 rank-1 update reading K_fp8[63] directly from SMEM (zero extra HBM).
 // - Phase 3 diagonal causal block executes in exact BF16 MMA using Delta_bf16 reusing 24 KiB SMEM.
-template <bool HAS_REMOTE, bool USE_F32_MMA>
+template <bool HAS_REMOTE, bool USE_F32_MMA, bool BSHD_KV = false, bool STRICT_CAUSAL = false>
 __global__ __launch_bounds__(128, 3)
 void mla_landmark_bwd_dq_fp8_sm120_kernel(
     const __grid_constant__ CUtensorMap tma_k,
@@ -613,42 +614,54 @@ void mla_landmark_bwd_dq_fp8_sm120_kernel(
     const int row = tid_cta >> 1;
     const int half_c = (tid_cta & 1) << 5;
     const int64_t bt = static_cast<int64_t>(b) * T + ((start_m << 6) + row);
-    const __nv_bfloat16* kv_row = KV_bf16 + (bt * H + h) * 112;
     __nv_bfloat16* sk_dst = s_K_bf16 + row * kDiagStride + half_c;
     __nv_bfloat16* sv_dst = s_V_bf16 + row * kDiagStride + half_c;
 
-    if (half_c == 0) {
+    if constexpr (BSHD_KV) {
+      const __nv_bfloat16* k_row_src = KV_bf16 + (bt * H + h) * 64 + half_c;
+      const __nv_bfloat16* v_row_src = A_bf16 + (bt * H + h) * 64 + half_c;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         *reinterpret_cast<uint4*>(sk_dst + j * 8) =
-            *reinterpret_cast<const uint4*>(kv_row + j * 8);
+            *reinterpret_cast<const uint4*>(k_row_src + j * 8);
+        *reinterpret_cast<uint4*>(sv_dst + j * 8) =
+            *reinterpret_cast<const uint4*>(v_row_src + j * 8);
       }
     } else {
-      *reinterpret_cast<uint4*>(sk_dst + 0) = *reinterpret_cast<const uint4*>(kv_row + 32);
-      *reinterpret_cast<uint4*>(sk_dst + 8) = *reinterpret_cast<const uint4*>(kv_row + 40);
-      const __nv_bfloat16* kr_src = A_bf16 + bt * L_phys + (2 * R);
-      if (a_vec_ok) {
-        *reinterpret_cast<uint4*>(sk_dst + 16) = *reinterpret_cast<const uint4*>(kr_src + 0);
-        *reinterpret_cast<uint4*>(sk_dst + 24) = *reinterpret_cast<const uint4*>(kr_src + 8);
-      } else {
+      const __nv_bfloat16* kv_row = KV_bf16 + (bt * H + h) * 112;
+      if (half_c == 0) {
 #pragma unroll
-        for (int e = 0; e < 16; ++e) {
-          sk_dst[16 + e] = kr_src[e];
+        for (int j = 0; j < 4; ++j) {
+          *reinterpret_cast<uint4*>(sk_dst + j * 8) =
+              *reinterpret_cast<const uint4*>(kv_row + j * 8);
+        }
+      } else {
+        *reinterpret_cast<uint4*>(sk_dst + 0) = *reinterpret_cast<const uint4*>(kv_row + 32);
+        *reinterpret_cast<uint4*>(sk_dst + 8) = *reinterpret_cast<const uint4*>(kv_row + 40);
+        const __nv_bfloat16* kr_src = A_bf16 + bt * L_phys + (2 * R);
+        if (a_vec_ok) {
+          *reinterpret_cast<uint4*>(sk_dst + 16) = *reinterpret_cast<const uint4*>(kr_src + 0);
+          *reinterpret_cast<uint4*>(sk_dst + 24) = *reinterpret_cast<const uint4*>(kr_src + 8);
+        } else {
+#pragma unroll
+          for (int e = 0; e < 16; ++e) {
+            sk_dst[16 + e] = kr_src[e];
+          }
         }
       }
-    }
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      *reinterpret_cast<uint4*>(sv_dst + j * 8) =
-          *reinterpret_cast<const uint4*>(kv_row + 48 + half_c + j * 8);
+      for (int j = 0; j < 4; ++j) {
+        *reinterpret_cast<uint4*>(sv_dst + j * 8) =
+            *reinterpret_cast<const uint4*>(kv_row + 48 + half_c + j * 8);
+      }
     }
   }
   __syncthreads();
 
   const int64_t q_row0_off = (static_cast<int64_t>(b) * T + r0_abs) * H * 64 + h * 64;
   const int64_t q_row1_off = (static_cast<int64_t>(b) * T + r1_abs) * H * 64 + h * 64;
-  const int64_t do_row0_off = bh_r0 * 64;
-  const int64_t do_row1_off = bh_r1 * 64;
+  const int64_t do_row0_off = BSHD_KV ? q_row0_off : (bh_r0 * 64);
+  const int64_t do_row1_off = BSHD_KV ? q_row1_off : (bh_r1 * 64);
 
   float s_diag[8][4];
   float dp_diag[8][4];
@@ -689,16 +702,18 @@ void mla_landmark_bwd_dq_fp8_sm120_kernel(
     }
   }
 
-  const int eff_r0 = (r0_local == 63) ? 62 : r0_local;
-  const int eff_r1 = (r1_local == 63) ? 62 : r1_local;
+  const int eff_r0 = STRICT_CAUSAL ? (r0_local - 1) : ((r0_local == 63) ? 62 : r0_local);
+  const int eff_r1 = STRICT_CAUSAL ? (r1_local - 1) : ((r1_local == 63) ? 62 : r1_local);
+  const bool lse_ok0 = (!STRICT_CAUSAL) || (lse0 > -INFINITY);
+  const bool lse_ok1 = (!STRICT_CAUSAL) || (lse1 > -INFINITY);
 #pragma unroll
   for (int n = 0; n < 8; ++n) {
     const int c0 = (n << 3) + (tid << 1);
     const int c1 = c0 + 1;
-    const float p0 = (eff_r0 >= c0) ? ex2_approx_ftz(fmaf(s_diag[n][0], scale_log2, -lse0)) : 0.0f;
-    const float p1 = (eff_r0 >= c1) ? ex2_approx_ftz(fmaf(s_diag[n][1], scale_log2, -lse0)) : 0.0f;
-    const float p2 = (eff_r1 >= c0) ? ex2_approx_ftz(fmaf(s_diag[n][2], scale_log2, -lse1)) : 0.0f;
-    const float p3 = (eff_r1 >= c1) ? ex2_approx_ftz(fmaf(s_diag[n][3], scale_log2, -lse1)) : 0.0f;
+    const float p0 = (lse_ok0 && eff_r0 >= c0) ? ex2_approx_ftz(fmaf(s_diag[n][0], scale_log2, -lse0)) : 0.0f;
+    const float p1 = (lse_ok0 && eff_r0 >= c1) ? ex2_approx_ftz(fmaf(s_diag[n][1], scale_log2, -lse0)) : 0.0f;
+    const float p2 = (lse_ok1 && eff_r1 >= c0) ? ex2_approx_ftz(fmaf(s_diag[n][2], scale_log2, -lse1)) : 0.0f;
+    const float p3 = (lse_ok1 && eff_r1 >= c1) ? ex2_approx_ftz(fmaf(s_diag[n][3], scale_log2, -lse1)) : 0.0f;
     s_diag[n][0] = p0 * (dp_diag[n][0] - del_bf16_0);
     s_diag[n][1] = p1 * (dp_diag[n][1] - del_bf16_0);
     s_diag[n][2] = p2 * (dp_diag[n][2] - del_bf16_1);
@@ -747,7 +762,7 @@ void mla_landmark_bwd_dq_fp8_sm120_kernel(
 #endif
 }
 
-template <bool HAS_REMOTE, bool USE_F32_MMA>
+template <bool HAS_REMOTE, bool USE_F32_MMA, bool BSHD_KV = false, bool STRICT_CAUSAL = false>
 cudaError_t launch_bwd_dq_impl(
     const CUtensorMap& tma_k,
     const CUtensorMap& tma_kt,
@@ -785,7 +800,7 @@ cudaError_t launch_bwd_dq_impl(
   constexpr int kSmemBytes = 2 * 3 * 64 * 64 + 64;  // 24,640 B -> 3 CTAs/SM
   dim3 grid(static_cast<unsigned int>(T >> 6), static_cast<unsigned int>(B * H), 1u);
   dim3 block(128u, 1u, 1u);
-  mla_landmark_bwd_dq_fp8_sm120_kernel<HAS_REMOTE, USE_F32_MMA><<<grid, block, kSmemBytes, stream>>>(
+  mla_landmark_bwd_dq_fp8_sm120_kernel<HAS_REMOTE, USE_F32_MMA, BSHD_KV, STRICT_CAUSAL><<<grid, block, kSmemBytes, stream>>>(
       tma_k, tma_kt, tma_v, tma_pk, tma_pkt, tma_pv,
       Q_bf16, KV_bf16, A_bf16, DO_bhtd, Q_fp8, DO_fp8,
       scale_q, scale_k, scale_v, scale_do, scale_pk, scale_pv,
@@ -892,6 +907,95 @@ cudaError_t launch_landmark_bwd_dq_fp8_sm120(
       scale_q, scale_k, scale_v, scale_do, scale_pk, scale_pv,
       Routes, LSE_in, Delta_bf16, Delta_fp8, DQ_out,
       B, T, NP, H, R, L_phys, top_m, scale, a_vec_ok, stream);
+}
+
+cudaError_t launch_mola_landmark_bwd_dq_fp8_sm120(
+    const __nv_bfloat16* Q_bf16,
+    const __nv_bfloat16* K_bf16,
+    const __nv_bfloat16* V_bf16,
+    const __nv_bfloat16* DO_bshd,
+    const uint8_t* Q_fp8,
+    const uint8_t* K_fp8,
+    const uint8_t* K_T_fp8,
+    const uint8_t* V_fp8,
+    const uint8_t* DO_fp8,
+    const float* scale_q,
+    const float* scale_k,
+    const float* scale_v,
+    const float* scale_do,
+    const uint8_t* PK_fp8,
+    const uint8_t* PK_T_fp8,
+    const uint8_t* PV_fp8,
+    const float* scale_pk,
+    const float* scale_pv,
+    const int32_t* Routes,
+    const float* LSE_in,
+    const float* Delta_bf16,
+    const float* Delta_fp8,
+    __nv_bfloat16* DQ_out,
+    int B,
+    int T,
+    int NP,
+    int H,
+    int top_m,
+    float scale,
+    bool has_remote,
+    bool strict_causal,
+    bool use_f32_mma,
+    cudaStream_t stream) {
+  if (B <= 0 || T <= 0 || (T & 63) != 0 || H <= 0) {
+    return cudaErrorInvalidValue;
+  }
+  const int64_t local_rows = static_cast<int64_t>(B) * H * T;
+  CUtensorMap tma_k{}, tma_kt{}, tma_v{}, tma_pk{}, tma_pkt{}, tma_pv{};
+
+  cudaError_t err = encode_fp8_tma_64x64(&tma_k, K_fp8, local_rows);
+  if (err != cudaSuccess) return err;
+  err = encode_fp8_tma_64x64(&tma_kt, K_T_fp8, local_rows);
+  if (err != cudaSuccess) return err;
+  err = encode_fp8_tma_64x64(&tma_v, V_fp8, local_rows);
+  if (err != cudaSuccess) return err;
+
+  if (has_remote) {
+    if (NP <= 0 || (NP & 63) != 0 || top_m <= 0 || PK_fp8 == nullptr || PK_T_fp8 == nullptr ||
+        PV_fp8 == nullptr || scale_pk == nullptr || scale_pv == nullptr || Routes == nullptr) {
+      return cudaErrorInvalidValue;
+    }
+    const int64_t remote_rows = static_cast<int64_t>(B) * H * NP;
+    err = encode_fp8_tma_64x64(&tma_pk, PK_fp8, remote_rows);
+    if (err != cudaSuccess) return err;
+    err = encode_fp8_tma_64x64(&tma_pkt, PK_T_fp8, remote_rows);
+    if (err != cudaSuccess) return err;
+    err = encode_fp8_tma_64x64(&tma_pv, PV_fp8, remote_rows);
+    if (err != cudaSuccess) return err;
+  }
+
+  auto dispatch = [&](auto has_rem_c, auto f32_c, auto strict_c) {
+    return launch_bwd_dq_impl<has_rem_c.value, f32_c.value, true, strict_c.value>(
+        tma_k, tma_kt, tma_v, tma_pk, tma_pkt, tma_pv,
+        Q_bf16, K_bf16, V_bf16, DO_bshd, Q_fp8, DO_fp8,
+        scale_q, scale_k, scale_v, scale_do, scale_pk, scale_pv,
+        Routes, LSE_in, Delta_bf16, Delta_fp8, DQ_out,
+        B, T, NP, H, 0, 0, top_m, scale, true, stream);
+  };
+  if (has_remote) {
+    if (use_f32_mma) {
+      return strict_causal
+          ? dispatch(std::true_type{}, std::true_type{}, std::true_type{})
+          : dispatch(std::true_type{}, std::true_type{}, std::false_type{});
+    }
+    return strict_causal
+        ? dispatch(std::true_type{}, std::false_type{}, std::true_type{})
+        : dispatch(std::true_type{}, std::false_type{}, std::false_type{});
+  }
+  if (use_f32_mma) {
+    return strict_causal
+        ? dispatch(std::false_type{}, std::true_type{}, std::true_type{})
+        : dispatch(std::false_type{}, std::true_type{}, std::false_type{});
+  }
+  return strict_causal
+      ? dispatch(std::false_type{}, std::false_type{}, std::true_type{})
+      : dispatch(std::false_type{}, std::false_type{}, std::false_type{});
 }
 
 }  // namespace mla_landmark_sm120

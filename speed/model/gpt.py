@@ -139,6 +139,8 @@ class GPT(nn.Module):
                     total_chunks=1,
                     is_first_microbatch=is_first_microbatch,
                     run_decoder=run_dec,
+                    is_first_decoder_pass=run_dec,
+                    cache_tok_emb_for_mtp=run_dec,
                 )
                 prev_z = (
                     z_curr.detach()
@@ -305,6 +307,8 @@ class GPT(nn.Module):
                     total_chunks=chunks,
                     is_first_microbatch=is_first_microbatch,
                     run_decoder=run_dec,
+                    is_first_decoder_pass=run_dec,
+                    cache_tok_emb_for_mtp=run_dec,
                 )
                 loop_states[r] = None
                 new_loop_states.append(next_ls)
@@ -324,32 +328,6 @@ class GPT(nn.Module):
             return hidden, out_state
 
         chunks = int(getattr(self.config, "logical_context_chunks", 1))
-        if self.umolt_enabled:
-            num_loops = int(getattr(self.config, "umolt_num_loops", 2))
-            prev_z = None
-            hidden = None
-            for r in range(num_loops):
-                run_dec = r == num_loops - 1
-                hidden_r, z_curr, _ = self.forward_umolt_loop(
-                    idx,
-                    loop_idx=r,
-                    prev_z=prev_z,
-                    loop_state=None,
-                    chunks_seen=0,
-                    total_chunks=1,
-                    is_first_microbatch=is_first_microbatch,
-                    run_decoder=run_dec,
-                )
-                prev_z = (
-                    z_curr.detach()
-                    if bool(getattr(self.config, "umolt_detach_loop_feedback", True))
-                    else z_curr
-                )
-                if run_dec:
-                    hidden = hidden_r
-            assert hidden is not None
-            return hidden
-
         loops = int(getattr(self.config, "loop_steps", 1))
         if chunks < 1:
             raise RuntimeError(f"forward_logical_chunk requires logical_context_chunks >= 1, got {chunks}")
@@ -439,6 +417,8 @@ class GPT(nn.Module):
         total_chunks: int = 1,
         is_first_microbatch: bool | None = None,
         run_decoder: bool = True,
+        is_first_decoder_pass: bool | None = None,
+        cache_tok_emb_for_mtp: bool = True,
     ) -> tuple[torch.Tensor | None, torch.Tensor, list[Any]]:
         """Execute a single U-MoLT-CT1 loop pass (Encoder 0..L_E-1 + optional Decoder L_E..L-1).
 
@@ -453,12 +433,27 @@ class GPT(nn.Module):
 
         set_te_fn = None
         root_first = None
+        eff_root_first: bool | None = None
         if is_first_microbatch is not None:
             from speed.fp8.runtime import get_te_root_first_microbatch, set_te_first_microbatch
 
             set_te_fn = set_te_first_microbatch
             root_first = get_te_root_first_microbatch()
-            set_te_first_microbatch(bool(is_first_microbatch) and int(loop_idx) == 0, update_root=False)
+            eff_root_first = bool(is_first_microbatch)
+            set_te_first_microbatch(eff_root_first and int(loop_idx) == 0, update_root=False)
+        else:
+            from speed.fp8.runtime import get_te_root_first_microbatch
+
+            eff_root_first = get_te_root_first_microbatch()
+
+        # Encoder Memory-KV projections (kv_mem_a_proj, kv_mem_b_proj) are skipped on loop_idx==0
+        # (prev_z is None) and first executed on loop_idx==1; refresh their TE FP8 weight cache
+        # on loop_idx==1 of the first microbatch so they never freeze at Step-0 weights.
+        is_first_mem_kv = (
+            (bool(eff_root_first) and int(loop_idx) == 1)
+            if eff_root_first is not None
+            else None
+        )
 
         try:
             n_layer = len(self.transformer.h)
@@ -476,8 +471,10 @@ class GPT(nn.Module):
                 layer_memories = list(loop_state)
 
             tok_emb = self.transformer.wte(idx)
-            if self.mtp_modules and not (
-                tok_emb.is_cuda and torch.cuda.is_current_stream_capturing()
+            if (
+                cache_tok_emb_for_mtp
+                and self.mtp_modules
+                and not (tok_emb.is_cuda and torch.cuda.is_current_stream_capturing())
             ):
                 self._mtp_cached_tok_emb = (idx, tok_emb)
             else:
@@ -521,6 +518,7 @@ class GPT(nn.Module):
                     memory=mem_i,
                     max_history_tokens=max_history_tokens,
                     output_final_state=output_final_state,
+                    is_first_mem_kv=is_first_mem_kv,
                 )
                 if own_kv is not None:
                     depth_kv_bank.append(own_kv)
@@ -533,6 +531,13 @@ class GPT(nn.Module):
                 return None, z_curr, new_memories
 
             # 2. U-MoLT-CT1 Decoder: layers L_E .. n_layer - 1
+            if set_te_fn is not None and eff_root_first is not None:
+                dec_first = (
+                    (int(loop_idx) == 0)
+                    if is_first_decoder_pass is None
+                    else bool(is_first_decoder_pass)
+                )
+                set_te_fn(bool(eff_root_first) and dec_first, update_root=False)
             y = enc_residual
             for i in range(enc_l, n_layer):
                 block = self.transformer.h[i]

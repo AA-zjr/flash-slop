@@ -331,11 +331,13 @@ def extract_rank_dataset_state(
         allow_migrate = (
             os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
             or os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
+            or os.environ.get("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "0") == "1"
         )
         if not allow_migrate:
             raise RuntimeError(
                 f"Cannot resume world_size={saved_ws} SBSTRUCT1 dataset state on world_size={ctx.world_size} "
-                "without LONG_TRAIN_ALLOW_CONTEXT_EXTENSION=1 or LONG_TRAIN_ALLOW_LOOP_EXPANSION=1."
+                "without LONG_TRAIN_ALLOW_CONTEXT_EXTENSION=1, LONG_TRAIN_ALLOW_LOOP_EXPANSION=1, "
+                "or LONG_TRAIN_ALLOW_UMOLT_ADAPTATION=1."
             )
         base = dict(ranks[0])
         max_global_doc = max(
@@ -367,11 +369,13 @@ def extract_rank_dataset_state(
     allow_migrate = (
         os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
         or os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
+        or os.environ.get("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "0") == "1"
     )
     if not allow_migrate:
         raise RuntimeError(
             f"Cannot resume single-GPU SBSTRUCT1 checkpoint on world_size={ctx.world_size} "
-            "without LONG_TRAIN_ALLOW_CONTEXT_EXTENSION=1 or LONG_TRAIN_ALLOW_LOOP_EXPANSION=1."
+            "without LONG_TRAIN_ALLOW_CONTEXT_EXTENSION=1, LONG_TRAIN_ALLOW_LOOP_EXPANSION=1, "
+            "or LONG_TRAIN_ALLOW_UMOLT_ADAPTATION=1."
         )
     base = dict(saved_dataset_state)
     old_docs = int(base.get("documents_consumed", 0))

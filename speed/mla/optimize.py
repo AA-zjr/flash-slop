@@ -121,32 +121,39 @@ def install_mla_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
 
     rmsnorm_upgraded = 0
     fused_in_norm = 0
+    fused_pipeline_layers = 0
+    umolt_mla_layers = 0
     for block, attn in pairs:
         rmsnorm_upgraded += install_rmsnorm_optimizations(attn, fuse_rmsnorm=fuse_rmsnorm)
         attn.recompute_prefix_policy = recompute_policy
         attn._total_mla_layers = len(pairs)
         attn._project_gated_output = types.MethodType(_opt_project_gated_output, attn)
         is_umolt_mla = getattr(attn, "umolt_role", "none") != "none"
-        if use_fused_pipeline and not is_umolt_mla:
+        if is_umolt_mla:
+            umolt_mla_layers += 1
+        elif use_fused_pipeline:
             attn.forward = types.MethodType(_opt_fused_pipeline_forward, attn)
             attn.forward_logical_chunk = types.MethodType(_opt_fused_pipeline_logical, attn)
+            fused_pipeline_layers += 1
 
         if (
             want_fuse_in_norm
-            and not is_umolt_mla
             and block is not None
             and not bool(getattr(block, "is_mtp_block", False))
         ):
             ln_1 = getattr(block, "ln_1", None)
-            can_fuse_norm = (
-                attn.landmark_enabled
-                and attn.use_nope
-                and attn.q_rank > 0
+            base_norm_ok = (
+                attn.q_rank > 0
                 and ln_1 is not None
                 and not isinstance(ln_1, nn.Identity)
                 and hasattr(ln_1, "weight")
                 and hasattr(ln_1, "eps")
                 and not bool(getattr(ln_1, "zero_centered_gamma", False))
+            )
+            can_fuse_norm = (
+                base_norm_ok
+                if is_umolt_mla
+                else (base_norm_ok and attn.landmark_enabled and attn.use_nope)
             )
             if can_fuse_norm:
                 # 1-tuple holder avoids registering block.ln_1 as a duplicate submodule (state_dict invariant!)
@@ -161,7 +168,9 @@ def install_mla_optimizations(root: nn.Module, config: Any) -> dict[str, Any]:
         "mla_layers": len(pairs),
         "rmsnorm_upgraded": rmsnorm_upgraded,
         "unified": False,
-        "fused_pipeline": use_fused_pipeline,
+        "fused_pipeline": bool(fused_pipeline_layers > 0),
+        "fused_pipeline_layers": fused_pipeline_layers,
+        "umolt_mla_layers": umolt_mla_layers,
         "recompute_prefix_policy": recompute_policy,
         "fused_in_norm": fused_in_norm,
     }

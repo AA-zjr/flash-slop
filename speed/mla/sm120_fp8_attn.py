@@ -83,6 +83,9 @@ _MLA_SM120_FP8_ATTN_STATS: dict[str, Any] = {
     "bwd_f32_hits": 0,
     "bwd_remote_hits": 0,
     "bwd_fused_do_fp8_hits": 0,
+    "mola_fwd_hits": 0,
+    "mola_bwd_dq_hits": 0,
+    "mola_bwd_dkdv_hits": 0,
     "fallback_hits": 0,
     "last_fallback_reason": None,
 }
@@ -458,3 +461,313 @@ def run_mla_landmark_bwd_sm120_fp8(
         _MLA_SM120_FP8_ATTN_STATS["bwd_fused_do_fp8_hits"] += 1
 
     return dq_bshd, dkv_bshd, dkr_partial
+
+
+def can_use_mola_sm120_fp8_fwd(
+    q_bshd: Any,
+    k_bshd: Any,
+    v_bshd: Any,
+    *,
+    has_remote: bool,
+    prefix_k: Any | None = None,
+    prefix_v: Any | None = None,
+    routes: Any | None = None,
+    cfg: MlaSm120Fp8AttnEnvConfig | None = None,
+) -> tuple[bool, str]:
+    """Capability check (no exact-shape hardcodes) for SM120a TMA FP8 MoLA forward."""
+    import torch
+
+    env_cfg = parse_mla_sm120_fp8_attn_env() if cfg is None else cfg
+    if not env_cfg.fwd_enabled:
+        return False, "disabled_by_env"
+    if not (
+        isinstance(q_bshd, torch.Tensor)
+        and isinstance(k_bshd, torch.Tensor)
+        and isinstance(v_bshd, torch.Tensor)
+        and q_bshd.is_cuda
+        and k_bshd.is_cuda
+        and v_bshd.is_cuda
+    ):
+        return False, "non_cuda"
+    cc = torch.cuda.get_device_capability(q_bshd.device)
+    if cc < (12, 0):
+        return False, f"unsupported_cc:{cc[0]}.{cc[1]}(requires>=12.0)"
+    if (
+        q_bshd.dtype != torch.bfloat16
+        or k_bshd.dtype != torch.bfloat16
+        or v_bshd.dtype != torch.bfloat16
+    ):
+        return False, f"unsupported_dtype:q={q_bshd.dtype},k={k_bshd.dtype},v={v_bshd.dtype}"
+    if not (q_bshd.is_contiguous() and k_bshd.is_contiguous() and v_bshd.is_contiguous()):
+        return False, "non_contiguous"
+    if q_bshd.ndim != 4 or k_bshd.ndim != 4 or v_bshd.ndim != 4:
+        return False, "invalid_ndim"
+    B, T, H, D = q_bshd.shape
+    if D != 64 or k_bshd.shape != (B, T, H, 64) or v_bshd.shape != (B, T, H, 64) or T <= 0 or (T % 64) != 0:
+        return False, f"unsupported_shape:q={tuple(q_bshd.shape)},k={tuple(k_bshd.shape)},v={tuple(v_bshd.shape)}"
+    if has_remote:
+        if prefix_k is None or prefix_v is None or routes is None:
+            return False, "missing_remote_tensors"
+        if prefix_k.dtype != torch.bfloat16 or prefix_v.dtype != torch.bfloat16:
+            return False, "unsupported_prefix_dtype"
+        if not (prefix_k.is_contiguous() and prefix_v.is_contiguous() and routes.is_contiguous()):
+            return False, "non_contiguous_remote"
+        if prefix_k.ndim != 4 or prefix_v.ndim != 4 or prefix_k.shape != prefix_v.shape:
+            return False, "invalid_prefix_shape"
+        NP = int(prefix_k.size(2))
+        if (
+            int(prefix_k.size(0)) != B
+            or int(prefix_k.size(1)) != H
+            or int(prefix_k.size(3)) != 64
+            or NP <= 0
+            or (NP % 64) != 0
+            or routes.dtype != torch.int32
+            or routes.ndim != 4
+            or tuple(routes.shape[:3]) != (B, H, T // 64)
+            or int(routes.size(3)) <= 0
+        ):
+            return False, f"unsupported_remote_shape:pk={tuple(prefix_k.shape)},routes={tuple(routes.shape)}"
+    return True, "ok"
+
+
+def run_mola_landmark_fwd_sm120_fp8(
+    q_bshd: Any,
+    k_bshd: Any,
+    v_bshd: Any,
+    prefix_k: Any | None,
+    prefix_v: Any | None,
+    routes: Any | None,
+    *,
+    active_mask: Any | None = None,
+    scale: float,
+    has_remote: bool,
+    strict_causal: bool,
+    use_f32_mma: bool | None = None,
+    cfg: MlaSm120Fp8AttnEnvConfig | None = None,
+) -> tuple[Any, Any]:
+    """Run SM120a fused pack_mola_qkv_fp8 + optional pack_prefix_fp8 + TMA FP8 MoLA forward.
+
+    Returns ``(out_bshd [B, T, H, 64], lse_log2 [B, H, T])``.
+    """
+    env_cfg = parse_mla_sm120_fp8_attn_env() if cfg is None else cfg
+    f32_mode = env_cfg.use_f32_mma if use_f32_mma is None else bool(use_f32_mma)
+    max_val = QKV_CAP_F32 if f32_mode else QKV_CAP_F16_SAFE
+    ext = load_mla_sm120_ext()
+
+    q_fp8, k_fp8, vt_fp8, scale_q, scale_k, scale_v = ext.pack_mola_qkv_fp8(
+        q_bshd, k_bshd, v_bshd, float(max_val)
+    )
+    pk_fp8 = pv_t_fp8 = scale_pk = scale_pv = None
+    if has_remote:
+        pk_fp8, pv_t_fp8, scale_pk, scale_pv = ext.pack_prefix_fp8(
+            prefix_k, prefix_v, active_mask, float(max_val)
+        )
+
+    out_bshd, lse_buf_2d = ext.mola_landmark_fwd_fp8_sm120(
+        q_bshd,
+        k_bshd,
+        v_bshd,
+        q_fp8,
+        k_fp8,
+        vt_fp8,
+        scale_q,
+        scale_k,
+        scale_v,
+        pk_fp8,
+        pv_t_fp8,
+        scale_pk,
+        scale_pv,
+        routes if has_remote else None,
+        float(scale),
+        bool(strict_causal),
+        bool(f32_mode),
+    )
+
+    B, T, H, _ = q_bshd.shape
+    lse_log2 = lse_buf_2d.view(B, H, T)
+
+    _MLA_SM120_FP8_ATTN_STATS["fwd_hits"] += 1
+    _MLA_SM120_FP8_ATTN_STATS["mola_fwd_hits"] += 1
+    if f32_mode:
+        _MLA_SM120_FP8_ATTN_STATS["fwd_f32_hits"] += 1
+    else:
+        _MLA_SM120_FP8_ATTN_STATS["fwd_f16_safe_hits"] += 1
+    if has_remote:
+        _MLA_SM120_FP8_ATTN_STATS["fwd_remote_hits"] += 1
+    return out_bshd, lse_log2
+
+
+def can_use_mola_sm120_fp8_bwd(
+    q_bshd: Any,
+    k_bshd: Any,
+    v_bshd: Any,
+    do_bshd: Any,
+    out_bshd: Any,
+    lse_log2: Any,
+    *,
+    has_remote: bool,
+    prefix_k: Any | None = None,
+    prefix_v: Any | None = None,
+    routes: Any | None = None,
+    cfg: MlaSm120Fp8AttnEnvConfig | None = None,
+) -> tuple[bool, str]:
+    """Capability check (no exact-shape hardcodes) for SM120a TMA FP8 MoLA backward."""
+    import torch
+
+    env_cfg = parse_mla_sm120_fp8_attn_env() if cfg is None else cfg
+    if not env_cfg.bwd_enabled:
+        return False, "bwd_disabled_by_env"
+    ok_fwd, reason_fwd = can_use_mola_sm120_fp8_fwd(
+        q_bshd,
+        k_bshd,
+        v_bshd,
+        has_remote=has_remote,
+        prefix_k=prefix_k,
+        prefix_v=prefix_v,
+        routes=routes,
+        cfg=MlaSm120Fp8AttnEnvConfig(scope="fwd", accum=env_cfg.accum, require=env_cfg.require),
+    )
+    if not ok_fwd:
+        return False, reason_fwd
+    B, T, H, D = q_bshd.shape
+    for nm, tens in (("do_bshd", do_bshd), ("out_bshd", out_bshd)):
+        if not (
+            isinstance(tens, torch.Tensor)
+            and tens.is_cuda
+            and tens.is_contiguous()
+            and tens.dtype == torch.bfloat16
+            and tuple(tens.shape) == (B, T, H, D)
+        ):
+            return False, f"unsupported_{nm}"
+    if not (
+        isinstance(lse_log2, torch.Tensor)
+        and lse_log2.is_cuda
+        and lse_log2.is_contiguous()
+        and lse_log2.dtype == torch.float32
+        and tuple(lse_log2.shape) in ((B, H, T), (B * H, T))
+    ):
+        return False, "unsupported_lse_log2"
+    return True, "ok"
+
+
+def run_mola_landmark_bwd_sm120_fp8(
+    q_bshd: Any,
+    k_bshd: Any,
+    v_bshd: Any,
+    do_bshd: Any,
+    out_bshd: Any,
+    lse_log2: Any,
+    prefix_k: Any | None,
+    prefix_v: Any | None,
+    routes: Any | None,
+    *,
+    active_mask: Any | None = None,
+    scale: float,
+    has_remote: bool,
+    strict_causal: bool,
+    use_f32_mma: bool | None = None,
+    cfg: MlaSm120Fp8AttnEnvConfig | None = None,
+) -> tuple[Any, Any, Any]:
+    """Run SM120a TMA FP8 MoLA backward (fused pack_bwd + delta + bwd_dq + bwd_dkdv)."""
+    env_cfg = parse_mla_sm120_fp8_attn_env() if cfg is None else cfg
+    f32_mode = env_cfg.use_f32_mma if use_f32_mma is None else bool(use_f32_mma)
+    max_val = QKV_CAP_F32 if f32_mode else QKV_CAP_F16_SAFE
+    ext = load_mla_sm120_ext()
+
+    B, T, H, _ = q_bshd.shape
+    lse_2d = lse_log2.reshape(B * H, T).contiguous()
+
+    (
+        q_fp8,
+        q_t_fp8,
+        k_fp8,
+        k_t_fp8,
+        v_fp8,
+        do_fp8,
+        do_t_fp8,
+        scale_q,
+        scale_k,
+        scale_v,
+        scale_do,
+        delta_bf16,
+        delta_fp8,
+    ) = ext.pack_bwd_mola_qkv_do_fp8(
+        q_bshd,
+        k_bshd,
+        v_bshd,
+        do_bshd,
+        out_bshd,
+        float(max_val),
+    )
+
+    pk_fp8 = pk_t_fp8 = pv_fp8 = scale_pk = scale_pv = None
+    if has_remote:
+        pk_fp8, pk_t_fp8, pv_fp8, scale_pk, scale_pv = ext.pack_prefix_bwd_fp8(
+            prefix_k, prefix_v, active_mask, float(max_val)
+        )
+
+    dq_bshd = ext.mola_landmark_bwd_dq_fp8_sm120(
+        q_bshd,
+        k_bshd,
+        v_bshd,
+        do_bshd,
+        q_fp8,
+        k_fp8,
+        k_t_fp8,
+        v_fp8,
+        do_fp8,
+        scale_q,
+        scale_k,
+        scale_v,
+        scale_do,
+        pk_fp8,
+        pk_t_fp8,
+        pv_fp8,
+        scale_pk,
+        scale_pv,
+        routes if has_remote else None,
+        lse_2d,
+        delta_bf16,
+        delta_fp8,
+        float(scale),
+        bool(strict_causal),
+        bool(f32_mode),
+    )
+    # Release remote prefix FP8 & K_T transient buffers immediately before dkdv!
+    del pk_fp8, pk_t_fp8, pv_fp8, scale_pk, scale_pv, k_t_fp8
+
+    dk_bshd, dv_bshd = ext.mola_landmark_bwd_dkdv_fp8_sm120(
+        q_bshd,
+        k_bshd,
+        v_bshd,
+        do_bshd,
+        q_fp8,
+        q_t_fp8,
+        k_fp8,
+        v_fp8,
+        do_fp8,
+        do_t_fp8,
+        scale_q,
+        scale_k,
+        scale_v,
+        scale_do,
+        lse_2d,
+        delta_bf16,
+        delta_fp8,
+        float(scale),
+        bool(strict_causal),
+        bool(f32_mode),
+    )
+
+    _MLA_SM120_FP8_ATTN_STATS["bwd_dq_hits"] += 1
+    _MLA_SM120_FP8_ATTN_STATS["bwd_dkdv_hits"] += 1
+    _MLA_SM120_FP8_ATTN_STATS["mola_bwd_dq_hits"] += 1
+    _MLA_SM120_FP8_ATTN_STATS["mola_bwd_dkdv_hits"] += 1
+    if f32_mode:
+        _MLA_SM120_FP8_ATTN_STATS["bwd_f32_hits"] += 1
+    else:
+        _MLA_SM120_FP8_ATTN_STATS["bwd_f16_safe_hits"] += 1
+    if has_remote:
+        _MLA_SM120_FP8_ATTN_STATS["bwd_remote_hits"] += 1
+
+    return dq_bshd, dk_bshd, dv_bshd

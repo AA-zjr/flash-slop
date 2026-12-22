@@ -363,6 +363,7 @@ def _fused_gate_bwd_kernel(
     FP8_GATED_COL: tl.constexpr = False,
     EMIT_DO_FP8: tl.constexpr = False,
     DO_FP8_MAX_VAL: tl.constexpr = 28.0,
+    EMIT_GATED: tl.constexpr = True,
 ):
     """Single-pass strided fused gate backward:
     - Reads strided y (BSHD or BHTD view) & strided gate_score (directly inside qkv_latent)
@@ -410,23 +411,24 @@ def _fused_gate_bwd_kernel(
         gate = 0.5 + 0.5 * sig if NS_SIGMOID else sig
         deriv = (0.5 if NS_SIGMOID else 1.0) * sig * (1.0 - sig)
 
-    gated_bf16 = (y * gate).to(y_ptr.dtype.element_ty)
     grad_y_cast = (gg * gate).to(grad_y_out_ptr.dtype.element_ty)
-    if FP8_GATED_COL:
-        scale_o = tl.load(o_in_scale_ptr).to(tl.float32)
-        gq_u32 = tl.inline_asm_elementwise(
-            asm="{ .reg .b16 tmp; cvt.rn.satfinite.e4m3x2.f32 tmp, $1, $1; cvt.u32.u16 $0, tmp; }",
-            constraints="=r,f",
-            args=[gated_bf16.to(tl.float32) * scale_o],
-            dtype=tl.int32,
-            is_pure=True,
-            pack=1,
-        )
-        gq_t = tl.trans(gq_u32.to(tl.uint8))
-        col_off = (pid_h * D + dims[:, None]).to(tl.int64) * M + rows[None, :]
-        tl.store(gated_out_ptr + col_off, gq_t, mask=m_d[:, None] & m_r[None, :])
-    else:
-        tl.store(gated_out_ptr + contig_off, gated_bf16.to(gated_out_ptr.dtype.element_ty), mask=m_rd)
+    if EMIT_GATED:
+        gated_bf16 = (y * gate).to(y_ptr.dtype.element_ty)
+        if FP8_GATED_COL:
+            scale_o = tl.load(o_in_scale_ptr).to(tl.float32)
+            gq_u32 = tl.inline_asm_elementwise(
+                asm="{ .reg .b16 tmp; cvt.rn.satfinite.e4m3x2.f32 tmp, $1, $1; cvt.u32.u16 $0, tmp; }",
+                constraints="=r,f",
+                args=[gated_bf16.to(tl.float32) * scale_o],
+                dtype=tl.int32,
+                is_pure=True,
+                pack=1,
+            )
+            gq_t = tl.trans(gq_u32.to(tl.uint8))
+            col_off = (pid_h * D + dims[:, None]).to(tl.int64) * M + rows[None, :]
+            tl.store(gated_out_ptr + col_off, gq_t, mask=m_d[:, None] & m_r[None, :])
+        else:
+            tl.store(gated_out_ptr + contig_off, gated_bf16.to(gated_out_ptr.dtype.element_ty), mask=m_rd)
     gy_off = b[:, None] * stride_gy_b + t[:, None] * stride_gy_t + pid_h * stride_gy_h + dims[None, :]
     tl.store(grad_y_out_ptr + gy_off, grad_y_cast, mask=m_rd)
 
@@ -611,11 +613,12 @@ def launch_strided_gate_bwd(
     scale_do_out: torch.Tensor | None = None,
     delta_fp8_out: torch.Tensor | None = None,
     do_fp8_max_val: float = 28.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    emit_gated: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Run strided single-pass gate backward with optional in-register Landmark Delta,
     optional direct scatter of grad_gate into a pre-allocated buffer (e.g. dqkv_latent),
     and optional SM89+ transposed FP8 E4M3 columnwise gated output [H*D, M] for o_proj wgrad.
-    Returns (gated_2d_or_col_e4m3, grad_y, grad_gate, delta_or_None).
+    Returns (gated_2d_or_col_e4m3_or_None, grad_y, grad_gate, delta_or_None).
     """
     y_s = _norm_strided_y(y)
     g_s = _norm_strided_gate(gate_score, kind)
@@ -623,8 +626,12 @@ def launch_strided_gate_bwd(
     M, K = B * T, H * D
     grad_gated_c = grad_gated.reshape(M, K).contiguous()
     block_d = 1 << (D - 1).bit_length()
-    use_fp8_col = fp8_scale is not None
-    if use_fp8_col:
+    use_fp8_col = bool(emit_gated and fp8_scale is not None)
+    if not emit_gated:
+        gated = None
+        gated_out_ptr = y_s  # dummy non-null pointer (never accessed when EMIT_GATED=False)
+        o_scale_ptr = y_s
+    elif use_fp8_col:
         gated = torch.empty((K, M), device=y_s.device, dtype=torch.float8_e4m3fn)
         gated_out_ptr = gated.view(torch.uint8)
         o_scale_ptr = fp8_scale
@@ -709,6 +716,7 @@ def launch_strided_gate_bwd(
         FP8_GATED_COL=bool(use_fp8_col),
         EMIT_DO_FP8=bool(emit_do_fp8),
         DO_FP8_MAX_VAL=float(do_fp8_max_val),
+        EMIT_GATED=bool(emit_gated),
         num_warps=4,
     )
     _FUSED_GATE_STATS["bwd_triton_hits"] += 1
@@ -902,8 +910,326 @@ class _StridedGateFunc(torch.autograd.Function):
             kind=kind,
             activation=activation,
             compute_delta=False,
+            emit_gated=False,
         )
         return grad_y, grad_gate, None, None
+
+
+def _can_use_fused_gate_te_fp8_linear(y: torch.Tensor, o_proj: Any) -> bool:
+    from speed.fp8.modules import is_te_linear, is_te_padded_linear
+    from speed.fp8.runtime import USE_TE, is_fp8_runtime_enabled
+    from speed.fp8.te_compat import (
+        TE_HELPERS_OK,
+        _te_FP8GlobalStateManager,
+        _te_QuantizedTensor,
+        _te_is_cpu_offload_enabled,
+        _te_is_graph_capturing,
+    )
+
+    if not (_HAS_TRITON and USE_TE and TE_HELPERS_OK):
+        return False
+    if not (is_te_linear(o_proj) and not is_te_padded_linear(o_proj)):
+        return False
+    if not getattr(o_proj, "training", False) or not torch.is_grad_enabled():
+        return False
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return False
+    if not is_fp8_runtime_enabled() or _te_FP8GlobalStateManager is None or not _te_FP8GlobalStateManager.is_fp8_enabled():
+        return False
+    if _te_FP8GlobalStateManager.is_fp8_calibration() or _te_is_cpu_offload_enabled():
+        return False
+    if _te_is_graph_capturing() or _te_FP8GlobalStateManager.fp8_graph_capturing():
+        return False
+    recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
+    if recipe is None or not recipe.delayed():
+        return False
+    if not y.is_cuda or y.dtype != torch.bfloat16 or y.ndim != 4:
+        return False
+    if torch.cuda.get_device_capability(y.device) < (8, 9):
+        return False
+    raw_bias = getattr(o_proj, "bias", None)
+    has_bias = bool(getattr(o_proj, "use_bias", False)) or (isinstance(raw_bias, torch.Tensor) and raw_bias.numel() > 0)
+    if has_bias or bool(getattr(o_proj, "return_bias", False)):
+        return False
+    if int(getattr(o_proj, "tp_size", 1)) != 1 or bool(getattr(o_proj, "sequence_parallel", False)):
+        return False
+    if bool(getattr(o_proj, "fuse_wgrad_accumulation", False)):
+        return False
+    wgrad_store = getattr(o_proj, "wgrad_store", None)
+    if wgrad_store is not None and wgrad_store.delay_wgrad_compute():
+        return False
+    w = getattr(o_proj, "weight", None)
+    if w is None or (_te_QuantizedTensor is not None and isinstance(w, _te_QuantizedTensor)):
+        return False
+    B, T, H, D = y.shape
+    M, K, N = B * T, H * D, int(getattr(o_proj, "out_features", 0))
+    if int(getattr(o_proj, "in_features", 0)) != K:
+        return False
+    if M <= 0 or (M % 16) != 0 or (K % 16) != 0 or N <= 0 or (N % 16) != 0 or D > 256:
+        return False
+    return True
+
+
+class _FusedStridedGateTEFP8LinearFunc(torch.autograd.Function):
+    """Fused strided gate + SM89+ TE DelayedScaling FP8 o_proj (zero BF16 gated_2d)."""
+
+    @staticmethod
+    def forward(ctx, y: torch.Tensor, gate_score: torch.Tensor, weight: torch.Tensor, non_tensor_args: tuple[Any, ...]):
+        from speed.fp8.te_compat import (
+            _get_te_quantized_weight,
+            _te_FP8GlobalStateManager,
+            _te_acc_fprop,
+            _te_cast_if_needed,
+            _te_clear_tensor_data,
+            _te_general_gemm,
+            _te_in_recompute_phase,
+            _te_is_recompute_enabled,
+            _te_prepare_for_saving,
+            _te_requires_grad,
+            _wrap_fp8_storage,
+        )
+
+        (
+            o_proj,
+            is_first_microbatch,
+            is_grad_enabled,
+            activation_dtype,
+            o_in_q,
+            o_w_q,
+            o_go_q,
+            recipe,
+            gate_kind,
+            activation,
+        ) = non_tensor_args
+
+        if ctx is not None:
+            ctx.set_materialize_grads(False)
+
+        y_s = _norm_strided_y(y)
+        g_s = _norm_strided_gate(gate_score, int(gate_kind))
+        B, T, H, D = y_s.shape
+        N = int(o_proj.out_features)
+        req_y = bool(is_grad_enabled and y.requires_grad)
+        req_g = bool(is_grad_enabled and gate_score.requires_grad)
+        req_w = bool(is_grad_enabled and weight.requires_grad)
+
+        o_in_q.set_usage(rowwise=True, columnwise=False)
+        o_in_scale_saved = o_in_q.scale.detach().clone()
+        o_in_scale_inv = torch.reciprocal(o_in_scale_saved)
+        gated_e4m3 = launch_strided_gate_fp8_fwd(
+            y_s,
+            g_s,
+            o_in_q.scale,
+            o_in_q.amax.view(torch.int32),
+            kind=int(gate_kind),
+            activation=str(activation),
+        )
+        gated_fp8 = _wrap_fp8_storage(gated_e4m3, None, o_in_q, o_in_scale_inv, o_in_q.dtype)
+
+        w_colwise = bool(
+            (is_grad_enabled and (req_y or req_g))
+            or (_te_is_recompute_enabled() and not _te_in_recompute_phase())
+        )
+        w_o_fp8 = _get_te_quantized_weight(
+            o_proj,
+            weight,
+            o_w_q,
+            is_first_microbatch=is_first_microbatch,
+            skip_fp8_weight_update=None,
+            columnwise_usage=w_colwise,
+            activation_dtype=activation_dtype,
+        )
+
+        fprop_split_acc = (
+            recipe.fp8_gemm_fprop.use_split_accumulator
+            if hasattr(recipe, "fp8_gemm_fprop")
+            else _te_acc_fprop
+        )
+        out_2d, *_ = _te_general_gemm(
+            w_o_fp8,
+            gated_fp8,
+            out_dtype=activation_dtype,
+            use_split_accumulator=fprop_split_acc,
+        )
+        _te_clear_tensor_data(gated_fp8)
+        del gated_fp8, gated_e4m3
+
+        from .kernels_bshd import _WAVE24_MLA_STATS
+
+        _WAVE24_MLA_STATS["fp8_gate_fwd_hits"] += 1
+        _FUSED_GATE_STATS["fwd_hits"] += 1
+
+        if is_grad_enabled and ctx is not None:
+            saved_w = w_o_fp8 if (req_y or req_g) else None
+            tensors_to_save, tensor_objects = _te_prepare_for_saving(
+                y_s,
+                g_s,
+                o_in_scale_saved,
+                o_in_scale_inv,
+                saved_w,
+            )
+            ctx.save_for_backward(*tensors_to_save)
+            ctx.tensor_objects = tensor_objects
+            ctx.meta = (B, T, H, D, N, int(gate_kind), str(activation), req_y, req_g, req_w)
+            ctx.y_dtype = y.dtype
+            ctx.w_dtype = weight.dtype
+            ctx.activation_dtype = activation_dtype
+            ctx.weight_param = weight
+            ctx.quantizers = (o_in_q, o_go_q)
+            ctx.recipe = recipe
+
+            ctx.reduce_and_update_bwd_fp8_tensors = False
+            if _te_requires_grad(y, gate_score, weight):
+                _first = _te_FP8GlobalStateManager.IS_FIRST_FP8_MODULE
+                ctx.reduce_and_update_bwd_fp8_tensors = _te_FP8GlobalStateManager.is_first_fp8_module()
+                if _te_in_recompute_phase():
+                    _te_FP8GlobalStateManager.IS_FIRST_FP8_MODULE = _first
+
+        return _te_cast_if_needed(out_2d, y.dtype).view(B, T, N)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor | None):
+        from speed.fp8.compressed_mlp import te_gemm_wgrad_inplace_or_return
+        from speed.fp8.te_compat import (
+            _quantize_te_grad,
+            _te_FP8GlobalStateManager,
+            _te_QuantizedTensorStorage,
+            _te_acc_dgrad,
+            _te_acc_wgrad,
+            _te_cast_if_needed,
+            _te_general_gemm,
+            _te_is_graph_capturing,
+            _te_restore_from_saved,
+            _wrap_fp8_storage,
+        )
+
+        y_s, g_s, o_in_scale, o_in_scale_inv, w_o_fp8 = _te_restore_from_saved(
+            ctx.tensor_objects, ctx.saved_tensors
+        )
+        ctx.tensor_objects = None
+        if grad_out is None:
+            return None, None, None, None
+
+        B, T, H, D, N, kind, activation, req_y, req_g, req_w = ctx.meta
+        M = B * T
+        o_in_q, o_go_q = ctx.quantizers
+        recipe = ctx.recipe
+        act_dtype = ctx.activation_dtype
+
+        dgrad_split_acc = (
+            recipe.fp8_gemm_dgrad.use_split_accumulator
+            if hasattr(recipe, "fp8_gemm_dgrad")
+            else _te_acc_dgrad
+        )
+        wgrad_split_acc = (
+            recipe.fp8_gemm_wgrad.use_split_accumulator
+            if hasattr(recipe, "fp8_gemm_wgrad")
+            else _te_acc_wgrad
+        )
+
+        grad_y = None
+        grad_gate = None
+        dw_ret = None
+        if req_y or req_g or req_w:
+            go = _te_cast_if_needed(grad_out.reshape(M, N), act_dtype).contiguous()
+            go_fp8 = _quantize_te_grad(go, o_go_q, need_wgrad=req_w)
+
+            if req_y or req_g:
+                if isinstance(go_fp8, _te_QuantizedTensorStorage):
+                    go_fp8.update_usage(rowwise_usage=True)
+                if isinstance(w_o_fp8, _te_QuantizedTensorStorage):
+                    w_o_fp8.update_usage(columnwise_usage=True)
+                grad_gated, *_ = _te_general_gemm(
+                    w_o_fp8,
+                    go_fp8,
+                    layout="NN",
+                    grad=True,
+                    out_dtype=act_dtype,
+                    use_split_accumulator=dgrad_split_acc,
+                )
+            else:
+                grad_gated = torch.zeros((M, H * D), device=y_s.device, dtype=act_dtype)
+
+            gated_col_e4m3, gy_buf, gg_buf, _ = launch_strided_gate_bwd(
+                y_s,
+                grad_gated,
+                g_s,
+                kind=kind,
+                activation=activation,
+                compute_delta=False,
+                fp8_scale=(o_in_scale if req_w else None),
+                emit_gated=req_w,
+            )
+            if req_y:
+                grad_y = gy_buf
+            if req_g:
+                grad_gate = gg_buf
+            if req_w:
+                assert gated_col_e4m3 is not None
+                from .kernels_bshd import _WAVE24_MLA_STATS
+
+                _WAVE24_MLA_STATS["fp8_gate_bwd_col_hits"] += 1
+                gated_col_wrap = _wrap_fp8_storage(
+                    None, gated_col_e4m3, o_in_q, o_in_scale_inv, o_in_q.dtype
+                )
+                if isinstance(go_fp8, _te_QuantizedTensorStorage):
+                    go_fp8.update_usage(columnwise_usage=True)
+                dw_ret = te_gemm_wgrad_inplace_or_return(
+                    gated_col_wrap,
+                    go_fp8,
+                    ctx.weight_param,
+                    act_dtype=act_dtype,
+                    w_dtype=ctx.w_dtype,
+                    split_acc=wgrad_split_acc,
+                )
+
+        if ctx.reduce_and_update_bwd_fp8_tensors and not _te_is_graph_capturing():
+            _te_FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
+
+        return grad_y, grad_gate, dw_ret, None
+
+
+def _run_fused_gate_te_fp8_linear(
+    y: torch.Tensor,
+    gate_score: torch.Tensor,
+    o_proj: Any,
+    *,
+    kind: int,
+    activation: str,
+) -> torch.Tensor:
+    from speed.fp8.runtime import get_te_first_microbatch
+    from speed.fp8.te_compat import _te_FP8GlobalStateManager, _te_is_custom
+
+    is_grad_enabled = torch.is_grad_enabled()
+    first_mb = get_te_first_microbatch() if o_proj.training else None
+    B, T, H, D = y.shape
+    dummy_in = y.reshape(B * T, H * D) if y.is_contiguous() else y
+    with o_proj.prepare_forward(dummy_in, allow_non_contiguous=True):
+        inp_q, w_q, _, _, _, go_q = o_proj._get_quantizers(False, False, is_grad_enabled)
+        if (
+            inp_q is None
+            or w_q is None
+            or (is_grad_enabled and go_q is None)
+            or _te_is_custom(inp_q)
+            or _te_is_custom(w_q)
+            or (go_q is not None and _te_is_custom(go_q))
+        ):
+            gated_2d = _StridedGateFunc.apply(y, gate_score, int(kind), str(activation))
+            return o_proj(gated_2d.view(B, T, H * D))
+        recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
+        non_tensor_args = (
+            o_proj,
+            first_mb,
+            is_grad_enabled,
+            o_proj.activation_dtype,
+            inp_q,
+            w_q,
+            go_q,
+            recipe,
+            int(kind),
+            str(activation),
+        )
+        return _FusedStridedGateTEFP8LinearFunc.apply(y, gate_score, o_proj.weight, non_tensor_args)
 
 
 def project_gated_output(
@@ -950,6 +1276,10 @@ def project_gated_output(
         if is_te_linear(o_proj):
             B, T, _, _ = y.shape
             kind = _gate_kind(granularity, head_specific)
+            if _can_use_fused_gate_te_fp8_linear(y, o_proj):
+                return _run_fused_gate_te_fp8_linear(
+                    y, gate_score, o_proj, kind=int(kind), activation=str(activation)
+                )
             gated_2d = _StridedGateFunc.apply(y, gate_score, int(kind), str(activation))
             return o_proj(gated_2d.view(B, T, int(n_head) * int(v_head_dim)))
     y = apply_sdpa_output_gate(

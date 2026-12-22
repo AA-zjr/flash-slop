@@ -73,8 +73,11 @@ class GPTConfig:
             raise RuntimeError(
                 f"UMOLT_ENCODER_LAYERS={umolt_encoder_layers} must satisfy 1 <= L_E < n_layer={n_layer}"
             )
-        if umolt_num_loops < 1:
-            raise RuntimeError(f"UMOLT_NUM_LOOPS must be >= 1, got {umolt_num_loops}")
+        if umolt_num_loops < 2:
+            raise RuntimeError(
+                f"UMOLT_NUM_LOOPS must be >= 2 when UMOLT_ENABLED=1 (got {umolt_num_loops}); "
+                "use UMOLT_ENABLED=0 for 1-pass non-recurrent models."
+            )
         if len(umolt_loop_loss_weights) != umolt_num_loops or any(
             w < 0.0 for w in umolt_loop_loss_weights
         ) or sum(umolt_loop_loss_weights) <= 0.0:
@@ -417,7 +420,7 @@ class GPTConfig:
     mla_fp8_slim_act = _eff_mla_fp8_slim_act
     if _use_fine_grained_auto:
         _planner_loop_steps = (
-            (1 if umolt_detach_loop_feedback else min(2, max(1, umolt_num_loops)))
+            (1 if umolt_detach_loop_feedback else max(1, umolt_num_loops))
             if umolt_enabled
             else loop_steps
         )
@@ -456,6 +459,10 @@ class GPTConfig:
             sm120_fp8_mlp_epilogue=(os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "1"),
             loop_core_start=(0 if umolt_enabled else loop_core_start),
             loop_core_end=(None if umolt_enabled else loop_core_end),
+            umolt_enabled=umolt_enabled,
+            umolt_num_loops=umolt_num_loops,
+            umolt_detach_loop_feedback=umolt_detach_loop_feedback,
+            umolt_encoder_layers=umolt_encoder_layers,
         )
         _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
         gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None
