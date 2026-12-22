@@ -37,6 +37,7 @@ from speed.common_wgrad import (
 )
 
 from .runtime import USE_TE, get_te_first_microbatch, is_fp8_runtime_enabled
+from .scale_inv_cache import get_cached_fp8_scale_inv
 from .sm120_gemm import (
     MODE_F32_CTRL,
     TILE_96x128_4W_CPASYNC,
@@ -842,7 +843,7 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
             x2d = _te_cast_if_needed(x.reshape(M, C), activation_dtype).contiguous()
             ln_w_cast = _te_cast_if_needed(ln_weight, activation_dtype).contiguous()
 
-            ln_scale_inv = torch.reciprocal(fc1_in_q.scale)
+            ln_scale_inv = get_cached_fp8_scale_inv(fc1_in_q.scale, phase="fwd")
             ln_out_row = torch.empty((M, C), device=x.device, dtype=torch.float8_e4m3fn)
             rstd = torch.empty((M,), device=x.device, dtype=torch.float32)
 
@@ -907,7 +908,7 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                 fc1_out_fp8 = torch.empty((1,), device=x.device, dtype=torch.float8_e4m3fn)
                 fc1_scale = torch.empty((1,), device=x.device, dtype=torch.float32)
             act_fp8_row = torch.empty((M, H_mlp), device=x.device, dtype=torch.float8_e4m3fn)
-            fc2_in_scale_inv = torch.reciprocal(fc2_in_q.scale)
+            fc2_in_scale_inv = get_cached_fp8_scale_inv(fc2_in_q.scale, phase="fwd")
 
             fused_fc1_done = _try_sm120_fc1_silu_quant(
                 ln_out_row,
@@ -1101,8 +1102,8 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
 
             fc2_in_scale = ctx.fc2_in_q.scale
             fc1_go_scale = ctx.fc1_go_q.scale
-            fc2_in_scale_inv = torch.reciprocal(fc2_in_scale)
-            fc1_go_scale_inv = torch.reciprocal(fc1_go_scale)
+            fc2_in_scale_inv = get_cached_fp8_scale_inv(fc2_in_scale, phase="fwd")
+            fc1_go_scale_inv = get_cached_fp8_scale_inv(fc1_go_scale, phase="bwd")
 
             v2_on = _fp8_mlp_bw_v2_enabled()
             if need_dact and (ctx.req_fc2_w or need_dfc1_row or need_dfc1_col):

@@ -6,6 +6,95 @@ from typing import Any, Callable
 
 import torch
 
+from speed.landmark.training import (
+    local_compile_glue_should_run,
+    record_local_compile_glue_fallback,
+    record_local_compile_glue_hit,
+)
+
+_COMPILED_MTP_MASK_FN: Any = None
+
+
+def _mtp_depth_mask_core(
+    targets: torch.Tensor,
+    idx: torch.Tensor,
+    depth: int,
+    length: int,
+    ignore_index: int,
+    vocab_size: int,
+    use_chain_mask: bool,
+    use_boundary_mask: bool,
+    bos_token_id: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    depth_targets = targets[:, depth : depth + length]
+    valid_mask = (
+        depth_targets.ne(ignore_index)
+        & depth_targets.ge(0)
+        & depth_targets.lt(vocab_size)
+    )
+    if use_chain_mask:
+        # Keep the teacher-forced chain inside the supervised region.
+        for j in range(depth):
+            chain_targets = targets[:, j : j + length]
+            valid_mask = (
+                valid_mask
+                & chain_targets.ne(ignore_index)
+                & chain_targets.ge(0)
+                & chain_targets.lt(vocab_size)
+            )
+    if use_boundary_mask:
+        # Prevent packed-document leakage such as EOS_docA + BOS_docB -> token_docB.
+        for j in range(1, depth + 1):
+            valid_mask = valid_mask & idx[:, j : j + length].ne(bos_token_id)
+    masked_targets = torch.where(valid_mask, depth_targets, ignore_index)
+    valid_count = valid_mask.sum()
+    return masked_targets, valid_count
+
+
+def build_mtp_depth_masked_targets(
+    targets: torch.Tensor,
+    idx: torch.Tensor,
+    *,
+    depth: int,
+    length: int,
+    ignore_index: int,
+    vocab_size: int,
+    use_chain_mask: bool,
+    use_boundary_mask: bool,
+    bos_token_id: int | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Construct ignore-index masked MTP targets and valid token count for one depth.
+
+    Pure-PyTorch tensor glue (no autograd, no TE): fused into a single Inductor kernel
+    when ``LOCAL_COMPILE_GLUE=1`` on CUDA, with fail-closed hit/fallback telemetry.
+    """
+    global _COMPILED_MTP_MASK_FN
+    d_i = int(depth)
+    l_i = int(length)
+    ign_i = int(ignore_index)
+    v_i = int(vocab_size)
+    chain_b = bool(use_chain_mask)
+    bound_b = bool(use_boundary_mask and bos_token_id is not None)
+    bos_i = int(bos_token_id) if bound_b else -1
+
+    use_compile, require = local_compile_glue_should_run(targets, site="mtp_mask")
+    if use_compile:
+        try:
+            if _COMPILED_MTP_MASK_FN is None:
+                _COMPILED_MTP_MASK_FN = torch.compile(
+                    _mtp_depth_mask_core, fullgraph=True, dynamic=False
+                )
+            out = _COMPILED_MTP_MASK_FN(
+                targets, idx, d_i, l_i, ign_i, v_i, chain_b, bound_b, bos_i
+            )
+            record_local_compile_glue_hit("mtp_mask_compiled_hits")
+            return out
+        except Exception as exc:
+            record_local_compile_glue_fallback("mtp_mask", exc, require=require)
+    return _mtp_depth_mask_core(
+        targets, idx, d_i, l_i, ign_i, v_i, chain_b, bound_b, bos_i
+    )
+
 
 def compute_mtp_dense_targets(
     model: Any,
@@ -87,27 +176,17 @@ def compute_mtp_dense_targets(
             break
         prev_slice = prev_slice[:, :L, :]
         future_emb = input_emb_cache[:, depth : depth + L, :]
-        depth_targets = targets[:, depth : depth + L].contiguous()
-
-        valid_mask = (
-            depth_targets.ne(ignore_index)
-            & depth_targets.ge(0)
-            & depth_targets.lt(vocab_size)
+        masked_targets, valid_count = build_mtp_depth_masked_targets(
+            targets,
+            idx,
+            depth=depth,
+            length=L,
+            ignore_index=ignore_index,
+            vocab_size=vocab_size,
+            use_chain_mask=use_chain_mask,
+            use_boundary_mask=use_boundary_mask,
+            bos_token_id=bos_token_id,
         )
-        if use_chain_mask:
-            # Keep the teacher-forced chain inside the supervised region.
-            for j in range(depth):
-                chain_targets = targets[:, j : j + L]
-                valid_mask = (
-                    valid_mask
-                    & chain_targets.ne(ignore_index)
-                    & chain_targets.ge(0)
-                    & chain_targets.lt(vocab_size)
-                )
-        if use_boundary_mask:
-            # Prevent packed-document leakage such as EOS_docA + BOS_docB -> token_docB.
-            for j in range(1, depth + 1):
-                valid_mask = valid_mask & idx[:, j : j + L].ne(int(bos_token_id))
 
         pad_multiple = max(1, int(getattr(model.config, "mtp_pad_to_multiple", 1)))
         padded_L = ((L + pad_multiple - 1) // pad_multiple) * pad_multiple
@@ -125,14 +204,8 @@ def compute_mtp_dense_targets(
         prev_hidden = mtp_hidden
 
         dense_hidden_parts.append(mtp_hidden)
-        dense_target_parts.append(
-            torch.where(
-                valid_mask,
-                depth_targets,
-                torch.full_like(depth_targets, int(ignore_index)),
-            )
-        )
-        valid_count_parts.append(valid_mask.sum())
+        dense_target_parts.append(masked_targets)
+        valid_count_parts.append(valid_count)
 
     if len(dense_hidden_parts) == 0:
         return (
@@ -140,9 +213,15 @@ def compute_mtp_dense_targets(
             targets[:, :0],
             targets.new_zeros((), dtype=torch.long),
         )
-    dense_hidden = torch.cat(dense_hidden_parts, dim=1)
-    dense_targets = torch.cat(dense_target_parts, dim=1)
-    valid_tokens = torch.stack(valid_count_parts).sum()
+    if len(dense_hidden_parts) == 1:
+        h0 = dense_hidden_parts[0]
+        dense_hidden = h0 if h0.is_contiguous() else h0.contiguous()
+        dense_targets = dense_target_parts[0]
+        valid_tokens = valid_count_parts[0]
+    else:
+        dense_hidden = torch.cat(dense_hidden_parts, dim=1)
+        dense_targets = torch.cat(dense_target_parts, dim=1)
+        valid_tokens = torch.stack(valid_count_parts).sum()
     return dense_hidden, dense_targets, valid_tokens
 
 

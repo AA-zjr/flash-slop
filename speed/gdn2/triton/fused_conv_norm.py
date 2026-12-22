@@ -641,6 +641,7 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                 if use_cuda_fp8:
                     import transformer_engine_torch as _te_tex_cuda  # type: ignore[import-not-found]
                     from speed.fp8.compressed_mlp import _wrap_fp8_storage
+                    from speed.fp8.scale_inv_cache import get_cached_fp8_scale_inv
 
                     in_go_q = dx_fp8_box["quantizer"]
                     need_wgrad = bool(dx_fp8_box.get("need_wgrad", True))
@@ -653,7 +654,7 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                         if need_wgrad
                         else None
                     )
-                    scale_inv = torch.reciprocal(in_go_q.scale)
+                    scale_inv = get_cached_fp8_scale_inv(in_go_q.scale, phase="bwd")
                     with torch.cuda.device(x.device):
                         dweight, dbias = run_cuda_conv_norm_bwd_e5m2(
                             x=x,
@@ -741,6 +742,7 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
             )
             if use_fused_dx_fp8:
                 from speed.fp8.compressed_mlp import _e4m3_transpose_2d_kernel, _wrap_fp8_storage
+                from speed.fp8.scale_inv_cache import get_cached_fp8_scale_inv
 
                 in_go_q = dx_fp8_box["quantizer"]
                 need_wgrad = bool(dx_fp8_box.get("need_wgrad", True))
@@ -760,7 +762,7 @@ class _FusedQKVConvSiLUL2NormFunc(torch.autograd.Function):
                 if nw_bwd not in (1, 2, 4, 8):
                     nw_bwd = 4
                 grid_heads = (num_heads + num_v_heads) if pack_qk2 else (2 * num_heads + num_v_heads)
-                scale_inv = torch.reciprocal(in_go_q.scale)
+                scale_inv = get_cached_fp8_scale_inv(in_go_q.scale, phase="bwd")
                 with torch.cuda.device(x.device):
                     _qkv_conv_silu_l2norm_bwd_w4_fused_kernel[(total_groups, grid_heads)](
                         x, pre_arg, weight, weight if bias is None else bias, dq, dk, dv,

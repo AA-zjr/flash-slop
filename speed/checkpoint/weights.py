@@ -204,6 +204,12 @@ def load_matching_model_weights(model, state, skip_lm_head_if_tied=True):
             skipped.append((key, tuple(value.shape), "missing_or_shape_mismatch"))
 
     missing, unexpected = model.load_state_dict(filtered, strict=False)
+    try:
+        from speed.fp8.scale_inv_cache import invalidate_fp8_scale_inv_cache
+
+        invalidate_fp8_scale_inv_cache()
+    except Exception:
+        pass
     if getattr(model.config, "tie_embeddings", False):
         model.lm_head.weight = model.transformer.wte.weight
     return missing, unexpected, skipped
@@ -323,6 +329,12 @@ def load_model_state_for_resume(
         state, umolt_extra_keys = adapt_loop1_state_dict_to_umolt(model, state)
         allowed_new_keys.update(umolt_extra_keys)
     missing, unexpected = model.load_state_dict(state, strict=False)
+    try:
+        from speed.fp8.scale_inv_cache import invalidate_fp8_scale_inv_cache
+
+        invalidate_fp8_scale_inv_cache()
+    except Exception:
+        pass
     if allow_new_loop_gate and "loop_residual_gate" in missing:
         gate_param = getattr(model, "loop_residual_gate", None)
         if gate_param is not None:

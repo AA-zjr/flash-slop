@@ -178,6 +178,12 @@ def set_fp8_recipe_margin(new_margin: int) -> int:
 
     if _fp8_runtime_enabled:
         set_te_first_microbatch(True)
+    try:
+        from .scale_inv_cache import invalidate_fp8_scale_inv_cache
+
+        invalidate_fp8_scale_inv_cache()
+    except Exception:
+        pass
     return prev_margin
 
 
@@ -239,6 +245,12 @@ def configure_fp8_runtime(
     else:
         _te_first_microbatch = None
         _notify_first_microbatch_listeners(None)
+    try:
+        from .scale_inv_cache import invalidate_fp8_scale_inv_cache
+
+        invalidate_fp8_scale_inv_cache()
+    except Exception:
+        pass
 
 
 def reset_fp8_runtime_state() -> None:
@@ -251,6 +263,12 @@ def reset_fp8_runtime_state() -> None:
     _te_first_microbatch = None
     _te_microbatch_is_first = None
     _notify_first_microbatch_listeners(None)
+    try:
+        from .scale_inv_cache import reset_fp8_scale_inv_cache
+
+        reset_fp8_scale_inv_cache()
+    except Exception:
+        pass
 
 
 def set_te_is_first_fp8_module(flag: bool) -> bool | None:

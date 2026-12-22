@@ -181,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.setdefault("GDN2_INTRACARD_CP_CACHE", "1")
         os.environ.setdefault("GDN2_INTRACARD_CP_PARTITIONS", "auto")
         os.environ.setdefault("GDN2_INTRACARD_CP_REUSE_REPLAY", "1")
+        os.environ.setdefault("LOCAL_COMPILE_GLUE", "1")
+        os.environ.setdefault("FP8_BATCH_SCALE_INV", "1")
         if (
             (gpu.cc_major, gpu.cc_minor) == (12, 0)
             and str(args.precision).strip().lower() in ("auto", "fp8")
@@ -250,8 +252,6 @@ def main(argv: list[str] | None = None) -> int:
         if eff_layers >= 24 and gpu.vram_gib <= 26.0:
             if eff_grad_accum == 1:
                 eff_grad_accum = 8
-            if eff_muon_offload == "auto":
-                eff_muon_offload = "1"
         else:
             if eff_batch_size == 1 and gpu.vram_gib >= 28.0:
                 eff_batch_size = 2

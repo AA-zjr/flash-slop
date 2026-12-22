@@ -238,6 +238,7 @@ def _build_e2e_config(
     use_cutce: bool,
     use_liger: bool,
     muon_offload_cpu: bool | str = "auto",
+    grad_accum_steps: int | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Construct a valid GPTConfig instance adapted cleanly to the active GPU."""
     if os.environ.get("UMOLT_ENABLED", "0").strip() == "1" and int(loop_steps) <= 1:
@@ -558,7 +559,11 @@ def _build_e2e_config(
             **_umolt_plan_kw,
         )
         if _resolve_muon_offload_cpu is not None:
-            resolved_offload, plan = _resolve_muon_offload_cpu(muon_offload_cpu, **_planner_common)
+            resolved_offload, plan = _resolve_muon_offload_cpu(
+                muon_offload_cpu,
+                grad_accum_steps=grad_accum_steps,
+                **_planner_common,
+            )
         else:
             resolved_offload = (
                 bool(muon_offload_cpu)
@@ -1183,6 +1188,7 @@ def run_e2e_anatomy(
             use_cutce=use_cutce,
             use_liger=use_liger,
             muon_offload_cpu=_muon_offload_arg,
+            grad_accum_steps=grad_accum,
         )
         use_muon_offload = bool(
             getattr(
@@ -1910,14 +1916,21 @@ def run_e2e_anatomy(
         try:
             from speed.fp8 import (
                 get_compressed_mlp_stats,
+                get_fp8_scale_inv_cache_stats,
                 get_sm120_fp8_gemm_stats,
                 get_wave19_defrag_stats,
                 get_wave20_bw_stats,
             )
             get_compressed_mlp_stats(reset=True)
+            get_fp8_scale_inv_cache_stats(reset=True)
             get_sm120_fp8_gemm_stats(reset=True)
             get_wave19_defrag_stats(reset=True)
             get_wave20_bw_stats(reset=True)
+        except Exception:
+            pass
+        try:
+            from speed.landmark.training import get_local_compile_glue_stats
+            get_local_compile_glue_stats(reset=True)
         except Exception:
             pass
         try:
@@ -2511,17 +2524,24 @@ def run_e2e_anatomy(
             from speed.fp8 import (
                 get_compressed_mlp_stats,
                 get_fp8_gemm_accum_config,
+                get_fp8_scale_inv_cache_stats,
                 get_sm120_fp8_gemm_stats,
                 get_wave19_defrag_stats,
                 get_wave20_bw_stats,
                 get_wave23_fp8_stats,
             )
             res["runtime_counters"]["fp8_gemm_accum"] = get_fp8_gemm_accum_config()
+            res["runtime_counters"]["fp8_scale_inv_cache"] = get_fp8_scale_inv_cache_stats(reset=False)
             res["runtime_counters"]["sm120_fp8_gemm"] = get_sm120_fp8_gemm_stats(reset=False)
             res["runtime_counters"]["compressed_mlp"] = get_compressed_mlp_stats(reset=False)
             res["runtime_counters"]["wave19_defrag"] = get_wave19_defrag_stats(reset=False)
             res["runtime_counters"]["wave20_bw"] = get_wave20_bw_stats(reset=False)
             res["runtime_counters"]["wave23_fp8"] = get_wave23_fp8_stats(reset=False)
+        except Exception:
+            pass
+        try:
+            from speed.landmark.training import get_local_compile_glue_stats
+            res["runtime_counters"]["local_compile_glue"] = get_local_compile_glue_stats(reset=False)
         except Exception:
             pass
         try:

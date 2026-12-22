@@ -2336,7 +2336,12 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
                         store_fp8_col=bool(_m4b_want_fp8 and out_fp8_need_colwise),
                     )
                 if _m4b_want_fp8:
-                    scale_inv = torch.reciprocal(out_fp8_quantizer.scale)
+                    try:
+                        from speed.fp8.scale_inv_cache import get_cached_fp8_scale_inv as _get_cached_fp8_scale_inv
+
+                        scale_inv = _get_cached_fp8_scale_inv(out_fp8_quantizer.scale, phase="fwd")
+                    except ImportError:
+                        scale_inv = torch.reciprocal(out_fp8_quantizer.scale)
                     out_fp8_slot.append((
                         fp8_row_cu,
                         fp8_col_cu,
@@ -2542,7 +2547,12 @@ def chunk_gated_delta_rule_fwd_h_o_pre_norm(
                 if out_fp8_need_colwise
                 else None
             )
-            scale_inv = torch.reciprocal(out_fp8_quantizer.scale)
+            try:
+                from speed.fp8.scale_inv_cache import get_cached_fp8_scale_inv as _get_cached_fp8_scale_inv
+
+                scale_inv = _get_cached_fp8_scale_inv(out_fp8_quantizer.scale, phase="fwd")
+            except ImportError:
+                scale_inv = torch.reciprocal(out_fp8_quantizer.scale)
             bm_fp8 = (32 if M_fp8 >= 32 else 16) if _use_lr_gate else (64 if M_fp8 >= 64 else (32 if M_fp8 >= 32 else 16))
             if _use_lr_gate:
                 chunk_gdn2_fwd_kernel_rmsnorm_gate_lowrank_fp8_tiled[(triton.cdiv(M_fp8, bm_fp8), HV)](

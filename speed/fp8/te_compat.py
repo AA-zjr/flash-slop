@@ -14,6 +14,11 @@ from typing import Any, Callable
 import torch
 
 from .runtime import USE_TE, get_fp8_recipe
+from .scale_inv_cache import (
+    refresh_fp8_scale_inv_cache,
+    reset_fp8_scale_inv_cache,
+    set_fp8_scale_inv_te_hook_installed,
+)
 from .sm120_gemm import (
     MODE_F32_CTRL,
     MODE_NAMES,
@@ -502,3 +507,82 @@ def _sm120_aware_te_general_gemm(*args: Any, **kwargs: Any) -> Any:
 
 if _te_raw_general_gemm is not None:
     _te_general_gemm = _sm120_aware_te_general_gemm
+
+
+def _lookup_class_descriptor(cls_obj: type, attr: str) -> Any:
+    for base in cls_obj.__mro__:
+        if attr in base.__dict__:
+            return base.__dict__[attr]
+    return None
+
+
+def _install_te_scale_inv_cache_hooks_on(manager_cls: Any) -> bool:
+    if manager_cls is None or not isinstance(manager_cls, type):
+        return False
+    if getattr(manager_cls, "_speed_scale_inv_cache_hooked", False):
+        return True
+    reduce_desc = _lookup_class_descriptor(manager_cls, "reduce_and_update_fp8_tensors")
+    if reduce_desc is None:
+        return False
+
+    if isinstance(reduce_desc, classmethod):
+        _orig_reduce = reduce_desc.__func__
+
+        @classmethod
+        def _wrapped_reduce_and_update(cls, forward: bool = True, *args: Any, **kwargs: Any) -> Any:
+            res = _orig_reduce(cls, forward, *args, **kwargs)
+            refresh_fp8_scale_inv_cache("fwd" if bool(forward) else "bwd")
+            return res
+
+        manager_cls.reduce_and_update_fp8_tensors = _wrapped_reduce_and_update
+    elif isinstance(reduce_desc, staticmethod):
+        _orig_reduce_s = reduce_desc.__func__
+
+        @staticmethod
+        def _wrapped_reduce_and_update_s(forward: bool = True, *args: Any, **kwargs: Any) -> Any:
+            res = _orig_reduce_s(forward, *args, **kwargs)
+            refresh_fp8_scale_inv_cache("fwd" if bool(forward) else "bwd")
+            return res
+
+        manager_cls.reduce_and_update_fp8_tensors = _wrapped_reduce_and_update_s
+    else:
+        return False
+
+    reset_desc = _lookup_class_descriptor(manager_cls, "reset")
+    if isinstance(reset_desc, classmethod):
+        _orig_reset = reset_desc.__func__
+
+        @classmethod
+        def _wrapped_reset(cls, *args: Any, **kwargs: Any) -> Any:
+            res = _orig_reset(cls, *args, **kwargs)
+            reset_fp8_scale_inv_cache()
+            return res
+
+        manager_cls.reset = _wrapped_reset
+    elif isinstance(reset_desc, staticmethod):
+        _orig_reset_s = reset_desc.__func__
+
+        @staticmethod
+        def _wrapped_reset_s(*args: Any, **kwargs: Any) -> Any:
+            res = _orig_reset_s(*args, **kwargs)
+            reset_fp8_scale_inv_cache()
+            return res
+
+        manager_cls.reset = _wrapped_reset_s
+
+    manager_cls._speed_scale_inv_cache_hooked = True
+    return True
+
+
+def _install_te_scale_inv_cache_hooks() -> bool:
+    ok = _install_te_scale_inv_cache_hooks_on(_te_FP8GlobalStateManager)
+    if USE_TE and not ok:
+        alt_mgr, _ = _try_import("transformer_engine.pytorch.fp8", "FP8GlobalStateManager")
+        if alt_mgr is not None and alt_mgr is not _te_FP8GlobalStateManager:
+            ok = _install_te_scale_inv_cache_hooks_on(alt_mgr) or ok
+    set_fp8_scale_inv_te_hook_installed(ok)
+    return ok
+
+
+if USE_TE and _te_FP8GlobalStateManager is not None:
+    _install_te_scale_inv_cache_hooks()

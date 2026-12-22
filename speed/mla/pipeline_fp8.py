@@ -16,6 +16,7 @@ from speed.fp8.compressed_mlp import te_gemm_wgrad_inplace_or_return
 from speed.fp8.modules import is_te_linear, is_te_padded_linear
 from speed.fp8.norm_fp8 import gdn2_frontend_rmsnorm_bwd, gdn2_frontend_rmsnorm_fp8_fwd
 from speed.fp8.runtime import USE_TE as _USE_TE
+from speed.fp8.scale_inv_cache import get_cached_fp8_scale_inv
 from speed.fp8.te_compat import (
     TE_HELPERS_OK as _TE_MLA_HELPERS_OK,
     _get_te_quantized_weight,
@@ -269,8 +270,8 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                     if need_kv_out
                     else torch.empty((1,), device=x2d.device, dtype=activation_dtype)
                 )
-                q_norm_scale_inv = torch.reciprocal(q_b_in_q.scale)
-                kv_norm_scale_inv = torch.reciprocal(kv_b_in_q.scale)
+                q_norm_scale_inv = get_cached_fp8_scale_inv(q_b_in_q.scale, phase="fwd")
+                kv_norm_scale_inv = get_cached_fp8_scale_inv(kv_b_in_q.scale, phase="fwd")
                 group_m_dual = 8 if M >= 128 else 1
                 _mla_dual_rmsnorm_fp8_fwd_kernel[(triton.cdiv(M, group_m_dual), 2)](
                     qkv_latent,
@@ -506,7 +507,7 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
             if use_fp8_o:
                 o_in_q, o_w_q, _ = q_o
                 o_in_q.set_usage(rowwise=True, columnwise=False)
-                o_in_scale_inv = torch.reciprocal(o_in_q.scale)
+                o_in_scale_inv = get_cached_fp8_scale_inv(o_in_q.scale, phase="fwd")
                 gated_e4m3 = launch_strided_gate_fp8_fwd(
                     out_bshd,
                     gate_view,
@@ -790,7 +791,7 @@ if _USE_TE and _TE_MLA_HELPERS_OK:
                     use_split_accumulator=dgrad_split_acc,
                 )
                 o_in_scale = o_in_q.scale
-                o_in_scale_inv = torch.reciprocal(o_in_scale)
+                o_in_scale_inv = get_cached_fp8_scale_inv(o_in_scale, phase="fwd")
                 gated_col_e4m3, _do_view, dgate_ret, delta_buf = launch_strided_gate_bwd(
                     out_bshd,
                     grad_gated,

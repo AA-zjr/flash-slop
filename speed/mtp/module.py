@@ -92,11 +92,9 @@ class MTPModule(nn.Module):
                 self.e_norm(future_emb)
             )
             if align_pad > 0:
-                x = x.clone()
-                x[:, -align_pad:, :] = 0
-            rem_pad = pad_tail - align_pad
-            if rem_pad > 0:
-                x = F.pad(x, (0, 0, 0, rem_pad))
+                x = F.pad(x[:, :-align_pad, :], (0, 0, 0, pad_tail))
+            elif pad_tail > 0:
+                x = F.pad(x, (0, 0, 0, pad_tail))
         else:
             x = self.h_proj(self.h_norm(prev_hidden)) + self.e_proj(
                 self.e_norm(future_emb)

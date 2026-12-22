@@ -859,18 +859,25 @@ def plan_fine_grained_recompute_schedule(
 
 def resolve_muon_offload_cpu(
     raw: str | bool | None,
+    *,
+    grad_accum_steps: int | None = None,
     **planner_kwargs: object,
 ) -> tuple[bool, dict[str, object]]:
     """Resolve ``MUON_OFFLOAD_CPU`` (``auto`` | ``0`` | ``1``) jointly with the Pareto recompute plan.
 
-    Empirically verified on RTX 5090 (sm_120a): R17PinnedHostMuon overlaps ~97% of its PCIe
-    H2D/D2H traffic behind the ~120 ms Newton-Schulz BF16 GEMMs (wall delta only ~3.3 ms for
-    2.81 GiB VRAM = ~1.2 ms/GiB), whereas GDN-2 outer_no_o / save_o recomputation costs
-    ~19-55 ms/GiB. Therefore ``auto`` keeps Muon GPU-resident (``False``) ONLY when it fits
-    within budget WITHOUT adding any activation checkpointing / recomputation over CPU offload
-    (e.g. 80-96 GiB GPUs or smaller models), and keeps R17 pinned offload (``True``) whenever
-    the 2.81 GiB VRAM buys back GDN-2/MLP recomputation.
+    Empirically verified on RTX 5090 (sm_120a, 32L 1.5B, ``turbo_aol``):
+    - ``R17PinnedHostMuon`` (CPU offload): ``optimizer_step = 119.93 ms`` (111 ms PCIe H2D+D2H
+      runs concurrently on dedicated DMA copy engines behind Muon compute).
+    - GPU-resident Muon: ``optimizer_step = 120.09 ms`` (0 ms wall saving), while losing
+      2.81 GiB of activation headroom adds +33.3 ms/step of GDN-2 recomputation.
+
+    Therefore ``auto`` keeps Muon GPU-resident (``False``) ONLY when it fits within
+    ``budget_gib`` WITHOUT adding any activation checkpointing / recomputation over CPU
+    offload (e.g. 80-96 GiB GPUs, smaller models, or ample-VRAM small-batch configs), and
+    keeps R17 pinned CPU offload (``True``) whenever the 2.81 GiB VRAM buys back GDN-2/MLP
+    recomputation.
     """
+    _ = grad_accum_steps
     kw = dict(planner_kwargs)
     kw.pop("muon_offload_cpu", None)
 

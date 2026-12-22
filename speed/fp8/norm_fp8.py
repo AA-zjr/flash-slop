@@ -18,6 +18,7 @@ from speed.common_wgrad import (
 )
 
 from .runtime import USE_TE
+from .scale_inv_cache import get_cached_fp8_scale_inv
 from .te_compat import (
     TE_HELPERS_OK as _COMPRESSED_MLP_HELPERS_OK,
     _wrap_fp8_storage,
@@ -260,7 +261,7 @@ def gdn2_frontend_rmsnorm_fp8_fwd(
         else torch.empty((1,), device=x_c.device, dtype=torch.float32)
     )
     y_e4m3 = torch.empty((M, C), device=x_c.device, dtype=torch.float8_e4m3fn)
-    scale_inv = torch.reciprocal(in_inp_q.scale)
+    scale_inv = get_cached_fp8_scale_inv(in_inp_q.scale, phase="fwd")
 
     if x_row_stride == C:
         _gdn2_frontend_rmsnorm_fp8_fwd_kernel[(triton.cdiv(M, group_m),)](
@@ -432,7 +433,7 @@ def gdn2_rmsnorm_bf16_fp8_nograd_fwd(
 
     y_bf16 = torch.empty((M, C), device=x_c.device, dtype=x_c.dtype)
     y_e4m3 = torch.empty((M, C), device=x_c.device, dtype=torch.float8_e4m3fn)
-    scale_inv = torch.reciprocal(in_inp_q.scale)
+    scale_inv = get_cached_fp8_scale_inv(in_inp_q.scale, phase="fwd")
 
     _gdn2_rmsnorm_bf16_fp8_nograd_kernel[(M,)](
         x_c,

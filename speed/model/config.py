@@ -428,6 +428,7 @@ class GPTConfig:
         )
         muon_offload_cpu, _fg_plan = resolve_muon_offload_cpu(
             _muon_offload_raw,
+            grad_accum_steps=int(os.environ.get("GRAD_ACCUM_STEPS", "1")),
             kda_mixer=kda_mixer,
             sm120_fp4_enabled=sm120_fp4_enabled,
             n_layer=n_layer,

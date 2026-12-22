@@ -1082,9 +1082,10 @@ class _FusedStridedGateTEFP8LinearFunc(torch.autograd.Function):
         req_g = bool(is_grad_enabled and gate_score.requires_grad)
         req_w = bool(is_grad_enabled and weight.requires_grad)
 
+        from speed.fp8.scale_inv_cache import get_cached_fp8_scale_and_inv
+
         o_in_q.set_usage(rowwise=True, columnwise=False)
-        o_in_scale_saved = o_in_q.scale.detach().clone()
-        o_in_scale_inv = torch.reciprocal(o_in_scale_saved)
+        o_in_scale_saved, o_in_scale_inv = get_cached_fp8_scale_and_inv(o_in_q.scale, phase="fwd")
         gated_e4m3 = launch_strided_gate_fp8_fwd(
             y_s,
             g_s,
