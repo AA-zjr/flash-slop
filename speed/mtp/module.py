@@ -35,7 +35,7 @@ def _resolve_default_rmsnorm_cls() -> Any:
 
 def _default_checkpoint(fn: Callable[..., Any], *args: Any) -> Any:
     try:
-        from speed.loop2.checkpoint import activation_checkpoint
+        from speed.model.checkpoint import activation_checkpoint
 
         return activation_checkpoint(fn, *args)
     except Exception:

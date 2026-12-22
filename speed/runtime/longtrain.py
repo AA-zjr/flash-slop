@@ -32,14 +32,13 @@ from speed.data import DATA_SOURCE_FILES
 from speed.fp8 import FP8_SOURCE_FILES, TE_VERSION
 from speed.gdn2 import GDN2_SOURCE_FILES
 from speed.gdn2.triton.chunk_gdn2 import FLA_PACKAGE_VERSIONS
-from speed.loop2 import (
-    LOOP2_SOURCE_FILES,
-    loop_checkpoint_metadata,
-    loop_validate_resume_architecture,
-)
 from speed.loss import CUT_CE_VERSION, LOSS_SOURCE_FILES
 from speed.mla import MLA_SOURCE_FILES
 from speed.model import MODEL_SOURCE_FILES
+from speed.model.checkpoint import (
+    build_architecture_checkpoint_metadata,
+    validate_resume_loop_architecture,
+)
 from speed.mtp import MTP_SOURCE_FILES
 from speed.optim import (
     OPTIM_SOURCE_FILES,
@@ -140,7 +139,6 @@ def compute_longtrain_code_sha256(repo_root: Path | None = None) -> str:
         *FP8_SOURCE_FILES,
         *MLA_SOURCE_FILES,
         *RMSNORM_SOURCE_FILES,
-        *LOOP2_SOURCE_FILES,
         *LOSS_SOURCE_FILES,
         *MTP_SOURCE_FILES,
         *DATA_SOURCE_FILES,
@@ -241,7 +239,7 @@ def resume_or_warmstart(
         resume_ckpt = load_checkpoint(
             checkpoint_path, map_location="cpu", long_train=long_train
         )
-        loop_validate_resume_architecture(resume_ckpt.get("config"), config)
+        validate_resume_loop_architecture(resume_ckpt.get("config"), config)
         saved_cfg = resume_ckpt.get("config") or {}
         if bool(getattr(config, "fp8_enabled", False)) and isinstance(saved_cfg, dict):
             saved_qkv = str(saved_cfg.get("mla_qkv_a_precision", "bf16")).lower()
@@ -259,19 +257,16 @@ def resume_or_warmstart(
                     "or use MODEL_WARMSTART for cross-shape migration."
                 )
         schema = int(resume_ckpt.get("checkpoint_schema", 1))
-        allow_loop_exp = os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
         allow_umolt_adapt = os.environ.get("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "0") == "1"
         load_model_state_for_resume(
             model,
             resume_ckpt["model"],
             require_backend_state=(long_train and schema >= LONGTRAIN_BACKEND_STATE_SCHEMA),
             forbid_fused_mlp_migration=True,
-            allow_new_loop_gate=allow_loop_exp,
             allow_umolt_adaptation=allow_umolt_adapt,
         )
         optimizer.load_state_dict(
             resume_ckpt["opt"],
-            allow_new_aux_params=allow_loop_exp,
             allow_umolt_adaptation=allow_umolt_adapt,
         )
         start_step = int(resume_ckpt["step"])
@@ -440,7 +435,7 @@ def build_full_checkpoint_config(
         config,
         str(tok_info.path),
         data_spec.sources,
-        loop_metadata=loop_checkpoint_metadata(config),
+        loop_metadata=build_architecture_checkpoint_metadata(config),
         rmsnorm_backend=TE_RMSNORM_BACKEND,
     )
     if data_spec.raw_mode:

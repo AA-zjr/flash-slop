@@ -9,7 +9,7 @@ import torch.nn as nn
 
 from speed.common import is_kimi_kda_layer, nvtx_range
 from speed.gdn2.native import GDN2Attention
-from speed.loop2 import activation_checkpoint
+from .checkpoint import activation_checkpoint
 from speed.mla.native import NativeMLASelfAttention
 from speed.model.residual_passthrough import (
     residual_passthrough_enabled,

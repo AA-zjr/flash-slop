@@ -845,10 +845,10 @@ class StructuredOnlinePacker:
         ):
             raise RuntimeError("structured dataset changed across resume")
         allow_ctx_ext = os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
-        allow_loop_exp = os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
+        allow_umolt_adapt = os.environ.get("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "0") == "1"
         saved_ws = int(state.get("world_size", 1))
         saved_rank = int(state.get("rank", 0))
-        if (saved_ws != self.world_size or saved_rank != self.rank) and not (allow_ctx_ext or allow_loop_exp):
+        if (saved_ws != self.world_size or saved_rank != self.rank) and not (allow_ctx_ext or allow_umolt_adapt):
             raise RuntimeError(
                 f"structured data DDP rank/world_size changed across resume: "
                 f"saved=({saved_rank}/{saved_ws}) current=({self.rank}/{self.world_size})"

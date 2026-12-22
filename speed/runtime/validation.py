@@ -13,7 +13,7 @@ from speed.common import is_kimi_kda_layer
 from speed.fp8 import TE_IMPORT_ERROR, TE_VERSION, USE_TE
 from speed.gdn2.triton.chunk_gdn2 import FLA_PACKAGE_VERSIONS
 from speed.logical_context import LogicalContextGeometry
-from speed.loop2 import format_loop_architecture_summary, loop_validate_config
+from speed.model.checkpoint import format_architecture_summary, reject_legacy_loop2_if_configured
 from speed.loss import (
     CUTCE_DENSE_IGNORE,
     CUTCE_FILTER_EPS,
@@ -164,7 +164,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         raise RuntimeError(
             "SM120 NVFP4 is removed from main (preserved on git branch 'archive' under archive/nvfp4/; run with TE_FP8=1 or BF16."
         )
-    loop_validate_config(config, uses_sm120_fp4=False)
+    reject_legacy_loop2_if_configured(config)
     if bool(getattr(config, "umolt_enabled", False)):
         if int(getattr(config, "loop_steps", 1)) > 1:
             raise RuntimeError("UMOLT_ENABLED=1 requires LOOP_STEPS=1")
@@ -941,7 +941,7 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
         f"fp8_attn_compile={opts.compile_fp8_attention_linears}:{opts.compile_fp8_attention_scope}"
     )
     print(f"📦 Global Batch Size = {opts.micro_batch_size * opts.gradient_accumulation_steps}")
-    print(format_loop_architecture_summary(config, kda_layers=opts.kda_layers, mla_layers=opts.mla_layers))
+    print(format_architecture_summary(config, kda_layers=opts.kda_layers, mla_layers=opts.mla_layers))
     print(f"🧮 Tokens/Step = {opts.tokens_per_step:,}")
     print(f"🎯 Target Steps: {opts.max_steps}")
 

@@ -30,21 +30,16 @@ def _apply_cli_overrides() -> None:
             "250b_4m_s1_4k",
             "250b_4m_s2_64k",
             "2b_s1_4k_loop1",
-            "2b_s2_4k_loop2",
-            "2b_s3_64k_loop2",
             "1b_4k_umolt_scratch",
             "2b_s2_4k_umolt",
             "2b_s3_64k_umolt",
         ),
-        help="Apply verified long-train preset (250B, 2B progressive loop, or U-MoLT-CT1; sets TRAIN_PRESET)",
+        help="Apply verified long-train preset (250B, 2B Stage-1, or U-MoLT-CT1; sets TRAIN_PRESET)",
     )
     parser.add_argument("--n-layer", type=int, default=None, help="Physical transformer blocks (sets N_LAYER)")
     parser.add_argument("--n-embd", type=int, default=None, help="Model width d_model (sets N_EMBD, e.g. 1280 or 2048)")
     parser.add_argument("--n-head", type=int, default=None, help="Attention heads (sets N_HEAD, head_dim=64)")
-    parser.add_argument("--loop-steps", type=int, default=None, choices=(1, 2), help="Recurrent passes over loop core (sets LOOP_STEPS)")
-    parser.add_argument("--loop-core", type=str, default=None, help="Sandwich core range 'start:end' (e.g. '8:24'; sets LOOP_CORE_START/END)")
-    parser.add_argument("--loop-gate", action="store_true", default=False, help="Enable zero-init residual gate for Loop-2 upcycling (sets LOOP_RESIDUAL_GATE=1)")
-    parser.add_argument("--umolt", action="store_true", default=False, help="Enable U-MoLT-CT1 (arXiv:2611.34923) Loop Forcing architecture (sets UMOLT_ENABLED=1, LOOP_STEPS=1)")
+    parser.add_argument("--umolt", action="store_true", default=False, help="Enable U-MoLT-CT1 (arXiv:2611.34923) Loop Forcing architecture (sets UMOLT_ENABLED=1)")
     parser.add_argument("--umolt-loops", type=int, default=None, help="Number of U-MoLT training loops (sets UMOLT_NUM_LOOPS, default 2)")
     parser.add_argument("--umolt-weights", type=str, default=None, help="Comma-separated per-loop loss weights (sets UMOLT_LOOP_LOSS_WEIGHTS, default '1,2')")
     parser.add_argument("--umolt-no-detach", action="store_true", default=False, help="Backprop across loops through z^{r-1} instead of detaching feedback (sets UMOLT_DETACH_LOOP_FEEDBACK=0)")
@@ -79,20 +74,9 @@ def _apply_cli_overrides() -> None:
         _os.environ["N_EMBD"] = str(args.n_embd)
     if args.n_head is not None:
         _os.environ["N_HEAD"] = str(args.n_head)
-    if args.loop_steps is not None:
-        _os.environ["LOOP_STEPS"] = str(args.loop_steps)
-    if args.loop_core is not None:
-        parts = [p.strip() for p in args.loop_core.split(":")]
-        if len(parts) != 2 or not parts[0] or not parts[1]:
-            raise RuntimeError(f"--loop-core must be 'start:end' (e.g. '8:24'), got {args.loop_core!r}")
-        _os.environ["LOOP_CORE_START"] = str(int(parts[0]))
-        _os.environ["LOOP_CORE_END"] = str(int(parts[1]))
-    if args.loop_gate:
-        _os.environ["LOOP_RESIDUAL_GATE"] = "1"
     if args.umolt:
         _os.environ["UMOLT_ENABLED"] = "1"
-        if args.loop_steps is None:
-            _os.environ["LOOP_STEPS"] = "1"
+        _os.environ["LOOP_STEPS"] = "1"
     if args.umolt_loops is not None:
         _os.environ["UMOLT_NUM_LOOPS"] = str(args.umolt_loops)
     if args.umolt_weights is not None:
@@ -172,13 +156,6 @@ from speed.fp8 import (
     set_te_first_microbatch,
     set_te_is_first_fp8_module,
     te_fp8_autocast_context,
-)
-from speed.loop2 import (
-    activation_checkpoint,
-    audit_loop_optimizer_boundary,
-    print_loop_graph_probe_verdict,
-    record_loop_graph_probe_step,
-    validate_loop_fp4_cuda_once,
 )
 from speed.loss import (
     CUTCE_FUSE_MAIN_MTP,
@@ -292,13 +269,6 @@ def main():
     if dist_ctx.is_main:
         validate_swanlab_prerequisites(config, opts)
         print_startup_summary(config, opts)
-
-    if int(config.loop_steps) > 1:
-        validate_loop_fp4_cuda_once(config, activation_checkpoint_fn=activation_checkpoint)
-        if os.environ.get("LOOP_SELFTEST_ONLY", "0") == "1":
-            if dist_ctx.is_main:
-                print("Loop2 self-test-only run finished; no dataset or training checkpoint touched.")
-            return
 
     # 2. Pure-native model construction + unified cross-package optimization install
     model = GPT(config).to(device=opts.device, dtype=opts.model_dtype)
@@ -971,7 +941,6 @@ def main():
 
             if is_opt_boundary:
                 timing_t8 = timing.now()
-                audit_loop_optimizer_boundary(model, opts.gradient_accumulation_steps)
 
                 will_log_this_step = ((step + 1) % opts.log_interval == 0)
                 local_valid_loss_tokens = valid_loss_tokens_accum
@@ -1095,7 +1064,6 @@ def main():
                 with nvtx_range("TRAIN/OPTIMIZER_MUON_LION8BIT"):
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
-                    record_loop_graph_probe_step(model)
                     memory_report = sample_memory_budget_light()
                 timing_t10 = timing.now()
                 timing.add("optim", timing_t10 - timing_t9)
@@ -1372,9 +1340,7 @@ def main():
 
             profiler.on_microbatch_end()
 
-        # 7. Finalization: probe verdict, final checkpoint, holdout & external eval, run_end metric
-        if dist_ctx.is_main:
-            print_loop_graph_probe_verdict()
+        # 7. Finalization: final checkpoint, holdout & external eval, run_end metric
         if long_train and step != opts.max_steps:
             raise RuntimeError(f"long-train data stream ended at step {step} before target {opts.max_steps}")
         if opts.save_final_checkpoint:

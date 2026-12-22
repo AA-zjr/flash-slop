@@ -1,8 +1,9 @@
-"""Pure-native GPT language model with Loop2, Landmark, MTP, and KV-cache support."""
+"""Pure-native GPT language model with U-MoLT, Landmark, MTP, and KV-cache support."""
 
 from __future__ import annotations
 
 import os
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -10,20 +11,12 @@ import torch.nn.functional as F
 
 from speed.common import (
     autocast_context_for_tensor as _autocast_context_for_tensor,
+    detach_state_tree,
     validate_cache_capacity as _validate_cache_capacity,
 )
 from speed.landmark.training import (
     augment_training_sequence,
     gather_training_real_states,
-)
-from speed.loop2 import (
-    _loop_slot_plan,
-    activation_checkpoint,
-    finalize_loop_logical_state,
-    require_non_looped_cached_decode,
-    resolve_loop_core_bounds,
-    run_loop_logical_blocks,
-    validate_loop_logical_state,
 )
 from speed.mtp import (
     build_mtp_modules,
@@ -33,6 +26,7 @@ from speed.mtp import (
 from speed.rmsnorm.native import NativeRMSNorm
 
 from .block import Block
+from .checkpoint import activation_checkpoint, reject_legacy_loop2_if_configured
 
 
 class GPT(nn.Module):
@@ -78,15 +72,7 @@ class GPT(nn.Module):
         if config.tie_embeddings:
             self.lm_head.weight = self.transformer.wte.weight
 
-        # Zero-initialized per-channel residual gate for Stage-1->Stage-2 loop expansion
-        # (UpLoop / LoopUS): alpha = tanh(gate) starts at 0 so pass 1 is an exact identity
-        # at step 0 and smoothly opens as gradients flow through subsequent loop passes.
-        if bool(getattr(config, "loop_residual_gate", False)) and int(getattr(config, "loop_steps", 1)) > 1:
-            self.loop_residual_gate: nn.Parameter | None = nn.Parameter(
-                torch.zeros(int(config.n_embd))
-            )
-        else:
-            self.loop_residual_gate = None
+        reject_legacy_loop2_if_configured(config)
 
         # U-MoLT-CT1 (arXiv:2611.34923): normalized encoder output z^r shared across
         # Encoder Memory KV (next loop) and Decoder re-proj Cross-Attention (current loop).
@@ -152,9 +138,9 @@ class GPT(nn.Module):
             assert hidden is not None
             return hidden
 
-        loops = int(getattr(self.config, "loop_steps", 1))
+        reject_legacy_loop2_if_configured(self.config)
         ckpt_mode = str(getattr(self.config, "activation_checkpoint_mode", "block")).lower()
-        use_unified_logical = loops > 1 or (
+        use_unified_logical = (
             bool(getattr(self.config, "landmark_enabled", False))
             and bool(getattr(self.config, "mla_use_nope", False))
             and str(getattr(self.config, "kda_mixer", "gdn2")).lower() == "gdn2"
@@ -327,22 +313,11 @@ class GPT(nn.Module):
             }
             return hidden, out_state
 
+        reject_legacy_loop2_if_configured(self.config)
         chunks = int(getattr(self.config, "logical_context_chunks", 1))
-        loops = int(getattr(self.config, "loop_steps", 1))
         if chunks < 1:
             raise RuntimeError(f"forward_logical_chunk requires logical_context_chunks >= 1, got {chunks}")
-        core_start, core_end = resolve_loop_core_bounds(
-            len(self.transformer.h),
-            getattr(self.config, "loop_core_start", 0),
-            getattr(self.config, "loop_core_end", None),
-        )
-        plan = _loop_slot_plan(
-            len(self.transformer.h),
-            loops,
-            core_start=core_start,
-            core_end=core_end,
-            whole_core=(self.loop_residual_gate is not None),
-        )
+        n_blocks = len(self.transformer.h)
         if not bool(getattr(self.config, "landmark_enabled", False)):
             raise RuntimeError("logical-context training requires Landmark Attention")
         expected_real = int(getattr(self.config, "training_real_context_size", idx.size(1)))
@@ -351,9 +326,14 @@ class GPT(nn.Module):
                 f"logical-context chunk expects idx [B,{expected_real}], got {tuple(idx.shape)}"
             )
 
-        layer_memories, chunks_seen = validate_loop_logical_state(
-            self, state, plan=plan, loops=loops
-        )
+        if state is None:
+            layer_memories: list[Any] = [None] * n_blocks
+            chunks_seen = 0
+        else:
+            layer_memories = state.get("layers")
+            chunks_seen = int(state.get("chunks_seen", 0))
+            if not isinstance(layer_memories, list) or len(layer_memories) != n_blocks:
+                raise RuntimeError("logical-context state has incompatible layer memory")
         if chunks_seen >= chunks:
             raise RuntimeError("logical-context state exceeded configured chunk count; reset state")
 
@@ -378,26 +358,22 @@ class GPT(nn.Module):
             if is_final_logical_chunk
             else int(getattr(self.config, "logical_history_model_positions", 0))
         )
-        x, new_memories = run_loop_logical_blocks(
-            self.transformer.h,
-            x,
-            layer_memories,
-            plan=plan,
-            loops=loops,
-            max_history_tokens=max_history_tokens,
-            output_final_state=not is_final_logical_chunk,
-            core_start=core_start,
-            core_end=core_end,
-            loop_residual_gate=self.loop_residual_gate,
-        )
+        new_memories: list[Any] = []
+        for layer_idx, (block, memory) in enumerate(zip(self.transformer.h, layer_memories)):
+            x, new_memory = block.forward_logical_chunk(
+                x,
+                memory=memory,
+                max_history_tokens=max_history_tokens,
+                output_final_state=not is_final_logical_chunk,
+            )
+            new_memories.append(detach_state_tree(new_memory))
+            layer_memories[layer_idx] = None
 
-        out_state = finalize_loop_logical_state(
-            self,
-            new_memories,
-            chunks_seen=chunks_seen,
-            chunks=chunks,
-            loops=loops,
-        )
+        out_state = {
+            "layers": new_memories,
+            "chunks_seen": chunks_seen + 1,
+            "loop_steps": 1,
+        }
         x = self.transformer.ln_f(x)
         x = gather_training_real_states(x, block_size=int(self.config.landmark_block_size))
         return x, out_state
@@ -918,7 +894,7 @@ class GPT(nn.Module):
         inference_dtype=None,
     ):
         """Run full prompt prefill and return logits plus per-layer KV cache."""
-        require_non_looped_cached_decode(self.config, context="prefill")
+        reject_legacy_loop2_if_configured(self.config)
         if bool(getattr(self.config, "landmark_enabled", False)):
             raise RuntimeError(
                 "Landmark training is integrated, but prefill/decode semantic-memory cache integration is not yet enabled"
@@ -954,7 +930,7 @@ class GPT(nn.Module):
     @torch.no_grad()
     def decode_step(self, idx, kv_cache, inference_dtype=None):
         """Decode one token using an existing per-layer KV cache."""
-        require_non_looped_cached_decode(self.config, context="decode")
+        reject_legacy_loop2_if_configured(self.config)
         if idx.ndim == 1:
             idx = idx[:, None]
         if idx.ndim != 2 or idx.size(1) != 1:

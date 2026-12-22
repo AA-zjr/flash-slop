@@ -303,7 +303,11 @@ def _build_e2e_config(
         cfg.umolt_decoder_gdn2_mode = os.environ.get("UMOLT_DECODER_GDN2_MODE", "ct1").strip().lower()
         cfg.loop_steps = 1
     else:
-        cfg.loop_steps = int(loop_steps)
+        if int(loop_steps) != 1:
+            from speed.model.checkpoint import reject_legacy_loop2_if_configured
+
+            reject_legacy_loop2_if_configured(type("_Cfg", (), {"loop_steps": int(loop_steps)})())
+        cfg.loop_steps = 1
     cfg.dropout = 0.0
     cfg.bias = False
     cfg.tie_embeddings = True
@@ -1851,10 +1855,6 @@ def run_e2e_anatomy(
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             _end(t_opt)
-            if int(cfg.loop_steps) > 1:
-                from speed.loop2 import audit_loop_optimizer_boundary
-
-                audit_loop_optimizer_boundary(model, microbatches=grad_accum * cfg.logical_context_chunks)
             return chunk_events
 
         # --- Phase A: Warmup ---
@@ -2035,8 +2035,6 @@ def run_e2e_anatomy(
         grad_bytes = sum(p.grad.numel() * p.grad.element_size() for p in model.parameters() if p.grad is not None)
         optimizer.zero_grad(set_to_none=True)
         del x0, y0, h0, l0
-        if int(cfg.loop_steps) > 1:
-            model._loop_audited_forward_chunks = int(getattr(model, "_loop_forward_chunks", 0))
         torch_mod.cuda.synchronize()
 
         total_saved_bytes = sum(r[1] for r in saved_records)
@@ -2574,14 +2572,11 @@ def run_e2e_anatomy(
             res["runtime_counters"]["fused_mlp"] = get_fused_mlp_stats(reset=False)
         except Exception:
             pass
-        res["runtime_counters"]["loop2"] = {
-            "installed": bool(getattr(model, "_loop_runtime_installed", False)),
-            "loop_steps": int(cfg.loop_steps),
+        res["runtime_counters"]["umolt"] = {
+            "enabled": bool(getattr(cfg, "umolt_enabled", False)),
+            "encoder_layers": int(getattr(cfg, "umolt_encoder_layers", 0)),
+            "num_loops": int(getattr(cfg, "umolt_num_loops", 1)),
             "stored_layers": int(cfg.n_layer),
-            "effective_layers": int(cfg.n_layer) * max(1, int(cfg.loop_steps)),
-            "forward_chunks": int(getattr(model, "_loop_forward_chunks", 0)),
-            "audited_forward_chunks": int(getattr(model, "_loop_audited_forward_chunks", 0)),
-            "topology_audited": bool(getattr(model, "_loop_topology_audited", False)),
         }
         try:
             from fla.ops.kda.gate import get_kda_gate_bwd_stats

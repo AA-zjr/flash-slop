@@ -32,9 +32,9 @@ def build_checkpoint_config(
     rmsnorm_backend: str | None = None,
 ) -> dict[str, Any]:
     if loop_metadata is None:
-        from speed.loop2 import loop_checkpoint_metadata
+        from speed.model.checkpoint import build_architecture_checkpoint_metadata
 
-        loop_metadata = loop_checkpoint_metadata(config)
+        loop_metadata = build_architecture_checkpoint_metadata(config)
     if rmsnorm_backend is None:
         from speed.rmsnorm import TE_RMSNORM_BACKEND
 
@@ -227,13 +227,8 @@ def build_checkpoint_config(
 
 
 def _r29_normalize_resume_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Add schema-compatible defaults for checkpoints written before R29 / SM120 FP8 / Sandwich extensions."""
+    """Add schema-compatible defaults for checkpoints written before R29 / SM120 FP8 extensions."""
     out = copy.deepcopy(cfg)
-    n_layer = int(out.get("n_layer", 0) or 0)
-    if n_layer > 0:
-        out.setdefault("loop_core_start", 0)
-        out.setdefault("loop_core_end", n_layer)
-        out.setdefault("loop_residual_gate", False)
     if bool(out.get("fp8_enabled", False)):
         if str(out.get("kda_mixer", "kda")).lower() == "gdn2":
             out.setdefault("gdn2_fgbw_down_precision", "bf16")
@@ -388,13 +383,11 @@ def validate_resume_config(
         return
 
     allow_ctx_ext = os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
-    allow_loop_exp = os.environ.get("LONG_TRAIN_ALLOW_LOOP_EXPANSION", "0") == "1"
     allow_umolt_adapt = os.environ.get("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "0") == "1"
-    if allow_ctx_ext or allow_loop_exp or allow_umolt_adapt:
-        # Progressive stage transitions (context extension 4K -> 16K/64K, Stage-1 loop=1 ->
-        # Stage-2 Sandwich Loop-2 upcycling, or Stage-1 loop=1 -> U-MoLT-CT1 adaptation):
-        # allow ONLY stage-transition keys while strictly failing closed on ANY
-        # n_layer/n_embd/n_head/vocab/tokenizer/data drift.
+    if allow_ctx_ext or allow_umolt_adapt:
+        # Progressive stage transitions (context extension 4K -> 16K/64K, or Stage-1 loop=1 ->
+        # U-MoLT-CT1 adaptation): allow ONLY stage-transition keys while strictly failing closed
+        # on ANY n_layer/n_embd/n_head/vocab/tokenizer/data drift.
         saved_ext = _r29_normalize_resume_config(saved)
         current_ext = _r29_normalize_resume_config(current)
         _ctx_top_keys = (
@@ -409,13 +402,6 @@ def validate_resume_config(
             "hisa_enabled",
             "hisa_block_top_m",
             "mtp_pad_to_multiple",
-        )
-        _loop_top_keys = (
-            "loop_steps",
-            "loop_core_start",
-            "loop_core_end",
-            "loop_effective_layers",
-            "loop_residual_gate",
         )
         _umolt_top_keys = (
             "umolt_enabled",
@@ -453,9 +439,6 @@ def validate_resume_config(
             if allow_ctx_ext:
                 for k in _ctx_top_keys:
                     cfg.pop(k, None)
-            if allow_loop_exp:
-                for k in _loop_top_keys:
-                    cfg.pop(k, None)
             if allow_umolt_adapt:
                 for k in _umolt_top_keys:
                     cfg.pop(k, None)
@@ -476,12 +459,6 @@ def validate_resume_config(
                 tags.append(
                     f"context({saved.get('block_size')}->{current.get('block_size')}, "
                     f"logical={saved.get('logical_context_size')}->{current.get('logical_context_size')})"
-                )
-            if allow_loop_exp:
-                tags.append(
-                    f"loop({saved.get('loop_steps', 1)}->{current.get('loop_steps', 1)}, "
-                    f"core=[{current.get('loop_core_start', 0)}:{current.get('loop_core_end', current.get('n_layer'))}), "
-                    f"gate={current.get('loop_residual_gate', False)})"
                 )
             if allow_umolt_adapt:
                 tags.append(

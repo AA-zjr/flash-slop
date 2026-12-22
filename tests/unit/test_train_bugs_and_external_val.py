@@ -283,7 +283,7 @@ def test_checkpoint_config_records_sm120_and_gdn2_fgbw_and_accepts_legacy(monkey
         fake_cfg,
         "tokenizer.json",
         ["data"],
-        loop_metadata={"loop_steps": 2},
+        loop_metadata={"loop_steps": 1},
         rmsnorm_backend="te",
     )
     assert current["gdn2_fgbw_down_precision"] == "bf16"
@@ -623,17 +623,17 @@ def test_progressive_context_presets_and_resume_compat(monkeypatch):
         assert os.environ["SM120_FP8_CE_FWD"] == "1"
         assert os.environ["SM120_FP8_CE_FWD_MODE"] == "f32_ctrl"
 
-        # Verify full loop2 + HISA validation passes for 4K Stage 1 in a fresh config load
+        # Verify architecture + HISA validation passes for 4K Stage 1 in a fresh config load
         import importlib
         import speed.model.config as cfg_mod
-        from speed.loop2.checkpoint import loop_validate_config
+        from speed.model.checkpoint import reject_legacy_loop2_if_configured
 
         try:
             cfg_s1 = importlib.reload(cfg_mod).GPTConfig()
             assert cfg_s1.block_size == 4096 and cfg_s1.logical_context_size == 4096
             assert cfg_s1.hisa_enabled is False
             assert cfg_s1.mtp_pad_to_multiple == 4096
-            loop_validate_config(cfg_s1, uses_sm120_fp4=False)
+            reject_legacy_loop2_if_configured(cfg_s1)
         finally:
             os.environ.clear()
             os.environ.update(saved)

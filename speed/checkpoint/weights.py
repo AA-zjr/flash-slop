@@ -319,7 +319,6 @@ def load_model_state_for_resume(
     *,
     require_backend_state: bool = False,
     forbid_fused_mlp_migration: bool = False,
-    allow_new_loop_gate: bool = False,
     allow_umolt_adaptation: bool = False,
 ):
     """Load a resume checkpoint; schema-v2+ long training requires backend state too."""
@@ -335,16 +334,6 @@ def load_model_state_for_resume(
         invalidate_fp8_scale_inv_cache()
     except Exception:
         pass
-    if allow_new_loop_gate and "loop_residual_gate" in missing:
-        gate_param = getattr(model, "loop_residual_gate", None)
-        if gate_param is not None:
-            with torch.no_grad():
-                gate_param.zero_()
-            allowed_new_keys.add("loop_residual_gate")
-            print(
-                "🔄 Loop expansion resume: initialized new 'loop_residual_gate' to exact zeros "
-                "(alpha=tanh(0)=0 -> bitwise Stage-1 identity at step 0)."
-            )
     eff_missing = [k for k in missing if k not in allowed_new_keys]
     if require_backend_state:
         if eff_missing or unexpected:

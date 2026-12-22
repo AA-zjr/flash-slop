@@ -215,16 +215,12 @@ def main(argv: list[str] | None = None) -> int:
     e2e_layers = int(args.e2e_layers) if args.e2e_layers > 0 else int(preset["layers"])
     os.environ.setdefault("N_LAYER", str(e2e_layers))
     umolt_on = os.environ.get("UMOLT_ENABLED", "0").strip() == "1"
-    if umolt_on:
-        if int(args.loop_steps) > 1:
-            raise RuntimeError(
-                "UMOLT_ENABLED=1 is mutually exclusive with --loop-steps > 1; "
-                "pass --loop-steps 1 and configure UMOLT_NUM_LOOPS instead."
-            )
-        # GPTConfig validates UMOLT_ENABLED=1 against LOOP_STEPS (default "2") at class-body import time.
-        os.environ["LOOP_STEPS"] = "1"
-    else:
-        os.environ.setdefault("LOOP_STEPS", str(max(1, int(args.loop_steps))))
+    if int(args.loop_steps) > 1:
+        raise RuntimeError(
+            "Legacy --loop-steps > 1 (Sandwich/Full-Stack Loop2) has been archived on git branch "
+            "'archive' (archive/loop2_legacy/); use --loop-steps 1 or UMOLT_ENABLED=1."
+        )
+    os.environ["LOOP_STEPS"] = "1"
     logical_chunks = int(args.logical_chunks) if args.logical_chunks > 0 else int(preset["logical_chunks"])
     ckpt_mode = preset["checkpoint_mode"] if args.checkpoint_mode == "auto" else args.checkpoint_mode
     eff_batch_size = int(args.batch_size)

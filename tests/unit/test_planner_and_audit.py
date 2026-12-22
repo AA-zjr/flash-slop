@@ -78,7 +78,7 @@ def _build_l40s_profile_cfg(*, precision: str = "fp8", use_te: bool = True) -> t
         batch_size=1,
         seq_len=16384,
         logical_chunks=4,
-        loop_steps=2,
+        loop_steps=1,
         checkpoint_mode="auto",
         precision=precision,
         mtp_enabled=True,

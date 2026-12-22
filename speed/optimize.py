@@ -7,7 +7,6 @@ parameters and function pools) into the configured accelerated training model:
   3. Linear attention optimizations (GDN-2 via ``speed.gdn2`` or KDA via ``speed.kda``)
   4. MLA optimizations (Triton RoPE/Pack/Gate, FlashAttn/Landmark/HISA/Unified) via ``speed.mla``
   5. TE FP8 linear conversion + precision contract verification via ``speed.fp8``
-  6. Loop2 runtime & checkpoint hooks via ``speed.loop2``
 """
 
 from __future__ import annotations
@@ -24,7 +23,6 @@ from speed.fp8 import (
     install_fp8_optimizations,
 )
 from speed.gdn2 import install_gdn2_optimizations
-from speed.loop2 import ensure_logical_kda_checkpoint_hooks, install_loop_runtime
 from speed.mla import install_mla_optimizations
 from speed.rmsnorm import install_rmsnorm_optimizations
 
@@ -98,7 +96,6 @@ def install_model_optimizations(
 ) -> dict[str, Any]:
     """Install all configured cross-package optimizations onto a pure-native model."""
     use_gdn2 = str(getattr(config, "kda_mixer", "kda")).lower() == "gdn2"
-    ensure_logical_kda_checkpoint_hooks()
 
     # 1. RMSNorm fusion (TE / Triton) across trunk, MTP, and MLA norms.
     rmsnorm_upgraded = install_rmsnorm_optimizations(
@@ -120,9 +117,6 @@ def install_model_optimizations(
 
     # 5. TE FP8 conversion + precision contract verification.
     fp8_summary = install_fp8_optimizations(model, config)
-
-    # 6. Loop2 runtime installation (no-op when loop_steps == 1).
-    install_loop_runtime(model)
 
     return {
         "rmsnorm_upgraded": rmsnorm_upgraded,

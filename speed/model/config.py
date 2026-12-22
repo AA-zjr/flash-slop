@@ -43,11 +43,10 @@ class GPTConfig:
     n_layer = int(os.environ.get("N_LAYER", "24"))
     n_head = int(os.environ.get("N_HEAD", "16"))
     n_embd = int(os.environ.get("N_EMBD", "1024"))
-    loop_steps = int(os.environ.get("LOOP_STEPS", "2"))
-    loop_core_start = int(os.environ.get("LOOP_CORE_START", "0"))
-    _loop_core_end_env = os.environ.get("LOOP_CORE_END", "").strip()
-    loop_core_end: int | None = int(_loop_core_end_env) if _loop_core_end_env else None
-    loop_residual_gate = os.environ.get("LOOP_RESIDUAL_GATE", "0") == "1"
+    loop_steps = int(os.environ.get("LOOP_STEPS", "1"))
+    from .checkpoint import reject_legacy_loop2_if_configured as _reject_legacy_loop2_if_configured
+
+    _reject_legacy_loop2_if_configured()
 
     # U-MoLT-CT1 (Mixture-of-Loops Transformer, arXiv:2611.34923):
     # Half-Encoder (MoLA strict-prefix Memory KV + current-loop depth KV) +
@@ -460,8 +459,6 @@ class GPTConfig:
             mla_fp8_slim_act=_eff_mla_fp8_slim_act,
             fp8_mlp_checkpoint=fp8_mlp_checkpoint,
             sm120_fp8_mlp_epilogue=(os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "1"),
-            loop_core_start=(0 if umolt_enabled else loop_core_start),
-            loop_core_end=(None if umolt_enabled else loop_core_end),
             umolt_enabled=umolt_enabled,
             umolt_num_loops=umolt_num_loops,
             umolt_detach_loop_feedback=umolt_detach_loop_feedback,

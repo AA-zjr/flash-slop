@@ -629,7 +629,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--grad-accum-steps", type=int, default=32)
     parser.add_argument("--logical-context-size", type=int, default=32768)
     parser.add_argument("--n-layer", type=int, default=32)
-    parser.add_argument("--loop-steps", type=int, default=2)
+    parser.add_argument("--loop-steps", type=int, default=1)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--log-interval", type=int, default=5)
     parser.add_argument("--objective-metric", choices=VALID_OBJECTIVES, default="auto")
