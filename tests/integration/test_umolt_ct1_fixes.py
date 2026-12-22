@@ -19,6 +19,7 @@ from speed.mla.mola import (
     mola_attention,
     mola_joint_attention_eager,
     umolt_pack_kv_qknorm,
+    umolt_rmsnorm64,
 )
 from speed.mla.optimize import install_mla_optimizations
 from speed.mla.sm120_fp8_attn import (
@@ -805,3 +806,473 @@ def test_gpu_r17_muon_gpu_resident_vs_cpu_offload_bit_exact() -> None:
     for name, a, b in zip(names, opt_cpu2._parameters, opt_gpu2._parameters):
         diff = float((a.float() - b.float()).abs().max().item())
         assert diff == 0.0, f"cross-resumed {name} param drift: max_abs={diff}"
+
+
+# =============================================================================
+# P1: MoLA CUDA Glue, Gate dO_fp8 Handoff, Depth-Bank Passthrough & FP8 Frontend
+# =============================================================================
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_p1_env_fail_closed_and_bootstrap_registry() -> None:
+    from speed.fp8.modules import _as_strided_2d_last_contig, parse_umolt_fused_mla_frontend_env
+    from speed.mla.sm120_fp8_attn import can_use_mola_cuda_glue_device, parse_mola_cuda_glue_env
+    from speed.runtime import bootstrap
+
+    src = Path(bootstrap.__file__).read_text(encoding="utf-8")
+    for flag in (
+        "MOLA_CUDA_GLUE",
+        "MOLA_REQUIRE_CUDA_GLUE",
+        "UMOLT_FUSED_MLA_FRONTEND",
+        "UMOLT_REQUIRE_FUSED_MLA_FRONTEND",
+    ):
+        assert src.count(f'"{flag}"') >= 2, f"{flag} must appear in both fixed and caller_overrides in bootstrap.py"
+
+    saved = dict(os.environ)
+    try:
+        os.environ["MOLA_CUDA_GLUE"] = "bad_mode"
+        with pytest.raises(ValueError, match="MOLA_CUDA_GLUE"):
+            parse_mola_cuda_glue_env()
+        os.environ["MOLA_CUDA_GLUE"] = "0"
+        os.environ["MOLA_REQUIRE_CUDA_GLUE"] = "1"
+        with pytest.raises(RuntimeError, match="conflicts"):
+            parse_mola_cuda_glue_env()
+        os.environ["MOLA_CUDA_GLUE"] = "auto"
+        os.environ["MOLA_REQUIRE_CUDA_GLUE"] = "0"
+        assert can_use_mola_cuda_glue_device(torch.device("cpu")) == (False, "non_cuda")
+
+        os.environ["UMOLT_FUSED_MLA_FRONTEND"] = "invalid"
+        with pytest.raises(ValueError, match="UMOLT_FUSED_MLA_FRONTEND"):
+            parse_umolt_fused_mla_frontend_env()
+        os.environ["UMOLT_FUSED_MLA_FRONTEND"] = "0"
+        os.environ["UMOLT_REQUIRE_FUSED_MLA_FRONTEND"] = "1"
+        with pytest.raises(RuntimeError, match="conflicts"):
+            parse_umolt_fused_mla_frontend_env()
+        os.environ["UMOLT_FUSED_MLA_FRONTEND"] = "auto"
+        os.environ["UMOLT_REQUIRE_FUSED_MLA_FRONTEND"] = "0"
+        assert parse_umolt_fused_mla_frontend_env() == ("auto", False)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+    # Zero-copy strided 2D view invariant for split slices of [B, T, 548]
+    for B in (1, 2):
+        buf = torch.randn(B, 16, 548, dtype=torch.bfloat16)
+        q_lat, kv_lat = buf[..., :256], buf[..., 256:512]
+        q2d = _as_strided_2d_last_contig(q_lat, 256)
+        kv2d = _as_strided_2d_last_contig(kv_lat, 256)
+        assert q2d.shape == (B * 16, 256) and q2d.stride() == (548, 1) and q2d.data_ptr() == q_lat.data_ptr()
+        assert kv2d.shape == (B * 16, 256) and kv2d.stride() == (548, 1) and kv2d.data_ptr() == kv_lat.data_ptr()
+        assert torch.equal(q2d, q_lat.contiguous().view(B * 16, 256))
+        assert torch.equal(kv2d, kv_lat.contiguous().view(B * 16, 256))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("shape_cfg", [(1, 65, 20), (2, 128, 8)])
+@pytest.mark.parametrize("w_dtype", [torch.float32, torch.bfloat16])
+def test_gpu_p1_umolt_pack_qknorm_and_rmsnorm64_cuda_parity(
+    shape_cfg: tuple[int, int, int], w_dtype: torch.dtype
+) -> None:
+    dev = require_cuda()
+    if torch.cuda.get_device_capability(dev) < (9, 0):
+        pytest.skip("SM90+ required for mla_landmark_sm120 CUDA glue")
+    poison_cuda_allocator(dev, num_chunks=2, chunk_mb=8)
+    torch.manual_seed(301 + shape_cfg[1])
+
+    B, T, H = shape_cfg
+    eps = 1e-6
+
+    class _DummyNorm:
+        def __init__(self, w: torch.Tensor, e: float):
+            self.weight = w
+            self.eps = e
+            self.zero_centered_gamma = False
+
+    saved = dict(os.environ)
+    try:
+        os.environ["MOLA_CUDA_GLUE"] = "1"
+        os.environ["MOLA_REQUIRE_CUDA_GLUE"] = "1"
+        os.environ["FP8_WGRAD_ACCUM_INPLACE"] = "1"
+
+        # 1) umolt_pack_kv_qknorm (including FP32 nn.Parameter in-place accumulation across 2 microbatches)
+        w_init = (torch.ones(64, device=dev, dtype=w_dtype) + 0.1 * torch.randn(64, device=dev, dtype=w_dtype))
+        w_ref_p = torch.nn.Parameter(w_init.clone())
+        w_opt_p = torch.nn.Parameter(w_init.clone())
+        get_mola_stats(reset=True)
+        for mb in range(2):
+            kv_ref = torch.randn(B, T, H, 112, device=dev, dtype=torch.bfloat16, requires_grad=True)
+            kr_ref = torch.randn(B, T, 1, 16, device=dev, dtype=torch.bfloat16, requires_grad=True)
+            kv_opt = kv_ref.detach().clone().requires_grad_(True)
+            kr_opt = kr_ref.detach().clone().requires_grad_(True)
+
+            kn_r, v_r = kv_ref.split([48, 64], dim=-1)
+            k_cat = torch.cat((kn_r, kr_ref.expand(B, T, H, 16)), dim=-1).float()
+            rstd = 1.0 / torch.sqrt(k_cat.pow(2).mean(dim=-1, keepdim=True) + eps)
+            k_r = (k_cat * rstd * w_ref_p.float()).to(torch.bfloat16)
+            v_r = v_r.contiguous()
+
+            res = umolt_pack_kv_qknorm(kv_opt, kr_opt, _DummyNorm(w_opt_p, eps), qk_nope_head_dim=48, v_head_dim=64)
+            assert res is not None
+            k_o, v_o = res
+
+            gk = torch.randn_like(k_r)
+            gv = torch.randn_like(v_r)
+            (k_r * gk + v_r * gv).sum().backward()
+            (k_o * gk + v_o * gv).sum().backward()
+
+            for name, a, r in (("k_out", k_o, k_r), ("v_out", v_o, v_r), ("dkv", kv_opt.grad, kv_ref.grad), ("dkr", kr_opt.grad, kr_ref.grad)):
+                m = compute_parity_metrics(a, r)
+                assert torch.isfinite(a).all() and m["cos_sim"] > 0.9998 and m["rel_l2"] < 1e-2, f"mb={mb} {name}: {m}"
+
+        mw = compute_parity_metrics(w_opt_p.grad, w_ref_p.grad)
+        assert torch.isfinite(w_opt_p.grad).all() and mw["cos_sim"] > 0.9998 and mw["rel_l2"] < 1e-2, f"pack dw: {mw}"
+
+        # Also test HAS_NORM=False
+        kv_nn_r = torch.randn(B, T, H, 112, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        kr_nn_r = torch.randn(B, T, 1, 16, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        kv_nn_o = kv_nn_r.detach().clone().requires_grad_(True)
+        kr_nn_o = kr_nn_r.detach().clone().requires_grad_(True)
+        kn_r2, v_r2 = kv_nn_r.split([48, 64], dim=-1)
+        k_r2 = torch.cat((kn_r2, kr_nn_r.expand(B, T, H, 16)), dim=-1)
+        res_nn = umolt_pack_kv_qknorm(kv_nn_o, kr_nn_o, None, qk_nope_head_dim=48, v_head_dim=64)
+        assert res_nn is not None
+        k_o2, v_o2 = res_nn
+        gk2, gv2 = torch.randn_like(k_r2), torch.randn_like(v_r2)
+        (k_r2 * gk2 + v_r2 * gv2).sum().backward()
+        (k_o2 * gk2 + v_o2 * gv2).sum().backward()
+        assert torch.equal(k_o2, k_r2) and torch.equal(v_o2, v_r2)
+        assert compute_parity_metrics(kv_nn_o.grad, kv_nn_r.grad)["max_abs"] == 0.0
+        assert compute_parity_metrics(kr_nn_o.grad, kr_nn_r.grad)["rel_l2"] < 1e-2
+
+        # 2) umolt_rmsnorm64 (q_qk_norm)
+        qw_ref = torch.nn.Parameter(w_init.clone())
+        qw_opt = torch.nn.Parameter(w_init.clone())
+        for mb in range(2):
+            q_r = torch.randn(B, T, H, 64, device=dev, dtype=torch.bfloat16, requires_grad=True)
+            q_o = q_r.detach().clone().requires_grad_(True)
+            qf = q_r.float()
+            y_r = (qf * (1.0 / torch.sqrt(qf.pow(2).mean(dim=-1, keepdim=True) + eps)) * qw_ref.float()).to(torch.bfloat16)
+            y_o = umolt_rmsnorm64(q_o, _DummyNorm(qw_opt, eps))
+            assert y_o is not None
+            gy = torch.randn_like(y_r)
+            (y_r * gy).sum().backward()
+            (y_o * gy).sum().backward()
+            for name, a, r in (("q_out", y_o, y_r), ("dq", q_o.grad, q_r.grad)):
+                m = compute_parity_metrics(a, r)
+                assert torch.isfinite(a).all() and m["cos_sim"] > 0.9998 and m["rel_l2"] < 1e-2, f"mb={mb} {name}: {m}"
+
+        mqw = compute_parity_metrics(qw_opt.grad, qw_ref.grad)
+        assert torch.isfinite(qw_opt.grad).all() and mqw["cos_sim"] > 0.9998 and mqw["rel_l2"] < 1e-2, f"q_norm dw: {mqw}"
+
+        st = get_mola_stats()
+        assert st["fused_pack_kv_qknorm_cuda_hits"] == 3
+        assert st["fused_q_qknorm64_cuda_hits"] == 2
+        assert st["cuda_glue_fallback_hits"] == 0
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("loop0_own_is_seq", [True, False])
+def test_gpu_p1_mola_depth_merge_cuda_passthrough_and_do_handoff(loop0_own_is_seq: bool) -> None:
+    dev = require_cuda()
+    require_triton()
+    if torch.cuda.get_device_capability(dev) < (12, 0):
+        pytest.skip("SM120a required for P1 MoLA FP8 + CUDA depth merge test")
+    poison_cuda_allocator(dev, num_chunks=2, chunk_mb=16)
+    torch.manual_seed(404 + int(loop0_own_is_seq))
+
+    from speed.mla.gating import project_gated_output
+
+    B, T, H, D = 1, 128, 4, 64
+    n_layers = 3
+    o_projs_ref = [torch.nn.Linear(H * D, H * D, bias=False, device=dev, dtype=torch.bfloat16) for _ in range(n_layers)]
+    o_projs_opt = [copy.deepcopy(m) for m in o_projs_ref]
+    qs_ref = [(torch.randn(B, T, H, D, device=dev, dtype=torch.bfloat16) * 0.4).requires_grad_(True) for _ in range(n_layers)]
+    ks_ref = [(torch.randn(B, T, H, D, device=dev, dtype=torch.bfloat16) * 0.4).requires_grad_(True) for _ in range(n_layers)]
+    vs_ref = [(torch.randn(B, T, H, D, device=dev, dtype=torch.bfloat16) * 0.4).requires_grad_(True) for _ in range(n_layers)]
+    kseq_ref = ks_ref if loop0_own_is_seq else [(torch.randn(B, T, H, D, device=dev, dtype=torch.bfloat16) * 0.4).requires_grad_(True) for _ in range(n_layers)]
+    vseq_ref = vs_ref if loop0_own_is_seq else [(torch.randn(B, T, H, D, device=dev, dtype=torch.bfloat16) * 0.4).requires_grad_(True) for _ in range(n_layers)]
+    gs_ref = [(torch.randn(B, T, H, 1, device=dev, dtype=torch.bfloat16) * 0.5).requires_grad_(True) for _ in range(n_layers)]
+
+    qs_opt = [t.detach().clone().requires_grad_(True) for t in qs_ref]
+    ks_opt = [t.detach().clone().requires_grad_(True) for t in ks_ref]
+    vs_opt = [t.detach().clone().requires_grad_(True) for t in vs_ref]
+    kseq_opt = ks_opt if loop0_own_is_seq else [t.detach().clone().requires_grad_(True) for t in kseq_ref]
+    vseq_opt = vs_opt if loop0_own_is_seq else [t.detach().clone().requires_grad_(True) for t in vseq_ref]
+    gs_opt = [t.detach().clone().requires_grad_(True) for t in gs_ref]
+    g_outs = [torch.randn(B, T, H * D, device=dev, dtype=torch.bfloat16) for _ in range(n_layers)]
+
+    saved = dict(os.environ)
+    try:
+        os.environ["MOLA_BACKEND"] = "triton"
+        os.environ["MOLA_REQUIRE_TRITON"] = "1"
+        os.environ["MLA_SM120_FP8_ATTN"] = "all"
+        os.environ["MLA_SM120_FP8_ACCUM"] = "f32"
+        os.environ["MLA_REQUIRE_SM120_FP8_ATTN"] = "1"
+
+        # Baseline: P1 CUDA glue OFF, no passthrough, no do_handoff
+        os.environ["MOLA_CUDA_GLUE"] = "0"
+        os.environ["MOLA_REQUIRE_CUDA_GLUE"] = "0"
+        bank_ref: list[tuple[torch.Tensor, torch.Tensor]] = []
+        loss_ref = None
+        outs_ref = []
+        for i in range(n_layers):
+            eff_dkv = [*bank_ref, (ks_ref[i], vs_ref[i])]
+            y_i = mola_attention(
+                qs_ref[i], kseq_ref[i], vseq_ref[i], depth_kv=eff_dkv, strict=True, landmark_enabled=True
+            )
+            o_i = project_gated_output(
+                y_i, gs_ref[i], o_projs_ref[i],
+                fuse_gate_o_proj=True, n_head=H, v_head_dim=D,
+                granularity="headwise", head_specific=True, activation="sigmoid",
+            )
+            bank_ref.append((ks_ref[i], vs_ref[i]))
+            outs_ref.append(o_i)
+            term = (o_i * g_outs[i]).sum()
+            loss_ref = term if loss_ref is None else (loss_ref + term)
+        assert loss_ref is not None
+        loss_ref.backward()
+
+        # Optimized: P1 CUDA glue ON + passthrough chain + do_handoff
+        os.environ["MOLA_CUDA_GLUE"] = "1"
+        os.environ["MOLA_REQUIRE_CUDA_GLUE"] = "1"
+        get_mola_stats(reset=True)
+        get_mla_sm120_fp8_attn_stats(reset=True)
+        get_fused_gate_stats(reset=True)
+
+        bank_opt: list[tuple[torch.Tensor, torch.Tensor]] = []
+        loss_opt = None
+        outs_opt = []
+        for i in range(n_layers):
+            eff_dkv = [*bank_opt, (ks_opt[i], vs_opt[i])]
+            handoff: list[Any] = [448.0, None]
+            want_pt = i < (n_layers - 1)
+            res = mola_attention(
+                qs_opt[i],
+                kseq_opt[i],
+                vseq_opt[i],
+                depth_kv=eff_dkv,
+                strict=True,
+                landmark_enabled=True,
+                do_handoff=handoff,
+                return_depth_passthrough=want_pt,
+            )
+            if want_pt:
+                y_i, bank_opt = res
+            else:
+                y_i = res
+            o_i = project_gated_output(
+                y_i, gs_opt[i], o_projs_opt[i],
+                fuse_gate_o_proj=True, n_head=H, v_head_dim=D,
+                granularity="headwise", head_specific=True, activation="sigmoid",
+                do_handoff=handoff,
+            )
+            outs_opt.append(o_i)
+            term = (o_i * g_outs[i]).sum()
+            loss_opt = term if loss_opt is None else (loss_opt + term)
+        assert loss_opt is not None
+        loss_opt.backward()
+
+        ms = get_mola_stats()
+        ss = get_mla_sm120_fp8_attn_stats()
+        gs = get_fused_gate_stats()
+        print(f"[P1 chain own_is_seq={loop0_own_is_seq}] mola={ms} sm120={ss} gate={gs}")
+        assert ms["depth_merge_cuda_hits"] == n_layers
+        assert ms["depth_merge_bwd_cuda_hits"] == n_layers
+        assert ms["depth_merge_passthrough_hits"] == n_layers - 1
+        assert ms["depth_merge_own_seq_merge_hits"] == (n_layers if loop0_own_is_seq else 0)
+        assert ms["bwd_do_handoff_hits"] == n_layers
+        assert ms["cuda_glue_fallback_hits"] == 0
+        assert ss["bwd_fused_do_fp8_hits"] == n_layers
+        assert ss["fallback_hits"] == 0
+        assert gs["bwd_fused_do_fp8_hits"] == n_layers
+        assert gs["bwd_fused_delta_hits"] == n_layers
+
+        for i in range(n_layers):
+            for tag, a, r in (
+                (f"out_{i}", outs_opt[i], outs_ref[i]),
+                (f"dq_{i}", qs_opt[i].grad, qs_ref[i].grad),
+                (f"dk_{i}", ks_opt[i].grad, ks_ref[i].grad),
+                (f"dv_{i}", vs_opt[i].grad, vs_ref[i].grad),
+                (f"dg_{i}", gs_opt[i].grad, gs_ref[i].grad),
+                (f"dw_o_{i}", o_projs_opt[i].weight.grad, o_projs_ref[i].weight.grad),
+            ):
+                m = compute_parity_metrics(a, r)
+                assert torch.isfinite(a).all() and m["cos_sim"] > 0.9995 and m["rel_l2"] < 1.5e-2, f"{tag}: {m}"
+            if not loop0_own_is_seq:
+                for tag, a, r in (
+                    (f"dkseq_{i}", kseq_opt[i].grad, kseq_ref[i].grad),
+                    (f"dvseq_{i}", vseq_opt[i].grad, vseq_ref[i].grad),
+                ):
+                    m = compute_parity_metrics(a, r)
+                    assert torch.isfinite(a).all() and m["cos_sim"] > 0.9995 and m["rel_l2"] < 1.5e-2, f"{tag}: {m}"
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+@pytest.mark.gpu
+def test_gpu_p1_umolt_full_model_on_vs_off_differential() -> None:
+    """Gate 2 differential: 8L U-MoLT FP8+Landmark across 2 loops x 2 chunks (P1 ON vs OFF)."""
+    dev = require_cuda()
+    require_triton()
+    require_te()
+    if torch.cuda.get_device_capability(dev) < (12, 0):
+        pytest.skip("SM120a required for full P1 U-MoLT differential test")
+    poison_cuda_allocator(dev, num_chunks=2, chunk_mb=16)
+    torch.manual_seed(515)
+
+    from speed.fp8.runtime import set_te_first_microbatch, set_te_is_first_fp8_module, te_fp8_autocast_context
+    from speed.optimize import install_model_optimizations
+
+    cfg = _tiny_umolt_config(
+        umolt_enabled=True,
+        umolt_num_loops=2,
+        landmark_enabled=True,
+        fp8_enabled=True,
+        n_layer=16,
+        n_embd=256,
+        n_head=4,
+        block_size=1024,
+    )
+    cfg.training_real_context_size = 1008  # 16 landmark blocks (1008 real + 16 landmarks = 1024)
+    cfg.logical_context_size = 2048
+    cfg.logical_history_model_positions = 1024
+    cfg.hisa_enabled = False
+    cfg.landmark_remote_top_m = 16
+    cfg.landmark_remote_route_tile = 64
+    cfg.fp8_format = "e4m3"
+    cfg.fp8_margin = 5
+    cfg.mla_qkv_a_precision = "fp8"
+
+    saved = dict(os.environ)
+    try:
+        os.environ["FP8_ENABLED"] = "1"
+        os.environ["SM120_FP8_GEMM"] = "all"
+        os.environ["TE_FP8_FORMAT"] = "e4m3"
+        os.environ["TE_FP8_MARGIN"] = "5"
+        os.environ["MLA_QKV_A_PRECISION"] = "fp8"
+        os.environ["TE_FP8_CACHE_WEIGHTS"] = "1"
+
+        model_off = GPT(cfg).to(device=dev, dtype=torch.bfloat16)
+        model_on = copy.deepcopy(model_off)
+        install_model_optimizations(model_off, cfg)
+        install_model_optimizations(model_on, cfg)
+        model_off.train()
+        model_on.train()
+
+        chunks = [
+            torch.randint(0, cfg.vocab_size, (1, 1008), device=dev, dtype=torch.long),
+            torch.randint(0, cfg.vocab_size, (1, 1008), device=dev, dtype=torch.long),
+        ]
+
+        def _run_model(m: GPT, p1_on: bool) -> tuple[float, dict[str, torch.Tensor]]:
+            os.environ["FP8_ENABLED"] = "1"
+            os.environ["SM120_FP8_GEMM"] = "all"
+            os.environ["TE_FP8_FORMAT"] = "e4m3"
+            os.environ["TE_FP8_MARGIN"] = "5"
+            os.environ["TE_FP8_CACHE_WEIGHTS"] = "1"
+            os.environ["MLA_SM120_FP8_ATTN"] = "all"
+            os.environ["MLA_SM120_FP8_ACCUM"] = "f32"
+            os.environ["MLA_REQUIRE_SM120_FP8_ATTN"] = "1"
+            os.environ["MOLA_BACKEND"] = "triton"
+            os.environ["MOLA_REQUIRE_TRITON"] = "1"
+            os.environ["RESIDUAL_GRAD_PASSTHROUGH"] = "1"
+            os.environ["REQUIRE_RESIDUAL_GRAD_PASSTHROUGH"] = "1"
+            os.environ["MOLA_CUDA_GLUE"] = "1" if p1_on else "0"
+            os.environ["MOLA_REQUIRE_CUDA_GLUE"] = "1" if p1_on else "0"
+            os.environ["UMOLT_FUSED_MLA_FRONTEND"] = "1" if p1_on else "0"
+            os.environ["UMOLT_REQUIRE_FUSED_MLA_FRONTEND"] = "1" if p1_on else "0"
+
+            get_mola_stats(reset=True)
+            get_mla_sm120_fp8_attn_stats(reset=True)
+            get_fused_gate_stats(reset=True)
+            get_wave24_mla_stats(reset=True)
+            get_residual_passthrough_stats(reset=True)
+            m.zero_grad(set_to_none=True)
+
+            loop_states: list[Any] = [None, None]
+            total_loss = 0.0
+            for ci, idx_c in enumerate(chunks):
+                prev_z = None
+                deferred = None
+                with te_fp8_autocast_context():
+                    for r in range(2):
+                        set_te_is_first_fp8_module(r == 1)
+                        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                            h_r, z_r, loop_states[r] = m.forward_umolt_loop(
+                                idx_c,
+                                loop_idx=r,
+                                prev_z=prev_z,
+                                loop_state=loop_states[r],
+                                chunks_seen=ci,
+                                total_chunks=len(chunks),
+                                is_first_microbatch=(ci == 0),
+                                run_decoder=True,
+                                is_first_decoder_pass=(r == 0),
+                                cache_tok_emb_for_mtp=False,
+                            )
+                            assert h_r is not None
+                            loss_r = h_r.float().pow(2).mean(dim=-1).sum() * 0.5
+                        total_loss += float(loss_r.item())
+                        prev_z = z_r.detach()
+                        if r == 1:
+                            deferred = loss_r
+                        else:
+                            loss_r.backward()
+                assert deferred is not None
+                deferred.backward()
+
+            grads = {
+                name: p.grad.detach().float().clone()
+                for name, p in m.named_parameters()
+                if p.grad is not None
+            }
+            return total_loss, grads
+
+        loss_off, grads_off = _run_model(model_off, p1_on=False)
+        loss_on, grads_on = _run_model(model_on, p1_on=True)
+
+        ms = get_mola_stats()
+        ss = get_mla_sm120_fp8_attn_stats()
+        gs = get_fused_gate_stats()
+        w24 = get_wave24_mla_stats()
+        rpt = get_residual_passthrough_stats()
+        print(f"[P1 full diff] loss_off={loss_off:.6f} loss_on={loss_on:.6f}")
+        print(f"[P1 full diff] mola={ms}")
+        print(f"[P1 full diff] sm120={ss} gate={gs}")
+        print(f"[P1 full diff] wave24={w24} rpt={rpt}")
+
+        assert ms["fused_pack_kv_qknorm_cuda_hits"] > 0
+        assert ms["fused_q_qknorm64_cuda_hits"] > 0
+        assert ms["depth_merge_cuda_hits"] > 0
+        assert ms["depth_merge_bwd_cuda_hits"] > 0
+        assert ms["depth_merge_passthrough_hits"] > 0
+        assert ms["depth_merge_own_seq_merge_hits"] > 0
+        assert ms["bwd_do_handoff_hits"] > 0
+        assert ms["cuda_glue_fallback_hits"] == 0
+        assert ms["fallback_hits"] == 0
+        assert ss["bwd_fused_do_fp8_hits"] > 0
+        assert ss["fallback_hits"] == 0
+        assert gs["bwd_fused_do_fp8_hits"] > 0
+        assert gs["bwd_fused_delta_hits"] > 0
+        assert w24["umolt_fp8_norm_linear_hits"] > 0
+        assert w24["umolt_fp8_norm_linear_strided_hits"] > 0
+        assert w24["umolt_fp8_norm_linear_fallback_hits"] == 0
+        assert rpt["fallback_hits"] == 0
+
+        assert abs(loss_on - loss_off) / max(abs(loss_off), 1e-6) < 2e-3
+        assert set(grads_on.keys()) == set(grads_off.keys())
+        all_on = torch.cat([grads_on[k].reshape(-1) for k in sorted(grads_on)])
+        all_off = torch.cat([grads_off[k].reshape(-1) for k in sorted(grads_off)])
+        gm = compute_parity_metrics(all_on, all_off)
+        print(f"[P1 full diff] global grad parity: {gm}")
+        assert torch.isfinite(all_on).all()
+        assert gm["cos_sim"] > 0.999 and gm["rel_l2"] < 3e-2, f"P1 full-model grad drift: {gm}"
+    finally:
+        set_te_first_microbatch(None)
+        os.environ.clear()
+        os.environ.update(saved)

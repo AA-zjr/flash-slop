@@ -506,11 +506,23 @@ class GPT(nn.Module):
             depth_kv_bank: list[tuple[torch.Tensor, torch.Tensor]] = []
 
             # 1. U-MoLT Encoder: layers 0 .. L_E - 1
+            last_enc_mla_idx = -1
+            for _j in range(enc_l - 1, -1, -1):
+                if self.transformer.h[_j].mixer_kind == "MLA":
+                    last_enc_mla_idx = _j
+                    break
             for i in range(enc_l):
                 block = self.transformer.h[i]
                 mem_i = layer_memories[i]
                 layer_memories[i] = None
-                x, own_kv, new_mem = block.forward_umolt_encoder_chunk(
+                use_depth_pt = bool(
+                    block.mixer_kind == "MLA"
+                    and i < last_enc_mla_idx
+                    and depth_sources == "all"
+                    and self.training
+                    and torch.is_grad_enabled()
+                )
+                x, own_or_bank, new_mem = block.forward_umolt_encoder_chunk(
                     x,
                     prev_z=prev_z,
                     prev_depth_kv=depth_kv_bank,
@@ -519,9 +531,12 @@ class GPT(nn.Module):
                     max_history_tokens=max_history_tokens,
                     output_final_state=output_final_state,
                     is_first_mem_kv=is_first_mem_kv,
+                    return_updated_depth_bank=use_depth_pt,
                 )
-                if own_kv is not None:
-                    depth_kv_bank.append(own_kv)
+                if use_depth_pt:
+                    depth_kv_bank = list(own_or_bank)
+                elif own_or_bank is not None:
+                    depth_kv_bank.append(own_or_bank)
                 new_memories[i] = detach_state_tree(new_mem)
 
             enc_residual = x

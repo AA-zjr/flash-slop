@@ -45,7 +45,7 @@ def resolve_mla_recompute_prefix(
     return True
 
 
-def _opt_project_gated_output(self: NativeMLASelfAttention, y, gate_score):
+def _opt_project_gated_output(self: NativeMLASelfAttention, y, gate_score, *, do_handoff=None):
     return project_gated_output(
         y,
         gate_score if self.gated_attention_enabled else None,
@@ -56,6 +56,7 @@ def _opt_project_gated_output(self: NativeMLASelfAttention, y, gate_score):
         n_head=self.n_head,
         v_head_dim=self.v_head_dim,
         fuse_gate_o_proj=self.fuse_gate_o_proj,
+        do_handoff=do_handoff,
     )
 
 

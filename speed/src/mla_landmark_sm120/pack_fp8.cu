@@ -556,7 +556,7 @@ void mla_pack_bwd_qkv_do_fp8_kernel(
   // 4) DO_fp8 + DO_T_fp8 + matched delta_bf16 & delta_fp8 = sum(Out * dequant(DO_fp8))
   {
     uint4 do_u4;
-    if (!BSHD_KV && DO_fp8_in != nullptr) {
+    if (DO_fp8_in != nullptr) {
       do_u4 = *reinterpret_cast<const uint4*>(DO_fp8_in + bh_t_off);
     } else {
       float do_f[16];
@@ -838,6 +838,7 @@ cudaError_t launch_pack_bwd_mola_qkv_do_fp8(
     const __nv_bfloat16* V,
     const __nv_bfloat16* DO_bshd,
     const __nv_bfloat16* Out_bshd,
+    const uint8_t* DO_fp8_in,
     uint8_t* Q_fp8,
     uint8_t* Q_T_fp8,
     uint8_t* K_fp8,
@@ -862,7 +863,7 @@ cudaError_t launch_pack_bwd_mola_qkv_do_fp8(
   dim3 grid(static_cast<unsigned int>(T >> 6), static_cast<unsigned int>(B * H), 1u);
   dim3 block(256u, 1u, 1u);
   mla_pack_bwd_qkv_do_fp8_kernel<true><<<grid, block, 0, stream>>>(
-      Q, K, V, DO_bshd, Out_bshd, nullptr,
+      Q, K, V, DO_bshd, Out_bshd, DO_fp8_in,
       Q_fp8, Q_T_fp8, K_fp8, K_T_fp8, V_fp8, DO_fp8, DO_T_fp8,
       scale_q, scale_k, scale_v, scale_do, delta_bf16, delta_fp8,
       T, H, 0, 0, max_val, true);

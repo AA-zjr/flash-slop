@@ -959,6 +959,7 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 recipe,
                 logical_out_features,
                 residual_passthrough,
+                return_norm_bf16,
             ) = non_tensor_args
 
             if ctx is not None:
@@ -985,14 +986,15 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
             )
             need_inp_colwise = bool(is_grad_enabled and w_requires_grad and not _skip_orig_col)
 
-            x2d = _te_cast_if_needed(inp.reshape(-1, in_features), activation_dtype).contiguous()
+            inp_cast = _te_cast_if_needed(inp, activation_dtype)
+            x2d = _as_strided_2d_last_contig(inp_cast, in_features)
             ln_w_cast = _te_cast_if_needed(ln_weight, activation_dtype).contiguous()
-            _, y_fp8, rstd = gdn2_frontend_rmsnorm_fp8_fwd(
+            y_bf16, y_fp8, rstd = gdn2_frontend_rmsnorm_fp8_fwd(
                 x2d,
                 ln_w_cast,
                 float(eps),
                 inp_q,
-                need_bf16=False,
+                need_bf16=bool(return_norm_bf16),
                 need_rstd=needs_dx_norm,
                 need_colwise=need_inp_colwise,
             )
@@ -1063,6 +1065,7 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 ctx.padded_out_features = out_features
                 ctx.logical_out_features = eff_out_features
                 ctx.residual_passthrough = bool(residual_passthrough)
+                ctx.return_norm_bf16 = bool(return_norm_bf16)
 
                 ctx.reduce_and_update_bwd_fp8_tensors = False
                 if _te_requires_grad(inp, ln_weight, weight):
@@ -1076,15 +1079,23 @@ if USE_TE and _FUSED_FRONTEND_HELPERS_OK:
                 if eff_out_features < out_features
                 else out_2d.view(*inp_shape[:-1], out_features)
             )
+            if return_norm_bf16:
+                assert y_bf16 is not None
+                y_norm_det = y_bf16.detach().view(*inp_shape)
+                if ctx is not None:
+                    ctx.mark_non_differentiable(y_norm_det)
+                return out_view, y_norm_det
             if residual_passthrough:
                 return out_view, inp.view_as(inp)
             return out_view
 
         @staticmethod
-        def backward(ctx, grad_out: torch.Tensor | None, grad_x_res: torch.Tensor | None = None):
+        def backward(ctx, grad_out: torch.Tensor | None, grad_second: torch.Tensor | None = None):
             from speed.model.residual_passthrough import record_residual_bwd_fused
 
             from .norm_fp8 import gdn2_frontend_rmsnorm_bwd
+
+            grad_x_res = grad_second if ctx.residual_passthrough else None
 
             x2d, ln_w_cast, rstd, y_fp8, w_fp8 = _te_restore_from_saved(
                 ctx.tensor_objects, ctx.saved_tensors
@@ -1268,77 +1279,161 @@ class _FusedRMSNormPassthroughFunc(torch.autograd.Function):
         return (dx, d_ln_w, None, None)
 
 
+def _as_strided_2d_last_contig(x: torch.Tensor, in_features: int) -> torch.Tensor:
+    """Return a zero-copy 2D view ``[M, in_features]`` with ``stride(1) == 1`` when possible."""
+    if x.ndim == 2 and int(x.stride(1)) == 1 and int(x.shape[1]) == int(in_features):
+        return x
+    if (
+        x.ndim == 3
+        and int(x.shape[2]) == int(in_features)
+        and int(x.stride(2)) == 1
+        and (int(x.shape[0]) == 1 or int(x.stride(0)) == int(x.shape[1]) * int(x.stride(1)))
+    ):
+        return x.as_strided((int(x.shape[0]) * int(x.shape[1]), int(in_features)), (int(x.stride(1)), 1))
+    return x.reshape(-1, int(in_features)).contiguous()
+
+
+def parse_umolt_fused_mla_frontend_env() -> tuple[str, bool]:
+    """Parse UMOLT_FUSED_MLA_FRONTEND / UMOLT_REQUIRE_FUSED_MLA_FRONTEND (fail-closed)."""
+    mode = os.environ.get("UMOLT_FUSED_MLA_FRONTEND", "auto").strip().lower()
+    if mode not in ("auto", "1", "0"):
+        raise ValueError(f"Invalid UMOLT_FUSED_MLA_FRONTEND={mode!r}; expected auto|1|0")
+    req_raw = os.environ.get("UMOLT_REQUIRE_FUSED_MLA_FRONTEND", "0").strip()
+    if req_raw not in ("0", "1"):
+        raise ValueError(
+            f"Invalid UMOLT_REQUIRE_FUSED_MLA_FRONTEND={req_raw!r}; expected '0' or '1'"
+        )
+    req = req_raw == "1"
+    if req and mode == "0":
+        raise RuntimeError(
+            "UMOLT_REQUIRE_FUSED_MLA_FRONTEND=1 conflicts with UMOLT_FUSED_MLA_FRONTEND=0"
+        )
+    return mode, req
+
+
 def fused_rmsnorm_te_linear(
     x: torch.Tensor,
     norm_mod: nn.Module | None,
     linear_mod: nn.Module,
     *,
     owner: str = "umolt_mla",
-) -> torch.Tensor:
-    """Run fused RMSNorm -> TE DelayedScaling FP8 Linear with optional residual pass-through.
+    allow_residual_passthrough: bool = True,
+    return_norm_bf16: bool = False,
+) -> Any:
+    """Run fused RMSNorm -> TE DelayedScaling FP8 Linear with optional strided input,
+    detached BF16 norm return (for logical history), and residual pass-through.
 
+    When ``return_norm_bf16=True``, returns ``(linear_out, norm_bf16_detached)``.
     When ``linear_mod`` is a plain BF16 ``nn.Linear`` (e.g. ``mla_qkv_a_precision='bf16'``),
     still fuses the block residual-stream gradient pass-through into Triton RMSNorm backward
     before calling ``linear_mod(y_norm)``.
     """
+    if return_norm_bf16 and allow_residual_passthrough:
+        raise RuntimeError("fused_rmsnorm_te_linear: return_norm_bf16 and allow_residual_passthrough are mutually exclusive")
     if norm_mod is None:
-        return linear_mod(x)
+        out = linear_mod(x)
+        return (out, x.detach()) if return_norm_bf16 else out
+
+    is_umolt_owner = str(owner).startswith("umolt_")
+    fe_mode, req_fe = parse_umolt_fused_mla_frontend_env() if is_umolt_owner else ("auto", False)
+    want_fp8_fusion = (fe_mode != "0")
+
+    bypass_reason: str | None = None
+    if want_fp8_fusion:
+        if (
+            USE_TE
+            and _FUSED_FRONTEND_HELPERS_OK
+            and _COMPRESSED_MLP_TRITON_OK
+            and TEManagedLinear is not None
+            and isinstance(linear_mod, TEManagedLinear)
+            and hasattr(norm_mod, "weight")
+            and hasattr(norm_mod, "eps")
+            and not bool(getattr(norm_mod, "zero_centered_gamma", False))
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and int(x.shape[-1]) <= 4096
+        ):
+            ok, reason = _can_use_te_linear_inplace(linear_mod, x)
+            if ok:
+                from speed.mla.kernels_bshd import _WAVE24_MLA_STATS
+                from speed.model.residual_passthrough import claim_residual_passthrough
+
+                is_grad_enabled = torch.is_grad_enabled()
+                first_mb = get_te_first_microbatch() if linear_mod.training else None
+                log_out = getattr(linear_mod, "logical_out_features", None)
+                with linear_mod.prepare_forward(x, allow_non_contiguous=True) as x_in:
+                    inp_q, w_q, _, _, _, go_q = linear_mod._get_quantizers(False, False, is_grad_enabled)
+                    if not (
+                        inp_q is None
+                        or w_q is None
+                        or (is_grad_enabled and go_q is None)
+                        or _te_is_custom(inp_q)
+                        or _te_is_custom(w_q)
+                        or (go_q is not None and _te_is_custom(go_q))
+                    ):
+                        res_req = claim_residual_passthrough(x, owner) if allow_residual_passthrough else None
+                        use_pt = res_req is not None
+                        recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
+                        non_tensor_args = (
+                            linear_mod,
+                            float(norm_mod.eps),
+                            first_mb,
+                            is_grad_enabled,
+                            linear_mod.activation_dtype,
+                            inp_q,
+                            w_q,
+                            go_q,
+                            recipe,
+                            log_out,
+                            use_pt,
+                            bool(return_norm_bf16),
+                        )
+                        res = _FusedRMSNormTELinearFunc.apply(
+                            x_in, norm_mod.weight, linear_mod.weight, non_tensor_args
+                        )
+                        if is_umolt_owner:
+                            _WAVE24_MLA_STATS["umolt_fp8_norm_linear_hits"] += 1
+                            if not x.is_contiguous():
+                                _WAVE24_MLA_STATS["umolt_fp8_norm_linear_strided_hits"] += 1
+                        if return_norm_bf16:
+                            return res
+                        if use_pt:
+                            out_t, x_res = res
+                            res_req.publish(x_res)
+                            return out_t
+                        return res
+                    bypass_reason = "unsupported_te_quantizer"
+            else:
+                bypass_reason = reason or "te_linear_inplace_ineligible"
+        else:
+            bypass_reason = "non_te_or_non_bf16_cuda"
+    else:
+        bypass_reason = "disabled_by_env"
+
     if (
-        USE_TE
-        and _FUSED_FRONTEND_HELPERS_OK
-        and _COMPRESSED_MLP_TRITON_OK
+        is_umolt_owner
+        and want_fp8_fusion
         and TEManagedLinear is not None
         and isinstance(linear_mod, TEManagedLinear)
-        and hasattr(norm_mod, "weight")
-        and hasattr(norm_mod, "eps")
-        and not bool(getattr(norm_mod, "zero_centered_gamma", False))
         and x.is_cuda
-        and x.dtype == torch.bfloat16
-        and int(x.shape[-1]) <= 4096
+        and getattr(linear_mod, "training", False)
+        and torch.is_grad_enabled()
+        and is_fp8_runtime_enabled()
+        and _te_FP8GlobalStateManager is not None
+        and _te_FP8GlobalStateManager.is_fp8_enabled()
     ):
-        ok, _ = _can_use_te_linear_inplace(linear_mod, x)
-        if ok:
-            from speed.model.residual_passthrough import claim_residual_passthrough
+        from speed.mla.kernels_bshd import _WAVE24_MLA_STATS
 
-            is_grad_enabled = torch.is_grad_enabled()
-            first_mb = get_te_first_microbatch() if linear_mod.training else None
-            log_out = getattr(linear_mod, "logical_out_features", None)
-            with linear_mod.prepare_forward(x, allow_non_contiguous=True) as x_in:
-                inp_q, w_q, _, _, _, go_q = linear_mod._get_quantizers(False, False, is_grad_enabled)
-                if not (
-                    inp_q is None
-                    or w_q is None
-                    or (is_grad_enabled and go_q is None)
-                    or _te_is_custom(inp_q)
-                    or _te_is_custom(w_q)
-                    or (go_q is not None and _te_is_custom(go_q))
-                ):
-                    res_req = claim_residual_passthrough(x, owner)
-                    use_pt = res_req is not None
-                    recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
-                    non_tensor_args = (
-                        linear_mod,
-                        float(norm_mod.eps),
-                        first_mb,
-                        is_grad_enabled,
-                        linear_mod.activation_dtype,
-                        inp_q,
-                        w_q,
-                        go_q,
-                        recipe,
-                        log_out,
-                        use_pt,
-                    )
-                    res = _FusedRMSNormTELinearFunc.apply(
-                        x_in, norm_mod.weight, linear_mod.weight, non_tensor_args
-                    )
-                    if use_pt:
-                        out_t, x_res = res
-                        res_req.publish(x_res)
-                        return out_t
-                    return res
+        _WAVE24_MLA_STATS["umolt_fp8_norm_linear_fallback_hits"] += 1
+        _WAVE24_MLA_STATS["last_fallback_reason"] = f"{owner}:{bypass_reason}"
+        if req_fe:
+            raise RuntimeError(
+                f"UMOLT_REQUIRE_FUSED_MLA_FRONTEND=1 but {owner} bypassed fused FP8 norm+linear: {bypass_reason}"
+            )
+
     if (
-        _COMPRESSED_MLP_TRITON_OK
+        allow_residual_passthrough
+        and _COMPRESSED_MLP_TRITON_OK
         and torch.is_grad_enabled()
         and x.is_cuda
         and x.requires_grad
@@ -1356,7 +1451,9 @@ def fused_rmsnorm_te_linear(
             )
             res_req.publish(x_res)
             return linear_mod(y_norm)
-    return linear_mod(norm_mod(x))
+    y_norm = norm_mod(x)
+    out = linear_mod(y_norm)
+    return (out, y_norm.detach()) if return_norm_bf16 else out
 
 
 

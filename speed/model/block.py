@@ -393,6 +393,7 @@ class Block(nn.Module):
         max_history_tokens: int = 0,
         output_final_state: bool = True,
         is_first_mem_kv: bool | None = None,
+        return_updated_depth_bank: bool = False,
     ):
         if self.mixer_kind == "GDN2":
             x_out, new_memory = self.forward_logical_chunk(
@@ -414,6 +415,7 @@ class Block(nn.Module):
                     memory=memory,
                     max_history_tokens=max_history_tokens,
                     is_first_mem_kv=is_first_mem_kv,
+                    return_updated_depth_bank=return_updated_depth_bank,
                 )
             x_for_mlp = resolve_residual(res_req, x, where=f"{self._profile_prefix()}/umolt_enc_mla")
         if self._should_checkpoint_fp8_mlp(x_for_mlp):

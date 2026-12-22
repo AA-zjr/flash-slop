@@ -761,7 +761,7 @@ def _expand_gate_torch(gate_score, M, H, D, kind, activation, dtype):
 
 class FusedGateLinearFunc(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, y, gate_score, weight, bias, n_heads, head_dim, gate_kind, activation):
+    def forward(ctx, y, gate_score, weight, bias, n_heads, head_dim, gate_kind, activation, do_handoff=None):
         y_s = _norm_strided_y(y)
         g_s = _norm_strided_gate(gate_score, int(gate_kind))
         weight = weight.contiguous()
@@ -818,6 +818,7 @@ class FusedGateLinearFunc(torch.autograd.Function):
         ctx.save_for_backward(y_s, g_s, weight)
         ctx.bias_present = bias is not None
         ctx.meta = (B, T, H, D, int(gate_kind), str(activation))
+        ctx.do_handoff = do_handoff
         return out.view(B, T, N)
 
     @staticmethod
@@ -829,14 +830,45 @@ class FusedGateLinearFunc(torch.autograd.Function):
         grad_gated = torch.matmul(go, weight)
 
         if _HAS_TRITON and y_s.is_cuda and 0 < D <= 256 and M > 0:
-            gated, grad_y, grad_gate, _ = launch_strided_gate_bwd(
+            handoff = ctx.do_handoff
+            want_delta = bool(handoff is not None and D == 64 and y_s.dtype == torch.bfloat16)
+            do_max_val = float(handoff[0]) if (want_delta and len(handoff) >= 2) else 0.0
+            want_do_fp8 = bool(want_delta and do_max_val > 0.0 and (T % 64) == 0)
+            do_fp8_buf = (
+                torch.empty((B, H, T, D), device=y_s.device, dtype=torch.uint8)
+                if want_do_fp8
+                else None
+            )
+            scale_do_buf = (
+                torch.empty((B * H, T), device=y_s.device, dtype=torch.float32)
+                if want_do_fp8
+                else None
+            )
+            delta_fp8_buf = (
+                torch.empty((B * H, T), device=y_s.device, dtype=torch.float32)
+                if want_do_fp8
+                else None
+            )
+            gated, grad_y, grad_gate, delta_buf = launch_strided_gate_bwd(
                 y_s,
                 grad_gated,
                 g_s,
                 kind=kind,
                 activation=activation,
-                compute_delta=False,
+                compute_delta=want_delta,
+                do_fp8_out=do_fp8_buf,
+                scale_do_out=scale_do_buf,
+                delta_fp8_out=delta_fp8_buf,
+                do_fp8_max_val=(do_max_val if want_do_fp8 else 28.0),
             )
+            if want_delta and handoff is not None:
+                handoff[1] = (
+                    grad_y.data_ptr(),
+                    do_fp8_buf,
+                    scale_do_buf,
+                    delta_buf,
+                    delta_fp8_buf,
+                )
         else:
             _FUSED_GATE_STATS["bwd_fallback_hits"] += 1
             y2 = y_s.reshape(M, K).contiguous()
@@ -856,7 +888,7 @@ class FusedGateLinearFunc(torch.autograd.Function):
 
         grad_weight = torch.matmul(go.transpose(0, 1), gated).to(dtype=weight.dtype)
         grad_bias = go.sum(dim=0).to(dtype=grad_out.dtype) if ctx.bias_present else None
-        return grad_y, grad_gate, grad_weight, grad_bias, None, None, None, None
+        return grad_y, grad_gate, grad_weight, grad_bias, None, None, None, None, None
 
 
 @_dynamo_disable
@@ -869,6 +901,8 @@ def fused_gate_linear(
     granularity,
     head_specific,
     activation,
+    *,
+    do_handoff: list[Any] | None = None,
 ):
     kind = _gate_kind(granularity, head_specific)
     return FusedGateLinearFunc.apply(
@@ -880,6 +914,7 @@ def fused_gate_linear(
         int(head_dim),
         int(kind),
         str(activation),
+        do_handoff,
     )
 
 
@@ -887,7 +922,7 @@ class _StridedGateFunc(torch.autograd.Function):
     """Zero-copy strided SDPA gate autograd wrapper for TE FP8 o_proj modules."""
 
     @staticmethod
-    def forward(ctx, y, gate_score, gate_kind: int, activation: str):
+    def forward(ctx, y, gate_score, gate_kind: int, activation: str, do_handoff=None):
         y_s = _norm_strided_y(y)
         g_s = _norm_strided_gate(gate_score, int(gate_kind))
         gated_2d = launch_strided_gate_fwd(
@@ -895,24 +930,57 @@ class _StridedGateFunc(torch.autograd.Function):
         )
         ctx.save_for_backward(y_s, g_s)
         ctx.meta = (int(gate_kind), str(activation))
+        ctx.do_handoff = do_handoff
         return gated_2d
 
     @staticmethod
     def backward(ctx, grad_gated):
         if grad_gated is None:
-            return None, None, None, None
+            return None, None, None, None, None
         y_s, g_s = ctx.saved_tensors
         kind, activation = ctx.meta
-        _, grad_y, grad_gate, _ = launch_strided_gate_bwd(
+        B, T, H, D = y_s.shape
+        handoff = ctx.do_handoff
+        want_delta = bool(handoff is not None and D == 64 and y_s.is_cuda and y_s.dtype == torch.bfloat16)
+        do_max_val = float(handoff[0]) if (want_delta and len(handoff) >= 2) else 0.0
+        want_do_fp8 = bool(want_delta and do_max_val > 0.0 and (T % 64) == 0)
+        do_fp8_buf = (
+            torch.empty((B, H, T, D), device=y_s.device, dtype=torch.uint8)
+            if want_do_fp8
+            else None
+        )
+        scale_do_buf = (
+            torch.empty((B * H, T), device=y_s.device, dtype=torch.float32)
+            if want_do_fp8
+            else None
+        )
+        delta_fp8_buf = (
+            torch.empty((B * H, T), device=y_s.device, dtype=torch.float32)
+            if want_do_fp8
+            else None
+        )
+        _, grad_y, grad_gate, delta_buf = launch_strided_gate_bwd(
             y_s,
             grad_gated,
             g_s,
             kind=kind,
             activation=activation,
-            compute_delta=False,
+            compute_delta=want_delta,
+            do_fp8_out=do_fp8_buf,
+            scale_do_out=scale_do_buf,
+            delta_fp8_out=delta_fp8_buf,
+            do_fp8_max_val=(do_max_val if want_do_fp8 else 28.0),
             emit_gated=False,
         )
-        return grad_y, grad_gate, None, None
+        if want_delta and handoff is not None:
+            handoff[1] = (
+                grad_y.data_ptr(),
+                do_fp8_buf,
+                scale_do_buf,
+                delta_buf,
+                delta_fp8_buf,
+            )
+        return grad_y, grad_gate, None, None, None
 
 
 def _can_use_fused_gate_te_fp8_linear(y: torch.Tensor, o_proj: Any) -> bool:
@@ -1000,6 +1068,7 @@ class _FusedStridedGateTEFP8LinearFunc(torch.autograd.Function):
             recipe,
             gate_kind,
             activation,
+            do_handoff,
         ) = non_tensor_args
 
         if ctx is not None:
@@ -1077,6 +1146,7 @@ class _FusedStridedGateTEFP8LinearFunc(torch.autograd.Function):
             ctx.weight_param = weight
             ctx.quantizers = (o_in_q, o_go_q)
             ctx.recipe = recipe
+            ctx.do_handoff = do_handoff
 
             ctx.reduce_and_update_bwd_fp8_tensors = False
             if _te_requires_grad(y, gate_score, weight):
@@ -1150,16 +1220,48 @@ class _FusedStridedGateTEFP8LinearFunc(torch.autograd.Function):
             else:
                 grad_gated = torch.zeros((M, H * D), device=y_s.device, dtype=act_dtype)
 
-            gated_col_e4m3, gy_buf, gg_buf, _ = launch_strided_gate_bwd(
+            handoff = getattr(ctx, "do_handoff", None)
+            want_delta = bool(handoff is not None and req_y and D == 64 and y_s.dtype == torch.bfloat16)
+            do_max_val = float(handoff[0]) if (want_delta and len(handoff) >= 2) else 0.0
+            want_do_fp8 = bool(want_delta and do_max_val > 0.0 and (T % 64) == 0)
+            do_fp8_buf = (
+                torch.empty((B, H, T, D), device=y_s.device, dtype=torch.uint8)
+                if want_do_fp8
+                else None
+            )
+            scale_do_buf = (
+                torch.empty((B * H, T), device=y_s.device, dtype=torch.float32)
+                if want_do_fp8
+                else None
+            )
+            delta_fp8_buf = (
+                torch.empty((B * H, T), device=y_s.device, dtype=torch.float32)
+                if want_do_fp8
+                else None
+            )
+
+            gated_col_e4m3, gy_buf, gg_buf, delta_buf = launch_strided_gate_bwd(
                 y_s,
                 grad_gated,
                 g_s,
                 kind=kind,
                 activation=activation,
-                compute_delta=False,
+                compute_delta=want_delta,
                 fp8_scale=(o_in_scale if req_w else None),
+                do_fp8_out=do_fp8_buf,
+                scale_do_out=scale_do_buf,
+                delta_fp8_out=delta_fp8_buf,
+                do_fp8_max_val=(do_max_val if want_do_fp8 else 28.0),
                 emit_gated=req_w,
             )
+            if want_delta and handoff is not None:
+                handoff[1] = (
+                    gy_buf.data_ptr(),
+                    do_fp8_buf,
+                    scale_do_buf,
+                    delta_buf,
+                    delta_fp8_buf,
+                )
             if req_y:
                 grad_y = gy_buf
             if req_g:
@@ -1196,6 +1298,7 @@ def _run_fused_gate_te_fp8_linear(
     *,
     kind: int,
     activation: str,
+    do_handoff: list[Any] | None = None,
 ) -> torch.Tensor:
     from speed.fp8.runtime import get_te_first_microbatch
     from speed.fp8.te_compat import _te_FP8GlobalStateManager, _te_is_custom
@@ -1214,7 +1317,7 @@ def _run_fused_gate_te_fp8_linear(
             or _te_is_custom(w_q)
             or (go_q is not None and _te_is_custom(go_q))
         ):
-            gated_2d = _StridedGateFunc.apply(y, gate_score, int(kind), str(activation))
+            gated_2d = _StridedGateFunc.apply(y, gate_score, int(kind), str(activation), do_handoff)
             return o_proj(gated_2d.view(B, T, H * D))
         recipe = _te_FP8GlobalStateManager.get_fp8_recipe()
         non_tensor_args = (
@@ -1228,6 +1331,7 @@ def _run_fused_gate_te_fp8_linear(
             recipe,
             int(kind),
             str(activation),
+            do_handoff,
         )
         return _FusedStridedGateTEFP8LinearFunc.apply(y, gate_score, o_proj.weight, non_tensor_args)
 
@@ -1243,6 +1347,7 @@ def project_gated_output(
     granularity: str,
     head_specific: bool,
     activation: str,
+    do_handoff: list[Any] | None = None,
 ):
     """Apply G1 SDPA output gate and output projection via fused Triton or eager path."""
     can_fuse = (
@@ -1263,6 +1368,7 @@ def project_gated_output(
             granularity,
             head_specific,
             activation,
+            do_handoff=do_handoff,
         )
     if (
         gate_score is not None
@@ -1278,9 +1384,14 @@ def project_gated_output(
             kind = _gate_kind(granularity, head_specific)
             if _can_use_fused_gate_te_fp8_linear(y, o_proj):
                 return _run_fused_gate_te_fp8_linear(
-                    y, gate_score, o_proj, kind=int(kind), activation=str(activation)
+                    y,
+                    gate_score,
+                    o_proj,
+                    kind=int(kind),
+                    activation=str(activation),
+                    do_handoff=do_handoff,
                 )
-            gated_2d = _StridedGateFunc.apply(y, gate_score, int(kind), str(activation))
+            gated_2d = _StridedGateFunc.apply(y, gate_score, int(kind), str(activation), do_handoff)
             return o_proj(gated_2d.view(B, T, int(n_head) * int(v_head_dim)))
     y = apply_sdpa_output_gate(
         y,

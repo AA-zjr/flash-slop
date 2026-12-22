@@ -119,6 +119,8 @@ _LOADER = CudaExtensionLoader(
         "fwd_fp8.cu",
         "bwd_dq_fp8.cu",
         "bwd_dkdv_fp8.cu",
+        "umolt_pack_qknorm.cu",
+        "mola_depth_merge.cu",
     ),
     build_dir_env="MLA_SM120_ATTN_BUILD_DIR",
     min_sm=90,
@@ -662,13 +664,18 @@ def run_mola_landmark_bwd_sm120_fp8(
     routes: Any | None,
     *,
     active_mask: Any | None = None,
+    do_fp8_in: Any | None = None,
+    scale_do_in: Any | None = None,
+    delta_bf16_in: Any | None = None,
+    delta_fp8_in: Any | None = None,
+    return_delta: bool = False,
     scale: float,
     has_remote: bool,
     strict_causal: bool,
     use_f32_mma: bool | None = None,
     cfg: MlaSm120Fp8AttnEnvConfig | None = None,
-) -> tuple[Any, Any, Any]:
-    """Run SM120a TMA FP8 MoLA backward (fused pack_bwd + delta + bwd_dq + bwd_dkdv)."""
+) -> tuple[Any, ...]:
+    """Run SM120a TMA FP8 MoLA backward (fused pack_bwd + optional prefused dO_fp8/delta + dq + dkdv)."""
     env_cfg = parse_mla_sm120_fp8_attn_env() if cfg is None else cfg
     f32_mode = env_cfg.use_f32_mma if use_f32_mma is None else bool(use_f32_mma)
     max_val = QKV_CAP_F32 if f32_mode else QKV_CAP_F16_SAFE
@@ -676,6 +683,13 @@ def run_mola_landmark_bwd_sm120_fp8(
 
     B, T, H, _ = q_bshd.shape
     lse_2d = lse_log2.reshape(B * H, T).contiguous()
+
+    used_prefused_do = (
+        do_fp8_in is not None
+        and scale_do_in is not None
+        and delta_bf16_in is not None
+        and delta_fp8_in is not None
+    )
 
     (
         q_fp8,
@@ -698,6 +712,10 @@ def run_mola_landmark_bwd_sm120_fp8(
         do_bshd,
         out_bshd,
         float(max_val),
+        do_fp8_in if used_prefused_do else None,
+        scale_do_in if used_prefused_do else None,
+        delta_bf16_in if used_prefused_do else None,
+        delta_fp8_in if used_prefused_do else None,
     )
 
     pk_fp8 = pk_t_fp8 = pv_fp8 = scale_pk = scale_pv = None
@@ -769,5 +787,38 @@ def run_mola_landmark_bwd_sm120_fp8(
         _MLA_SM120_FP8_ATTN_STATS["bwd_f16_safe_hits"] += 1
     if has_remote:
         _MLA_SM120_FP8_ATTN_STATS["bwd_remote_hits"] += 1
+    if used_prefused_do:
+        _MLA_SM120_FP8_ATTN_STATS["bwd_fused_do_fp8_hits"] += 1
 
+    if return_delta:
+        return dq_bshd, dk_bshd, dv_bshd, delta_bf16
     return dq_bshd, dk_bshd, dv_bshd
+
+
+def parse_mola_cuda_glue_env() -> tuple[str, bool]:
+    """Parse canonical MOLA_CUDA_GLUE / MOLA_REQUIRE_CUDA_GLUE controls (fail-closed)."""
+    mode = os.environ.get("MOLA_CUDA_GLUE", "auto").strip().lower()
+    if mode not in ("auto", "1", "0"):
+        raise ValueError(f"Invalid MOLA_CUDA_GLUE={mode!r}; expected auto|1|0")
+    req_raw = os.environ.get("MOLA_REQUIRE_CUDA_GLUE", "0").strip()
+    if req_raw not in ("0", "1"):
+        raise ValueError(f"Invalid MOLA_REQUIRE_CUDA_GLUE={req_raw!r}; expected '0' or '1'")
+    req = req_raw == "1"
+    if req and mode == "0":
+        raise RuntimeError("MOLA_REQUIRE_CUDA_GLUE=1 conflicts with MOLA_CUDA_GLUE=0")
+    return mode, req
+
+
+def can_use_mola_cuda_glue_device(device: Any) -> tuple[bool, str]:
+    """Return whether CUDA MoLA glue kernels (min_sm=90) are enabled on ``device``."""
+    import torch
+
+    mode, _ = parse_mola_cuda_glue_env()
+    if mode == "0":
+        return False, "disabled_by_env"
+    if device is None or getattr(device, "type", None) != "cuda":
+        return False, "non_cuda"
+    cc = torch.cuda.get_device_capability(device)
+    if cc < (9, 0):
+        return False, f"unsupported_cc:{cc[0]}.{cc[1]}(requires>=9.0)"
+    return True, "ok"

@@ -37,10 +37,19 @@ _MOLA_STATS: dict[str, Any] = {
     "eager_hits": 0,
     "depth_merge_triton_hits": 0,
     "depth_merge_direct_hits": 0,
+    "depth_merge_cuda_hits": 0,
+    "depth_merge_bwd_cuda_hits": 0,
+    "depth_merge_passthrough_hits": 0,
+    "depth_merge_own_seq_merge_hits": 0,
     "depth_merge_eager_hits": 0,
     "prefix_recompute_hits": 0,
     "prefix_cached_hits": 0,
     "fused_pack_kv_qknorm_hits": 0,
+    "fused_pack_kv_qknorm_cuda_hits": 0,
+    "fused_q_qknorm64_cuda_hits": 0,
+    "bwd_do_handoff_hits": 0,
+    "cuda_glue_fallback_hits": 0,
+    "last_cuda_glue_fallback_reason": None,
     "fallback_hits": 0,
     "last_fallback_reason": None,
 }
@@ -51,8 +60,17 @@ def get_mola_stats(reset: bool = False) -> dict[str, Any]:
     out = dict(_MOLA_STATS)
     if reset:
         for k in list(_MOLA_STATS):
-            _MOLA_STATS[k] = None if k == "last_fallback_reason" else 0
+            _MOLA_STATS[k] = None if k in ("last_fallback_reason", "last_cuda_glue_fallback_reason") else 0
     return out
+
+
+def _record_cuda_glue_fallback(reason: str, *, require_cuda_glue: bool = False) -> None:
+    _MOLA_STATS["cuda_glue_fallback_hits"] += 1
+    _MOLA_STATS["last_cuda_glue_fallback_reason"] = str(reason)
+    if require_cuda_glue:
+        raise RuntimeError(
+            f"MOLA_REQUIRE_CUDA_GLUE=1 but CUDA MoLA glue fast path was bypassed: {reason}"
+        )
 
 
 def _resolve_mola_backend() -> tuple[str, bool]:
@@ -1222,7 +1240,7 @@ else:
 
 
 class _UMoLTPackKVQKNormFunc(torch.autograd.Function):
-    """Single-pass Triton [k_nope(48), k_rope(16)] + RMSNorm(64) + contiguous V split."""
+    """Single-pass CUDA/Triton [k_nope(48), k_rope(16)] + RMSNorm(64) + contiguous V split."""
 
     @staticmethod
     def forward(
@@ -1233,6 +1251,12 @@ class _UMoLTPackKVQKNormFunc(torch.autograd.Function):
         eps: float,
         k_norm_param: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        from .sm120_fp8_attn import (
+            can_use_mola_cuda_glue_device,
+            load_mla_sm120_ext,
+            parse_mola_cuda_glue_env,
+        )
+
         kv_c = kv_bshd.contiguous()
         kr_c = k_rope.contiguous()
         B, T, H, kv_dim = kv_c.shape
@@ -1243,41 +1267,80 @@ class _UMoLTPackKVQKNormFunc(torch.autograd.Function):
         has_norm = k_norm_weight is not None
         need_grad = bool(any(ctx.needs_input_grad[:3]))
         save_compact = bool(has_norm and need_grad)
+        kw_c = k_norm_weight.contiguous() if has_norm else None
 
-        k_out = torch.empty((B, T, H, 64), device=kv_c.device, dtype=kv_c.dtype)
-        v_out = torch.empty((B, T, H, 64), device=kv_c.device, dtype=kv_c.dtype)
-        k_nope_save = (
-            torch.empty((B, T, H, d_nope), device=kv_c.device, dtype=kv_c.dtype)
-            if save_compact
-            else kv_c
+        glue_mode, req_cuda_glue = parse_mola_cuda_glue_env()
+        ok_dev, dev_reason = can_use_mola_cuda_glue_device(kv_c.device)
+        can_cuda = bool(
+            ok_dev
+            and kv_c.dtype == torch.bfloat16
+            and kr_c.dtype == torch.bfloat16
+            and (not has_norm or (kw_c is not None and kw_c.dtype in (torch.float32, torch.bfloat16)))
         )
-        rstd_out = (
-            torch.empty((M, H), device=kv_c.device, dtype=torch.float32)
-            if save_compact
-            else kv_c
-        )
-        kw_c = k_norm_weight.contiguous() if has_norm else kv_c
+        used_cuda = False
+        k_nope_save: torch.Tensor | None = None
+        rstd_out: torch.Tensor | None = None
 
-        block_m = 8 if M >= 32 else 1
-        _umolt_pack_kv_qknorm_fwd_kernel[(triton.cdiv(M, block_m), H)](
-            kv_c,
-            kr_c,
-            kw_c,
-            k_out,
-            v_out,
-            k_nope_save,
-            rstd_out,
-            M,
-            H=H,
-            D_NOPE=d_nope,
-            D_ROPE=d_rope,
-            D_V=d_v,
-            EPS=float(eps),
-            HAS_NORM=has_norm,
-            SAVE_COMPACT=save_compact,
-            BLOCK_M=block_m,
-            num_warps=4,
-        )
+        if can_cuda:
+            try:
+                ext = load_mla_sm120_ext()
+                k_out, v_out, k_nope_save, rstd_out = ext.umolt_pack_kv_qknorm_fwd(
+                    kv_c,
+                    kr_c,
+                    kw_c if has_norm else None,
+                    float(eps),
+                    bool(save_compact),
+                )
+                _MOLA_STATS["fused_pack_kv_qknorm_cuda_hits"] += 1
+                used_cuda = True
+            except Exception as exc:
+                _record_cuda_glue_fallback(
+                    f"pack_kv_qknorm_fwd_error:{type(exc).__name__}:{exc}",
+                    require_cuda_glue=req_cuda_glue,
+                )
+        elif glue_mode != "0" and req_cuda_glue:
+            _record_cuda_glue_fallback(
+                f"pack_kv_qknorm_fwd:{dev_reason if not ok_dev else 'unsupported_dtype'}",
+                require_cuda_glue=True,
+            )
+
+        if not used_cuda:
+            if not _HAS_TRITON:
+                raise RuntimeError("umolt_pack_kv_qknorm requires CUDA glue or Triton")
+            k_out = torch.empty((B, T, H, 64), device=kv_c.device, dtype=kv_c.dtype)
+            v_out = torch.empty((B, T, H, 64), device=kv_c.device, dtype=kv_c.dtype)
+            k_nope_save = (
+                torch.empty((B, T, H, d_nope), device=kv_c.device, dtype=kv_c.dtype)
+                if save_compact
+                else kv_c
+            )
+            rstd_out = (
+                torch.empty((M, H), device=kv_c.device, dtype=torch.float32)
+                if save_compact
+                else kv_c
+            )
+            kw_arg = kw_c if has_norm else kv_c
+            block_m = 8 if M >= 32 else 1
+            _umolt_pack_kv_qknorm_fwd_kernel[(triton.cdiv(M, block_m), H)](
+                kv_c,
+                kr_c,
+                kw_arg,
+                k_out,
+                v_out,
+                k_nope_save,
+                rstd_out,
+                M,
+                H=H,
+                D_NOPE=d_nope,
+                D_ROPE=d_rope,
+                D_V=d_v,
+                EPS=float(eps),
+                HAS_NORM=has_norm,
+                SAVE_COMPACT=save_compact,
+                BLOCK_M=block_m,
+                num_warps=4,
+            )
+
         _MOLA_STATS["fused_pack_kv_qknorm_hits"] += 1
 
         if need_grad:
@@ -1287,14 +1350,26 @@ class _UMoLTPackKVQKNormFunc(torch.autograd.Function):
                 kw_c if has_norm else None,
                 rstd_out if save_compact else None,
             )
-            ctx.meta = (B, T, H, d_nope, d_rope, d_v, has_norm, kv_c.dtype, kr_c.dtype, k_norm_weight.dtype if has_norm else None)
+            ctx.meta = (
+                B,
+                T,
+                H,
+                d_nope,
+                d_rope,
+                d_v,
+                has_norm,
+                kv_c.dtype,
+                kr_c.dtype,
+                k_norm_weight.dtype if has_norm else None,
+                used_cuda,
+            )
             ctx.k_norm_param = k_norm_param
         return k_out, v_out
 
     @staticmethod
     def backward(ctx, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
         k_nope_save, kr_c, kw_c, rstd = ctx.saved_tensors
-        B, T, H, d_nope, d_rope, d_v, has_norm, kv_dtype, kr_dtype, kw_dtype = ctx.meta
+        B, T, H, d_nope, d_rope, d_v, has_norm, kv_dtype, kr_dtype, kw_dtype, used_cuda = ctx.meta
         M = B * T
         device = (grad_k if grad_k is not None else grad_v).device
         dk_c = (
@@ -1307,6 +1382,54 @@ class _UMoLTPackKVQKNormFunc(torch.autograd.Function):
             if grad_v is not None
             else torch.zeros((B, T, H, 64), device=device, dtype=kv_dtype)
         )
+
+        if used_cuda:
+            from speed.common_wgrad import _WAVE19_DEFRAG_STATS, can_accum_wgrad_inplace
+            from .sm120_fp8_attn import load_mla_sm120_ext
+
+            ext = load_mla_sm120_ext()
+            need_dw = bool(has_norm and ctx.needs_input_grad[2])
+            dw_accum_f32: torch.Tensor | None = None
+            inplace_dw = False
+            if need_dw:
+                param = ctx.k_norm_param
+                if (
+                    can_accum_wgrad_inplace(param, torch.float32)
+                    and param.device == device
+                    and int(param.numel()) == 64
+                ):
+                    existing = param.grad
+                    if existing is None:
+                        dw_accum_f32 = torch.zeros_like(param)
+                        param.grad = dw_accum_f32
+                        inplace_dw = True
+                    elif (
+                        existing.dtype == torch.float32
+                        and existing.device == device
+                        and existing.shape == param.shape
+                        and existing.is_contiguous()
+                    ):
+                        dw_accum_f32 = existing
+                        inplace_dw = True
+
+            kr_arg = kr_c if kr_c is not None else torch.empty((B, T, 1, d_rope), device=device, dtype=kr_dtype)
+            dkv_out, dkr_out, dw_f32 = ext.umolt_pack_kv_qknorm_bwd(
+                dk_c,
+                dv_c,
+                k_nope_save if has_norm else None,
+                kr_arg,
+                kw_c if has_norm else None,
+                rstd if has_norm else None,
+                dw_accum_f32 if inplace_dw else None,
+                bool(need_dw),
+            )
+            dw_ret: torch.Tensor | None = None
+            if inplace_dw:
+                _WAVE19_DEFRAG_STATS["rmsnorm_dw_inplace_hits"] += 1
+            elif need_dw and dw_f32 is not None:
+                dw_ret = dw_f32.to(dtype=kw_dtype) if kw_dtype is not None and dw_f32.dtype != kw_dtype else dw_f32
+            return dkv_out, dkr_out, dw_ret, None, None
+
         dkv_out = torch.empty((B, T, H, d_nope + d_v), device=device, dtype=kv_dtype)
         dkr_partial = torch.empty((M, H, d_rope), device=device, dtype=torch.float32)
 
@@ -1361,6 +1484,103 @@ class _UMoLTPackKVQKNormFunc(torch.autograd.Function):
         return dkv_out, dkr_out, dw_ret, None, None
 
 
+class _UMoLTRMSNorm64Func(torch.autograd.Function):
+    """Fast SM90/SM120 CUDA D=64 QK-RMSNorm (for U-MoLT q_qk_norm [B, T, H, 64])."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, weight_param: Any) -> torch.Tensor:
+        from .sm120_fp8_attn import load_mla_sm120_ext
+
+        x_c = x.contiguous()
+        w_c = weight.contiguous()
+        need_grad = bool(ctx.needs_input_grad[0] or ctx.needs_input_grad[1])
+        ext = load_mla_sm120_ext()
+        y, rstd = ext.umolt_rmsnorm64_fwd(x_c, w_c, float(eps), bool(need_grad))
+        _MOLA_STATS["fused_q_qknorm64_cuda_hits"] += 1
+        if need_grad:
+            ctx.save_for_backward(x_c, w_c, rstd)
+            ctx.w_dtype = weight.dtype
+            ctx.weight_param = weight_param
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_y: torch.Tensor | None):
+        if grad_y is None:
+            return None, None, None, None
+        from speed.common_wgrad import _WAVE19_DEFRAG_STATS, can_accum_wgrad_inplace
+        from .sm120_fp8_attn import load_mla_sm120_ext
+
+        x_c, w_c, rstd = ctx.saved_tensors
+        dy_c = grad_y.contiguous()
+        need_dw = bool(ctx.needs_input_grad[1])
+        dw_accum_f32: torch.Tensor | None = None
+        inplace_dw = False
+        if need_dw:
+            param = ctx.weight_param
+            if (
+                can_accum_wgrad_inplace(param, torch.float32)
+                and param.device == x_c.device
+                and int(param.numel()) == 64
+            ):
+                existing = param.grad
+                if existing is None:
+                    dw_accum_f32 = torch.zeros_like(param)
+                    param.grad = dw_accum_f32
+                    inplace_dw = True
+                elif (
+                    existing.dtype == torch.float32
+                    and existing.device == x_c.device
+                    and existing.shape == param.shape
+                    and existing.is_contiguous()
+                ):
+                    dw_accum_f32 = existing
+                    inplace_dw = True
+
+        ext = load_mla_sm120_ext()
+        dx, dw_f32 = ext.umolt_rmsnorm64_bwd(
+            dy_c,
+            x_c,
+            w_c,
+            rstd,
+            dw_accum_f32 if inplace_dw else None,
+            bool(need_dw),
+        )
+        dw_ret: torch.Tensor | None = None
+        if inplace_dw:
+            _WAVE19_DEFRAG_STATS["rmsnorm_dw_inplace_hits"] += 1
+        elif need_dw and dw_f32 is not None:
+            dw_ret = dw_f32.to(dtype=ctx.w_dtype) if dw_f32.dtype != ctx.w_dtype else dw_f32
+        return (dx if ctx.needs_input_grad[0] else None), dw_ret, None, None
+
+
+def umolt_rmsnorm64(x: torch.Tensor, norm_mod: Any | None) -> torch.Tensor | None:
+    """Fast CUDA D=64 QK-RMSNorm for BF16 tensors (returns None if ineligible)."""
+    if norm_mod is None or not x.is_cuda or x.dtype != torch.bfloat16 or x.ndim < 2 or int(x.shape[-1]) != 64:
+        return None
+    if bool(getattr(norm_mod, "zero_centered_gamma", False)):
+        return None
+    w = getattr(norm_mod, "weight", None)
+    if w is None or not w.is_cuda or int(w.numel()) != 64 or w.dtype not in (torch.float32, torch.bfloat16):
+        return None
+    from .sm120_fp8_attn import can_use_mola_cuda_glue_device, parse_mola_cuda_glue_env
+
+    mode, req_cuda_glue = parse_mola_cuda_glue_env()
+    ok_dev, dev_reason = can_use_mola_cuda_glue_device(x.device)
+    if not ok_dev:
+        if mode != "0" and req_cuda_glue:
+            _record_cuda_glue_fallback(f"rmsnorm64:{dev_reason}", require_cuda_glue=True)
+        return None
+    eps = float(getattr(norm_mod, "eps", 1e-6))
+    try:
+        return _UMoLTRMSNorm64Func.apply(x, w, eps, w)
+    except Exception as exc:
+        _record_cuda_glue_fallback(
+            f"rmsnorm64_error:{type(exc).__name__}:{exc}",
+            require_cuda_glue=req_cuda_glue,
+        )
+        return None
+
+
 def umolt_pack_kv_qknorm(
     kv_bshd: torch.Tensor,
     k_rope: torch.Tensor,
@@ -1370,7 +1590,7 @@ def umolt_pack_kv_qknorm(
     v_head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Fused NoPE [k_nope, k_rope] + QK-RMSNorm + contiguous V split (returns None if ineligible)."""
-    if not (_HAS_TRITON and kv_bshd.is_cuda and k_rope.is_cuda):
+    if not (kv_bshd.is_cuda and k_rope.is_cuda):
         return None
     if kv_bshd.dtype not in (torch.bfloat16, torch.float16) or k_rope.dtype != kv_bshd.dtype:
         return None
@@ -1378,6 +1598,12 @@ def umolt_pack_kv_qknorm(
         return None
     if kv_bshd.ndim != 4 or k_rope.ndim != 4 or int(kv_bshd.shape[-1]) != 112:
         return None
+    if not _HAS_TRITON:
+        from .sm120_fp8_attn import can_use_mola_cuda_glue_device
+
+        ok_dev, _ = can_use_mola_cuda_glue_device(kv_bshd.device)
+        if not (ok_dev and kv_bshd.dtype == torch.bfloat16):
+            return None
     kw = None
     eps = 1e-6
     if k_norm_mod is not None:
@@ -1581,8 +1807,12 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
         recompute_prefix: bool,
         k_norm_eps: float,
         qk_nope_head_dim: int,
-    ) -> torch.Tensor:
+        do_handoff: list[Any] | None = None,
+        return_depth_passthrough: bool = False,
+    ):
         q = q.contiguous()
+        k_seq_orig = k_seq
+        v_seq_orig = v_seq
         k_seq = k_seq.contiguous()
         v_seq = v_seq.contiguous()
 
@@ -1591,6 +1821,13 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
         has_stack = (not has_direct) and depth_k_stack is not None and depth_v_stack is not None and int(depth_k_stack.shape[2]) > 0
         has_depth = has_direct or has_stack
 
+        d_ks_orig = [dk0, dk1, dk2, dk3]
+        d_vs_orig = [dv0, dv1, dv2, dv3]
+        own_is_seq = bool(
+            has_direct
+            and d_ks_orig[direct_slots - 1] is k_seq_orig
+            and d_vs_orig[direct_slots - 1] is v_seq_orig
+        )
         d_ks = [dk0, dk1, dk2, dk3]
         d_vs = [dv0, dv1, dv2, dv3]
         if has_direct:
@@ -1721,33 +1958,74 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
             _MOLA_STATS["triton_landmark_hits"] += 1
 
         if has_direct:
-            out = torch.empty_like(q)
-            joint_lse_log2 = torch.empty_like(seq_lse_log2)
             k0 = d_ks[0]
             assert k0 is not None
-            grid, sizes, strides, meta = _depth_merge_direct_launch_cfg(q, k0, seq_lse_log2, scale)
-            _mola_depth_merge_direct_fwd_kernel[grid](
-                q,
-                seq_out,
-                seq_lse_log2,
-                d_ks[0], d_vs[0],
-                d_ks[1] if direct_slots >= 2 else k0, d_vs[1] if direct_slots >= 2 else k0,
-                d_ks[2] if direct_slots >= 3 else k0, d_vs[2] if direct_slots >= 3 else k0,
-                d_ks[3] if direct_slots >= 4 else k0, d_vs[3] if direct_slots >= 4 else k0,
-                out,
-                joint_lse_log2,
-                *sizes,
-                *strides[:3],
-                seq_out.stride(0),
-                seq_out.stride(1),
-                seq_out.stride(2),
-                *strides[3:],
-                NUM_SLOTS=direct_slots,
-                LSE_IS_LOG2=True,
-                **meta,
+            from .sm120_fp8_attn import (
+                can_use_mola_cuda_glue_device,
+                load_mla_sm120_ext,
+                parse_mola_cuda_glue_env,
             )
-            _MOLA_STATS["depth_merge_triton_hits"] += 1
-            _MOLA_STATS["depth_merge_direct_hits"] += 1
+
+            glue_mode, req_cuda_glue = parse_mola_cuda_glue_env()
+            ok_dev, dev_reason = can_use_mola_cuda_glue_device(q.device)
+            can_cuda_dm = bool(
+                ok_dev
+                and q.dtype == torch.bfloat16
+                and D == 64
+                and int(k0.shape[2]) == H
+                and seq_out.is_contiguous()
+                and seq_lse_log2.is_contiguous()
+            )
+            used_cuda_dm = False
+            if can_cuda_dm:
+                try:
+                    ext = load_mla_sm120_ext()
+                    out, joint_lse_log2 = ext.mola_depth_merge_direct_fwd(
+                        q,
+                        seq_out,
+                        seq_lse_log2,
+                        [d_ks[i] for i in range(direct_slots)],
+                        [d_vs[i] for i in range(direct_slots)],
+                        float(scale),
+                        True,
+                    )
+                    _MOLA_STATS["depth_merge_cuda_hits"] += 1
+                    _MOLA_STATS["depth_merge_direct_hits"] += 1
+                    used_cuda_dm = True
+                except Exception as exc:
+                    _record_cuda_glue_fallback(
+                        f"depth_merge_fwd_error:{type(exc).__name__}:{exc}",
+                        require_cuda_glue=req_cuda_glue,
+                    )
+            elif glue_mode != "0" and req_cuda_glue and q.dtype == torch.bfloat16 and D == 64 and int(k0.shape[2]) == H:
+                _record_cuda_glue_fallback(f"depth_merge_fwd:{dev_reason}", require_cuda_glue=True)
+
+            if not used_cuda_dm:
+                out = torch.empty_like(q)
+                joint_lse_log2 = torch.empty_like(seq_lse_log2)
+                grid, sizes, strides, meta = _depth_merge_direct_launch_cfg(q, k0, seq_lse_log2, scale)
+                _mola_depth_merge_direct_fwd_kernel[grid](
+                    q,
+                    seq_out,
+                    seq_lse_log2,
+                    d_ks[0], d_vs[0],
+                    d_ks[1] if direct_slots >= 2 else k0, d_vs[1] if direct_slots >= 2 else k0,
+                    d_ks[2] if direct_slots >= 3 else k0, d_vs[2] if direct_slots >= 3 else k0,
+                    d_ks[3] if direct_slots >= 4 else k0, d_vs[3] if direct_slots >= 4 else k0,
+                    out,
+                    joint_lse_log2,
+                    *sizes,
+                    *strides[:3],
+                    seq_out.stride(0),
+                    seq_out.stride(1),
+                    seq_out.stride(2),
+                    *strides[3:],
+                    NUM_SLOTS=direct_slots,
+                    LSE_IS_LOG2=True,
+                    **meta,
+                )
+                _MOLA_STATS["depth_merge_triton_hits"] += 1
+                _MOLA_STATS["depth_merge_direct_hits"] += 1
         elif has_stack:
             assert depth_k_stack is not None and depth_v_stack is not None
             out = torch.empty_like(q)
@@ -1810,6 +2088,7 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
             out,
             joint_lse_log2,
         )
+        emit_pt = bool(return_depth_passthrough and has_direct)
         ctx.meta = (
             bool(strict_causal),
             int(direct_slots),
@@ -1820,11 +2099,23 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
             float(scale),
             float(k_norm_eps),
             int(qk_nope_head_dim),
+            bool(own_is_seq),
+            bool(emit_pt),
         )
+        ctx.do_handoff = do_handoff
+        if emit_pt:
+            pt_views: list[torch.Tensor] = [out]
+            for idx in range(direct_slots):
+                sk = d_ks[idx]
+                sv = d_vs[idx]
+                assert sk is not None and sv is not None
+                pt_views.append(sk.view_as(sk))
+                pt_views.append(sv.view_as(sv))
+            return tuple(pt_views)
         return out
 
     @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
+    def backward(ctx, *grad_outputs: torch.Tensor | None):
         (
             q,
             k_seq,
@@ -1856,10 +2147,35 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
             scale,
             k_norm_eps,
             qk_nope_head_dim,
+            own_is_seq,
+            emit_pt,
         ) = ctx.meta
-        grad_out = grad_out.contiguous()
+        grad_out_in = grad_outputs[0]
+        assert grad_out_in is not None
+        grad_out = grad_out_in.contiguous()
+        pt_k_grads: list[torch.Tensor | None] = [None, None, None, None]
+        pt_v_grads: list[torch.Tensor | None] = [None, None, None, None]
+        if emit_pt and direct_slots > 0:
+            for idx in range(direct_slots):
+                gk = grad_outputs[1 + 2 * idx] if (1 + 2 * idx) < len(grad_outputs) else None
+                gv = grad_outputs[2 + 2 * idx] if (2 + 2 * idx) < len(grad_outputs) else None
+                pt_k_grads[idx] = gk.contiguous() if gk is not None else None
+                pt_v_grads[idx] = gv.contiguous() if gv is not None else None
+
         B, T, H, D = q.shape
         BLK = 64
+
+        do_fp8_in: torch.Tensor | None = None
+        scale_do_in: torch.Tensor | None = None
+        delta_bf16_in: torch.Tensor | None = None
+        delta_fp8_in: torch.Tensor | None = None
+        handoff = getattr(ctx, "do_handoff", None)
+        if handoff is not None and len(handoff) >= 2 and handoff[1] is not None:
+            payload = handoff[1]
+            handoff[1] = None
+            if payload[0] == grad_out.data_ptr():
+                _, do_fp8_in, scale_do_in, delta_bf16_in, delta_fp8_in = payload
+                _MOLA_STATS["bwd_do_handoff_hits"] += 1
 
         if has_remote and do_recompute_prefix:
             assert prefix_c is not None and prefix_r is not None and w_kv_b is not None
@@ -1886,6 +2202,7 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
 
         sm120_cfg = parse_mla_sm120_fp8_attn_env()
         used_sm120_bwd = False
+        delta_for_depth: torch.Tensor | None = delta_bf16_in
         if sm120_cfg.bwd_enabled:
             ok_fp8, reason_fp8 = can_use_mola_sm120_fp8_bwd(
                 q,
@@ -1902,7 +2219,7 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
             )
             if ok_fp8:
                 try:
-                    dq_seq, dk_seq, dv_seq = run_mola_landmark_bwd_sm120_fp8(
+                    dq_seq, dk_seq, dv_seq, delta_from_pack = run_mola_landmark_bwd_sm120_fp8(
                         q,
                         k_seq,
                         v_seq,
@@ -1913,11 +2230,17 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
                         prefix_v,
                         routes,
                         active_mask=eff_mask,
+                        do_fp8_in=do_fp8_in,
+                        scale_do_in=scale_do_in,
+                        delta_bf16_in=delta_bf16_in,
+                        delta_fp8_in=delta_fp8_in,
+                        return_delta=True,
                         scale=float(scale),
                         has_remote=has_remote,
                         strict_causal=bool(strict_causal),
                         cfg=sm120_cfg,
                     )
+                    delta_for_depth = delta_from_pack
                     used_sm120_bwd = True
                 except Exception as exc:
                     record_mla_sm120_fp8_attn_fallback(
@@ -1930,10 +2253,14 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
         if not used_sm120_bwd:
             from .config import _resolve_dkdv_default_cfg, _resolve_dkdv_hoist_dp
 
-            delta = torch.empty((B, H, T), device=q.device, dtype=torch.float32)
-            _mola_delta_bshd_kernel[(triton.cdiv(T, 32), B * H)](
-                out, grad_out, delta, T, H=H, D=D, BLOCK_T=32, num_warps=4
-            )
+            if delta_bf16_in is not None and tuple(delta_bf16_in.shape) in ((B, H, T), (B * H, T)):
+                delta = delta_bf16_in.reshape(B, H, T)
+            else:
+                delta = torch.empty((B, H, T), device=q.device, dtype=torch.float32)
+                _mola_delta_bshd_kernel[(triton.cdiv(T, 32), B * H)](
+                    out, grad_out, delta, T, H=H, D=D, BLOCK_T=32, num_warps=4
+                )
+            delta_for_depth = delta
             k_bhtd = torch.empty((B, H, T, D), device=q.device, dtype=q.dtype)
             _mola_pack_k_bhtd_kernel[(triton.cdiv(T, 32), B * H)](
                 k_seq, k_bhtd, T, H=H, D=D, BLOCK_T=32, num_warps=4
@@ -1993,7 +2320,7 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
                 num_warps=dkdv_warps,
                 num_stages=dkdv_stages,
             )
-            del k_bhtd, delta
+            del k_bhtd
 
         # Release expanded remote prefix immediately before depth merge backward!
         prefix_k = None
@@ -2006,48 +2333,133 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
 
         if direct_slots > 0:
             assert dk0 is not None and dv0 is not None
-            dq_total = torch.empty_like(q)
             slot_ks = [dk0, dk1, dk2, dk3]
             slot_vs = [dv0, dv1, dv2, dv3]
-            out_ks: list[torch.Tensor] = []
-            out_vs: list[torch.Tensor] = []
-            for idx in range(direct_slots):
-                sk = slot_ks[idx]
-                sv = slot_vs[idx]
-                assert sk is not None and sv is not None
-                out_ks.append(torch.empty_like(sk))
-                out_vs.append(torch.empty_like(sv))
-            grid, sizes, strides, meta = _depth_merge_direct_launch_cfg(q, dk0, joint_lse_log2, scale)
-            _mola_depth_merge_direct_bwd_kernel[grid](
-                q,
-                dk0, dv0,
-                dk1 if direct_slots >= 2 else dk0, dv1 if direct_slots >= 2 else dv0,
-                dk2 if direct_slots >= 3 else dk0, dv2 if direct_slots >= 3 else dv0,
-                dk3 if direct_slots >= 4 else dk0, dv3 if direct_slots >= 4 else dv0,
-                out,
-                grad_out,
-                joint_lse_log2,
-                dq_seq,
-                dq_total,
-                out_ks[0], out_vs[0],
-                out_ks[1] if direct_slots >= 2 else out_ks[0], out_vs[1] if direct_slots >= 2 else out_vs[0],
-                out_ks[2] if direct_slots >= 3 else out_ks[0], out_vs[2] if direct_slots >= 3 else out_vs[0],
-                out_ks[3] if direct_slots >= 4 else out_ks[0], out_vs[3] if direct_slots >= 4 else out_vs[0],
-                *sizes,
-                *strides,
-                dq_seq.stride(0),
-                dq_seq.stride(1),
-                dq_seq.stride(2),
-                NUM_SLOTS=direct_slots,
-                LSE_IS_LOG2=True,
-                **meta,
+            from .sm120_fp8_attn import (
+                can_use_mola_cuda_glue_device,
+                load_mla_sm120_ext,
+                parse_mola_cuda_glue_env,
             )
-            for idx in range(direct_slots):
-                if ctx.needs_input_grad[3 + 2 * idx]:
-                    g_dks[idx] = out_ks[idx]
-                if ctx.needs_input_grad[4 + 2 * idx]:
-                    g_dvs[idx] = out_vs[idx]
-            dq_ret = dq_total
+
+            glue_mode, req_cuda_glue = parse_mola_cuda_glue_env()
+            ok_dev, dev_reason = can_use_mola_cuda_glue_device(q.device)
+            can_cuda_dm = bool(
+                ok_dev
+                and q.dtype == torch.bfloat16
+                and D == 64
+                and int(dk0.shape[2]) == H
+                and dq_seq.is_contiguous()
+                and joint_lse_log2.is_contiguous()
+            )
+            used_cuda_dm = False
+            if can_cuda_dm:
+                try:
+                    ext = load_mla_sm120_ext()
+                    fold_own = bool(
+                        own_is_seq
+                        and ctx.needs_input_grad[1]
+                        and ctx.needs_input_grad[2]
+                        and dk_seq.is_contiguous()
+                        and dv_seq.is_contiguous()
+                    )
+                    need_dk_list = [
+                        (False if (fold_own and i == direct_slots - 1) else bool(ctx.needs_input_grad[3 + 2 * i]))
+                        for i in range(direct_slots)
+                    ]
+                    need_dv_list = [
+                        (False if (fold_own and i == direct_slots - 1) else bool(ctx.needs_input_grad[4 + 2 * i]))
+                        for i in range(direct_slots)
+                    ]
+                    dk_acc_list = [pt_k_grads[i] for i in range(direct_slots)]
+                    dv_acc_list = [pt_v_grads[i] for i in range(direct_slots)]
+                    delta_arg = (
+                        delta_for_depth.contiguous()
+                        if (delta_for_depth is not None and delta_for_depth.dtype == torch.float32)
+                        else None
+                    )
+                    dq_ret, ret_dks, ret_dvs = ext.mola_depth_merge_direct_bwd(
+                        q,
+                        [slot_ks[i] for i in range(direct_slots)],
+                        [slot_vs[i] for i in range(direct_slots)],
+                        None if delta_arg is not None else out,
+                        grad_out,
+                        joint_lse_log2,
+                        delta_arg,
+                        dq_seq,
+                        dk_acc_list,
+                        dv_acc_list,
+                        need_dk_list,
+                        need_dv_list,
+                        dk_seq if fold_own else None,
+                        dv_seq if fold_own else None,
+                        True,
+                        float(scale),
+                        True,
+                    )
+                    for idx in range(direct_slots):
+                        g_dks[idx] = ret_dks[idx]
+                        g_dvs[idx] = ret_dvs[idx]
+                    _MOLA_STATS["depth_merge_bwd_cuda_hits"] += 1
+                    if any(x is not None for x in dk_acc_list) or any(x is not None for x in dv_acc_list):
+                        _MOLA_STATS["depth_merge_passthrough_hits"] += 1
+                    if fold_own:
+                        _MOLA_STATS["depth_merge_own_seq_merge_hits"] += 1
+                    used_cuda_dm = True
+                except Exception as exc:
+                    _record_cuda_glue_fallback(
+                        f"depth_merge_bwd_error:{type(exc).__name__}:{exc}",
+                        require_cuda_glue=req_cuda_glue,
+                    )
+            elif glue_mode != "0" and req_cuda_glue and q.dtype == torch.bfloat16 and D == 64 and int(dk0.shape[2]) == H:
+                _record_cuda_glue_fallback(f"depth_merge_bwd:{dev_reason}", require_cuda_glue=True)
+
+            if not used_cuda_dm:
+                dq_total = torch.empty_like(q)
+                out_ks: list[torch.Tensor] = []
+                out_vs: list[torch.Tensor] = []
+                for idx in range(direct_slots):
+                    sk = slot_ks[idx]
+                    sv = slot_vs[idx]
+                    assert sk is not None and sv is not None
+                    out_ks.append(torch.empty_like(sk))
+                    out_vs.append(torch.empty_like(sv))
+                grid, sizes, strides, meta = _depth_merge_direct_launch_cfg(q, dk0, joint_lse_log2, scale)
+                _mola_depth_merge_direct_bwd_kernel[grid](
+                    q,
+                    dk0, dv0,
+                    dk1 if direct_slots >= 2 else dk0, dv1 if direct_slots >= 2 else dv0,
+                    dk2 if direct_slots >= 3 else dk0, dv2 if direct_slots >= 3 else dv0,
+                    dk3 if direct_slots >= 4 else dk0, dv3 if direct_slots >= 4 else dv0,
+                    out,
+                    grad_out,
+                    joint_lse_log2,
+                    dq_seq,
+                    dq_total,
+                    out_ks[0], out_vs[0],
+                    out_ks[1] if direct_slots >= 2 else out_ks[0], out_vs[1] if direct_slots >= 2 else out_vs[0],
+                    out_ks[2] if direct_slots >= 3 else out_ks[0], out_vs[2] if direct_slots >= 3 else out_vs[0],
+                    out_ks[3] if direct_slots >= 4 else out_ks[0], out_vs[3] if direct_slots >= 4 else out_vs[0],
+                    *sizes,
+                    *strides,
+                    dq_seq.stride(0),
+                    dq_seq.stride(1),
+                    dq_seq.stride(2),
+                    NUM_SLOTS=direct_slots,
+                    LSE_IS_LOG2=True,
+                    **meta,
+                )
+                for idx in range(direct_slots):
+                    if ctx.needs_input_grad[3 + 2 * idx]:
+                        gk_i = out_ks[idx]
+                        if pt_k_grads[idx] is not None:
+                            gk_i = gk_i + pt_k_grads[idx]
+                        g_dks[idx] = gk_i
+                    if ctx.needs_input_grad[4 + 2 * idx]:
+                        gv_i = out_vs[idx]
+                        if pt_v_grads[idx] is not None:
+                            gv_i = gv_i + pt_v_grads[idx]
+                        g_dvs[idx] = gv_i
+                dq_ret = dq_total
         elif has_stack:
             assert depth_k_stack is not None and depth_v_stack is not None
             dq_total = torch.empty_like(q)
@@ -2088,7 +2500,7 @@ class _MoLALandmarkAttentionFunc(torch.autograd.Function):
             g_stack_k,
             g_stack_v,
             None, None, None, None, None, None, None, None,
-            None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None,
         )
 
 
@@ -2234,11 +2646,18 @@ def mola_attention(
     top_m: int = 0,
     scale: float | None = None,
     query_start: int | None = None,
-) -> torch.Tensor:
+    do_handoff: list[Any] | None = None,
+    return_depth_passthrough: bool = False,
+) -> Any:
     """Unified fail-closed dispatcher for U-MoLT MoLA & Decoder cross-attention."""
     backend, require_triton = _resolve_mola_backend()
     D = int(q.shape[-1])
     sc = (float(D) ** -0.5) if scale is None else float(scale)
+
+    def _wrap_pt(out_t: torch.Tensor) -> Any:
+        if return_depth_passthrough:
+            return out_t, [(slot[0], slot[1]) for slot in depth_kv]
+        return out_t
 
     if backend != "eager":
         if landmark_enabled and query_start is None:
@@ -2280,7 +2699,8 @@ def mola_attention(
                     pc = pr = w_kv_b = amask = knw = None
                     kneps = 1e-6
                     dnope = 48
-                return _MoLALandmarkAttentionFunc.apply(
+                want_pt = bool(return_depth_passthrough and num_direct > 0)
+                res = _MoLALandmarkAttentionFunc.apply(
                     q,
                     k_seq,
                     v_seq,
@@ -2305,7 +2725,14 @@ def mola_attention(
                     bool(recompute_prefix),
                     float(kneps),
                     int(dnope),
+                    do_handoff,
+                    want_pt,
                 )
+                if want_pt:
+                    out_t = res[0]
+                    pt_slots = [(res[1 + 2 * i], res[2 + 2 * i]) for i in range(num_direct)]
+                    return out_t, pt_slots
+                return _wrap_pt(res)
             _record_mola_fallback(f"landmark_triton:{reason}", require_triton=require_triton)
         elif not landmark_enabled and query_start is None and prefix_k is None and prefix_compressed is None:
             if depth_kv:
@@ -2313,17 +2740,19 @@ def mola_attention(
                 if ok:
                     depth_k = torch.stack([slot[0] for slot in depth_kv], dim=2)
                     depth_v = torch.stack([slot[1] for slot in depth_kv], dim=2)
-                    return _run_flash_mola(q, k_seq, v_seq, depth_k, depth_v, strict=bool(strict), scale=sc)
+                    return _wrap_pt(_run_flash_mola(q, k_seq, v_seq, depth_k, depth_v, strict=bool(strict), scale=sc))
                 _record_mola_fallback(f"flash_mola:{reason}", require_triton=require_triton)
             elif not strict:
                 # Decoder cross-attention without Landmark: PyTorch Flash/SDPA directly.
-                return F.scaled_dot_product_attention(
-                    q.transpose(1, 2),
-                    k_seq.transpose(1, 2),
-                    v_seq.transpose(1, 2),
-                    is_causal=True,
-                    scale=sc,
-                ).transpose(1, 2)
+                return _wrap_pt(
+                    F.scaled_dot_product_attention(
+                        q.transpose(1, 2),
+                        k_seq.transpose(1, 2),
+                        v_seq.transpose(1, 2),
+                        is_causal=True,
+                        scale=sc,
+                    ).transpose(1, 2)
+                )
         elif require_triton:
             _record_mola_fallback("unsupported_query_start_or_prefix_for_triton", require_triton=True)
 
@@ -2350,25 +2779,29 @@ def mola_attention(
         k_full = torch.cat((pk_bshd, k_seq), dim=1)
         v_full = torch.cat((pv_bshd, v_seq), dim=1)
         eff_q_start = int(pk_bshd.shape[1]) if query_start is None else int(query_start)
-        return mola_joint_attention_eager(
+        return _wrap_pt(
+            mola_joint_attention_eager(
+                q,
+                k_full,
+                v_full,
+                depth_kv=depth_kv,
+                strict=bool(strict),
+                landmark_enabled=bool(landmark_enabled),
+                landmark_block_size=int(landmark_block_size),
+                scale=sc,
+                query_start=eff_q_start,
+            )
+        )
+    return _wrap_pt(
+        mola_joint_attention_eager(
             q,
-            k_full,
-            v_full,
+            k_seq,
+            v_seq,
             depth_kv=depth_kv,
             strict=bool(strict),
             landmark_enabled=bool(landmark_enabled),
             landmark_block_size=int(landmark_block_size),
             scale=sc,
-            query_start=eff_q_start,
+            query_start=query_start,
         )
-    return mola_joint_attention_eager(
-        q,
-        k_seq,
-        v_seq,
-        depth_kv=depth_kv,
-        strict=bool(strict),
-        landmark_enabled=bool(landmark_enabled),
-        landmark_block_size=int(landmark_block_size),
-        scale=sc,
-        query_start=query_start,
     )

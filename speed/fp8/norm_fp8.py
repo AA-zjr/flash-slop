@@ -118,6 +118,104 @@ if TRITON_AVAILABLE:
         if amax_i32 > tl.load(amax_i32_ptr, cache_modifier=".cg"):
             tl.atomic_max(amax_i32_ptr, amax_i32)
 
+    @triton.jit(do_not_specialize=["n_rows", "x_row_stride"])
+    def _strided_rmsnorm_fp8_fwd_kernel(
+        x_ptr,
+        ln_w_ptr,
+        scale_ptr,
+        amax_i32_ptr,
+        y_bf16_ptr,
+        y_e4m3_ptr,
+        rstd_ptr,
+        n_rows,
+        x_row_stride,
+        n_cols: tl.constexpr,
+        eps: tl.constexpr,
+        GROUP_M: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        SAVE_BF16: tl.constexpr,
+        SAVE_RSTD: tl.constexpr,
+    ):
+        """Zero-copy strided-input RMSNorm -> optional BF16 + optional rstd + Delayed-FP8 E4M3."""
+        pid = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_C)
+        mask = offs < n_cols
+        w = tl.load(ln_w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        scale = tl.load(scale_ptr).to(tl.float32)
+        cta_amax = 0.0
+
+        row_begin = pid * GROUP_M
+        for r in range(0, GROUP_M):
+            row = row_begin + r
+            if row < n_rows:
+                x_base = row * x_row_stride
+                out_base = row * n_cols
+                xf = tl.load(x_ptr + x_base + offs, mask=mask, other=0.0).to(tl.float32)
+                rstd = 1.0 / tl.sqrt(tl.sum(xf * xf, axis=0) / n_cols + eps)
+                if SAVE_RSTD:
+                    tl.store(rstd_ptr + row, rstd)
+
+                y_bf16 = (xf * rstd * w).to(y_bf16_ptr.dtype.element_ty)
+                if SAVE_BF16:
+                    tl.store(y_bf16_ptr + out_base + offs, y_bf16, mask=mask)
+                y_b = y_bf16.to(tl.float32)
+
+                row_amax = tl.max(tl.where(mask, tl.abs(y_b), 0.0), axis=0)
+                cta_amax = tl.maximum(cta_amax, row_amax)
+
+                yq_u32 = tl.inline_asm_elementwise(
+                    asm="{ .reg .b16 tmp; cvt.rn.satfinite.e4m3x2.f32 tmp, $1, $1; cvt.u32.u16 $0, tmp; }",
+                    constraints="=r,f",
+                    args=[y_b * scale],
+                    dtype=tl.int32,
+                    is_pure=True,
+                    pack=1,
+                )
+                tl.store(y_e4m3_ptr + out_base + offs, yq_u32.to(tl.uint8), mask=mask)
+
+        amax_i32 = cta_amax.to(tl.int32, bitcast=True)
+        if amax_i32 > tl.load(amax_i32_ptr, cache_modifier=".cg"):
+            tl.atomic_max(amax_i32_ptr, amax_i32)
+
+    @triton.jit(do_not_specialize=["n_rows", "x_row_stride"])
+    def _strided_rmsnorm_bwd_kernel(
+        dx_norm_ptr,
+        x_ptr,
+        ln_w_ptr,
+        rstd_ptr,
+        dx_out_ptr,
+        dw_part_ptr,
+        n_rows,
+        x_row_stride,
+        n_cols: tl.constexpr,
+        GROUP_M: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Zero-copy strided-input RMSNorm backward -> contiguous dx_out and partial dw_part."""
+        pid = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_C)
+        mask = offs < n_cols
+        w = tl.load(ln_w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        dw_acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+
+        row_begin = pid * GROUP_M
+        for r in range(0, GROUP_M):
+            row = row_begin + r
+            if row < n_rows:
+                x_base = row * x_row_stride
+                out_base = row * n_cols
+                x = tl.load(x_ptr + x_base + offs, mask=mask, other=0.0).to(tl.float32)
+                g = tl.load(dx_norm_ptr + out_base + offs, mask=mask, other=0.0).to(tl.float32)
+                rstd = tl.load(rstd_ptr + row).to(tl.float32)
+
+                gw = g * w
+                c_dot = tl.sum(gw * x, axis=0) * (rstd * rstd / n_cols)
+                dx = rstd * (gw - x * c_dot)
+                tl.store(dx_out_ptr + out_base + offs, dx.to(dx_out_ptr.dtype.element_ty), mask=mask)
+                dw_acc += g * (x * rstd)
+
+        tl.store(dw_part_ptr + pid * n_cols + offs, dw_acc, mask=mask)
+
 
 def gdn2_frontend_rmsnorm_fp8_fwd(
     x2d: torch.Tensor,
@@ -140,11 +238,15 @@ def gdn2_frontend_rmsnorm_fp8_fwd(
     """
     if not (USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE):
         raise RuntimeError("gdn2_frontend_rmsnorm_fp8_fwd requires TE and Triton")
-    x_c = x2d.contiguous()
+    if x2d.ndim == 2 and int(x2d.stride(1)) == 1:
+        x_c = x2d
+    else:
+        x_c = x2d.contiguous()
     w_c = ln_w.contiguous()
     M, C = int(x_c.shape[0]), int(x_c.shape[1])
+    x_row_stride = int(x_c.stride(0))
     block_c = max(128, 1 << (C - 1).bit_length())
-    group_m = 8 if M >= 128 else 1
+    group_m = (16 if C <= 512 else 8) if M >= 128 else 1
     norm_warps = 8 if block_c >= 2048 else 4
 
     y_bf16 = (
@@ -160,23 +262,43 @@ def gdn2_frontend_rmsnorm_fp8_fwd(
     y_e4m3 = torch.empty((M, C), device=x_c.device, dtype=torch.float8_e4m3fn)
     scale_inv = torch.reciprocal(in_inp_q.scale)
 
-    _gdn2_frontend_rmsnorm_fp8_fwd_kernel[(triton.cdiv(M, group_m),)](
-        x_c,
-        w_c,
-        in_inp_q.scale,
-        in_inp_q.amax.view(torch.int32),
-        y_bf16,
-        y_e4m3.view(torch.uint8),
-        rstd,
-        M,
-        n_cols=C,
-        eps=float(eps),
-        GROUP_M=group_m,
-        BLOCK_C=block_c,
-        SAVE_BF16=bool(need_bf16),
-        SAVE_RSTD=bool(need_rstd),
-        num_warps=norm_warps,
-    )
+    if x_row_stride == C:
+        _gdn2_frontend_rmsnorm_fp8_fwd_kernel[(triton.cdiv(M, group_m),)](
+            x_c,
+            w_c,
+            in_inp_q.scale,
+            in_inp_q.amax.view(torch.int32),
+            y_bf16,
+            y_e4m3.view(torch.uint8),
+            rstd,
+            M,
+            n_cols=C,
+            eps=float(eps),
+            GROUP_M=group_m,
+            BLOCK_C=block_c,
+            SAVE_BF16=bool(need_bf16),
+            SAVE_RSTD=bool(need_rstd),
+            num_warps=norm_warps,
+        )
+    else:
+        _strided_rmsnorm_fp8_fwd_kernel[(triton.cdiv(M, group_m),)](
+            x_c,
+            w_c,
+            in_inp_q.scale,
+            in_inp_q.amax.view(torch.int32),
+            y_bf16,
+            y_e4m3.view(torch.uint8),
+            rstd,
+            M,
+            x_row_stride,
+            n_cols=C,
+            eps=float(eps),
+            GROUP_M=group_m,
+            BLOCK_C=block_c,
+            SAVE_BF16=bool(need_bf16),
+            SAVE_RSTD=bool(need_rstd),
+            num_warps=norm_warps,
+        )
     y_e4m3_col: torch.Tensor | None = None
     if need_colwise:
         y_e4m3_col = torch.empty((C, M), device=x_c.device, dtype=torch.float8_e4m3fn)
@@ -218,7 +340,10 @@ def gdn2_frontend_rmsnorm_bwd(
     if not TRITON_AVAILABLE:
         raise RuntimeError("gdn2_frontend_rmsnorm_bwd requires Triton")
     dy_c = dx_norm_2d.contiguous()
-    x_c = inp_2d.contiguous()
+    if inp_2d.ndim == 2 and int(inp_2d.stride(1)) == 1:
+        x_c = inp_2d
+    else:
+        x_c = inp_2d.contiguous()
     has_res = dx_residual is not None
     if has_res:
         if not requires_dgrad:
@@ -233,28 +358,47 @@ def gdn2_frontend_rmsnorm_bwd(
     w_c = ln_w_cast.contiguous()
     rstd_c = rstd.contiguous()
     M, C = int(x_c.shape[0]), int(x_c.shape[1])
-    group_m = 32
+    x_row_stride = int(x_c.stride(0))
+    group_m = 64 if (C <= 512 and x_row_stride != C and not has_res) else 32
     n_prog = triton.cdiv(M, group_m)
     block_c = max(128, 1 << (C - 1).bit_length())
     norm_warps = 8 if block_c >= 2048 else 4
 
     dx_2d = torch.empty((M, C), device=x_c.device, dtype=x_c.dtype)
     dw_part = torch.empty((n_prog, C), device=x_c.device, dtype=torch.float32)
-    _compressed_mlp_add_rmsnorm_bwd_kernel[(n_prog,)](
-        res_c,
-        dy_c,
-        x_c,
-        w_c,
-        rstd_c,
-        dx_2d,
-        dw_part,
-        M,
-        n_cols=C,
-        GROUP_M=group_m,
-        BLOCK_C=block_c,
-        HAS_DX_SUM=has_res,
-        num_warps=norm_warps,
-    )
+    if x_row_stride == C or has_res:
+        if x_row_stride != C:
+            x_c = x_c.contiguous()
+        _compressed_mlp_add_rmsnorm_bwd_kernel[(n_prog,)](
+            res_c,
+            dy_c,
+            x_c,
+            w_c,
+            rstd_c,
+            dx_2d,
+            dw_part,
+            M,
+            n_cols=C,
+            GROUP_M=group_m,
+            BLOCK_C=block_c,
+            HAS_DX_SUM=has_res,
+            num_warps=norm_warps,
+        )
+    else:
+        _strided_rmsnorm_bwd_kernel[(n_prog,)](
+            dy_c,
+            x_c,
+            w_c,
+            rstd_c,
+            dx_2d,
+            dw_part,
+            M,
+            x_row_stride,
+            n_cols=C,
+            GROUP_M=group_m,
+            BLOCK_C=block_c,
+            num_warps=norm_warps,
+        )
     if record_stats:
         _WAVE23_FP8_STATS["gdn2_frontend_fused_norm_bwd_hits"] += 1
         if has_res:
