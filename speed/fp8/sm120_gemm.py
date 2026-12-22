@@ -150,6 +150,9 @@ class Sm120Fp8GemmEnvConfig:
     tile_pref: str
     require: bool
     split_k_enabled: bool = True
+    fprop_mode: int | None = None
+    dgrad_mode: int | None = None
+    wgrad_mode: int | None = None
 
     @property
     def enabled(self) -> bool:
@@ -165,6 +168,23 @@ class Sm120Fp8GemmEnvConfig:
             return ("TN", "NN", "NT")
         return ()
 
+    def mode_for_layout(self, layout: str) -> int:
+        key = str(layout).strip().upper()
+        if key == "TN":
+            return self.mode if self.fprop_mode is None else int(self.fprop_mode)
+        if key == "NN":
+            return self.mode if self.dgrad_mode is None else int(self.dgrad_mode)
+        if key == "NT":
+            return self.mode if self.wgrad_mode is None else int(self.wgrad_mode)
+        return self.mode
+
+
+def _parse_optional_layout_mode_env(env_key: str, default_mode: int) -> int:
+    raw = os.environ.get(env_key, "auto").strip().lower()
+    if raw in ("", "auto"):
+        return int(default_mode)
+    return _resolve_mode(raw)
+
 
 def parse_sm120_fp8_gemm_env() -> Sm120Fp8GemmEnvConfig:
     """Parse canonical SM120 FP8 GEMM environment controls (fail-closed on invalid values)."""
@@ -175,6 +195,9 @@ def parse_sm120_fp8_gemm_env() -> Sm120Fp8GemmEnvConfig:
         )
     mode_raw = os.environ.get("SM120_FP8_GEMM_MODE", "p8_k256").strip().lower()
     mode = _resolve_mode(mode_raw)
+    fprop_mode = _parse_optional_layout_mode_env("SM120_FP8_FPROP_MODE", mode)
+    dgrad_mode = _parse_optional_layout_mode_env("SM120_FP8_DGRAD_MODE", mode)
+    wgrad_mode = _parse_optional_layout_mode_env("SM120_FP8_WGRAD_MODE", mode)
     tile_pref = os.environ.get("SM120_FP8_GEMM_TILE", "auto").strip().lower()
     if tile_pref != "auto":
         _resolve_tile(tile_pref)
@@ -195,6 +218,9 @@ def parse_sm120_fp8_gemm_env() -> Sm120Fp8GemmEnvConfig:
         tile_pref=tile_pref,
         require=(req_raw == "1"),
         split_k_enabled=(splitk_raw == "1"),
+        fprop_mode=fprop_mode,
+        dgrad_mode=dgrad_mode,
+        wgrad_mode=wgrad_mode,
     )
 
 
@@ -205,6 +231,16 @@ class Sm120Fp8MlpEpilogueEnvConfig:
     mode: int
     mode_name: str
     tile_pref: str
+    fprop_mode: int | None = None
+    dgrad_mode: int | None = None
+
+    def mode_for_layout(self, layout: str) -> int:
+        key = str(layout).strip().upper()
+        if key == "TN":
+            return self.mode if self.fprop_mode is None else int(self.fprop_mode)
+        if key == "NN":
+            return self.mode if self.dgrad_mode is None else int(self.dgrad_mode)
+        return self.mode
 
 
 def parse_sm120_fp8_mlp_epilogue_env() -> Sm120Fp8MlpEpilogueEnvConfig:
@@ -230,6 +266,8 @@ def parse_sm120_fp8_mlp_epilogue_env() -> Sm120Fp8MlpEpilogueEnvConfig:
         mode=gemm_cfg.mode,
         mode_name=gemm_cfg.mode_name,
         tile_pref=gemm_cfg.tile_pref,
+        fprop_mode=gemm_cfg.mode_for_layout("TN"),
+        dgrad_mode=gemm_cfg.mode_for_layout("NN"),
     )
 
 
@@ -240,6 +278,16 @@ class Sm120Fp8CeEnvConfig:
     mode: int
     mode_name: str
     tile_pref: str
+    dgrad_mode: int | None = None
+    wgrad_mode: int | None = None
+
+    def mode_for_layout(self, layout: str) -> int:
+        key = str(layout).strip().upper()
+        if key == "NN":
+            return self.mode if self.dgrad_mode is None else int(self.dgrad_mode)
+        if key == "NT":
+            return self.mode if self.wgrad_mode is None else int(self.wgrad_mode)
+        return self.mode
 
 
 def parse_sm120_fp8_ce_env() -> Sm120Fp8CeEnvConfig:
@@ -259,6 +307,8 @@ def parse_sm120_fp8_ce_env() -> Sm120Fp8CeEnvConfig:
         mode=gemm_cfg.mode,
         mode_name=gemm_cfg.mode_name,
         tile_pref=gemm_cfg.tile_pref,
+        dgrad_mode=gemm_cfg.mode_for_layout("NN"),
+        wgrad_mode=gemm_cfg.mode_for_layout("NT"),
     )
 
 
@@ -341,6 +391,120 @@ def select_sm120_fp8_split_k(
     return best
 
 
+# Lightweight runtime precision override controlled by DynamicFP8PrecisionController.
+# Kept as an in-memory dict so mode transitions are instant (no env mutation race) and
+# margin-settling guarantees fail-closed FP32 accumulation during margin 0 -> 5 transitions.
+_SM120_FP8_RUNTIME_PRECISION: dict[str, Any] = {
+    "active": False,
+    "level": 0,
+    "layout_modes": {},
+    "margin_settling": False,
+    "isolated_quantizer_ids": frozenset(),
+    "isolated_layouts": frozenset(("NN", "NT")),
+}
+
+
+def set_sm120_fp8_runtime_precision(
+    *,
+    active: bool = True,
+    level: int = 0,
+    fprop_mode: int | str | None = None,
+    dgrad_mode: int | str | None = None,
+    wgrad_mode: int | str | None = None,
+    margin_settling: bool = False,
+    isolated_quantizer_ids: Any = None,
+    isolated_layouts: tuple[str, ...] = ("NN", "NT"),
+) -> None:
+    """Install in-memory runtime precision overrides for SM120 FP8 GEMM dispatchers."""
+    layout_modes: dict[str, int] = {}
+    if fprop_mode is not None:
+        layout_modes["TN"] = _resolve_mode(fprop_mode)
+    if dgrad_mode is not None:
+        layout_modes["NN"] = _resolve_mode(dgrad_mode)
+    if wgrad_mode is not None:
+        layout_modes["NT"] = _resolve_mode(wgrad_mode)
+    iso_qids = (
+        frozenset(int(q) for q in isolated_quantizer_ids)
+        if isolated_quantizer_ids
+        else frozenset()
+    )
+    iso_layouts = frozenset(str(l).strip().upper() for l in isolated_layouts)
+    _SM120_FP8_RUNTIME_PRECISION["active"] = bool(active)
+    _SM120_FP8_RUNTIME_PRECISION["level"] = int(level)
+    _SM120_FP8_RUNTIME_PRECISION["layout_modes"] = layout_modes
+    _SM120_FP8_RUNTIME_PRECISION["margin_settling"] = bool(margin_settling)
+    _SM120_FP8_RUNTIME_PRECISION["isolated_quantizer_ids"] = iso_qids
+    _SM120_FP8_RUNTIME_PRECISION["isolated_layouts"] = iso_layouts
+
+
+def reset_sm120_fp8_runtime_precision() -> None:
+    """Clear all runtime precision overrides and layer isolations."""
+    _SM120_FP8_RUNTIME_PRECISION["active"] = False
+    _SM120_FP8_RUNTIME_PRECISION["level"] = 0
+    _SM120_FP8_RUNTIME_PRECISION["layout_modes"] = {}
+    _SM120_FP8_RUNTIME_PRECISION["margin_settling"] = False
+    _SM120_FP8_RUNTIME_PRECISION["isolated_quantizer_ids"] = frozenset()
+    _SM120_FP8_RUNTIME_PRECISION["isolated_layouts"] = frozenset(("NN", "NT"))
+
+
+def is_sm120_fp8_margin_settling() -> bool:
+    """Return True while TE DelayedScaling margin is settling back from 0 -> target."""
+    return bool(_SM120_FP8_RUNTIME_PRECISION["margin_settling"])
+
+
+def get_sm120_fp8_runtime_precision() -> dict[str, Any]:
+    """Return a snapshot of active SM120 FP8 runtime precision overrides."""
+    lm = _SM120_FP8_RUNTIME_PRECISION["layout_modes"]
+    return {
+        "active": bool(_SM120_FP8_RUNTIME_PRECISION["active"]),
+        "level": int(_SM120_FP8_RUNTIME_PRECISION["level"]),
+        "layout_modes": {k: MODE_NAMES[v] for k, v in lm.items()},
+        "margin_settling": bool(_SM120_FP8_RUNTIME_PRECISION["margin_settling"]),
+        "isolated_quantizer_count": len(_SM120_FP8_RUNTIME_PRECISION["isolated_quantizer_ids"]),
+    }
+
+
+def resolve_sm120_fp8_effective_mode(
+    layout: str,
+    *,
+    base_mode: int,
+    quantizer_ids: tuple[int, ...] = (),
+) -> tuple[int, str]:
+    """Resolve effective SM120 GEMM mode for a layout with fail-closed precision priority.
+
+    Priority (strictly safest / highest-precision wins):
+      1. ``margin_settling=True`` -> unconditionally ``MODE_F32_CTRL`` (prevents FP16 overflow
+         while TE DelayedScaling scales settle from margin=0 back to margin>=4/5).
+      2. Active per-layer quantizer isolation on backward layouts -> ``MODE_F32_CTRL``.
+      3. Active global dynamic level override for ``layout`` -> ``min(override_mode, base_mode)``
+         (recovery never downgrades a user-configured higher-precision base mode).
+      4. ``base_mode`` (from env config).
+    """
+    state = _SM120_FP8_RUNTIME_PRECISION
+    if state["margin_settling"]:
+        return MODE_F32_CTRL, "margin_settling"
+
+    key = str(layout).strip().upper()
+    eff = int(base_mode)
+    src = "base"
+
+    if state["active"]:
+        ov = state["layout_modes"].get(key)
+        if ov is not None and int(ov) < eff:
+            eff = int(ov)
+            src = "override"
+
+    iso_qids = state["isolated_quantizer_ids"]
+    if iso_qids and quantizer_ids and key in state["isolated_layouts"]:
+        for qid in quantizer_ids:
+            if qid in iso_qids:
+                if eff != MODE_F32_CTRL:
+                    return MODE_F32_CTRL, "layer_isolated"
+                return MODE_F32_CTRL, (src if src != "base" else "layer_isolated")
+
+    return eff, src
+
+
 # Lightweight runtime counters for fail-closed telemetry (per fail-closed-contract Rule 3).
 _SM120_FP8_GEMM_STATS: dict[str, Any] = {
     "fast_path_hits": 0,
@@ -354,11 +518,14 @@ _SM120_FP8_GEMM_STATS: dict[str, Any] = {
     "ce_fwd_hits": 0,
     "ce_dgrad_hits": 0,
     "ce_wgrad_hits": 0,
+    "f32_recovery_hits": 0,
+    "layer_isolated_f32_hits": 0,
     "bypass_hits": 0,
     "fallback_hits": 0,
     "last_fallback_reason": None,
     "bypass_reasons": {},
     "tile_hits": {},
+    "mode_hits": {},
 }
 
 
@@ -369,6 +536,8 @@ def record_sm120_fp8_gemm_hit(
     split_k: int = 1,
     e5m2: bool = False,
     tag: str | None = None,
+    mode: int | None = None,
+    recovery_src: str = "base",
 ) -> None:
     _SM120_FP8_GEMM_STATS["fast_path_hits"] += 1
     key = f"{layout.lower()}_hits"
@@ -380,6 +549,15 @@ def record_sm120_fp8_gemm_hit(
         _SM120_FP8_GEMM_STATS["e5m2_hits"] += 1
     if tag is not None and tag in _SM120_FP8_GEMM_STATS:
         _SM120_FP8_GEMM_STATS[tag] += 1
+    if mode is not None:
+        mname = MODE_NAMES.get(int(mode), str(mode))
+        mh = _SM120_FP8_GEMM_STATS["mode_hits"]
+        mh[mname] = int(mh.get(mname, 0)) + 1
+        if int(mode) == MODE_F32_CTRL:
+            if recovery_src == "layer_isolated":
+                _SM120_FP8_GEMM_STATS["layer_isolated_f32_hits"] += 1
+            elif recovery_src in ("override", "margin_settling"):
+                _SM120_FP8_GEMM_STATS["f32_recovery_hits"] += 1
     tname = TILE_NAMES.get(tile_id, str(tile_id))
     th = _SM120_FP8_GEMM_STATS["tile_hits"]
     th[tname] = int(th.get(tname, 0)) + 1
@@ -408,11 +586,14 @@ def reset_sm120_fp8_gemm_stats() -> None:
     _SM120_FP8_GEMM_STATS["ce_fwd_hits"] = 0
     _SM120_FP8_GEMM_STATS["ce_dgrad_hits"] = 0
     _SM120_FP8_GEMM_STATS["ce_wgrad_hits"] = 0
+    _SM120_FP8_GEMM_STATS["f32_recovery_hits"] = 0
+    _SM120_FP8_GEMM_STATS["layer_isolated_f32_hits"] = 0
     _SM120_FP8_GEMM_STATS["bypass_hits"] = 0
     _SM120_FP8_GEMM_STATS["fallback_hits"] = 0
     _SM120_FP8_GEMM_STATS["last_fallback_reason"] = None
     _SM120_FP8_GEMM_STATS["bypass_reasons"] = {}
     _SM120_FP8_GEMM_STATS["tile_hits"] = {}
+    _SM120_FP8_GEMM_STATS["mode_hits"] = {}
 
 
 def get_sm120_fp8_gemm_stats(reset: bool = False) -> dict[str, Any]:
@@ -429,11 +610,14 @@ def get_sm120_fp8_gemm_stats(reset: bool = False) -> dict[str, Any]:
         "ce_fwd_hits": int(_SM120_FP8_GEMM_STATS["ce_fwd_hits"]),
         "ce_dgrad_hits": int(_SM120_FP8_GEMM_STATS["ce_dgrad_hits"]),
         "ce_wgrad_hits": int(_SM120_FP8_GEMM_STATS["ce_wgrad_hits"]),
+        "f32_recovery_hits": int(_SM120_FP8_GEMM_STATS["f32_recovery_hits"]),
+        "layer_isolated_f32_hits": int(_SM120_FP8_GEMM_STATS["layer_isolated_f32_hits"]),
         "bypass_hits": int(_SM120_FP8_GEMM_STATS["bypass_hits"]),
         "fallback_hits": int(_SM120_FP8_GEMM_STATS["fallback_hits"]),
         "last_fallback_reason": _SM120_FP8_GEMM_STATS["last_fallback_reason"],
         "bypass_reasons": dict(_SM120_FP8_GEMM_STATS["bypass_reasons"]),
         "tile_hits": dict(_SM120_FP8_GEMM_STATS["tile_hits"]),
+        "mode_hits": dict(_SM120_FP8_GEMM_STATS["mode_hits"]),
     }
     if reset:
         reset_sm120_fp8_gemm_stats()
@@ -690,8 +874,11 @@ __all__ = [
     "fp8_sm120_mlp_fc2_dgrad_dsilu_quant",
     "get_fp8_sm120_lib_path",
     "get_sm120_fp8_gemm_stats",
+    "get_sm120_fp8_runtime_precision",
+    "is_sm120_fp8_margin_settling",
     "load_fp8_sm120_ext",
     "parse_sm120_fp8_ce_env",
+    "parse_sm120_fp8_ce_fwd_env",
     "parse_sm120_fp8_gemm_env",
     "parse_sm120_fp8_mlp_epilogue_env",
     "quantize_e4m3_per_tensor",
@@ -700,7 +887,10 @@ __all__ = [
     "record_sm120_fp8_gemm_hit",
     "required_fp8_margin_for_mode",
     "reset_sm120_fp8_gemm_stats",
+    "reset_sm120_fp8_runtime_precision",
+    "resolve_sm120_fp8_effective_mode",
     "select_sm120_fp8_split_k",
     "select_sm120_fp8_tile",
+    "set_sm120_fp8_runtime_precision",
     "strict_no_overflow_cap",
 ]

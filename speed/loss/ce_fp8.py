@@ -17,6 +17,7 @@ from speed.fp8.sm120_gemm import (
     parse_sm120_fp8_ce_env,
     parse_sm120_fp8_ce_fwd_env,
     record_sm120_fp8_gemm_hit,
+    resolve_sm120_fp8_effective_mode,
     select_sm120_fp8_tile,
 )
 from speed.fp8.te_compat import (
@@ -336,10 +337,13 @@ def _prepare_fp8_ce_workspace(
 
     if use_sm120_ce_fwd:
         assert sm120_fwd_cfg is not None
+        fwd_eff_mode, fwd_mode_src = resolve_sm120_fp8_effective_mode(
+            "TN", base_mode=sm120_fwd_cfg.mode
+        )
         fwd_max_val = (
             448.0
-            if sm120_fwd_cfg.mode == MODE_F32_CTRL
-            else (28.0 if sm120_fwd_cfg.mode == MODE_P2_K64 else SM120_CE_E4M3_MAX_VAL)
+            if fwd_eff_mode == MODE_F32_CTRL
+            else (28.0 if fwd_eff_mode == MODE_P2_K64 else SM120_CE_E4M3_MAX_VAL)
         )
         w_row = None
         w_row_scale_inv = None
@@ -380,6 +384,8 @@ def _prepare_fp8_ce_workspace(
             sm120_ce = {"bwd_enabled": False}
         sm120_ce["fwd_enabled"] = True
         sm120_ce["fwd_cfg"] = sm120_fwd_cfg
+        sm120_ce["fwd_eff_mode"] = fwd_eff_mode
+        sm120_ce["fwd_mode_src"] = fwd_mode_src
         sm120_ce["fwd_max_val"] = fwd_max_val
         sm120_ce["w_row"] = w_row
         sm120_ce["w_row_scale_inv"] = w_row_scale_inv
@@ -536,6 +542,8 @@ def _fp8_run_head_inline(
         if use_sm120_ce_fwd:
             assert sm120_ce is not None and hrow_c is not None and h_sc_inv is not None
             fwd_cfg = sm120_ce["fwd_cfg"]
+            fwd_eff_mode = int(sm120_ce.get("fwd_eff_mode", fwd_cfg.mode))
+            fwd_mode_src = str(sm120_ce.get("fwd_mode_src", "base"))
             w_row = sm120_ce["w_row"]
             w_row_sc_inv = sm120_ce["w_row_scale_inv"]
             logits_pad = logits_buf[:m_pad]
@@ -546,7 +554,7 @@ def _fp8_run_head_inline(
                 h_sc_inv,
                 w_row_sc_inv,
                 out=logits_pad,
-                mode=fwd_cfg.mode,
+                mode=fwd_eff_mode,
                 tile=tile_fwd,
                 out_dtype=torch.bfloat16,
                 accumulate=False,
@@ -555,7 +563,9 @@ def _fp8_run_head_inline(
             )
             logits_c = logits_pad[:m]
             _FUSED_CHUNKED_CE_STATS["sm120_fp8_fwd_hits"] += 1
-            record_sm120_fp8_gemm_hit("TN", tile_fwd, e5m2=False, tag="ce_fwd_hits")
+            record_sm120_fp8_gemm_hit(
+                "TN", tile_fwd, e5m2=False, tag="ce_fwd_hits", mode=fwd_eff_mode, recovery_src=fwd_mode_src
+            )
         elif fp8_fwd:
             logits_pad = logits_buf[:m_pad]
             w_fp8.update_usage(rowwise_usage=True)
@@ -610,6 +620,12 @@ def _fp8_run_head_inline(
             if use_sm120_ce:
                 assert sm120_ce is not None
                 sm_cfg = sm120_ce["cfg"]
+                ce_dg_mode, ce_dg_src = resolve_sm120_fp8_effective_mode(
+                    "NN", base_mode=sm_cfg.mode_for_layout("NN")
+                )
+                ce_wg_mode, ce_wg_src = resolve_sm120_fp8_effective_mode(
+                    "NT", base_mode=sm_cfg.mode_for_layout("NT")
+                )
                 if d_hidden is not None:
                     w_col = sm120_ce["w_col"]
                     w_sc_inv = sm120_ce["w_scale_inv"]
@@ -622,7 +638,7 @@ def _fp8_run_head_inline(
                             d_sc_inv,
                             w_sc_inv,
                             out=d_hidden[start:end],
-                            mode=sm_cfg.mode,
+                            mode=ce_dg_mode,
                             tile=tile_dg,
                             out_dtype=torch.bfloat16,
                             accumulate=False,
@@ -638,7 +654,7 @@ def _fp8_run_head_inline(
                             d_sc_inv,
                             w_sc_inv,
                             out=out_pad,
-                            mode=sm_cfg.mode,
+                            mode=ce_dg_mode,
                             tile=tile_dg,
                             out_dtype=torch.bfloat16,
                             accumulate=False,
@@ -647,7 +663,9 @@ def _fp8_run_head_inline(
                         )
                         d_hidden[start:end].copy_(out_pad[:m])
                     _FUSED_CHUNKED_CE_STATS["sm120_fp8_dgrad_hits"] += 1
-                    record_sm120_fp8_gemm_hit("NN", tile_dg, e5m2=True, tag="ce_dgrad_hits")
+                    record_sm120_fp8_gemm_hit(
+                        "NN", tile_dg, e5m2=True, tag="ce_dgrad_hits", mode=ce_dg_mode, recovery_src=ce_dg_src
+                    )
 
                 if d_weight is not None:
                     assert hcol_c is not None and h_sc_inv is not None
@@ -659,7 +677,7 @@ def _fp8_run_head_inline(
                         d_sc_inv,
                         h_sc_inv,
                         out=d_weight,
-                        mode=sm_cfg.mode,
+                        mode=ce_wg_mode,
                         tile=tile_wg,
                         out_dtype=torch.bfloat16,
                         accumulate=acc,
@@ -667,7 +685,9 @@ def _fp8_run_head_inline(
                         b_e5m2=False,
                     )
                     _FUSED_CHUNKED_CE_STATS["sm120_fp8_wgrad_hits"] += 1
-                    record_sm120_fp8_gemm_hit("NT", tile_wg, e5m2=True, tag="ce_wgrad_hits")
+                    record_sm120_fp8_gemm_hit(
+                        "NT", tile_wg, e5m2=True, tag="ce_wgrad_hits", mode=ce_wg_mode, recovery_src=ce_wg_src
+                    )
             else:
                 assert g_q is not None
                 d_fp8 = _wrap_fp8_ce_storage(

@@ -168,6 +168,7 @@ from speed.checkpoint import restore_rng_state
 from speed.common import nvtx_range
 from speed.data import load_tokenizer, open_train_stream
 from speed.fp8 import (
+    DynamicFP8PrecisionController,
     set_te_first_microbatch,
     set_te_is_first_fp8_module,
     te_fp8_autocast_context,
@@ -217,6 +218,7 @@ from speed.runtime.longtrain import (
 from speed.runtime.profiling import StepProfiler, StepTimingTracker
 from speed.runtime.step_ops import (
     clip_and_scale_gradients,
+    diagnose_nonfinite_model_state,
     log_longtrain_optimizer_step,
     log_step_interval,
     sample_memory_budget_light,
@@ -248,6 +250,7 @@ def save_checkpoint(
     checkpoint_config=None,
     *,
     dist_ctx: DistContext | None = None,
+    fp8_precision_recovery_state=None,
 ):
     """Save a training checkpoint with repo-level code hash and runtime state."""
     ds_state = gather_dataset_states(dataset, dist_ctx) if (dist_ctx is not None and dist_ctx.enabled) else None
@@ -261,6 +264,7 @@ def save_checkpoint(
             dataset_state=ds_state,
             checkpoint_config=checkpoint_config,
             repo_root=REPO_ROOT,
+            fp8_precision_recovery_state=fp8_precision_recovery_state,
         )
     if dist_ctx is not None and dist_ctx.enabled:
         dist_barrier(dist_ctx)
@@ -392,10 +396,15 @@ def main():
     dataset = stream.dataset
     dataloader = stream.dataloader
 
+    fp8_precision_ctrl = DynamicFP8PrecisionController(model)
     if resume_ckpt is not None:
+        fp8_precision_ctrl.load_state_dict(resume_ckpt.get("fp8_precision_recovery"))
         restore_rng_state(resume_ckpt.get("rng"))
         resume_ckpt = None
         gc.collect()
+    fp8_precision_ctrl.sync_for_step(step=start_step, max_steps=opts.max_steps)
+    if dist_ctx.is_main:
+        print(f"🛡️ SM120 FP8 Precision Recovery | {fp8_precision_ctrl.summary_str()}")
     dist_barrier(dist_ctx)
 
     previous_data_counters = dataset_counters(dataset) if (long_train and dist_ctx.is_main) else None
@@ -523,6 +532,7 @@ def main():
                 dataset=dataset,
                 checkpoint_config=checkpoint_config,
                 dist_ctx=dist_ctx,
+                fp8_precision_recovery_state=fp8_precision_ctrl.state_dict(),
             )
             if dist_ctx.is_main:
                 print(
@@ -1028,7 +1038,42 @@ def main():
                     optimizer=optimizer,
                     device=opts.device,
                     model=model,
+                    raise_on_nonfinite=(not fp8_precision_ctrl.can_rescue_nonfinite()),
                 )
+                if step_metrics.get("bad_state", False):
+                    rescued = fp8_precision_ctrl.handle_nonfinite_step(
+                        step=step + 1,
+                        train_loss=step_metrics["train_loss"],
+                        grad_norm=step_metrics["grad_norm"],
+                    )
+                    if not rescued:
+                        diag = diagnose_nonfinite_model_state(model)
+                        raise RuntimeError(
+                            "Non-finite training state before optimizer step: "
+                            f"loss={step_metrics['train_loss']!r} grad_norm={step_metrics['grad_norm']!r}. "
+                            f"Optimizer update was not applied. ({diag})"
+                        )
+                    if dist_ctx.is_main:
+                        diag = diagnose_nonfinite_model_state(model)
+                        print(
+                            f"⚠️ [FP8 Recovery] Non-finite step={step + 1} skipped optimizer.step() "
+                            f"and promoted -> {fp8_precision_ctrl.summary_str()} | {diag}"
+                        )
+                    optimizer.zero_grad(set_to_none=True)
+                    train_loss_accum = main_loss_accum = mtp_loss_accum = mtp_valid_tokens_accum = None
+                    valid_loss_tokens_accum = fim_valid_tokens_accum = normal_valid_tokens_accum = 0
+                    if long_train:
+                        chunk_main_loss_accum = [None] * logical_geometry.chunks
+                        chunk_mtp_loss_accum = [None] * logical_geometry.chunks
+                        chunk_valid_tokens_accum = [0] * logical_geometry.chunks
+                        chunk_fim_tokens_accum = [0] * logical_geometry.chunks
+                        chunk_normal_tokens_accum = [0] * logical_geometry.chunks
+                    if umolt_enabled:
+                        umolt_loop_loss_accum = [None] * umolt_num_loops
+                    profiler.on_microbatch_end()
+                    continue
+
+                underflow_report = fp8_precision_ctrl.sample_grad_underflow_metrics(step=step)
                 timing_t9 = timing.now()
                 timing.add("grad", timing_t9 - timing_t8)
 
@@ -1100,6 +1145,52 @@ def main():
                 loss_token_ratio = step_valid_loss_tokens / max(1, opts.tokens_per_step)
                 loss_tokens_since_log += step_valid_loss_tokens
                 ema_loss = train_loss if ema_loss is None else ema_beta * ema_loss + (1.0 - ema_beta) * train_loss
+
+                prec_event = fp8_precision_ctrl.on_step_end(
+                    step=step,
+                    max_steps=opts.max_steps,
+                    train_loss=train_loss,
+                    grad_norm=step_grad_norm,
+                    underflow_report=underflow_report,
+                )
+                if prec_event.get("transitioned") and dist_ctx.is_main:
+                    print(
+                        f"🛡️ [FP8 Recovery] step={step}/{opts.max_steps} "
+                        f"reason={prec_event.get('reason')} | {fp8_precision_ctrl.summary_str()}"
+                    )
+                if (
+                    fp8_precision_ctrl.enabled
+                    and fp8_precision_ctrl.cfg.probe_interval > 0
+                    and (step % fp8_precision_ctrl.cfg.probe_interval == 0)
+                    and not fp8_precision_ctrl.anneal_locked
+                ):
+                    def _shadow_probe_fwd_bwd():
+                        set_te_first_microbatch(True)
+                        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                            with te_fp8_autocast_context():
+                                h_p = model(X)
+                                loss_p = compute_lm_loss_eager(
+                                    model,
+                                    h_p,
+                                    Y,
+                                    loss_backend=config.loss_backend,
+                                    liger_flce_loss=liger_flce_loss,
+                                    ignore_index=-1,
+                                    sanity_max=config.loss_sanity_max,
+                                )
+                        loss_p.backward()
+
+                    probe_res = fp8_precision_ctrl.run_shadow_f32_probe(
+                        _shadow_probe_fwd_bwd,
+                        step=step,
+                    )
+                    if dist_ctx.is_main:
+                        print(
+                            f"🔬 [FP8 Shadow Probe] step={step}/{opts.max_steps} "
+                            f"cos={probe_res.global_cos_sim:.6f} rel_l2={probe_res.global_rel_l2:.4f} "
+                            f"worst={probe_res.worst_module}({probe_res.worst_cos_sim:.6f}) "
+                            f"action={probe_res.triggered_action or 'healthy'}"
+                        )
 
                 step_umolt_loop_losses: tuple[float, ...] | None = None
                 if umolt_enabled and any(v is not None for v in umolt_loop_loss_accum):
@@ -1195,6 +1286,7 @@ def main():
                         step_chunks=step_chunks,
                         interval_metrics=interval_metrics,
                         memory_report=memory_report,
+                        extra_metrics=fp8_precision_ctrl.swanlab_metrics(),
                         force=(step == opts.max_steps),
                     )
 
@@ -1204,6 +1296,7 @@ def main():
                         model, optimizer, step, opts.checkpoint_path,
                         dataset=dataset, checkpoint_config=checkpoint_config,
                         dist_ctx=dist_ctx,
+                        fp8_precision_recovery_state=fp8_precision_ctrl.state_dict(),
                     )
                     checkpointed_this_step = True
                     if just_logged and use_cuda:
@@ -1254,6 +1347,7 @@ def main():
                             model, optimizer, step, opts.checkpoint_path,
                             dataset=dataset, checkpoint_config=checkpoint_config,
                             dist_ctx=dist_ctx,
+                            fp8_precision_recovery_state=fp8_precision_ctrl.state_dict(),
                         )
                     stop_sig = get_stop_signal()
                     if dist_ctx.is_main:
@@ -1288,6 +1382,7 @@ def main():
                 model, optimizer, step, opts.final_checkpoint_path,
                 dataset=dataset, checkpoint_config=checkpoint_config,
                 dist_ctx=dist_ctx,
+                fp8_precision_recovery_state=fp8_precision_ctrl.state_dict(),
             )
         elif dist_ctx.is_main:
             print("Final checkpoint skipped by SAVE_FINAL_CHECKPOINT=0 (benchmark-only mode).")

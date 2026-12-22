@@ -43,9 +43,11 @@ from .sm120_gemm import (
     TILE_96x128_4W_TMA,
     fp8_sm120_mlp_fc1_silu_quant,
     fp8_sm120_mlp_fc2_dgrad_dsilu_quant,
+    is_sm120_fp8_margin_settling,
     parse_sm120_fp8_mlp_epilogue_env,
     record_sm120_fp8_gemm_hit,
     required_fp8_margin_for_mode,
+    resolve_sm120_fp8_effective_mode,
     select_sm120_fp8_tile,
 )
 from .te_compat import (
@@ -178,8 +180,15 @@ def _try_sm120_fc1_silu_quant(
         _record_sm120_mlp_epilogue_fallback(f"fc1_requires_sm120_got_sm{cc[0]}{cc[1]}", require=cfg.require)
         return False
 
-    if cfg.mode != MODE_F32_CTRL:
-        req_margin = required_fp8_margin_for_mode(cfg.mode)
+    eff_mode, mode_src = resolve_sm120_fp8_effective_mode(
+        "TN",
+        base_mode=cfg.mode_for_layout("TN"),
+    )
+    if eff_mode != MODE_F32_CTRL:
+        if is_sm120_fp8_margin_settling():
+            _record_sm120_mlp_epilogue_fallback("fc1_margin_settling_blocks_fp16acc", require=cfg.require)
+            return False
+        req_margin = required_fp8_margin_for_mode(eff_mode)
         is_delayed = bool(recipe is not None and callable(getattr(recipe, "delayed", None)) and recipe.delayed())
         obs_margin = int(getattr(recipe, "margin", 0)) if recipe is not None else -1
         if not is_delayed or obs_margin < req_margin:
@@ -211,7 +220,7 @@ def _try_sm120_fc1_silu_quant(
             act_e4m3_out=act_fp8_row,
             fc1_e4m3_out=fc1_out_fp8 if need_fc1_comp else None,
             fc1_scale_out=fc1_scale if need_fc1_comp else None,
-            mode=cfg.mode,
+            mode=eff_mode,
             tile=tile_id,
             save_fc1_comp=bool(need_fc1_comp),
         )
@@ -222,7 +231,7 @@ def _try_sm120_fc1_silu_quant(
         return False
 
     _COMPRESSED_MLP_STATS["sm120_fc1_fused_hits"] += 1
-    record_sm120_fp8_gemm_hit("TN", tile_id, tag="mlp_fc1_silu_hits")
+    record_sm120_fp8_gemm_hit("TN", tile_id, tag="mlp_fc1_silu_hits", mode=eff_mode, recovery_src=mode_src)
     return True
 
 
@@ -315,8 +324,21 @@ def _try_sm120_fc2_dgrad_dsilu_quant(
 
     a_e5m2 = bool(e5m2_dt is not None and dy_dt == e5m2_dt)
     # Under TE HYBRID (E5M2 dy), force FP32 MMA accumulation so high-magnitude E5M2 grads never overflow FP16.
-    eff_mode = MODE_F32_CTRL if a_e5m2 else cfg.mode
+    dy_q = getattr(dy_fp8, "_quantizer", None)
+    w_q = getattr(fc2_w_fp8, "_quantizer", None)
+    qids = tuple(id(q) for q in (dy_q, w_q) if q is not None)
+    if a_e5m2:
+        eff_mode, mode_src = MODE_F32_CTRL, "base"
+    else:
+        eff_mode, mode_src = resolve_sm120_fp8_effective_mode(
+            "NN",
+            base_mode=cfg.mode_for_layout("NN"),
+            quantizer_ids=qids,
+        )
     if eff_mode != MODE_F32_CTRL:
+        if is_sm120_fp8_margin_settling():
+            _record_sm120_mlp_epilogue_fallback("fc2_margin_settling_blocks_fp16acc", require=cfg.require)
+            return False
         req_margin = required_fp8_margin_for_mode(eff_mode)
         is_delayed = bool(recipe is not None and callable(getattr(recipe, "delayed", None)) and recipe.delayed())
         obs_margin = int(getattr(recipe, "margin", 0)) if recipe is not None else -1
@@ -364,7 +386,9 @@ def _try_sm120_fc2_dgrad_dsilu_quant(
         return False
 
     _COMPRESSED_MLP_STATS["sm120_fc2_dgrad_fused_hits"] += 1
-    record_sm120_fp8_gemm_hit("NN", tile_id, e5m2=a_e5m2, tag="mlp_fc2_dsilu_hits")
+    record_sm120_fp8_gemm_hit(
+        "NN", tile_id, e5m2=a_e5m2, tag="mlp_fc2_dsilu_hits", mode=eff_mode, recovery_src=mode_src
+    )
     return True
 
 

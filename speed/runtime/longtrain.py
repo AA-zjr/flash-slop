@@ -166,6 +166,7 @@ def save_training_checkpoint(
     *,
     dataset_state: dict[str, Any] | None = None,
     repo_root: Path | None = None,
+    fp8_precision_recovery_state: dict[str, Any] | None = None,
 ) -> None:
     _save_checkpoint_impl(
         model,
@@ -183,6 +184,7 @@ def save_training_checkpoint(
             use_sm120_fp4=False,
         ),
         code_sha256=lambda: compute_longtrain_code_sha256(repo_root),
+        fp8_precision_recovery_state=fp8_precision_recovery_state,
     )
 
 

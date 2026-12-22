@@ -16,14 +16,17 @@ import torch
 from .runtime import USE_TE, get_fp8_recipe
 from .sm120_gemm import (
     MODE_F32_CTRL,
+    MODE_NAMES,
     TILE_96x128_4W_CPASYNC,
     TILE_96x128_4W_TMA,
     fp8_sm120_gemm_tn_devscale,
+    is_sm120_fp8_margin_settling,
     parse_sm120_fp8_gemm_env,
     record_sm120_fp8_gemm_bypass,
     record_sm120_fp8_gemm_fallback,
     record_sm120_fp8_gemm_hit,
     required_fp8_margin_for_mode,
+    resolve_sm120_fp8_effective_mode,
     select_sm120_fp8_split_k,
     select_sm120_fp8_tile,
 )
@@ -342,22 +345,31 @@ def _dispatch_sm120_te_general_gemm(
     if a_fp8_dt != e4m3_dt or b_fp8_dt != e4m3_dt:
         return _bypass("non_e4m3_operand")
 
+    qa = getattr(A, "_quantizer", None)
+    qb = getattr(B, "_quantizer", None)
+    qids = tuple(id(q) for q in (qa, qb) if q is not None)
+    eff_mode, mode_src = resolve_sm120_fp8_effective_mode(
+        layout,
+        base_mode=cfg.mode_for_layout(layout),
+        quantizer_ids=qids,
+    )
+
     cs_cls = _te_Float8CurrentScalingQuantizer if _current_scaling_cls is None else _current_scaling_cls
-    if cfg.mode != MODE_F32_CTRL and cs_cls is not None:
-        qa = getattr(A, "_quantizer", None)
-        qb = getattr(B, "_quantizer", None)
+    if eff_mode != MODE_F32_CTRL and cs_cls is not None:
         if isinstance(qa, cs_cls) or isinstance(qb, cs_cls):
             return _bypass("current_scaling_unmargined")
 
     # Enforce overflow-free TE DelayedScaling margin before running FP16-acc modes.
-    if cfg.mode != MODE_F32_CTRL:
+    if eff_mode != MODE_F32_CTRL:
+        if is_sm120_fp8_margin_settling():
+            return _fallback("margin_settling_blocks_fp16acc")
         recipe = _active_te_fp8_recipe() if _recipe_fn is None else _recipe_fn()
-        req_margin = required_fp8_margin_for_mode(cfg.mode)
+        req_margin = required_fp8_margin_for_mode(eff_mode)
         is_delayed = bool(recipe is not None and callable(getattr(recipe, "delayed", None)) and recipe.delayed())
         obs_margin = int(getattr(recipe, "margin", 0)) if recipe is not None else -1
         if not is_delayed or obs_margin < req_margin:
             return _fallback(
-                f"insufficient_fp8_margin(recipe={type(recipe).__name__},margin={obs_margin},req={req_margin})"
+                f"insufficient_fp8_margin(recipe={type(recipe).__name__},mode={MODE_NAMES.get(eff_mode, eff_mode)},margin={obs_margin},req={req_margin})"
             )
 
     # Extract row-major (a_mat [M, K], b_mat [N, K]) for TN/NN/NT without any transpose copy.
@@ -470,7 +482,7 @@ def _dispatch_sm120_te_general_gemm(
             scale_a,
             scale_b,
             out=out,
-            mode=cfg.mode,
+            mode=eff_mode,
             tile=tile_id,
             out_dtype=eff_out_dtype,
             accumulate=bool(accumulate),
@@ -479,7 +491,7 @@ def _dispatch_sm120_te_general_gemm(
     except Exception as exc:
         return _fallback(f"kernel_exec_failed:{type(exc).__name__}:{exc}")
 
-    record_sm120_fp8_gemm_hit(layout, tile_id, split_k=split_k)
+    record_sm120_fp8_gemm_hit(layout, tile_id, split_k=split_k, mode=eff_mode, recovery_src=mode_src)
     return (res, None, None, None)
 
 

@@ -167,6 +167,7 @@ def sync_step_metric_packet(
     optimizer: Any,
     device: str,
     model: Any = None,
+    raise_on_nonfinite: bool = True,
 ) -> dict[str, Any]:
     """Pack all per-step scalars into one D2H transfer, prefetch Muon H2D, and verify finiteness."""
     if train_loss_accum is None or main_loss_accum is None or mtp_loss_accum is None:
@@ -227,7 +228,7 @@ def sync_step_metric_packet(
         float(metric_host[7 + logical_chunks + i].item()) if valid else None
         for i, valid in enumerate(chunk_valid_tokens_accum)
     ]
-    if step_bad_state:
+    if step_bad_state and raise_on_nonfinite:
         diag = diagnose_nonfinite_model_state(model)
         raise RuntimeError(
             "Non-finite training state before optimizer step: "
@@ -235,6 +236,7 @@ def sync_step_metric_packet(
             f"Optimizer update was not applied. ({diag})"
         )
     return {
+        "bad_state": step_bad_state,
         "train_loss": step_train_loss,
         "main_loss": step_main_loss,
         "mtp_loss": step_mtp_loss,

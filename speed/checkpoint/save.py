@@ -30,6 +30,7 @@ def save_checkpoint(
     capture_fp4_state: Callable[[Any], Any] | None = None,
     capture_runtime_state: Callable[[int, Any, Any], dict[str, Any]] | None = None,
     code_sha256: str | Callable[[], str] | None = None,
+    fp8_precision_recovery_state: dict[str, Any] | None = None,
 ) -> None:
     """Commit a checkpoint at an optimizer-step boundary."""
     if prepare_optimizer is None and long_train:
@@ -76,6 +77,8 @@ def save_checkpoint(
         payload["dataset"] = dataset.state_dict()
     if checkpoint_config is not None:
         payload["config"] = checkpoint_config
+    if fp8_precision_recovery_state is not None:
+        payload["fp8_precision_recovery"] = fp8_precision_recovery_state
 
     if long_train:
         atomic_torch_save(payload, path)

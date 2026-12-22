@@ -115,6 +115,72 @@ def get_fp8_recipe() -> Any:
     return _fp8_recipe_object
 
 
+def get_fp8_recipe_margin() -> int | None:
+    """Return active TE DelayedScaling margin, or None if unavailable/non-delayed."""
+    recipe = _fp8_recipe_object
+    if recipe is None:
+        return None
+    is_delayed = bool(callable(getattr(recipe, "delayed", None)) and recipe.delayed())
+    if not is_delayed and not hasattr(recipe, "margin"):
+        return None
+    return int(getattr(recipe, "margin", 0))
+
+
+def set_fp8_recipe_margin(new_margin: int) -> int:
+    """Hot-update TE DelayedScaling ``margin`` on the active FP8 recipe in-place.
+
+    Mutates ``margin`` in-place on ``_fp8_recipe_object`` AND synchronizes any active
+    DelayedScaling recipe references stored in TE's ``FP8GlobalStateManager``
+    (``FP8_RECIPE`` and ``autocast_arguments``). In TE 2.10+, each module registers its
+    ``amax_history``/``scale`` tensors into ``global_amax_buffer`` once and
+    ``reduce_and_update_fp8_tensors`` reads ``recipe.margin`` from
+    ``autocast_arguments[autocast_key]`` — mutating in-place updates the fused scale
+    update kernel immediately without wiping ``amax_history`` or leaking stale buffer keys.
+
+    Invalidates cached FP8 weights via ``set_te_first_microbatch(True)`` and returns the
+    previous margin, or ``-1`` if no DelayedScaling recipe is active.
+    """
+    if isinstance(new_margin, bool) or not isinstance(new_margin, int) or new_margin < 0:
+        raise ValueError(f"new_margin must be a non-negative int, got {new_margin!r}")
+    recipe = _fp8_recipe_object
+    if recipe is None:
+        return -1
+    is_delayed = bool(callable(getattr(recipe, "delayed", None)) and recipe.delayed())
+    if not is_delayed:
+        return -1
+    prev_margin = int(getattr(recipe, "margin", 0))
+    if prev_margin == new_margin:
+        return prev_margin
+
+    object.__setattr__(recipe, "margin", int(new_margin))
+
+    # Keep TE 2.x FP8GlobalStateManager's cached recipe references in sync so
+    # tex.fused_amax_and_scale_update_after_reduction immediately sees new_margin.
+    if USE_TE:
+        try:
+            from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
+            active_r = getattr(FP8GlobalStateManager, "FP8_RECIPE", None)
+            if active_r is not None and callable(getattr(active_r, "delayed", None)) and active_r.delayed():
+                object.__setattr__(active_r, "margin", int(new_margin))
+            ac_args = getattr(FP8GlobalStateManager, "autocast_arguments", None)
+            if isinstance(ac_args, dict):
+                for entry in ac_args.values():
+                    arg_r = entry[0] if isinstance(entry, (tuple, list)) and entry else None
+                    if (
+                        arg_r is not None
+                        and callable(getattr(arg_r, "delayed", None))
+                        and arg_r.delayed()
+                    ):
+                        object.__setattr__(arg_r, "margin", int(new_margin))
+        except Exception:
+            pass
+
+    if _fp8_runtime_enabled:
+        set_te_first_microbatch(True)
+    return prev_margin
+
+
 def get_fp8_cache_weights() -> bool:
     """Return whether FP8 weight caching across microbatches is enabled."""
     return bool(_fp8_cache_weights)
@@ -276,9 +342,12 @@ def _resolve_effective_fp8_margin(config: Any) -> int:
     from .sm120_gemm import MODE_F32_CTRL, parse_sm120_fp8_gemm_env, required_fp8_margin_for_mode
 
     sm120_cfg = parse_sm120_fp8_gemm_env()
-    if not sm120_cfg.enabled or sm120_cfg.mode == MODE_F32_CTRL:
+    if not sm120_cfg.enabled:
         return margin
-    req_margin = required_fp8_margin_for_mode(sm120_cfg.mode)
+    active_modes = [sm120_cfg.mode_for_layout(lay) for lay in sm120_cfg.allowed_layouts]
+    req_margin = max((required_fp8_margin_for_mode(m) for m in active_modes), default=0)
+    if req_margin <= 0 or all(m == MODE_F32_CTRL for m in active_modes):
+        return margin
     if margin >= req_margin:
         return margin
     explicit_env = os.environ.get("TE_FP8_MARGIN", "").strip()

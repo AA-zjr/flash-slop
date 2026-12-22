@@ -53,21 +53,35 @@ from .runtime import (
     get_fp8_cache_weights,
     get_fp8_gemm_accum_config,
     get_fp8_recipe,
+    get_fp8_recipe_margin,
     get_te_first_microbatch,
     get_te_root_first_microbatch,
     in_te_fp8_recompute_phase,
     is_fp8_runtime_enabled,
     register_first_microbatch_listener,
     reset_fp8_runtime_state,
+    set_fp8_recipe_margin,
     set_te_first_microbatch,
     set_te_is_first_fp8_module,
     te,
     te_fp8_autocast_context,
 )
-
+from .precision_recovery import (
+    DynamicFP8PrecisionController,
+    Fp8PrecisionRecoveryConfig,
+    PrecisionLevel,
+    ShadowProbeResult,
+    get_fp8_precision_recovery_stats,
+    parse_fp8_precision_recovery_env,
+    reset_fp8_precision_recovery_stats,
+    temporary_fp8_precision_level,
+)
 from .sm120_gemm import (
     get_sm120_fp8_gemm_stats,
+    get_sm120_fp8_runtime_precision,
     reset_sm120_fp8_gemm_stats,
+    reset_sm120_fp8_runtime_precision,
+    set_sm120_fp8_runtime_precision,
 )
 
 FP8_SOURCE_FILES: tuple[str, ...] = (
@@ -76,6 +90,7 @@ FP8_SOURCE_FILES: tuple[str, ...] = (
     "speed/fp8/runtime.py",
     "speed/fp8/te_compat.py",
     "speed/fp8/sm120_gemm.py",
+    "speed/fp8/precision_recovery.py",
     "speed/fp8/norm_fp8.py",
     "speed/fp8/compressed_mlp.py",
     "speed/fp8/modules.py",
@@ -84,10 +99,14 @@ FP8_SOURCE_FILES: tuple[str, ...] = (
 )
 
 __all__ = [
+    "DynamicFP8PrecisionController",
     "FP8_SOURCE_FILES",
+    "Fp8PrecisionRecoveryConfig",
     "FusedRMSNormLinear",
     "FusedRMSNormSiLUMLP",
     "PaddedTEManagedLinear",
+    "PrecisionLevel",
+    "ShadowProbeResult",
     "TEDelayedScaling",
     "TEFloat8CurrentScaling",
     "TEFormat",
@@ -117,9 +136,18 @@ __all__ = [
     "rmsnorm_dw_inplace_or_return",
     "get_fp8_cache_weights",
     "get_fp8_gemm_accum_config",
+    "get_fp8_precision_recovery_stats",
     "get_fp8_recipe",
+    "get_fp8_recipe_margin",
     "get_sm120_fp8_gemm_stats",
+    "get_sm120_fp8_runtime_precision",
+    "parse_fp8_precision_recovery_env",
+    "reset_fp8_precision_recovery_stats",
     "reset_sm120_fp8_gemm_stats",
+    "reset_sm120_fp8_runtime_precision",
+    "set_fp8_recipe_margin",
+    "set_sm120_fp8_runtime_precision",
+    "temporary_fp8_precision_level",
     "get_te_first_microbatch",
     "get_te_root_first_microbatch",
     "in_te_fp8_recompute_phase",

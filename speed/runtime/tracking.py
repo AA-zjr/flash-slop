@@ -211,6 +211,7 @@ def format_step_metrics(
     step_chunks: list[dict[str, Any]] | None = None,
     interval_metrics: dict[str, Any] | None = None,
     memory_report: dict[str, Any] | None = None,
+    extra_metrics: dict[str, Any] | None = None,
 ) -> dict[str, float]:
     """Assemble finite scalar step metrics under clean SwanLab metric groups."""
     metrics: dict[str, float] = {}
@@ -274,6 +275,10 @@ def format_step_metrics(
     if isinstance(memory_report, dict):
         _put("mem/peak_allocated_gib", memory_report.get("peak_allocated_gib"))
         _put("mem/peak_reserved_gib", memory_report.get("peak_reserved_gib"))
+
+    if isinstance(extra_metrics, dict):
+        for ek, ev in extra_metrics.items():
+            _put(str(ek), ev)
 
     return metrics
 
@@ -420,6 +425,7 @@ class SwanLabTracker:
         step_chunks: list[dict[str, Any]] | None = None,
         interval_metrics: dict[str, Any] | None = None,
         memory_report: dict[str, Any] | None = None,
+        extra_metrics: dict[str, Any] | None = None,
         force: bool = False,
     ) -> None:
         if not self.enabled or self._finished:
@@ -441,6 +447,7 @@ class SwanLabTracker:
             step_chunks=step_chunks,
             interval_metrics=interval_metrics,
             memory_report=memory_report,
+            extra_metrics=extra_metrics,
         )
         if not payload:
             return
