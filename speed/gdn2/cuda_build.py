@@ -7,6 +7,8 @@ in PyTorch.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 from pathlib import Path
 import threading
@@ -146,7 +148,10 @@ class CudaExtensionLoader:
             if ptxas_verbose:
                 extra_cuda_cflags.append("--ptxas-options=-v")
 
+            lock_path = build_dir / ".build.lock"
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
             try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 mod = load(
                     name=ext_name,
                     sources=source_paths,
@@ -162,6 +167,11 @@ class CudaExtensionLoader:
             except Exception as exc:
                 self._load_error = f"Failed to build/load {self.label} extension: {exc}"
                 raise RuntimeError(self._load_error) from exc
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(lock_fd)
 
 
 __all__ = [

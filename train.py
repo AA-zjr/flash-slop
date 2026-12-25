@@ -194,6 +194,7 @@ from speed.runtime.longtrain import (
 )
 from speed.runtime.profiling import StepProfiler, StepTimingTracker
 from speed.runtime.step_ops import (
+    StepBoundaryGC,
     clip_and_scale_gradients,
     diagnose_nonfinite_model_state,
     log_longtrain_optimizer_step,
@@ -522,7 +523,9 @@ def main():
     umolt_logical_states: list[list[object] | None] = [None] * umolt_num_loops
     umolt_loop_loss_accum: list[torch.Tensor | None] = [None] * umolt_num_loops
 
+    step_gc = StepBoundaryGC.from_env()
     try:
+        step_gc.__enter__()
         for batch in dataloader:
             if step >= opts.max_steps:
                 break
@@ -1071,6 +1074,7 @@ def main():
                 profiler.on_optimizer_step_end(step + 1)
 
                 step += 1
+                step_gc.on_step_end(step)
                 if long_train:
                     _, fim_ratios_used, curriculum_phase_used = dataset.current_weights_and_fim_ratios()
                 dataset.set_train_step(step)
@@ -1393,6 +1397,7 @@ def main():
             })
         dist_barrier(dist_ctx)
     finally:
+        step_gc.__exit__(None, None, None)
         _close_dataset_once()
         if tracker is not None:
             tracker.finish()

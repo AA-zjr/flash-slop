@@ -112,6 +112,28 @@ def diagnose_bottlenecks(report: dict[str, Any]) -> list[dict[str, str]]:
             _add("P1", "OPTIMIZER", f"Optimizer step takes {opt_pct:.1f}% of E2E step ({st.get('phases_ms', {}).get('optimizer_step')} ms)",
                  "Verify R22_MUON_GROUP_SIZE=4 batched NS5 and PCIe H2D/D2H dual-stream overlap.")
 
+    ddp = e2e.get("distributed", {})
+    if ddp and ddp.get("enabled"):
+        ar_pct = float(ddp.get("allreduce_pct_of_step", 0.0) or 0.0)
+        if ar_pct >= 15.0:
+            _add(
+                "P1",
+                "DDP_COMM",
+                f"DDP AllReduce takes {ar_pct:.1f}% of step ({ddp.get('allreduce_ms_median')} ms)",
+                f"world_size={ddp.get('world_size')}, payload={ddp.get('mib_reduced_per_step')} MiB, "
+                f"algbw={ddp.get('algbw_gbs')} GB/s, busbw={ddp.get('busbw_gbs')} GB/s, bucket={ddp.get('bucket_mb')} MiB. "
+                "Consider increasing grad_accum per GPU or tuning --ddp-bucket-mb / NCCL_P2P_LEVEL.",
+            )
+        skew = float(ddp.get("straggler_skew_pct", 0.0) or 0.0)
+        if skew >= 8.0:
+            _add(
+                "P1",
+                "DDP_SKEW",
+                f"Multi-GPU straggler skew detected ({skew:.1f}% spread across ranks)",
+                f"step_ms min={ddp.get('step_ms_min')} ms vs max={ddp.get('step_ms_max')} ms across {ddp.get('world_size')} ranks. "
+                "Inspect per-rank SM clock, thermal throttling, and CPU/PCIe NUMA affinity.",
+            )
+
     vram = e2e.get("vram", {})
     if vram:
         hr = float(vram.get("headroom_mib", 99999.0))
@@ -298,6 +320,13 @@ def format_report(report: dict[str, Any]) -> str:
             f"  Stack    : loss={cfg.get('loss_backend')} | optim={cfg.get('optimizer')} | "
             f"fused_mlp={cfg.get('fused_mlp_enabled')} | gdn2_fuse_in_norm={cfg.get('gdn2_fuse_in_norm')}"
         )
+        ddp = e2e.get("distributed", {})
+        if ddp and ddp.get("enabled"):
+            lines.append(
+                f"  World    : DDP world_size={ddp.get('world_size')} ({ddp.get('backend')}, bucket={ddp.get('bucket_mb')} MiB) | "
+                f"per-GPU GA={cfg.get('grad_accum')} -> global GA={cfg.get('global_grad_accum')} | "
+                f"global_batch={cfg.get('effective_batch_tokens')} tok/step"
+            )
         dp = e2e.get("data_pipeline", {})
         if dp:
             if dp.get("mode") == "real_sbstruct1":
@@ -310,9 +339,20 @@ def format_report(report: dict[str, Any]) -> str:
                 lines.append("  Data     : synthetic pinned batches (pass --real-data for live ModelScope SBSTRUCT1 + tokenizer)")
         if st:
             lines.append(
-                f"  Step     : {st.get('step_ms_median')} ms/step | {st.get('model_tok_per_s')} model tok/s "
+                f"  Step     : {st.get('step_ms_median')} ms/step | {st.get('model_tok_per_s')} model tok/s/GPU "
+                f"({st.get('real_tok_per_s')} real tok/s/GPU)"
+                if (ddp and ddp.get("enabled"))
+                else f"  Step     : {st.get('step_ms_median')} ms/step | {st.get('model_tok_per_s')} model tok/s "
                 f"({st.get('real_tok_per_s')} real tok/s)"
             )
+            if ddp and ddp.get("enabled"):
+                lines.append(
+                    f"  Cluster  : {st.get('cluster_model_tok_per_s')} model tok/s ({st.get('cluster_real_tok_per_s')} real tok/s) | "
+                    f"Useful={st.get('cluster_eff_useful_tflops')} TFLOPS (global_step={st.get('global_step_ms_median')} ms, "
+                    f"skew={ddp.get('straggler_skew_pct')}%) | AllReduce={ddp.get('allreduce_ms_median')} ms "
+                    f"({ddp.get('allreduce_pct_of_step')}%, payload={ddp.get('mib_reduced_per_step')} MiB, "
+                    f"algbw={ddp.get('algbw_gbs')} GB/s, busbw={ddp.get('busbw_gbs')} GB/s)"
+                )
             peak_den = st.get("mixed_peak_tflops")
             cal_den = st.get("mixed_calib_tflops")
             peak_lbl = f"mixed_peak={peak_den} TF" if peak_den else "datasheet"
@@ -349,6 +389,7 @@ def format_report(report: dict[str, Any]) -> str:
                 ("recompute_mla_attn", "Checkpoint Recompute: MLA"),
                 ("recompute_mlp", "Checkpoint Recompute: MLP"),
                 ("trunk_bwd_net", "Backward Net (excl. Recompute)"),
+                ("ddp_allreduce", "DDP AllReduce (NCCL Grads + Sync)"),
                 ("grad_clip_scale", "Grad Clip & Scale"),
                 ("optimizer_step", "Optimizer Step (Muon + Aux)"),
             ]
@@ -361,6 +402,24 @@ def format_report(report: dict[str, Any]) -> str:
                 lines.append("\n  Per-Logical-Chunk Cost (Local Chunk 0 vs Remote Prefix Chunks 1+):")
                 for c in e2e["per_chunk_ms"]:
                     lines.append(f"    Chunk {c['chunk_idx']} ({c['role']:<22}) : {c['median_ms']:>8.2f} ms")
+            if ddp and ddp.get("enabled") and ddp.get("ranks"):
+                lines.append("\n  Per-Rank Multi-GPU Telemetry (Straggler / Thermal / VRAM Audit):")
+                lines.append(
+                    f"    {'Rank':>4} {'GPU':>4} {'Step ms':>9} {'AllRed ms':>10} {'Opt ms':>8} "
+                    f"{'Alloc MiB':>10} {'Drv MiB':>9} {'SM MHz':>8} {'Power W':>8} {'Temp C':>7}"
+                )
+                lines.append("    " + "-" * 86)
+                for r in ddp["ranks"]:
+                    drv_s = f"{r['driver_used_mib']:.0f}" if r.get("driver_used_mib") is not None else "-"
+                    clk_s = f"{r['sm_clock_mean_mhz']:.0f}" if r.get("sm_clock_mean_mhz") is not None else "-"
+                    pw_s = f"{r['power_mean_w']:.0f}" if r.get("power_mean_w") is not None else "-"
+                    tmp_s = f"{r['temp_max_c']:.0f}" if r.get("temp_max_c") is not None else "-"
+                    lines.append(
+                        f"    {int(r['rank']):>4d} {int(r.get('nvml_device_index', r['local_rank'])):>4d} "
+                        f"{float(r['step_ms_median']):>9.2f} {float(r['ddp_allreduce_ms']):>10.2f} "
+                        f"{float(r['optimizer_step_ms']):>8.2f} {float(r['peak_alloc_mib']):>10.1f} "
+                        f"{drv_s:>9} {clk_s:>8} {pw_s:>8} {tmp_s:>7}"
+                    )
             proj = e2e.get("projected_32l", {})
             if proj.get("is_projected"):
                 lines.append(
@@ -618,6 +677,7 @@ def run_dry_run_check(repo_root: Path) -> int:
     assert classify_roofline(eff_tflops=5.0, eff_bw_gbs=1200.0, peak_tflops=200.0, peak_bw_gbs=1800.0, ai_flops_per_byte=4.0, med_ms=1.5) == "MEM"
     assert classify_roofline(eff_tflops=1.0, eff_bw_gbs=50.0, peak_tflops=200.0, peak_bw_gbs=1800.0, ai_flops_per_byte=20.0, med_ms=0.02) == "LAUNCH"
     assert categorize_kernel_name("sm90_xmma_gemm_bf16") == "GEMM_TC"
+    assert categorize_kernel_name("ncclDevKernel_AllReduce_Sum_bf16_RING_LL") == "COMM_NCCL"
     assert categorize_kernel_name("_hisa_merge_fwd_kernel") == "MLA_LANDMARK"
     assert categorize_kernel_name("chunk_gdn2_fwd_kernel") == "LINEAR_ATTN"
     assert categorize_kernel_name("cce_lse_forward_kernel") == "LOSS_CUTCE"

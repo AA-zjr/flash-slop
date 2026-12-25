@@ -24,6 +24,7 @@ from .hardware import (
     estimate_model_flops_per_step,
     inspect_triton_kernels,
     make_bench_runner,
+    resolve_nvml_device_index,
     run_hardware_calibration,
     setup_repo_paths,
     merge_intervals,

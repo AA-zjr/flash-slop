@@ -377,6 +377,8 @@ def classify_roofline(
 def categorize_kernel_name(name: str) -> str:
     """Bucket a raw CUDA/Triton/cuBLAS/CUTLASS kernel name into an anatomical family."""
     n = name.lower()
+    if any(k in n for k in ("nccl", "rccl", "allreduce", "all_reduce", "allgather", "reduce_scatter", "broadcast_kernel")):
+        return "COMM_NCCL"
     if any(k in n for k in ("memcpy", "memset", "catarray", "direct_copy", "index_select", "gather", "scatter", "transpose")):
         return "COPY_MEM"
     if any(k in n for k in ("cce_", "cut_cross_entropy", "_fused_ce_", "liger", "cross_entropy", "nll_loss", "log_softmax", "vocab_parallel")):
@@ -913,6 +915,17 @@ _NVML_THROTTLE_BITS = (
 def decode_nvml_throttle_mask(mask: int) -> list[str]:
     reasons = [label for bit, label in _NVML_THROTTLE_BITS if mask & bit]
     return reasons if reasons else ["None"]
+
+
+def resolve_nvml_device_index(local_rank: int = 0) -> int:
+    """Map a logical CUDA local_rank to its physical NVML GPU index under CUDA_VISIBLE_DEVICES."""
+    lr = max(0, int(local_rank))
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if raw:
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if lr < len(parts) and parts[lr].isdigit():
+            return int(parts[lr])
+    return lr
 
 
 class NVMLHardwareMonitor:

@@ -89,6 +89,19 @@ def canonical_categorize_kernel(name: str) -> str:
     if any(
         k in n
         for k in (
+            "nccl",
+            "rccl",
+            "allreduce",
+            "all_reduce",
+            "allgather",
+            "reduce_scatter",
+            "broadcast_kernel",
+        )
+    ):
+        return "COMM_NCCL"
+    if any(
+        k in n
+        for k in (
             "memcpy",
             "memset",
             "catarray",

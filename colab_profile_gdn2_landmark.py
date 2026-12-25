@@ -108,8 +108,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--checkpoint-mode", type=str, default="auto", choices=["auto", "block", "off"], help="E2E activation checkpoint mode")
     p.add_argument("--precision", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp8", "nvfp4"], help="E2E precision mode")
     p.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True, help="Enable/disable MTP in E2E anatomy")
-    p.add_argument("--batch-size", type=int, default=1, help="Micro-batch size (default: 1)")
-    p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-steps per optimizer step (default: 1)")
+    p.add_argument("--batch-size", type=int, default=1, help="Micro-batch size per GPU (default: 1)")
+    p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-steps per GPU per optimizer step (default: 1)")
+    p.add_argument("--ddp-bucket-mb", type=float, default=float(os.environ.get("DDP_BUCKET_MB", "64")), help="DDP coalesced AllReduce bucket size in MiB under torchrun (default: 64)")
     p.add_argument("--muon-offload", type=str, default="auto", choices=["auto", "0", "1"], help="Offload Muon momentum buffers to pinned CPU RAM via R17 (auto=SM120 only, 1=force on)")
     p.add_argument("--aggressive", action="store_true", default=False, help="Enable aggressive zero-spill throughput preset (131K eff batch, budget=0.88, Turbo-Muon AOL 3-step, ns_cost_desc offload on tight 32L, CUTCE_ZERO_SPILL=1)")
     p.add_argument("--seq-len", type=int, default=0, help="Physical chunk seq length (0 = auto by VRAM, max 16384)")
@@ -160,7 +161,12 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: No CUDA GPU detected. Run on Google Colab / GPU host, or pass --dry-run-check.", file=sys.stderr)
         return 2
 
-    props = torch.cuda.get_device_properties(0)
+    from speed.runtime.distributed import dist_barrier, init_distributed
+
+    dist_ctx = init_distributed(device="cuda")
+    is_main = bool(dist_ctx.is_main)
+
+    props = torch.cuda.get_device_properties(dist_ctx.local_rank)
     gpu = _lookup_gpu_spec(
         props.name,
         int(props.major),
@@ -183,13 +189,27 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.setdefault("GDN2_INTRACARD_CP_REUSE_REPLAY", "1")
         os.environ.setdefault("LOCAL_COMPILE_GLUE", "1")
         os.environ.setdefault("FP8_BATCH_SCALE_INV", "1")
+        os.environ.setdefault("TE_FP8_REDUCE_AMAX", "auto")
+        os.environ.setdefault("STEP_BOUNDARY_GC", "1")
+        os.environ.setdefault("STEP_BOUNDARY_GC_INTERVAL", "50")
+        os.environ.setdefault("ACT_OFFLOAD_MLP", "auto")
+        os.environ.setdefault("ACT_OFFLOAD_PREFETCH_HORIZON", "2")
+        os.environ.setdefault("ACT_OFFLOAD_MIN_MIB", "8")
+        os.environ.setdefault("ACT_OFFLOAD_MAX_GIB", "auto")
+        os.environ.setdefault("ACT_OFFLOAD_REQUIRE", "0")
         if (
             (gpu.cc_major, gpu.cc_minor) == (12, 0)
             and str(args.precision).strip().lower() in ("auto", "fp8")
-            and os.environ.get("SM120_FP8_GEMM", "0").strip().lower() != "0"
         ):
-            os.environ.setdefault("SM120_FP8_CE_FWD", "1")
-            os.environ.setdefault("SM120_FP8_CE_FWD_MODE", "f32_ctrl")
+            os.environ.setdefault("SM120_FP8_GEMM", "all")
+            if os.environ.get("SM120_FP8_GEMM", "0").strip().lower() != "0":
+                os.environ.setdefault("SM120_FP8_GEMM_MODE", "p8_k256")
+                os.environ.setdefault("TE_FP8_FORMAT", "e4m3")
+                os.environ.setdefault("TE_FP8_MARGIN", "5")
+                os.environ.setdefault("SM120_FP8_MLP_EPILOGUE", "1")
+                os.environ.setdefault("MLA_SM120_FP8_ATTN", "all")
+                os.environ.setdefault("SM120_FP8_CE_FWD", "1")
+                os.environ.setdefault("SM120_FP8_CE_FWD_MODE", "f32_ctrl")
 
     env_diag = setup_repo_paths(repo_root)
 
@@ -282,6 +302,9 @@ def main(argv: list[str] | None = None) -> int:
             "aggressive": bool(args.aggressive),
             "batch_size": eff_batch_size,
             "grad_accum": eff_grad_accum,
+            "world_size": int(dist_ctx.world_size),
+            "ddp_backend": str(dist_ctx.backend),
+            "ddp_bucket_mb": float(args.ddp_bucket_mb),
             "muon_offload": eff_muon_offload,
             "cutce_zero_spill": os.environ.get("CUTCE_ZERO_SPILL", "1"),
             "muon_matrix_schedule": os.environ.get("MUON_MATRIX_SCHEDULE", "ns_cost_desc"),
@@ -289,25 +312,35 @@ def main(argv: list[str] | None = None) -> int:
         "env": env_diag,
     }
 
-    print(f"[profiler] Active GPU: {gpu.name} (CC {gpu.cc_major}.{gpu.cc_minor}, {gpu.vram_gib:.1f} GiB) | dtype={dtype_str} | T={seq_len} NP={prefix_len}")
+    if is_main:
+        world_tag = f" x {dist_ctx.world_size} GPUs (DDP {dist_ctx.backend})" if dist_ctx.enabled else ""
+        print(f"[profiler] Active GPU: {gpu.name}{world_tag} (CC {gpu.cc_major}.{gpu.cc_minor}, {gpu.vram_gib:.1f} GiB) | dtype={dtype_str} | T={seq_len} NP={prefix_len}")
 
-    # [0] Hardware Calibration (always run unless explicitly excluded and not in suite)
+    # [0] Hardware Calibration (run uncontended on rank 0, then broadcast to all ranks under DDP)
     calib: dict[str, Any] = {}
     if want("calib") or want("e2e"):
-        print("[profiler] [0/9] Running empirical hardware micro-calibration (HBM, GEMM, PCIe, Launch)...")
-        calib = run_hardware_calibration(torch, gpu, dtype)
+        if is_main:
+            print("[profiler] [0/9] Running empirical hardware micro-calibration (HBM, GEMM, PCIe, Launch)...")
+            calib = run_hardware_calibration(torch, gpu, dtype)
+        if dist_ctx.enabled:
+            obj_list = [calib]
+            torch.distributed.broadcast_object_list(obj_list, src=0)
+            calib = obj_list[0]
+            dist_barrier(dist_ctx)
         report["calibration"] = calib
 
     bench = make_bench_runner(torch, gpu, calib, dtype_str, warmup=args.warmup, iters=args.iters)
 
-    # [2] Full End-to-End Training Step Anatomy
+    # [2] Full End-to-End Training Step Anatomy (all ranks run in lockstep under torchrun DDP)
     if want("e2e"):
         _loop_banner = (
             f"U-MoLT enc={os.environ.get('UMOLT_ENCODER_LAYERS', e2e_layers // 2)} x loops={os.environ.get('UMOLT_NUM_LOOPS', 2)}"
             if umolt_on
             else f"loop={args.loop_steps}"
         )
-        print(f"[profiler] [2/9] Running E2E training step anatomy ({args.mixer}, {e2e_layers}L {_loop_banner} = {eff_layers}L eff, T={seq_len}x{logical_chunks}, ckpt={ckpt_mode})...")
+        if is_main:
+            ddp_tag = f", DDP={dist_ctx.world_size}xGA{eff_grad_accum}={dist_ctx.world_size * eff_grad_accum}" if dist_ctx.enabled else ""
+            print(f"[profiler] [2/9] Running E2E training step anatomy ({args.mixer}, {e2e_layers}L {_loop_banner} = {eff_layers}L eff, T={seq_len}x{logical_chunks}, ckpt={ckpt_mode}{ddp_tag})...")
         report["e2e"] = run_e2e_anatomy(
             torch, gpu, calib, env_diag,
             mixer=args.mixer,
@@ -337,68 +370,69 @@ def main(argv: list[str] | None = None) -> int:
             real_data=args.real_data,
             fetch_mb=args.fetch_mb,
             repo_root=repo_root,
+            dist_ctx=dist_ctx,
+            ddp_bucket_mb=args.ddp_bucket_mb,
         )
 
-    # [3] GDN-2 Deep Suite
-    if want("gdn2"):
-        print("[profiler] [3/9] Running GDN-2 deep operator & parity suite...")
-        report["gdn2"] = run_gdn2_suite(
-            torch, bench,
-            B=args.batch_size, T=seq_len, D=args.d_model, H=args.heads,
-            K=args.head_dim, V=args.head_dim,
-            gdn2_fuse_in_norm=args.gdn2_fuse_in_norm, dtype=dtype,
-        )
+    # [3]-[8] Single-GPU deep operator micro-suites (run on rank 0 only under DDP)
+    if is_main:
+        if want("gdn2"):
+            print("[profiler] [3/9] Running GDN-2 deep operator & parity suite...")
+            report["gdn2"] = run_gdn2_suite(
+                torch, bench,
+                B=args.batch_size, T=seq_len, D=args.d_model, H=args.heads,
+                K=args.head_dim, V=args.head_dim,
+                gdn2_fuse_in_norm=args.gdn2_fuse_in_norm, dtype=dtype,
+            )
 
-    # [4] KDA + RMSNorm + RoPE Suite
-    if want("kda"):
-        print("[profiler] [4/9] Running KDA + Triton RMSNorm + Triton RoPE suite...")
-        report["kda_norm_rope"] = run_kda_rmsnorm_rope_suite(
-            torch, bench,
-            B=args.batch_size, T=seq_len, D=args.d_model, H=args.heads,
-            K=args.head_dim, mla_rope_dim=16, dtype=dtype,
-        )
+        if want("kda"):
+            print("[profiler] [4/9] Running KDA + Triton RMSNorm + Triton RoPE suite...")
+            report["kda_norm_rope"] = run_kda_rmsnorm_rope_suite(
+                torch, bench,
+                B=args.batch_size, T=seq_len, D=args.d_model, H=args.heads,
+                K=args.head_dim, mla_rope_dim=16, dtype=dtype,
+            )
 
-    # [5] Landmark / HISA / Block-Sparse MLA Suite
-    if want("landmark"):
-        print("[profiler] [5/9] Running Landmark / HISA / Block-Sparse MLA A/B suite...")
-        report["landmark"] = run_landmark_suite(
-            torch, bench,
-            B=args.batch_size, T=seq_len, NP=prefix_len, D_model=args.d_model, H=args.heads,
-            mla_kv_rank=256, mla_nope_dim=48, mla_rope_dim=16, mla_v_dim=64,
-            block_size=args.block_size, block_top_m=args.block_top_m,
-            top_k=args.top_k, route_tile=args.route_tile, dtype=dtype,
-        )
+        if want("landmark"):
+            print("[profiler] [5/9] Running Landmark / HISA / Block-Sparse MLA A/B suite...")
+            report["landmark"] = run_landmark_suite(
+                torch, bench,
+                B=args.batch_size, T=seq_len, NP=prefix_len, D_model=args.d_model, H=args.heads,
+                mla_kv_rank=256, mla_nope_dim=48, mla_rope_dim=16, mla_v_dim=64,
+                block_size=args.block_size, block_top_m=args.block_top_m,
+                top_k=args.top_k, route_tile=args.route_tile, dtype=dtype,
+            )
 
-    # [6] Loss & MTP Suite
-    if want("loss"):
-        print("[profiler] [6/9] Running CutCE / Liger / Chunked CE & MTP suite...")
-        report["loss_mtp"] = run_loss_mtp_suite(
-            torch, bench, env_diag,
-            B=args.batch_size, T=seq_len, D=args.d_model, vocab_size=65536, dtype=dtype,
-        )
+        if want("loss"):
+            print("[profiler] [6/9] Running CutCE / Liger / Chunked CE & MTP suite...")
+            report["loss_mtp"] = run_loss_mtp_suite(
+                torch, bench, env_diag,
+                B=args.batch_size, T=seq_len, D=args.d_model, vocab_size=65536, dtype=dtype,
+            )
 
-    # [7] Optimizer Suite
-    if want("optim"):
-        print("[profiler] [7/9] Running Muon batched NS5 (group=1 vs 4) & PCIe overlap suite...")
-        report["optimizer"] = run_optimizer_suite(torch, bench, gpu, D=args.d_model, dtype=dtype)
+        if want("optim"):
+            print("[profiler] [7/9] Running Muon batched NS5 (group=1 vs 4) & PCIe overlap suite...")
+            report["optimizer"] = run_optimizer_suite(torch, bench, gpu, D=args.d_model, dtype=dtype)
 
-    # [8] TE FP8 vs BF16 Suite
-    if want("fp8"):
-        print("[profiler] [8/9] Running TE FP8 vs BF16 big-ticket GEMM suite...")
-        report["te_fp8"] = run_te_fp8_suite(torch, bench, gpu=gpu, B=args.batch_size, T=seq_len, D_model=args.d_model, dtype=dtype)
+        if want("fp8"):
+            print("[profiler] [8/9] Running TE FP8 vs BF16 big-ticket GEMM suite...")
+            report["te_fp8"] = run_te_fp8_suite(torch, bench, gpu=gpu, B=args.batch_size, T=seq_len, D_model=args.d_model, dtype=dtype)
 
-    # [9] Expanded Triton Over-Fusion Inspector
-    print("[profiler] [9/9] Inspecting compiled Triton kernel cache & synthesizing diagnosis...")
-    report["triton_kernels"] = inspect_triton_kernels(gpu)
-    report["diagnosis"] = diagnose_bottlenecks(report)
+        # [9] Expanded Triton Over-Fusion Inspector
+        print("[profiler] [9/9] Inspecting compiled Triton kernel cache & synthesizing diagnosis...")
+        report["triton_kernels"] = inspect_triton_kernels(gpu)
+        report["diagnosis"] = diagnose_bottlenecks(report)
 
-    text_report = format_report(report)
-    print("\n" + text_report)
+        text_report = format_report(report)
+        print("\n" + text_report)
 
-    if args.json_out:
-        out_path = Path(args.json_out)
-        out_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-        print(f"\n[profiler] Wrote JSON report to {out_path}")
+        if args.json_out:
+            out_path = Path(args.json_out)
+            out_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+            print(f"\n[profiler] Wrote JSON report to {out_path}")
+
+    if dist_ctx.enabled:
+        dist_barrier(dist_ctx)
 
     return 0
 

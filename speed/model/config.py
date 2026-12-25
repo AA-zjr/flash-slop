@@ -190,6 +190,9 @@ class GPTConfig:
     mtp_gdn2_internal_recompute_mode: str | None = None
     mlp_recompute_fc1_blocks: tuple[int, ...] | None = None
     fp8_mlp_outer_ckpt_blocks: tuple[int, ...] | None = None
+    act_offload_mlp: str = os.environ.get("ACT_OFFLOAD_MLP", "auto").strip().lower()
+    act_offload_prefetch_horizon: int = int(os.environ.get("ACT_OFFLOAD_PREFETCH_HORIZON", "2"))
+    act_offload_mlp_blocks: tuple[int, ...] | None = None
     recompute_plan_summary: dict[str, object] | None = None
 
     # Optional local compile islands. TE modules already launch optimized kernels;
@@ -463,6 +466,8 @@ class GPTConfig:
             umolt_num_loops=umolt_num_loops,
             umolt_detach_loop_feedback=umolt_detach_loop_feedback,
             umolt_encoder_layers=umolt_encoder_layers,
+            act_offload_mlp=act_offload_mlp,
+            act_offload_prefetch_horizon=act_offload_prefetch_horizon,
         )
         _outer_ords = _fg_plan["gdn2_outer_ckpt_ordinals"]
         gdn2_outer_ckpt_ordinals = _outer_ords if _outer_ords else None
@@ -486,6 +491,8 @@ class GPTConfig:
             if _fg_plan["summary"]["budget_gib"] is not None
             else None
         )
+        _ao_blks = _fg_plan.get("act_offload_mlp_blocks") or ()
+        act_offload_mlp_blocks = _ao_blks if _ao_blks else None
         mla_recompute_prefix = _fg_plan["mla_recompute_prefix"]
         gdn2_checkpoint_exclude_o_proj = _fg_plan["gdn2_exclude_o_proj"]
         recompute_plan_summary = _fg_plan["summary"]

@@ -984,6 +984,24 @@ if USE_TE and _COMPRESSED_MLP_HELPERS_OK and TRITON_AVAILABLE:
                 need_ln_w = bool(ln_weight.requires_grad)
                 need_fc1_w = bool(fc1_weight.requires_grad)
                 need_fc2_w = bool(fc2_weight.requires_grad)
+                # Mark genuinely private activation buffers eligible for fine-grained async
+                # PCIe offload (no-op unless an outer offload_scope is active). Never mark
+                # shared cached TE weights (fc1_w_fp8 / fc2_w_fp8) or aliased residual outputs.
+                from speed.runtime.act_offload import mark_offloadable_activation
+
+                if need_fc1_comp:
+                    mark_offloadable_activation(fc1_out_fp8)
+                if need_fc1_w:
+                    mark_offloadable_activation(ln_out_row)
+                if (
+                    needs_dgrad_input
+                    and has_delta
+                    and save_x_sum
+                    and fuse_res_out
+                    and (x_sum is not x2d)
+                    and (x_sum is not y_out)
+                ):
+                    mark_offloadable_activation(x_sum)
                 tensors_to_save, tensor_objects = _te_prepare_for_saving(
                     x_sum if needs_dgrad_input else None,
                     rstd if needs_dgrad_input else None,

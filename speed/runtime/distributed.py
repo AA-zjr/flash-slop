@@ -71,6 +71,10 @@ def init_distributed(device: str = "cuda") -> DistContext:
             )
         torch.cuda.set_device(local_rank)
         backend = "nccl"
+        # Work around NCCL 2.27.x + CUDA 12.9 container cuMem host-IPC SHM failure
+        # ("Error while attaching to shared memory segment /dev/shm/nccl-... (size 0)"),
+        # preserving fast POSIX /dev/shm AllReduce (~13.5 GB/s busbw on 4x RTX 5090).
+        os.environ.setdefault("NCCL_CUMEM_HOST_ENABLE", "0")
     else:
         backend = "gloo"
 
@@ -124,17 +128,22 @@ def allreduce_model_grads(
     ctx: DistContext,
     *,
     bucket_mb: float = 64.0,
+    max_in_flight: int = 2,
 ) -> dict[str, int]:
-    """SUM-reduce all unique parameter gradients across ranks using pipelined flat buckets.
+    """SUM-reduce all unique parameter gradients across ranks using bounded pipelined flat buckets.
 
     Deduplicates tied weights (e.g. ``lm_head.weight`` == ``wte.weight``) via ``id(p)`` so
-    no gradient is ever reduced twice. Gradients remain summed across all ranks and are
-    subsequently normalized by the global valid token count ``global_grad_denom``.
+    no gradient is ever reduced twice. Keeps at most ``max_in_flight`` flat bucket buffers
+    resident simultaneously (default 2 -> <= 128 MiB transient VRAM for 64 MiB buckets)
+    and unpacks via ``torch._foreach_copy_`` to avoid per-parameter copy storms.
+    Gradients remain summed across all ranks and are subsequently normalized by the global
+    valid token count ``global_grad_denom``.
     """
     if not ctx.enabled:
         return {"buckets": 0, "bytes": 0}
 
     bucket_bytes = max(1 << 20, int(float(bucket_mb) * (1 << 20)))
+    in_flight_limit = max(1, int(max_in_flight))
     seen: set[int] = set()
     by_key: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
     for _, param in model.named_parameters():
@@ -148,15 +157,30 @@ def allreduce_model_grads(
         key = (grad.device, grad.dtype)
         by_key.setdefault(key, []).append(grad)
 
-    # Launch pipelined async flat-buffer AllReduce buckets
+    # Launch bounded pipelined async flat-buffer AllReduce buckets
     pending: list[tuple[list[torch.Tensor], torch.Tensor, Any]] = []
     total_bytes = 0
     total_buckets = 0
+
+    def _finish_oldest_bucket() -> None:
+        grads, flat, work = pending.pop(0)
+        work.wait()
+        if len(grads) == 1 and grads[0].data_ptr() == flat.data_ptr():
+            return
+        slices: list[torch.Tensor] = []
+        offset = 0
+        for g in grads:
+            n = g.numel()
+            slices.append(flat[offset : offset + n].view_as(g))
+            offset += n
+        torch._foreach_copy_(grads, slices)
 
     def _launch_bucket(grads: list[torch.Tensor]) -> None:
         nonlocal total_bytes, total_buckets
         if not grads:
             return
+        while len(pending) >= in_flight_limit:
+            _finish_oldest_bucket()
         if len(grads) == 1 and grads[0].is_contiguous():
             flat = grads[0]
             work = dist.all_reduce(flat, op=dist.ReduceOp.SUM, async_op=True)
@@ -184,15 +208,8 @@ def allreduce_model_grads(
         if cur_bucket:
             _launch_bucket(cur_bucket)
 
-    for grads, flat, work in pending:
-        work.wait()
-        if len(grads) == 1 and grads[0].data_ptr() == flat.data_ptr():
-            continue
-        offset = 0
-        for g in grads:
-            n = g.numel()
-            g.copy_(flat[offset : offset + n].view_as(g))
-            offset += n
+    while pending:
+        _finish_oldest_bucket()
 
     _DDP_STATS["allreduce_steps"] += 1
     _DDP_STATS["buckets_reduced"] += total_buckets

@@ -35,6 +35,19 @@ class Block(nn.Module):
             if (_fp8_mlp_outer_blocks is None or self.is_mtp_block)
             else (self.layer_idx in set(int(i) for i in _fp8_mlp_outer_blocks))
         )
+        _ao_mlp_blocks = getattr(config, "act_offload_mlp_blocks", None)
+        _ao_mlp_set = frozenset(int(i) for i in _ao_mlp_blocks) if _ao_mlp_blocks else frozenset()
+        self._act_offload_mlp: bool = bool((not self.is_mtp_block) and (self.layer_idx in _ao_mlp_set))
+        _ao_horizon = max(1, int(getattr(config, "act_offload_prefetch_horizon", 2)))
+        _n_trunk = int(getattr(config, "n_layer", 0))
+        _ao_trigger_idx = (
+            min(_n_trunk - 1, max(_ao_mlp_set) + _ao_horizon)
+            if (_ao_mlp_set and _n_trunk > 0)
+            else -1
+        )
+        self._act_offload_tail_trigger: bool = bool(
+            (not self.is_mtp_block) and (_ao_trigger_idx >= 0) and (self.layer_idx == _ao_trigger_idx)
+        )
         self._fp8_enabled = bool(getattr(config, "fp8_enabled", False))
         self._loop_steps = int(getattr(config, "loop_steps", 1))
         self._activation_checkpoint_mode = str(
@@ -167,26 +180,52 @@ class Block(nn.Module):
             )
         return self.mlp(h)
 
+    def _mlp_residual_body(self, x, attn_delta=None):
+        if self.mlp_fuses_norm:
+            if (
+                hasattr(self.mlp, "can_fuse_residual_add")
+                and self.mlp.can_fuse_residual_add(x, attn_delta)
+            ):
+                return self.mlp.forward_residual(x, attn_delta)
+            if attn_delta is not None:
+                x = x + attn_delta
+            return x + self.mlp(x)
+        if attn_delta is not None:
+            if (
+                hasattr(self.ln_2, "forward_add")
+                and self.ln_2.can_fuse_residual_add(x, attn_delta)
+            ):
+                x_sum, h = self.ln_2.forward_add(x, attn_delta)
+                return x_sum + self._run_mlp(h)
+            x = x + attn_delta
+        return x + self._run_mlp(self.ln_2(x))
+
     def _mlp_residual(self, x, attn_delta=None):
         with nvtx_range(self._profile_prefix() + "/MLP"):
-            if self.mlp_fuses_norm:
-                if (
-                    hasattr(self.mlp, "can_fuse_residual_add")
-                    and self.mlp.can_fuse_residual_add(x, attn_delta)
+            if (
+                self.training
+                and self._act_offload_mlp
+                and self.mlp_fuses_norm
+                and x.is_cuda
+                and torch.is_grad_enabled()
+            ):
+                from speed.runtime.act_offload import get_activation_offloader
+
+                with get_activation_offloader(x.device).offload_scope(
+                    enabled=True, strict_allowlist=True
                 ):
-                    return self.mlp.forward_residual(x, attn_delta)
-                if attn_delta is not None:
-                    x = x + attn_delta
-                return x + self.mlp(x)
-            if attn_delta is not None:
-                if (
-                    hasattr(self.ln_2, "forward_add")
-                    and self.ln_2.can_fuse_residual_add(x, attn_delta)
-                ):
-                    x_sum, h = self.ln_2.forward_add(x, attn_delta)
-                    return x_sum + self._run_mlp(h)
-                x = x + attn_delta
-            return x + self._run_mlp(self.ln_2(x))
+                    return self._mlp_residual_body(x, attn_delta)
+            out = self._mlp_residual_body(x, attn_delta)
+            if (
+                self.training
+                and self._act_offload_tail_trigger
+                and x.is_cuda
+                and torch.is_grad_enabled()
+            ):
+                from speed.runtime.act_offload import get_activation_offloader
+
+                get_activation_offloader(x.device).register_tail_prefetch_hook(out)
+            return out
 
     def _should_use_residual_passthrough(self, x: torch.Tensor) -> bool:
         if not (
@@ -202,6 +241,8 @@ class Block(nn.Module):
         return self.mixer_kind == "MLA"
 
     def _should_checkpoint_fp8_mlp(self, x):
+        if self._act_offload_mlp:
+            return False
         if not (self._fp8_enabled and self.training and not self.is_mtp_block):
             return False
         policy = self._fp8_mlp_checkpoint_policy

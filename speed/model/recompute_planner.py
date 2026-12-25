@@ -263,6 +263,9 @@ def plan_fine_grained_recompute_schedule(
     umolt_num_loops: int = 1,
     umolt_detach_loop_feedback: bool = True,
     umolt_encoder_layers: int = 0,
+    act_offload_mlp: str = "0",
+    act_offload_prefetch_horizon: int = 2,
+    act_offload_max_host_bytes: int | None = None,
 ) -> dict[str, object]:
     """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
 
@@ -322,6 +325,21 @@ def plan_fine_grained_recompute_schedule(
         raise RuntimeError(
             f"FP8_MLP_CHECKPOINT must be auto|0|1, got {fp8_mlp_checkpoint!r}"
         )
+    from speed.runtime.act_offload import (
+        parse_act_offload_env,
+        resolve_act_offload_max_host_bytes,
+    )
+
+    ao_cfg = parse_act_offload_env(
+        mode_raw=act_offload_mlp,
+        horizon_raw=str(act_offload_prefetch_horizon),
+    )
+    ao_horizon = int(ao_cfg.prefetch_horizon)
+    ao_max_host_b = (
+        resolve_act_offload_max_host_bytes(ao_cfg.max_host_gib_raw)
+        if act_offload_max_host_bytes is None
+        else max(0, int(act_offload_max_host_bytes))
+    )
 
     interval = max(1, int(kda_to_mla_ratio) + 1)
     n_mla = sum(1 for i in range(int(n_layer)) if ((i + 1) % interval) == 0)
@@ -530,6 +548,15 @@ def plan_fine_grained_recompute_schedule(
         if (bool(fp8_mlp_compress_act) and fp8_mlp_req == "1")
         else [False] * int(n_layer)
     )
+    act_offload_mlp_flags: list[bool] = [False] * int(n_layer)
+    # Private compressed FP8 MLP activations offloaded over PCIe Gen5:
+    # fc1_out_fp8 (4*B*T*C) + x_sum (2*B*T*C) + ln_out_row (1*B*T*C) = 7.0*B*T*C real bytes.
+    # Credit a conservative 6.75*B*T*C and reserve (horizon + 2) transit slabs on GPU
+    # to absorb async D2H/H2D in-flight overlap with zero OOM risk.
+    act_offload_real_per_mlp_b = int(7.0 * b * s_len * int(n_embd)) if bool(fp8_mlp_compress_act) else 0
+    act_offload_credit_per_mlp_b = int(6.75 * b * s_len * int(n_embd)) if bool(fp8_mlp_compress_act) else 0
+    act_offload_transit_slabs = ao_horizon + 2
+    act_offload_transit_b = act_offload_transit_slabs * act_offload_credit_per_mlp_b
 
     if explicit_mlp is not None:
         for idx in explicit_mlp:
@@ -600,6 +627,13 @@ def plan_fine_grained_recompute_schedule(
             for idx, fl in enumerate(fp8_mlp_flags):
                 if fl:
                     tot -= block_passes[idx] * fp8_mlp_outer_save_b
+            if act_offload_credit_per_mlp_b > 0 and any(act_offload_mlp_flags):
+                saved_ao = sum(
+                    block_passes[idx] * act_offload_credit_per_mlp_b
+                    for idx, fl in enumerate(act_offload_mlp_flags)
+                    if fl
+                )
+                tot -= max(0, saved_ao - act_offload_transit_b)
             return tot
 
         # Step 1: large MLA prefix (>=16K) first (6.4 ms/GiB)
@@ -637,6 +671,42 @@ def plan_fine_grained_recompute_schedule(
             t1a_b = max(t2_b, t1a_b - lr_gate_save_b)
             t0_b = max(t2_b, t0_b - lr_gate_save_b)
             _refresh_g_map()
+
+        # Step 4c: Fine-grained async PCIe Gen5 activation offloading for compressed FP8 MLPs
+        # (~0 ms/GiB wall overhead when hidden behind compute, strictly dominates GDN-2 outer_no_o
+        # 23.5 ms/GiB, outer_full 25-30 ms/GiB, and FP8 MLP outer checkpoint 52.7 ms/GiB).
+        # Leaves final `ao_horizon` trunk blocks resident on GPU for zero-bubble backward prefetch.
+        if (
+            ao_cfg.mode != "0"
+            and bool(fp8_mlp_compress_act)
+            and fp8_mlp_req != "1"
+            and act_offload_real_per_mlp_b > 0
+            and int(vram) >= (20 << 30)
+        ):
+            max_k_layers = max(0, int(n_layer) - ao_horizon)
+            eff_loop_mult = max(1, loops)
+            max_k_budget = ao_max_host_b // max(1, eff_loop_mult * act_offload_real_per_mlp_b)
+            max_k = min(max_k_layers, max_k_budget)
+            if ao_cfg.mode == "1":
+                for idx in range(max_k):
+                    act_offload_mlp_flags[idx] = True
+            elif (
+                ao_cfg.mode == "auto"
+                and (b * s_len) >= 16384
+                and _est_bytes() > budget
+                and max_k > act_offload_transit_slabs
+            ):
+                # Offload prefix blocks 0..k-1 until VRAM meets budget or max_k is reached;
+                # revert if total selected blocks cannot exceed the GPU transit reserve.
+                for idx in range(max_k):
+                    act_offload_mlp_flags[idx] = True
+                    if (idx + 1) > act_offload_transit_slabs and _est_bytes() <= budget:
+                        break
+                eff_ao_passes = sum(
+                    block_passes[i] for i, fl in enumerate(act_offload_mlp_flags) if fl
+                )
+                if eff_ao_passes * act_offload_credit_per_mlp_b <= act_offload_transit_b:
+                    act_offload_mlp_flags = [False] * int(n_layer)
 
         # Step 5: GDN-2 trunk -> outer_no_o (~23.5 ms/GiB measured on L4 8L/32L), spread evenly!
         if explicit_outer is None and _est_bytes() > budget and n_lin > 0:
@@ -760,14 +830,19 @@ def plan_fine_grained_recompute_schedule(
 
         # Step 9: per-layer TE compressed FP8 MLP outer checkpointing (~52.7 ms/GiB), only if still over budget.
         # In Sandwich mode, prioritize high-pass Core blocks first (2x VRAM saved per block).
+        # Never double-select layers already handled by async PCIe activation offloading.
         if (
             fp8_mlp_req == "auto"
             and bool(fp8_mlp_compress_act)
             and fp8_mlp_outer_save_b > 0
             and _est_bytes() > budget
         ):
-            high_pass_blocks = [i for i in range(int(n_layer)) if block_passes[i] > 1]
-            low_pass_blocks = [i for i in range(int(n_layer)) if block_passes[i] <= 1]
+            high_pass_blocks = [
+                i for i in range(int(n_layer)) if block_passes[i] > 1 and not act_offload_mlp_flags[i]
+            ]
+            low_pass_blocks = [
+                i for i in range(int(n_layer)) if block_passes[i] <= 1 and not act_offload_mlp_flags[i]
+            ]
             for pool in (high_pass_blocks, low_pass_blocks):
                 if not pool or _est_bytes() <= budget:
                     continue
@@ -804,6 +879,15 @@ def plan_fine_grained_recompute_schedule(
     )
     mlp_fc1_blocks = tuple(i for i, fl in enumerate(mlp_flags) if fl)
     fp8_mlp_outer_blocks = tuple(i for i, fl in enumerate(fp8_mlp_flags) if fl)
+    act_offload_mlp_blocks = tuple(i for i, fl in enumerate(act_offload_mlp_flags) if fl)
+    act_offload_mlp_gib = round(
+        (
+            sum(block_passes[i] for i in act_offload_mlp_blocks)
+            * act_offload_real_per_mlp_b
+        )
+        / float(1 << 30),
+        2,
+    )
     any_outer_full = any(t == "outer_full" for t in trunk_tiers)
     exclude_o_resolved = (
         False
@@ -824,6 +908,7 @@ def plan_fine_grained_recompute_schedule(
         "mtp_checkpoint_block": bool(mtp_outer_ckpt),
         "mlp_recompute_fc1_blocks": mlp_fc1_blocks,
         "fp8_mlp_outer_ckpt_blocks": fp8_mlp_outer_blocks,
+        "act_offload_mlp_blocks": act_offload_mlp_blocks,
         "mla_recompute_prefix": "1" if mla_recomp else "0",
         "gdn2_exclude_o_proj": "1" if exclude_o_resolved else "0",
         "summary": {
@@ -842,6 +927,9 @@ def plan_fine_grained_recompute_schedule(
             "mlp_fc1_recompute_count": len(mlp_fc1_blocks),
             "mlp_fc1_supported": bool(mlp_fc1_supported),
             "fp8_mlp_outer_ckpt_count": len(fp8_mlp_outer_blocks),
+            "act_offload_mlp_count": len(act_offload_mlp_blocks),
+            "act_offload_mlp_gib": act_offload_mlp_gib,
+            "act_offload_prefetch_horizon": ao_horizon,
             "mla_recompute_prefix": bool(mla_recomp),
             "exclude_o_proj": bool(exclude_o_resolved),
             "gdn2_head_dim": int(head_dim),
@@ -918,6 +1006,8 @@ def resolve_muon_offload_cpu(
     if budget_gib is None or est_gpu is None or float(est_gpu) > float(budget_gib):
         return True, plan_cpu
     if int(s_gpu.get("fp8_mlp_outer_ckpt_count", 0)) > int(s_cpu.get("fp8_mlp_outer_ckpt_count", 0)):
+        return True, plan_cpu
+    if int(s_gpu.get("act_offload_mlp_count", 0)) > int(s_cpu.get("act_offload_mlp_count", 0)):
         return True, plan_cpu
     if plan_gpu.get("gdn2_exclude_o_proj") == "0" and plan_cpu.get("gdn2_exclude_o_proj") != "0":
         return True, plan_cpu

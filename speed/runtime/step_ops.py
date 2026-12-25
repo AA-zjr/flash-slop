@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import os
 import time
 from typing import Any
 
@@ -453,7 +455,7 @@ def sample_memory_budget_light() -> dict[str, Any]:
             "peak_reserved_gib": 0.0,
             "light_sample": True,
         }
-    device = torch.device("cuda:0")
+    device = torch.device("cuda", torch.cuda.current_device())
     return {
         "current_allocated_gib": torch.cuda.memory_allocated(device) / 1024**3,
         "current_reserved_gib": torch.cuda.memory_reserved(device) / 1024**3,
@@ -461,3 +463,120 @@ def sample_memory_budget_light() -> dict[str, Any]:
         "peak_reserved_gib": torch.cuda.max_memory_reserved(device) / 1024**3,
         "light_sample": True,
     }
+
+
+def parse_step_boundary_gc_env(
+    enabled_raw: str | None = None,
+    interval_raw: str | None = None,
+) -> tuple[bool, int]:
+    """Parse ``STEP_BOUNDARY_GC`` and ``STEP_BOUNDARY_GC_INTERVAL`` (fail-closed)."""
+    en_s = (
+        os.environ.get("STEP_BOUNDARY_GC", "1")
+        if enabled_raw is None
+        else str(enabled_raw)
+    ).strip().lower()
+    if en_s in ("1", "on", "true"):
+        enabled = True
+    elif en_s in ("0", "off", "false"):
+        enabled = False
+    else:
+        raise RuntimeError(
+            f"Invalid STEP_BOUNDARY_GC={en_s!r}; expected one of: 0, 1, off, on, false, true"
+        )
+
+    iv_s = (
+        os.environ.get("STEP_BOUNDARY_GC_INTERVAL", "50")
+        if interval_raw is None
+        else str(interval_raw)
+    ).strip()
+    try:
+        interval = int(iv_s)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Invalid STEP_BOUNDARY_GC_INTERVAL={iv_s!r}; expected non-negative integer"
+        ) from exc
+    if interval < 0:
+        raise RuntimeError(
+            f"Invalid STEP_BOUNDARY_GC_INTERVAL={interval}; must be >= 0"
+        )
+    return enabled, interval
+
+
+class StepBoundaryGC:
+    """Exception-safe context manager that suppresses mid-step Python cyclic GC stalls.
+
+    In multi-GPU DDP training (especially long-context multi-chunk steps), uncoordinated
+    Gen2 cyclic GC pauses fire randomly mid-step on different ranks, creating 100-400ms
+    GPU idle gaps and rank straggler cascades. ``StepBoundaryGC`` runs one clean
+    ``gc.collect()`` on entry, disables automatic cyclic GC during step execution, runs
+    synchronized ``gc.collect()`` only at optimizer step boundaries every ``interval``
+    steps, and unconditionally restores prior ``gc.isenabled()`` state on exit.
+    """
+
+    def __init__(self, *, enabled: bool = True, interval: int = 50) -> None:
+        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 0:
+            raise ValueError(f"interval must be a non-negative int, got {interval!r}")
+        self.enabled: bool = bool(enabled)
+        self.interval: int = int(interval)
+        self._entered: bool = False
+        self._active: bool = False
+        self._prev_enabled: bool = True
+        self.steps_seen: int = 0
+        self.gc_suppressed_steps: int = 0
+        self.disabled_noop_steps: int = 0
+        self.boundary_collections: int = 0
+        self.total_collected_objects: int = 0
+        self.total_collect_ms: float = 0.0
+
+    @classmethod
+    def from_env(cls) -> "StepBoundaryGC":
+        enabled, interval = parse_step_boundary_gc_env()
+        return cls(enabled=enabled, interval=interval)
+
+    def __enter__(self) -> "StepBoundaryGC":
+        self._prev_enabled = bool(gc.isenabled())
+        self._entered = True
+        if self.enabled:
+            gc.collect()
+            gc.disable()
+            self._active = True
+        return self
+
+    def on_step_end(self, step: int) -> bool:
+        """Called at synchronized optimizer step boundaries; returns True if GC ran."""
+        self.steps_seen += 1
+        if not self.enabled:
+            self.disabled_noop_steps += 1
+            return False
+        if self.interval > 0 and step > 0 and (int(step) % self.interval == 0):
+            t0 = time.perf_counter()
+            collected = gc.collect()
+            self.total_collect_ms += max(0.0, (time.perf_counter() - t0) * 1000.0)
+            self.boundary_collections += 1
+            self.total_collected_objects += int(collected)
+            return True
+        self.gc_suppressed_steps += 1
+        return False
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if not self._entered:
+            return
+        try:
+            if self.enabled and self._prev_enabled:
+                gc.enable()
+        finally:
+            self._active = False
+            self._entered = False
+
+    def get_stats(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "interval": int(self.interval),
+            "active": bool(self._active),
+            "steps_seen": int(self.steps_seen),
+            "gc_suppressed_steps": int(self.gc_suppressed_steps),
+            "disabled_noop_steps": int(self.disabled_noop_steps),
+            "boundary_collections": int(self.boundary_collections),
+            "total_collected_objects": int(self.total_collected_objects),
+            "total_collect_ms": round(float(self.total_collect_ms), 3),
+        }

@@ -230,6 +230,8 @@ def test_kernel_categorization_and_ridge_exclusion() -> None:
         ("_mla_landmark_bshd_dq_kernel", "MLA_LANDMARK"),
         ("_mla_landmark_bshd_dkdv_kernel", "MLA_LANDMARK"),
         ("mla_topk_route_kernel", "MLA_LANDMARK"),
+        ("ncclDevKernel_AllReduce_Sum_bf16_RING_LL", "COMM_NCCL"),
+        ("ncclDevKernel_AllGather_RING_LL", "COMM_NCCL"),
     ]
     for name, expected in cases:
         assert prof.categorize_kernel_name(name) == expected
@@ -1251,9 +1253,11 @@ def test_mixed_precision_gpu_specs_and_harmonic_mfu_denominators() -> None:
     )
     assert fl_umolt_01["useful_total_tflops"] < fl_umolt_12["useful_total_tflops"]
 
-    # 5) Regression guard: e2e.py must normalize gradients by exact total_valid in clip_and_scale_gradients
+    # 5) Regression guard: e2e.py must normalize gradients by exact local (or DDP-synced global) valid tokens
     e2e_src = (REPO_ROOT / "scripts" / "bench" / "e2e.py").read_text(encoding="utf-8")
-    assert "grad_denom=max(1, total_valid)" in e2e_src
+    assert "step_grad_denom = max(1, total_valid)" in e2e_src
+    assert 'step_grad_denom = max(1, int(synced_scalars["valid_tokens"]))' in e2e_src
+    assert "grad_denom=step_grad_denom" in e2e_src
     assert "grad_denom=1," not in e2e_src
 
 

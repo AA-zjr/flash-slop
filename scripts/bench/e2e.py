@@ -32,6 +32,7 @@ from .hardware import (
     compute_mixed_precision_roofline,
     estimate_model_flops_per_step,
     merge_intervals,
+    resolve_nvml_device_index,
 )
 
 
@@ -381,20 +382,24 @@ def _build_e2e_config(
     # Precision & fusion flags (mutually exclusive & Colab-safe)
     cfg.fp8_enabled = (eff_prec == "fp8")
     cfg.sm120_fp4_enabled = (eff_prec == "nvfp4")
+    _is_sm120 = (gpu.cc_major, gpu.cc_minor) == (12, 0)
+    _sm120_gemm_on = (eff_prec == "fp8") and (
+        os.environ.get("SM120_FP8_GEMM", "all").strip().lower() != "0"
+    )
+    _sm120_native_fp8_on = _is_sm120 and _sm120_gemm_on
     _fp8_recipe_env = (os.environ.get("TE_FP8_RECIPE") or "").strip().lower()
     cfg.fp8_recipe = _fp8_recipe_env if _fp8_recipe_env else "delayed"
     _fp8_fmt_env = (os.environ.get("TE_FP8_FORMAT") or "").strip().lower()
-    cfg.fp8_format = _fp8_fmt_env if _fp8_fmt_env else "hybrid"
+    cfg.fp8_format = _fp8_fmt_env if _fp8_fmt_env else ("e4m3" if _sm120_native_fp8_on else "hybrid")
     _fp8_margin_env = (os.environ.get("TE_FP8_MARGIN") or "").strip()
     if _fp8_margin_env:
         cfg.fp8_margin = int(_fp8_margin_env)
+    elif _sm120_native_fp8_on:
+        cfg.fp8_margin = 5
     _fp8_scope_env = (os.environ.get("FP8_SCOPE") or "").strip().lower()
     cfg.fp8_scope = _fp8_scope_env if _fp8_scope_env else "mlp_mla_kda_qkv_o"
     _mla_in_fp8 = (eff_prec == "fp8") and (
         cfg.fp8_scope in ("mla_proj", "mlp_mla", "mlp_mla_kda_qkv_o", "attn_proj", "all_linear")
-    )
-    _sm120_gemm_on = (eff_prec == "fp8") and (
-        os.environ.get("SM120_FP8_GEMM", "all").strip().lower() != "0"
     )
     cfg.mla_qkv_a_precision = (
         os.environ.get("MLA_QKV_A_PRECISION") or ("fp8" if _sm120_gemm_on else "bf16")
@@ -469,6 +474,9 @@ def _build_e2e_config(
     cfg.mtp_gdn2_internal_recompute_mode = None
     cfg.mlp_recompute_fc1_blocks = None
     cfg.fp8_mlp_outer_ckpt_blocks = None
+    cfg.act_offload_mlp = os.environ.get("ACT_OFFLOAD_MLP", "auto").strip().lower()
+    cfg.act_offload_prefetch_horizon = int(os.environ.get("ACT_OFFLOAD_PREFETCH_HORIZON", "2"))
+    cfg.act_offload_mlp_blocks = None
     cfg.recompute_plan_summary = None
     _fp8_mlp_ckpt_env = os.environ.get(
         "FP8_MLP_CHECKPOINT",
@@ -559,7 +567,13 @@ def _build_e2e_config(
             gdn2_skip_core_tier=os.environ.get("GDN2_RECOMPUTE_SKIP_CORE", "auto"),
             mla_fp8_slim_act=_eff_mla_fp8_slim_act,
             fp8_mlp_checkpoint=_fp8_mlp_ckpt_env,
-            sm120_fp8_mlp_epilogue=(os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip() == "1"),
+            sm120_fp8_mlp_epilogue=(
+                (os.environ["SM120_FP8_MLP_EPILOGUE"].strip() == "1")
+                if "SM120_FP8_MLP_EPILOGUE" in os.environ
+                else _sm120_native_fp8_on
+            ),
+            act_offload_mlp=cfg.act_offload_mlp,
+            act_offload_prefetch_horizon=cfg.act_offload_prefetch_horizon,
             **_umolt_plan_kw,
         )
         if _resolve_muon_offload_cpu is not None:
@@ -588,6 +602,8 @@ def _build_e2e_config(
         mlp_blks = plan["mlp_recompute_fc1_blocks"]
         cfg.mlp_recompute_fc1_blocks = mlp_blks if mlp_blks else None
         cfg.fp8_mlp_outer_ckpt_blocks = plan["fp8_mlp_outer_ckpt_blocks"]
+        _ao_blks = plan.get("act_offload_mlp_blocks") or ()
+        cfg.act_offload_mlp_blocks = _ao_blks if _ao_blks else None
         cfg.mla_recompute_prefix = plan["mla_recompute_prefix"]
         cfg.gdn2_checkpoint_exclude_o_proj = plan["gdn2_exclude_o_proj"]
         cfg.mtp_checkpoint_block = bool(plan["mtp_checkpoint_block"])
@@ -1107,12 +1123,39 @@ def run_e2e_anatomy(
     real_data: bool = False,
     fetch_mb: float = 2.0,
     repo_root: Path | None = None,
+    dist_ctx: Any = None,
+    ddp_bucket_mb: float = 64.0,
 ) -> dict[str, Any]:
     """Run a real end-to-end training step anatomy with Event breakdown, CUPTI, NVML, and VRAM."""
+    from speed.runtime.distributed import (
+        DistContext,
+        allreduce_model_grads,
+        allreduce_step_scalars,
+        broadcast_model_params,
+        dist_barrier,
+        get_ddp_stats,
+        reset_ddp_stats,
+    )
+
+    if dist_ctx is None:
+        dist_ctx = DistContext()
+    device_str = f"cuda:{dist_ctx.local_rank}" if dist_ctx.enabled else "cuda"
+    nvml_dev_idx = resolve_nvml_device_index(dist_ctx.local_rank)
+    ddp_bucket_mb = float(ddp_bucket_mb)
+
     res: dict[str, Any] = {
         "status": "ok",
         "errors": [],
         "config": {},
+        "distributed": {
+            "enabled": bool(dist_ctx.enabled),
+            "world_size": int(dist_ctx.world_size),
+            "rank": int(dist_ctx.rank),
+            "local_rank": int(dist_ctx.local_rank),
+            "nvml_device_index": int(nvml_dev_idx),
+            "backend": str(dist_ctx.backend),
+            "bucket_mb": ddp_bucket_mb,
+        },
         "install_summary": {},
         "data_pipeline": {},
         "flops_model": {},
@@ -1135,14 +1178,35 @@ def run_e2e_anatomy(
     model = None
     optimizer = None
     real_stream = None
-    nvml = NVMLHardwareMonitor(device_index=0, interval_s=0.05, enabled=enable_nvml)
+    nvml = NVMLHardwareMonitor(device_index=nvml_dev_idx, interval_s=0.05, enabled=enable_nvml)
 
     if str(mixer).strip().lower() == "gdn2":
-        # Match production speed/runtime/bootstrap.py:503-509 defaults without overriding explicit user env vars.
+        # Match production speed/runtime/bootstrap.py defaults without overriding explicit user env vars.
         os.environ.setdefault("GDN2_INTRACARD_CP", "1")
         os.environ.setdefault("GDN2_INTRACARD_CP_CACHE", "1")
         os.environ.setdefault("GDN2_INTRACARD_CP_PARTITIONS", "auto")
         os.environ.setdefault("GDN2_INTRACARD_CP_REUSE_REPLAY", "1")
+        os.environ.setdefault("TE_FP8_REDUCE_AMAX", "auto")
+        os.environ.setdefault("STEP_BOUNDARY_GC", "1")
+        os.environ.setdefault("STEP_BOUNDARY_GC_INTERVAL", "50")
+        os.environ.setdefault("ACT_OFFLOAD_MLP", "auto")
+        os.environ.setdefault("ACT_OFFLOAD_PREFETCH_HORIZON", "2")
+        os.environ.setdefault("ACT_OFFLOAD_MIN_MIB", "8")
+        os.environ.setdefault("ACT_OFFLOAD_MAX_GIB", "auto")
+        os.environ.setdefault("ACT_OFFLOAD_REQUIRE", "0")
+        if (
+            (gpu.cc_major, gpu.cc_minor) == (12, 0)
+            and str(precision).strip().lower() in ("auto", "fp8")
+        ):
+            os.environ.setdefault("SM120_FP8_GEMM", "all")
+            if os.environ.get("SM120_FP8_GEMM", "0").strip().lower() != "0":
+                os.environ.setdefault("SM120_FP8_GEMM_MODE", "p8_k256")
+                os.environ.setdefault("TE_FP8_FORMAT", "e4m3")
+                os.environ.setdefault("TE_FP8_MARGIN", "5")
+                os.environ.setdefault("SM120_FP8_MLP_EPILOGUE", "1")
+                os.environ.setdefault("MLA_SM120_FP8_ATTN", "all")
+                os.environ.setdefault("SM120_FP8_CE_FWD", "1")
+                os.environ.setdefault("SM120_FP8_CE_FWD_MODE", "f32_ctrl")
 
     if os.environ.get("UMOLT_ENABLED", "0").strip() == "1" and int(loop_steps) <= 1:
         os.environ["LOOP_STEPS"] = "1"
@@ -1158,7 +1222,7 @@ def run_e2e_anatomy(
         from speed.model.gpt import GPT
         from speed.optim.composite import split_muon_aux_params
         from speed.optimize import install_model_optimizations
-        from speed.runtime.step_ops import clip_and_scale_gradients
+        from speed.runtime.step_ops import StepBoundaryGC, clip_and_scale_gradients
 
         reset_loss_backend_state()
 
@@ -1201,6 +1265,7 @@ def run_e2e_anatomy(
                 (muon_offload == "1") or (muon_offload == "auto" and (gpu.cc_major, gpu.cc_minor) == (12, 0)),
             )
         )
+        per_gpu_eff_tokens = batch_size * grad_accum * cfg.block_size * cfg.logical_context_chunks
         res["config"] = {
             "mixer": cfg.kda_mixer,
             "n_layer": cfg.n_layer,
@@ -1208,7 +1273,12 @@ def run_e2e_anatomy(
             "n_head": cfg.n_head,
             "batch_size": batch_size,
             "grad_accum": grad_accum,
-            "effective_batch_tokens": batch_size * grad_accum * cfg.block_size * cfg.logical_context_chunks,
+            "world_size": int(dist_ctx.world_size),
+            "global_grad_accum": grad_accum * int(dist_ctx.world_size),
+            "per_gpu_effective_batch_tokens": per_gpu_eff_tokens,
+            "effective_batch_tokens": per_gpu_eff_tokens * int(dist_ctx.world_size),
+            "ddp_backend": str(dist_ctx.backend),
+            "ddp_bucket_mb": ddp_bucket_mb,
             "muon_ns_algo": os.environ.get("MUON_NS_ALGO", "turbo_aol"),
             "muon_turbo_steps": os.environ.get("MUON_TURBO_STEPS", "auto"),
             "seq_len": cfg.block_size,
@@ -1234,10 +1304,16 @@ def run_e2e_anatomy(
             "mtp_enabled": cfg.mtp_enabled,
             "fp8_format": getattr(cfg, "fp8_format", "hybrid"),
             "fp8_margin": int(getattr(cfg, "fp8_margin", 0)),
+            "te_fp8_reduce_amax": os.environ.get("TE_FP8_REDUCE_AMAX", "auto"),
             "sm120_fp8_gemm": os.environ.get("SM120_FP8_GEMM", "0"),
             "sm120_fp8_gemm_mode": os.environ.get("SM120_FP8_GEMM_MODE", "p8_k256"),
             "sm120_fp8_gemm_tile": os.environ.get("SM120_FP8_GEMM_TILE", "auto"),
             "sm120_fp8_split_k": os.environ.get("SM120_FP8_SPLIT_K", "1"),
+            "sm120_fp8_mlp_epilogue": os.environ.get("SM120_FP8_MLP_EPILOGUE", "0"),
+            "mla_sm120_fp8_attn": os.environ.get("MLA_SM120_FP8_ATTN", "0"),
+            "mla_sm120_fp8_accum": os.environ.get("MLA_SM120_FP8_ACCUM", "f16_safe"),
+            "step_boundary_gc": os.environ.get("STEP_BOUNDARY_GC", "1"),
+            "step_boundary_gc_interval": os.environ.get("STEP_BOUNDARY_GC_INTERVAL", "50"),
             "hisa_top_k": cfg.hisa_token_top_k,
             "block_top_m": cfg.landmark_remote_top_m,
             "route_tile": cfg.landmark_remote_route_tile,
@@ -1248,7 +1324,8 @@ def run_e2e_anatomy(
         torch_mod.cuda.reset_peak_memory_stats()
         vram_before_model = torch_mod.cuda.memory_allocated()
 
-        model = GPT(cfg).to(device="cuda", dtype=dtype)
+        torch_mod.manual_seed(42)
+        model = GPT(cfg).to(device=device_str, dtype=dtype)
         # Keep FP32 gate scalars matching train.py
         for m in model.modules():
             if hasattr(m, "A_log") and torch_mod.is_tensor(m.A_log):
@@ -1257,7 +1334,15 @@ def run_e2e_anatomy(
                 m.dt_bias.data = m.dt_bias.data.float()
 
         install_summary = install_model_optimizations(model, cfg)
+        if dist_ctx.enabled:
+            broadcast_model_params(model, dist_ctx, src=0)
         res["install_summary"] = install_summary
+        try:
+            from speed.fp8 import get_fp8_reduce_amax_active
+
+            res["config"]["fp8_reduce_amax_active"] = get_fp8_reduce_amax_active()
+        except Exception:
+            pass
         model.train()
 
         # Model weight VRAM
@@ -1332,7 +1417,8 @@ def run_e2e_anatomy(
 
             tok_path = Path(resolve_default_tokenizer_path(repo_root))
             data_path = Path(resolve_default_structured_data_path(repo_root))
-            if not (tok_path.is_file() and (data_path / "processing_report.json").is_file()):
+            need_fetch = not (tok_path.is_file() and (data_path / "processing_report.json").is_file())
+            if need_fetch and dist_ctx.is_main:
                 print(
                     f"[e2e] Local SBSTRUCT1/tokenizer not found ({data_path}); "
                     f"streaming online slice from ModelScope ({fetch_mb} MB/shard)..."
@@ -1340,18 +1426,21 @@ def run_e2e_anatomy(
                 import fetch_modelscope_sbstruct as _fetcher
 
                 _fetcher.main(["--mb-per-shard", str(fetch_mb)])
-                tok_path = Path(resolve_default_tokenizer_path(repo_root))
-                data_path = Path(resolve_default_structured_data_path(repo_root))
+            if dist_ctx.enabled:
+                dist_barrier(dist_ctx)
+            tok_path = Path(resolve_default_tokenizer_path(repo_root))
+            data_path = Path(resolve_default_structured_data_path(repo_root))
 
             tok_bundle = load_tokenizer(tok_path, vocab_size=int(cfg.vocab_size), require_fast=True)
             bos_token_id = int(tok_bundle.tokenizer.bos_token_id)
+            per_rank_workers = max(1, min(4, (os.cpu_count() or 4) // max(1, int(dist_ctx.world_size))))
             real_stream = open_train_stream(
                 tok_bundle.tokenizer,
                 real_T,
                 str(data_path),
                 raw_mode=False,
                 micro_batch_size=batch_size,
-                num_workers=max(1, min(4, os.cpu_count() or 2)),
+                num_workers=per_rank_workers,
                 prefetch_factor=2,
                 pin_memory=True,
                 start_step=0,
@@ -1361,7 +1450,10 @@ def run_e2e_anatomy(
                 fim_loss_mode=cfg.fim_loss_mode,
                 fim_score_eos=cfg.fim_score_eos,
                 logical_continuation=use_logical,
+                logical_chunks=cfg.logical_context_chunks,
                 register_atexit=False,
+                rank=int(dist_ctx.rank),
+                world_size=int(dist_ctx.world_size),
             )
             data_iter = iter(real_stream)
             res["data_pipeline"] = {
@@ -1371,12 +1463,14 @@ def run_e2e_anatomy(
                 "tokenizer_path": str(tok_path),
                 "tokenizer_sha256": tok_bundle.sha256[:16],
                 "records_indexed": len(real_stream.dataset.index),
+                "ddp_sharded_world_size": int(dist_ctx.world_size),
             }
             # Prime one batch pair for Phase B saved_tensors probe
             bx0, by0, _, _, _ = next(data_iter)
             host_batches_x = [bx0]
             host_batches_y = [by0]
         else:
+            torch_mod.manual_seed(1234 + int(dist_ctx.rank))
             host_batches_x = [
                 torch_mod.randint(0, cfg.vocab_size, (batch_size, real_T), dtype=torch_mod.long, pin_memory=True)
                 for _ in range(cfg.logical_context_chunks)
@@ -1582,8 +1676,8 @@ def run_e2e_anatomy(
                         chunk_valid = int(by.numel())
 
                     t_h2d = _mark("h2d")
-                    x_dev = bx.to("cuda", non_blocking=True)
-                    y_dev = by.to("cuda", non_blocking=True)
+                    x_dev = bx.to(device_str, non_blocking=True)
+                    y_dev = by.to(device_str, non_blocking=True)
                     _end(t_h2d)
 
                     if state_flags is not None:
@@ -1842,11 +1936,30 @@ def run_e2e_anatomy(
                         chunk_events.append((cs_ev, ce_ev))
 
             logical_state = None
+            if dist_ctx.enabled:
+                t_ddp = _mark("ddp_allreduce")
+                allreduce_model_grads(model, dist_ctx, bucket_mb=ddp_bucket_mb)
+                synced_scalars = allreduce_step_scalars(
+                    dist_ctx,
+                    device=device_str,
+                    train_loss_accum=torch_mod.zeros((), device=device_str, dtype=torch_mod.float32),
+                    main_loss_accum=torch_mod.zeros((), device=device_str, dtype=torch_mod.float32),
+                    mtp_loss_accum=torch_mod.zeros((), device=device_str, dtype=torch_mod.float32),
+                    mtp_valid_tokens_accum=torch_mod.zeros((), device=device_str, dtype=torch_mod.long),
+                    valid_tokens=total_valid,
+                    fim_valid_tokens=0,
+                    normal_valid_tokens=total_valid,
+                )
+                step_grad_denom = max(1, int(synced_scalars["valid_tokens"]))
+                _end(t_ddp)
+            else:
+                step_grad_denom = max(1, total_valid)
+
             t_clip = _mark("grad_clip_scale")
             clip_and_scale_gradients(
                 model,
-                grad_denom=max(1, total_valid),
-                device="cuda",
+                grad_denom=step_grad_denom,
+                device=device_str,
                 will_log_this_step=False,
             )
             _end(t_clip)
@@ -1958,6 +2071,11 @@ def run_e2e_anatomy(
             get_residual_passthrough_stats(reset=True)
         except Exception:
             pass
+        try:
+            from speed.runtime.act_offload import get_act_offload_stats
+            get_act_offload_stats(reset=True)
+        except Exception:
+            pass
 
         saved_records: list[tuple[int, int, tuple[int, ...], str]] = []
         seen_ptrs: set[int] = set()
@@ -1983,8 +2101,8 @@ def run_e2e_anatomy(
             return t
 
         torch_mod.cuda.reset_peak_memory_stats()
-        x0 = host_batches_x[0].to("cuda", non_blocking=False)
-        y0 = host_batches_y[0].to("cuda", non_blocking=False)
+        x0 = host_batches_x[0].to(device_str, non_blocking=False)
+        y0 = host_batches_y[0].to(device_str, non_blocking=False)
         if cfg.umolt_enabled and bool(cfg.umolt_detach_loop_feedback):
             from speed.fp8.runtime import set_te_first_microbatch, set_te_is_first_fp8_module
 
@@ -2134,61 +2252,70 @@ def run_e2e_anatomy(
 
         # Host health + allocator churn baseline before timed steps
         cpu_microbench_ms = _run_python_cpu_microbench()
-        cg_before = _read_cgroup_cpu_stat()
-        proc_before = _read_proc_cpu_ticks()
-        gc_before = [int(g.get("collections", 0)) for g in gc.get_stats()]
-        gc_pause_sec = [0.0]
-        gc_start_t = [0.0]
+        step_gc = StepBoundaryGC.from_env()
+        with step_gc:
+            cg_before = _read_cgroup_cpu_stat()
+            proc_before = _read_proc_cpu_ticks()
+            gc_before = [int(g.get("collections", 0)) for g in gc.get_stats()]
+            gc_pause_sec = [0.0]
+            gc_start_t = [0.0]
 
-        def _gc_cb(phase: str, _info: dict[str, Any]) -> None:
-            if phase == "start":
-                gc_start_t[0] = time.perf_counter()
-            elif phase == "stop" and gc_start_t[0] > 0.0:
-                gc_pause_sec[0] += max(0.0, time.perf_counter() - gc_start_t[0])
-                gc_start_t[0] = 0.0
+            def _gc_cb(phase: str, _info: dict[str, Any]) -> None:
+                if phase == "start":
+                    gc_start_t[0] = time.perf_counter()
+                elif phase == "stop" and gc_start_t[0] > 0.0:
+                    gc_pause_sec[0] += max(0.0, time.perf_counter() - gc_start_t[0])
+                    gc_start_t[0] = 0.0
 
-        torch_mod.cuda.reset_peak_memory_stats()
-        alloc_before = _snapshot_cuda_alloc_stats(torch_mod)
-        prev_alloc = dict(alloc_before)
-        gc.callbacks.append(_gc_cb)
-        nvml.start()
-        try:
-            for _ in range(max(1, timed_steps)):
-                active_ev_log = {}
-                s_step = torch_mod.cuda.Event(enable_timing=True)
-                e_step = torch_mod.cuda.Event(enable_timing=True)
-                s_step.record()
-                chunk_evs = _run_one_step(active_ev_log, state_flags)
-                e_step.record()
-                torch_mod.cuda.synchronize()
+            torch_mod.cuda.reset_peak_memory_stats()
+            alloc_before = _snapshot_cuda_alloc_stats(torch_mod)
+            prev_alloc = dict(alloc_before)
+            reset_ddp_stats()
+            if dist_ctx.enabled:
+                dist_barrier(dist_ctx)
+            gc.callbacks.append(_gc_cb)
+            nvml.start()
+            try:
+                for _step_i in range(max(1, timed_steps)):
+                    active_ev_log = {}
+                    s_step = torch_mod.cuda.Event(enable_timing=True)
+                    e_step = torch_mod.cuda.Event(enable_timing=True)
+                    s_step.record()
+                    chunk_evs = _run_one_step(active_ev_log, state_flags)
+                    e_step.record()
+                    torch_mod.cuda.synchronize()
 
-                step_ms = float(s_step.elapsed_time(e_step))
-                step_totals_ms.append(step_ms)
-                chunks_per_step.append([float(cs.elapsed_time(ce)) for cs, ce in chunk_evs])
-                for bname, pairs in active_ev_log.items():
-                    total_b = sum(float(s.elapsed_time(e)) for s, e in pairs)
-                    bucket_per_step.setdefault(bname, []).append(total_b)
-                cur_alloc = _snapshot_cuda_alloc_stats(torch_mod)
-                if cur_alloc and prev_alloc:
-                    alloc_retries_per_step.append(cur_alloc["num_alloc_retries"] - prev_alloc["num_alloc_retries"])
-                    segment_alloc_per_step.append(cur_alloc["segment_alloc"] - prev_alloc["segment_alloc"])
-                    segment_free_per_step.append(cur_alloc["segment_free"] - prev_alloc["segment_free"])
-                prev_alloc = cur_alloc
-        finally:
-            nvml_summary = nvml.stop()
-            if _gc_cb in gc.callbacks:
-                gc.callbacks.remove(_gc_cb)
-            # Restore original methods cleanly before CUPTI so zero Python/Event overhead enters CUPTI!
-            for obj, mname, had_attr, orig_val in orig_methods:
-                if had_attr:
-                    setattr(obj, mname, orig_val)
-                elif mname in obj.__dict__:
-                    delattr(obj, mname)
+                    step_ms = float(s_step.elapsed_time(e_step))
+                    step_totals_ms.append(step_ms)
+                    chunks_per_step.append([float(cs.elapsed_time(ce)) for cs, ce in chunk_evs])
+                    for bname, pairs in active_ev_log.items():
+                        total_b = sum(float(s.elapsed_time(e)) for s, e in pairs)
+                        bucket_per_step.setdefault(bname, []).append(total_b)
+                    cur_alloc = _snapshot_cuda_alloc_stats(torch_mod)
+                    if cur_alloc and prev_alloc:
+                        alloc_retries_per_step.append(cur_alloc["num_alloc_retries"] - prev_alloc["num_alloc_retries"])
+                        segment_alloc_per_step.append(cur_alloc["segment_alloc"] - prev_alloc["segment_alloc"])
+                        segment_free_per_step.append(cur_alloc["segment_free"] - prev_alloc["segment_free"])
+                    prev_alloc = cur_alloc
+                    step_gc.on_step_end(_step_i + 1)
+            finally:
+                nvml_summary = nvml.stop()
+                if _gc_cb in gc.callbacks:
+                    gc.callbacks.remove(_gc_cb)
+                # Restore original methods cleanly before CUPTI so zero Python/Event overhead enters CUPTI!
+                for obj, mname, had_attr, orig_val in orig_methods:
+                    if had_attr:
+                        setattr(obj, mname, orig_val)
+                    elif mname in obj.__dict__:
+                        delattr(obj, mname)
 
-        alloc_after = _snapshot_cuda_alloc_stats(torch_mod)
-        cg_after = _read_cgroup_cpu_stat()
-        proc_after = _read_proc_cpu_ticks()
-        gc_after = [int(g.get("collections", 0)) for g in gc.get_stats()]
+            alloc_after = _snapshot_cuda_alloc_stats(torch_mod)
+            cg_after = _read_cgroup_cpu_stat()
+            proc_after = _read_proc_cpu_ticks()
+            gc_after = [int(g.get("collections", 0)) for g in gc.get_stats()]
+
+        ddp_stats_timed = get_ddp_stats()
+        res["runtime_counters"]["step_boundary_gc"] = step_gc.get_stats()
         meminfo_mib = _read_proc_meminfo_mib()
 
         host_health: dict[str, Any] = {
@@ -2297,6 +2424,75 @@ def run_e2e_anatomy(
                 for k, v in phases_ms.items()
             },
         }
+
+        # Aggregate multi-rank cluster metrics & per-rank straggler telemetry on rank 0
+        if dist_ctx.enabled:
+            local_rank_summary = {
+                "rank": int(dist_ctx.rank),
+                "local_rank": int(dist_ctx.local_rank),
+                "nvml_device_index": int(nvml_dev_idx),
+                "step_ms_median": round(med_step_ms, 2),
+                "ddp_allreduce_ms": round(phases_ms.get("ddp_allreduce", 0.0), 3),
+                "optimizer_step_ms": round(phases_ms.get("optimizer_step", 0.0), 3),
+                "peak_alloc_mib": round(peak_alloc_step / (1024.0 ** 2), 1),
+                "peak_reserved_mib": round(peak_reserved_step / (1024.0 ** 2), 1),
+                "driver_used_mib": round(float(driver_used_mib), 1) if driver_used_mib is not None else None,
+                "sm_clock_mean_mhz": (
+                    nvml_summary.get("sm_clock_mhz", {}).get("mean")
+                    if isinstance(nvml_summary.get("sm_clock_mhz"), dict)
+                    else None
+                ),
+                "power_mean_w": (
+                    nvml_summary.get("power_w", {}).get("mean")
+                    if isinstance(nvml_summary.get("power_w"), dict)
+                    else None
+                ),
+                "temp_max_c": (
+                    nvml_summary.get("temp_c", {}).get("max")
+                    if isinstance(nvml_summary.get("temp_c"), dict)
+                    else None
+                ),
+            }
+            gathered_ranks: list[Any] | None = [None] * int(dist_ctx.world_size) if dist_ctx.is_main else None
+            torch_mod.distributed.gather_object(local_rank_summary, gathered_ranks, dst=0)
+            rank_rows = gathered_ranks if (dist_ctx.is_main and gathered_ranks) else [local_rank_summary]
+            step_ms_vals = [float(r["step_ms_median"]) for r in rank_rows]
+            min_step_ms = min(step_ms_vals)
+            max_step_ms = max(step_ms_vals)
+            global_step_sec = max(1e-6, max_step_ms * 1e-3)
+            ws = int(dist_ctx.world_size)
+            allred_steps = max(1, int(ddp_stats_timed.get("allreduce_steps", 0)))
+            bytes_per_step = int(ddp_stats_timed.get("bytes_reduced", 0)) // allred_steps
+            buckets_per_step = round(float(ddp_stats_timed.get("buckets_reduced", 0)) / allred_steps, 2)
+            allred_ms = float(phases_ms.get("ddp_allreduce", 0.0))
+            algbw_gbs = (bytes_per_step / max(1e-6, allred_ms * 1e-3) / 1e9) if allred_ms > 0.0 else 0.0
+            busbw_gbs = algbw_gbs * (2.0 * (ws - 1) / ws) if ws > 1 else algbw_gbs
+            res["distributed"].update(
+                {
+                    "allreduce_ms_median": round(allred_ms, 3),
+                    "allreduce_pct_of_step": round(100.0 * allred_ms / max(1e-6, max_step_ms), 2),
+                    "bytes_reduced_per_step": bytes_per_step,
+                    "mib_reduced_per_step": round(bytes_per_step / (1024.0 ** 2), 2),
+                    "buckets_per_step": buckets_per_step,
+                    "algbw_gbs": round(algbw_gbs, 2),
+                    "busbw_gbs": round(busbw_gbs, 2),
+                    "step_ms_min": round(min_step_ms, 2),
+                    "step_ms_max": round(max_step_ms, 2),
+                    "straggler_skew_pct": round(100.0 * (max_step_ms / max(1e-6, min_step_ms) - 1.0), 2),
+                    "ranks": rank_rows,
+                }
+            )
+            res["step_timing"].update(
+                {
+                    "world_size": ws,
+                    "global_step_ms_median": round(max_step_ms, 2),
+                    "cluster_model_tok_per_s": round(ws * total_model_tokens / global_step_sec, 1),
+                    "cluster_real_tok_per_s": round(ws * total_real_tokens / global_step_sec, 1),
+                    "cluster_eff_useful_tflops": round(ws * flops_info["useful_total_tflops"] / global_step_sec, 2),
+                    "cluster_eff_executed_tflops": round(ws * flops_info["executed_total_tflops"] / global_step_sec, 2),
+                }
+            )
+            res["runtime_counters"]["ddp"] = ddp_stats_timed
 
         if chunks_per_step:
             n_c = len(chunks_per_step[0])
@@ -2443,40 +2639,72 @@ def run_e2e_anatomy(
         }
 
         # --- Phase D: Clean Steady-State CUPTI Hardware Anatomy ---
-        if enable_cupti:
-            try:
-                from torch.profiler import ProfilerActivity, profile
+        # Print Phase C measured summary before CUPTI so multi-chunk runs expose timing
+        # immediately even when Kineto tree post-processing takes minutes on CPU.
+        if dist_ctx.is_main:
+            if dist_ctx.enabled:
+                print(
+                    f"[e2e] Phase C done | global_step={res['step_timing'].get('global_step_ms_median')} ms | "
+                    f"cluster={res['step_timing'].get('cluster_model_tok_per_s')} model tok/s "
+                    f"({res['step_timing'].get('cluster_real_tok_per_s')} real tok/s) | "
+                    f"AllReduce={res['distributed'].get('allreduce_ms_median')} ms "
+                    f"({res['distributed'].get('allreduce_pct_of_step')}%, busbw={res['distributed'].get('busbw_gbs')} GB/s) | "
+                    f"Opt={phases_ms.get('optimizer_step', 0.0)} ms",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[e2e] Phase C done | step={res['step_timing'].get('step_ms_median')} ms | "
+                    f"{res['step_timing'].get('model_tok_per_s')} model tok/s "
+                    f"({res['step_timing'].get('real_tok_per_s')} real tok/s)",
+                    flush=True,
+                )
 
-                torch_mod.cuda.synchronize()
-                cupti_alloc_before = _snapshot_cuda_alloc_stats(torch_mod)
-                with profile(
-                    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-                    record_shapes=False,
-                    profile_memory=False,
-                    with_stack=False,
-                ) as prof:
-                    t0 = time.perf_counter()
+        # Under DDP, ALL ranks execute the steady-state step in lockstep so NCCL AllReduce &
+        # TE FP8 amax_reduce never deadlock, while only rank 0 attaches torch.profiler.
+        if enable_cupti:
+            if dist_ctx.enabled:
+                dist_barrier(dist_ctx)
+            with StepBoundaryGC(enabled=step_gc.enabled, interval=0):
+                if dist_ctx.is_main:
+                    try:
+                        from torch.profiler import ProfilerActivity, profile
+
+                        torch_mod.cuda.synchronize()
+                        cupti_alloc_before = _snapshot_cuda_alloc_stats(torch_mod)
+                        with profile(
+                            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                            record_shapes=False,
+                            profile_memory=False,
+                            with_stack=False,
+                        ) as prof:
+                            t0 = time.perf_counter()
+                            _run_one_step(None, None)
+                            torch_mod.cuda.synchronize()
+                            wall_ms = (time.perf_counter() - t0) * 1000.0
+                        cupti_alloc_after = _snapshot_cuda_alloc_stats(torch_mod)
+                        res["cupti"] = _parse_cupti_profiler(prof, wall_ms=wall_ms)
+                        if cupti_alloc_before and cupti_alloc_after:
+                            res["cupti"]["alloc_retries_delta"] = (
+                                cupti_alloc_after["num_alloc_retries"] - cupti_alloc_before["num_alloc_retries"]
+                            )
+                            res["cupti"]["segment_alloc_delta"] = (
+                                cupti_alloc_after["segment_alloc"] - cupti_alloc_before["segment_alloc"]
+                            )
+                            res["cupti"]["segment_free_delta"] = (
+                                cupti_alloc_after["segment_free"] - cupti_alloc_before["segment_free"]
+                            )
+                        res["projected_32l"] = _compute_projected_32l(res["cupti"])
+                        if trace_out:
+                            prof.export_chrome_trace(trace_out)
+                            res["cupti"]["trace_out"] = trace_out
+                    except Exception as exc:
+                        res["errors"].append(f"cupti: {exc!r}")
+                else:
                     _run_one_step(None, None)
                     torch_mod.cuda.synchronize()
-                    wall_ms = (time.perf_counter() - t0) * 1000.0
-                cupti_alloc_after = _snapshot_cuda_alloc_stats(torch_mod)
-                res["cupti"] = _parse_cupti_profiler(prof, wall_ms=wall_ms)
-                if cupti_alloc_before and cupti_alloc_after:
-                    res["cupti"]["alloc_retries_delta"] = (
-                        cupti_alloc_after["num_alloc_retries"] - cupti_alloc_before["num_alloc_retries"]
-                    )
-                    res["cupti"]["segment_alloc_delta"] = (
-                        cupti_alloc_after["segment_alloc"] - cupti_alloc_before["segment_alloc"]
-                    )
-                    res["cupti"]["segment_free_delta"] = (
-                        cupti_alloc_after["segment_free"] - cupti_alloc_before["segment_free"]
-                    )
-                res["projected_32l"] = _compute_projected_32l(res["cupti"])
-                if trace_out:
-                    prof.export_chrome_trace(trace_out)
-                    res["cupti"]["trace_out"] = trace_out
-            except Exception as exc:
-                res["errors"].append(f"cupti: {exc!r}")
+            if dist_ctx.enabled:
+                dist_barrier(dist_ctx)
 
         # Collect fail-closed fast-path hit counters
         try:
@@ -2609,6 +2837,11 @@ def run_e2e_anatomy(
         except Exception:
             pass
         try:
+            from speed.runtime.act_offload import get_act_offload_stats
+            res["runtime_counters"]["act_offload"] = get_act_offload_stats(reset=False)
+        except Exception:
+            pass
+        try:
             from fla.ops.gla.chunk import get_gla_fwd_o_norm_stats
             res["runtime_counters"]["gla_fwd_o_norm"] = get_gla_fwd_o_norm_stats(reset=False)
         except Exception:
@@ -2651,7 +2884,11 @@ def run_e2e_anatomy(
 
     except Exception as exc:
         res["status"] = "error"
-        res["errors"].append(f"e2e_anatomy: {exc!r}\n{traceback.format_exc()}")
+        tb = traceback.format_exc()
+        res["errors"].append(f"e2e_anatomy: {exc!r}\n{tb}")
+        if dist_ctx.enabled:
+            print(f"[e2e][rank={dist_ctx.rank}] FATAL: {exc!r}\n{tb}", file=sys.stderr, flush=True)
+            raise
     finally:
         if real_stream is not None:
             try:

@@ -115,6 +115,37 @@ def get_fp8_recipe() -> Any:
     return _fp8_recipe_object
 
 
+def parse_te_fp8_reduce_amax_env(raw: str | None = None) -> bool:
+    """Resolve TE DelayedScaling ``reduce_amax`` setting (fail-closed).
+
+    Under pure DDP (no tensor parallelism), every rank holds identical weights after
+    gradient AllReduce (so weight amaxes already match across ranks), whereas local
+    per-rank activation/gradient amaxes eliminate ~990 redundant cross-rank NCCL
+    ``all_reduce`` calls per step (including nested ``te.checkpoint`` recompute exits)
+    and provide tighter per-rank FP8 dynamic range.
+    """
+    val = (
+        os.environ.get("TE_FP8_REDUCE_AMAX", "auto")
+        if raw is None
+        else str(raw)
+    ).strip().lower()
+    if val in ("", "auto", "0", "off", "false"):
+        return False
+    if val in ("1", "on", "true"):
+        return True
+    raise RuntimeError(
+        f"Invalid TE_FP8_REDUCE_AMAX={val!r}; expected one of: auto, 0, 1, off, on, false, true"
+    )
+
+
+def get_fp8_reduce_amax_active() -> bool | None:
+    """Return active recipe's ``reduce_amax`` flag, or None if unavailable/inactive."""
+    recipe = _fp8_recipe_object
+    if recipe is None or not hasattr(recipe, "reduce_amax"):
+        return None
+    return bool(getattr(recipe, "reduce_amax"))
+
+
 def get_fp8_recipe_margin() -> int | None:
     """Return active TE DelayedScaling margin, or None if unavailable/non-delayed."""
     recipe = _fp8_recipe_object
@@ -406,6 +437,7 @@ def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
         raise RuntimeError("TE_FP8_FORMAT must be one of: hybrid, e4m3")
 
     eff_margin = _resolve_effective_fp8_margin(config)
+    reduce_amax = parse_te_fp8_reduce_amax_env(getattr(config, "fp8_reduce_amax", None))
 
     if recipe_name in ("delayed", "delayed_scaling", "hybrid", "tensorwise"):
         return _apply_gemm_accum_overrides(
@@ -414,6 +446,7 @@ def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
                 fp8_format=fp8_format,
                 amax_history_len=max(1, int(getattr(config, "fp8_amax_history_len", 16))),
                 amax_compute_algo=str(getattr(config, "fp8_amax_compute_algo", "max")),
+                reduce_amax=reduce_amax,
             )
         ), "delayed"
     if recipe_name in ("current", "current_scaling", "rowwise", "rowwise_with_gw_hp"):
@@ -432,6 +465,7 @@ def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
                     fp8_format=fp8_format,
                     amax_history_len=max(1, int(getattr(config, "fp8_amax_history_len", 16))),
                     amax_compute_algo=str(getattr(config, "fp8_amax_compute_algo", "max")),
+                    reduce_amax=reduce_amax,
                 )
             ), "delayed"
         return _apply_gemm_accum_overrides(TEFloat8CurrentScaling(fp8_format=fp8_format)), "current"
