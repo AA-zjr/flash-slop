@@ -1,22 +1,8 @@
-"""Dynamic SM120 FP8/FP16acc Precision Recovery & Gradient Underflow Compensation.
+"""Dynamic SM120 FP8/FP16-acc precision recovery and gradient underflow compensation.
 
-Protects RTX 5090 (``sm_120a``) FP8-FP16acc training (``p8_k256`` + ``TE_FP8_FORMAT=e4m3``
-+ ``TE_FP8_MARGIN=5``) against silent gradient underflow and FP16 accumulation swamping
-without sacrificing 2x FP8-F16 Tensor Core throughput during healthy steady-state training.
-
-Precision Ladder (zero CUDA recompilation; hot-switched at optimizer-step boundaries):
-  - ``L0 (fast_p8)``:     User base modes (default ``TN/NN/NT = p8_k256``, ``margin = 5``).
-  - ``L1 (wgrad_f32)``:   ``TN = base``, ``NN = min(p4_k128, base)``, ``NT = f32_ctrl``, ``margin = 5``.
-  - ``L2 (bwd_f32)``:     ``TN = base``, ``NN = f32_ctrl``, ``NT = f32_ctrl``, ``margin = 5``.
-  - ``L3 (full_f32_m0)``: ``TN = f32_ctrl``, ``NN = f32_ctrl``, ``NT = f32_ctrl``, ``margin = 0``
-                          (unlocks full 32x E4M3 dynamic range for severe recovery & WSD annealing).
-
-Safety Invariant for ``margin 5 <-> 0`` Transitions:
-  - Promoting to ``L3``: MUST install ``MODE_F32_CTRL`` for all layouts BEFORE lowering ``margin`` to 0.
-  - Demoting from ``L3``: MUST raise ``margin`` back to ``base_margin`` WHILE keeping ``MODE_F32_CTRL``
-    AND setting ``margin_settling=True`` for ``margin_settle_steps`` (>= 1, default 2) full optimizer
-    steps so TE ``DelayedScaling`` recomputes all forward/backward scales under ``margin=5`` before
-    any FP16-acc kernel is re-enabled.
+Hot-switches GEMM accumulation levels (L0 fast FP16-acc -> L1 wgrad FP32 -> L2 bwd FP32
+-> L3 full FP32 with margin=0) at optimizer-step boundaries. Margin transitions enforce
+F32_CTRL before lowering margin and keep F32_CTRL during settling before re-enabling FP16-acc.
 """
 
 from __future__ import annotations
@@ -30,6 +16,13 @@ from typing import Any, Callable
 
 import torch
 
+from speed.runtime.env import (
+    env_bool,
+    env_choice,
+    env_float,
+    env_int,
+    require_not_disabled,
+)
 from .modules import is_te_fp8_module
 from .runtime import (
     get_fp8_recipe_margin,
@@ -63,103 +56,42 @@ LEVEL_NAMES: dict[int, str] = {
 }
 
 
-# Global fail-closed telemetry counters (per fail-closed-contract Rule 3).
-_FP8_PRECISION_RECOVERY_STATS: dict[str, Any] = {
-    "enabled": False,
-    "active_level": 0,
-    "active_margin": -1,
-    "margin_settling": False,
-    "anneal_locked": False,
-    "isolated_layer_count": 0,
-    "steps_observed": 0,
-    "steps_by_level": {0: 0, 1: 0, 2: 0, 3: 0},
-    "promotions": 0,
-    "demotions": 0,
-    "margin_settle_cycles": 0,
-    "nonfinite_rescues": 0,
-    "underflow_scans": 0,
-    "shadow_probes": 0,
-    "last_transition_reason": None,
-}
+def _default_stats() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "active_level": 0,
+        "active_margin": -1,
+        "margin_settling": False,
+        "anneal_locked": False,
+        "isolated_layer_count": 0,
+        "steps_observed": 0,
+        "steps_by_level": {0: 0, 1: 0, 2: 0, 3: 0},
+        "promotions": 0,
+        "demotions": 0,
+        "margin_settle_cycles": 0,
+        "nonfinite_rescues": 0,
+        "underflow_scans": 0,
+        "shadow_probes": 0,
+        "last_transition_reason": None,
+    }
+
+
+_FP8_PRECISION_RECOVERY_STATS: dict[str, Any] = _default_stats()
 
 
 def reset_fp8_precision_recovery_stats() -> None:
-    _FP8_PRECISION_RECOVERY_STATS["enabled"] = False
-    _FP8_PRECISION_RECOVERY_STATS["active_level"] = 0
-    _FP8_PRECISION_RECOVERY_STATS["active_margin"] = -1
-    _FP8_PRECISION_RECOVERY_STATS["margin_settling"] = False
-    _FP8_PRECISION_RECOVERY_STATS["anneal_locked"] = False
-    _FP8_PRECISION_RECOVERY_STATS["isolated_layer_count"] = 0
-    _FP8_PRECISION_RECOVERY_STATS["steps_observed"] = 0
-    _FP8_PRECISION_RECOVERY_STATS["steps_by_level"] = {0: 0, 1: 0, 2: 0, 3: 0}
-    _FP8_PRECISION_RECOVERY_STATS["promotions"] = 0
-    _FP8_PRECISION_RECOVERY_STATS["demotions"] = 0
-    _FP8_PRECISION_RECOVERY_STATS["margin_settle_cycles"] = 0
-    _FP8_PRECISION_RECOVERY_STATS["nonfinite_rescues"] = 0
-    _FP8_PRECISION_RECOVERY_STATS["underflow_scans"] = 0
-    _FP8_PRECISION_RECOVERY_STATS["shadow_probes"] = 0
-    _FP8_PRECISION_RECOVERY_STATS["last_transition_reason"] = None
+    _FP8_PRECISION_RECOVERY_STATS.clear()
+    _FP8_PRECISION_RECOVERY_STATS.update(_default_stats())
 
 
 def get_fp8_precision_recovery_stats(reset: bool = False) -> dict[str, Any]:
-    """Return runtime telemetry snapshot for Dynamic FP8/FP16acc Precision Recovery."""
-    out = {
-        "enabled": bool(_FP8_PRECISION_RECOVERY_STATS["enabled"]),
-        "active_level": int(_FP8_PRECISION_RECOVERY_STATS["active_level"]),
-        "active_level_name": LEVEL_NAMES.get(int(_FP8_PRECISION_RECOVERY_STATS["active_level"]), "unknown"),
-        "active_margin": int(_FP8_PRECISION_RECOVERY_STATS["active_margin"]),
-        "margin_settling": bool(_FP8_PRECISION_RECOVERY_STATS["margin_settling"]),
-        "anneal_locked": bool(_FP8_PRECISION_RECOVERY_STATS["anneal_locked"]),
-        "isolated_layer_count": int(_FP8_PRECISION_RECOVERY_STATS["isolated_layer_count"]),
-        "steps_observed": int(_FP8_PRECISION_RECOVERY_STATS["steps_observed"]),
-        "steps_by_level": dict(_FP8_PRECISION_RECOVERY_STATS["steps_by_level"]),
-        "promotions": int(_FP8_PRECISION_RECOVERY_STATS["promotions"]),
-        "demotions": int(_FP8_PRECISION_RECOVERY_STATS["demotions"]),
-        "margin_settle_cycles": int(_FP8_PRECISION_RECOVERY_STATS["margin_settle_cycles"]),
-        "nonfinite_rescues": int(_FP8_PRECISION_RECOVERY_STATS["nonfinite_rescues"]),
-        "underflow_scans": int(_FP8_PRECISION_RECOVERY_STATS["underflow_scans"]),
-        "shadow_probes": int(_FP8_PRECISION_RECOVERY_STATS["shadow_probes"]),
-        "last_transition_reason": _FP8_PRECISION_RECOVERY_STATS["last_transition_reason"],
-    }
+    """Return runtime telemetry snapshot for Dynamic FP8 precision recovery."""
+    out = dict(_FP8_PRECISION_RECOVERY_STATS)
+    out["active_level_name"] = LEVEL_NAMES.get(int(out["active_level"]), "unknown")
+    out["steps_by_level"] = dict(out["steps_by_level"])
     if reset:
         reset_fp8_precision_recovery_stats()
     return out
-
-
-def _parse_01_env(name: str, default: str) -> bool:
-    raw = os.environ.get(name, default).strip()
-    if raw not in ("0", "1"):
-        raise ValueError(f"Invalid {name}={raw!r}; expected '0' or '1'")
-    return raw == "1"
-
-
-def _parse_int_env(name: str, default: str, *, min_val: int) -> int:
-    raw = os.environ.get(name, default).strip()
-    try:
-        val = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"Invalid {name}={raw!r}; expected int >= {min_val}") from exc
-    if val < min_val:
-        raise ValueError(f"Invalid {name}={val}; expected >= {min_val}")
-    return val
-
-
-def _parse_float_env(
-    name: str,
-    default: str,
-    *,
-    min_val: float,
-    max_val: float | None = None,
-) -> float:
-    raw = os.environ.get(name, default).strip()
-    try:
-        val = float(raw)
-    except ValueError as exc:
-        raise ValueError(f"Invalid {name}={raw!r}; expected finite float") from exc
-    if not math.isfinite(val) or val < min_val or (max_val is not None and val > max_val):
-        bound = f"[{min_val}, {max_val}]" if max_val is not None else f">= {min_val}"
-        raise ValueError(f"Invalid {name}={val}; expected finite float in {bound}")
-    return val
 
 
 @dataclass(frozen=True)
@@ -193,26 +125,22 @@ def parse_fp8_precision_recovery_env(
     *,
     base_margin: int | None = None,
 ) -> Fp8PrecisionRecoveryConfig:
-    """Parse canonical Dynamic FP8 Precision Recovery env controls (fail-closed)."""
-    raw_mode = os.environ.get("SM120_FP8_PRECISION_RECOVERY", "auto").strip().lower()
-    if raw_mode not in ("auto", "0", "1"):
-        raise ValueError(
-            f"Invalid SM120_FP8_PRECISION_RECOVERY={raw_mode!r}; expected 'auto', '0', or '1'"
-        )
-    require = _parse_01_env("SM120_FP8_RECOVERY_REQUIRE", "0")
-    if require and raw_mode == "0":
-        raise RuntimeError(
-            "SM120_FP8_RECOVERY_REQUIRE=1 conflicts with SM120_FP8_PRECISION_RECOVERY=0"
-        )
+    """Parse Dynamic FP8 precision recovery env controls (fail-closed)."""
+    raw_mode = env_choice("SM120_FP8_PRECISION_RECOVERY", ("auto", "0", "1"), "auto", exc_type=ValueError)
+    require = env_bool("SM120_FP8_RECOVERY_REQUIRE", "0", strict_01=True, exc_type=ValueError)
+    require_not_disabled(
+        "SM120_FP8_PRECISION_RECOVERY", raw_mode != "0", "SM120_FP8_RECOVERY_REQUIRE", require
+    )
 
-    cooldown_steps = _parse_int_env("SM120_FP8_RECOVERY_COOLDOWN_STEPS", "50", min_val=1)
-    margin_settle_steps = _parse_int_env("SM120_FP8_RECOVERY_MARGIN_SETTLE_STEPS", "2", min_val=1)
-    anneal_frac = _parse_float_env("SM120_FP8_RECOVERY_ANNEAL_FRAC", "0.15", min_val=0.0, max_val=1.0)
-    grad_spike_ratio = _parse_float_env("SM120_FP8_RECOVERY_GRAD_SPIKE_RATIO", "3.0", min_val=1.1)
-    underflow_thresh = _parse_float_env("SM120_FP8_RECOVERY_UNDERFLOW_THRESH", "0.35", min_val=0.01, max_val=1.0)
-    check_interval = _parse_int_env("SM120_FP8_RECOVERY_CHECK_INTERVAL", "8", min_val=0)
-    skip_nonfinite = _parse_01_env("SM120_FP8_RECOVERY_SKIP_NONFINITE", "1")
-    probe_interval = _parse_int_env("SM120_FP8_RECOVERY_PROBE_INTERVAL", "0", min_val=0)
+    cooldown_steps = env_int("SM120_FP8_RECOVERY_COOLDOWN_STEPS", 50, min_val=1, exc_type=ValueError)
+    margin_settle_steps = env_int("SM120_FP8_RECOVERY_MARGIN_SETTLE_STEPS", 2, min_val=1, exc_type=ValueError)
+    anneal_frac = env_float("SM120_FP8_RECOVERY_ANNEAL_FRAC", 0.15, min_val=0.0, max_val=1.0, exc_type=ValueError)
+    grad_spike_ratio = env_float("SM120_FP8_RECOVERY_GRAD_SPIKE_RATIO", 3.0, min_val=1.1, exc_type=ValueError)
+    underflow_thresh = env_float("SM120_FP8_RECOVERY_UNDERFLOW_THRESH", 0.35, min_val=0.01, max_val=1.0, exc_type=ValueError)
+    check_interval = env_int("SM120_FP8_RECOVERY_CHECK_INTERVAL", 8, min_val=0, exc_type=ValueError)
+    skip_nonfinite = env_bool("SM120_FP8_RECOVERY_SKIP_NONFINITE", "1", strict_01=True, exc_type=ValueError)
+    probe_interval = env_int("SM120_FP8_RECOVERY_PROBE_INTERVAL", 0, min_val=0, exc_type=ValueError)
+    assert anneal_frac is not None and grad_spike_ratio is not None and underflow_thresh is not None
 
     gemm_cfg = parse_sm120_fp8_gemm_env()
     fprop_mode = gemm_cfg.mode_for_layout("TN")

@@ -341,45 +341,12 @@ def extract_rank_dataset_state(
         ranks = saved_dataset_state.get("ranks")
         if not isinstance(ranks, list) or len(ranks) != saved_ws or saved_ws < 1:
             raise RuntimeError("Corrupted multi-rank dataset state in checkpoint")
-        if saved_ws == ctx.world_size:
-            return dict(ranks[ctx.rank])
-        # World-size changed across resume (e.g. 1->4 or 4->8): synthesize a conservative
-        # non-overlapping cursor state starting strictly past every saved rank's consumed documents.
-        allow_migrate = (
-            os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
-            or os.environ.get("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "0") == "1"
-        )
-        if not allow_migrate:
-            raise RuntimeError(
-                f"Cannot resume world_size={saved_ws} SBSTRUCT1 dataset state on world_size={ctx.world_size} "
-                "without LONG_TRAIN_ALLOW_CONTEXT_EXTENSION=1 or LONG_TRAIN_ALLOW_UMOLT_ADAPTATION=1."
-            )
-        base = dict(ranks[0])
-        max_global_doc = max(
-            int(r.get("documents_consumed", 0)) * saved_ws + idx
-            for idx, r in enumerate(ranks)
-        )
-        new_doc = (max_global_doc + ctx.world_size) // ctx.world_size
-        base["documents_consumed"] = int(new_doc)
-        if isinstance(base.get("committed_group_cursors"), list) and len(base["committed_group_cursors"]) == 3:
-            new_cursors = []
-            for g in range(3):
-                max_g = max(
-                    int(r.get("committed_group_cursors", [0, 0, 0])[g]) * saved_ws + idx
-                    for idx, r in enumerate(ranks)
-                )
-                new_cursors.append((max_g + ctx.world_size) // ctx.world_size)
-            base["committed_group_cursors"] = new_cursors
-        base["token_buffer"] = []
-        base["label_buffer"] = []
-        base["task_buffer"] = []
-        base["rank"] = int(ctx.rank)
-        base["world_size"] = int(ctx.world_size)
-        return base
+    else:
+        saved_ws = 1
+        ranks = [saved_dataset_state]
 
-    # Single-rank checkpoint payload
-    if ctx.world_size == 1:
-        return dict(saved_dataset_state)
+    if saved_ws == ctx.world_size:
+        return dict(ranks[ctx.rank])
 
     allow_migrate = (
         os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
@@ -387,16 +354,27 @@ def extract_rank_dataset_state(
     )
     if not allow_migrate:
         raise RuntimeError(
-            f"Cannot resume single-GPU SBSTRUCT1 checkpoint on world_size={ctx.world_size} "
+            f"Cannot resume world_size={saved_ws} SBSTRUCT1 dataset state on world_size={ctx.world_size} "
             "without LONG_TRAIN_ALLOW_CONTEXT_EXTENSION=1 or LONG_TRAIN_ALLOW_UMOLT_ADAPTATION=1."
         )
-    base = dict(saved_dataset_state)
-    old_docs = int(base.get("documents_consumed", 0))
-    base["documents_consumed"] = (old_docs + ctx.world_size) // ctx.world_size
+
+    base = dict(ranks[0])
+    max_global_doc = max(
+        int(r.get("documents_consumed", 0)) * saved_ws + idx
+        for idx, r in enumerate(ranks)
+    )
+    base["documents_consumed"] = int((max_global_doc + ctx.world_size) // ctx.world_size)
     if isinstance(base.get("committed_group_cursors"), list) and len(base["committed_group_cursors"]) == 3:
         base["committed_group_cursors"] = [
-            (int(c) + ctx.world_size) // ctx.world_size
-            for c in base["committed_group_cursors"]
+            (
+                max(
+                    int(r.get("committed_group_cursors", [0, 0, 0])[g]) * saved_ws + idx
+                    for idx, r in enumerate(ranks)
+                )
+                + ctx.world_size
+            )
+            // ctx.world_size
+            for g in range(3)
         ]
     base["token_buffer"] = []
     base["label_buffer"] = []

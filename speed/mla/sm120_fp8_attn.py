@@ -45,29 +45,15 @@ class MlaSm120Fp8AttnEnvConfig:
         return QKV_CAP_F32 if self.use_f32_mma else QKV_CAP_F16_SAFE
 
 
+from speed.runtime.env import env_bool, env_choice, require_not_disabled
+
+
 def parse_mla_sm120_fp8_attn_env() -> MlaSm120Fp8AttnEnvConfig:
-    """Parse canonical MLA SM120 FP8 attention environment controls (fail-closed)."""
-    scope = os.environ.get("MLA_SM120_FP8_ATTN", "0").strip().lower()
-    if scope not in VALID_ATTN_SCOPES:
-        raise ValueError(
-            f"Invalid MLA_SM120_FP8_ATTN={scope!r}; expected one of {VALID_ATTN_SCOPES}"
-        )
-    accum = os.environ.get("MLA_SM120_FP8_ACCUM", "f16_safe").strip().lower()
-    if accum not in VALID_ACCUM_MODES:
-        raise ValueError(
-            f"Invalid MLA_SM120_FP8_ACCUM={accum!r}; expected one of {VALID_ACCUM_MODES}"
-        )
-    req_raw = os.environ.get("MLA_REQUIRE_SM120_FP8_ATTN", "0").strip()
-    if req_raw not in ("0", "1"):
-        raise ValueError(
-            f"Invalid MLA_REQUIRE_SM120_FP8_ATTN={req_raw!r}; expected '0' or '1'"
-        )
-    require = req_raw == "1"
-    if require and scope == "0":
-        raise RuntimeError(
-            "MLA_REQUIRE_SM120_FP8_ATTN=1 conflicts with MLA_SM120_FP8_ATTN=0"
-        )
-    # Until M1+M2 Gate 2 passes, 'auto' stays conservatively disabled (0) unless explicitly opted in.
+    """Parse MLA SM120 FP8 attention environment controls."""
+    scope = env_choice("MLA_SM120_FP8_ATTN", VALID_ATTN_SCOPES, "0", exc_type=ValueError)
+    accum = env_choice("MLA_SM120_FP8_ACCUM", VALID_ACCUM_MODES, "f16_safe", exc_type=ValueError)
+    require = env_bool("MLA_REQUIRE_SM120_FP8_ATTN", "0", strict_01=True, exc_type=ValueError)
+    require_not_disabled("MLA_SM120_FP8_ATTN", scope != "0", "MLA_REQUIRE_SM120_FP8_ATTN", require)
     eff_scope = "0" if scope == "auto" else scope
     return MlaSm120Fp8AttnEnvConfig(scope=eff_scope, accum=accum, require=require)
 
@@ -796,16 +782,10 @@ def run_mola_landmark_bwd_sm120_fp8(
 
 
 def parse_mola_cuda_glue_env() -> tuple[str, bool]:
-    """Parse canonical MOLA_CUDA_GLUE / MOLA_REQUIRE_CUDA_GLUE controls (fail-closed)."""
-    mode = os.environ.get("MOLA_CUDA_GLUE", "auto").strip().lower()
-    if mode not in ("auto", "1", "0"):
-        raise ValueError(f"Invalid MOLA_CUDA_GLUE={mode!r}; expected auto|1|0")
-    req_raw = os.environ.get("MOLA_REQUIRE_CUDA_GLUE", "0").strip()
-    if req_raw not in ("0", "1"):
-        raise ValueError(f"Invalid MOLA_REQUIRE_CUDA_GLUE={req_raw!r}; expected '0' or '1'")
-    req = req_raw == "1"
-    if req and mode == "0":
-        raise RuntimeError("MOLA_REQUIRE_CUDA_GLUE=1 conflicts with MOLA_CUDA_GLUE=0")
+    """Parse ``MOLA_CUDA_GLUE`` / ``MOLA_REQUIRE_CUDA_GLUE``."""
+    mode = env_choice("MOLA_CUDA_GLUE", ("auto", "1", "0"), "auto", exc_type=ValueError)
+    req = env_bool("MOLA_REQUIRE_CUDA_GLUE", "0", strict_01=True, exc_type=ValueError)
+    require_not_disabled("MOLA_CUDA_GLUE", mode != "0", "MOLA_REQUIRE_CUDA_GLUE", req)
     return mode, req
 
 

@@ -1009,36 +1009,37 @@ class NVMLHardwareMonitor:
         if self._backend == "pynvml" and self._pynvml is not None and self._handle is not None:
             nv = self._pynvml
             h = self._handle
+            nvml_err = getattr(nv, "NVMLError", RuntimeError)
             rec: dict[str, Any] = {"ts": time.monotonic()}
             try:
                 u = nv.nvmlDeviceGetUtilizationRates(h)
                 rec["sm_util_pct"] = float(u.gpu)
                 rec["mem_util_pct"] = float(u.memory)
-            except Exception:
+            except nvml_err:
                 pass
             try:
                 rec["power_w"] = float(nv.nvmlDeviceGetPowerUsage(h)) / 1000.0
-            except Exception:
+            except nvml_err:
                 pass
             try:
                 rec["sm_clock_mhz"] = float(nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_SM))
                 rec["mem_clock_mhz"] = float(nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_MEM))
-            except Exception:
+            except nvml_err:
                 pass
             try:
                 rec["temp_c"] = float(nv.nvmlDeviceGetTemperature(h, nv.NVML_TEMPERATURE_GPU))
-            except Exception:
+            except nvml_err:
                 pass
             try:
                 mem = nv.nvmlDeviceGetMemoryInfo(h)
                 rec["driver_vram_used_mib"] = float(mem.used) / (1024.0 ** 2)
-            except Exception:
+            except nvml_err:
                 pass
             try:
                 mask = int(nv.nvmlDeviceGetCurrentClocksThrottleReasons(h))
                 rec["throttle_mask"] = mask
                 rec["throttle_reasons"] = decode_nvml_throttle_mask(mask)
-            except Exception:
+            except nvml_err:
                 pass
             return rec
         if self._backend == "nvidia-smi":

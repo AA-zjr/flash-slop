@@ -10,11 +10,12 @@ tokenizer and LM targets.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from typing import Any
 
 import torch
 from torch import Tensor
+
+from speed.runtime.env import env_bool, require_not_disabled
 
 _LOCAL_COMPILE_GLUE_STATS: dict[str, Any] = {
     "augment_compiled_hits": 0,
@@ -28,17 +29,10 @@ _COMPILED_GATHER_FN: Any = None
 
 
 def parse_local_compile_glue_env() -> tuple[bool, bool]:
-    """Parse ``LOCAL_COMPILE_GLUE`` and ``LOCAL_COMPILE_REQUIRE`` fail-closed."""
-    raw_en = os.environ.get("LOCAL_COMPILE_GLUE", "0").strip()
-    if raw_en not in ("0", "1"):
-        raise RuntimeError(f"LOCAL_COMPILE_GLUE must be 0|1, got {raw_en!r}")
-    raw_req = os.environ.get("LOCAL_COMPILE_REQUIRE", "0").strip()
-    if raw_req not in ("0", "1"):
-        raise RuntimeError(f"LOCAL_COMPILE_REQUIRE must be 0|1, got {raw_req!r}")
-    enabled = raw_en == "1"
-    require = raw_req == "1"
-    if require and not enabled:
-        raise RuntimeError("LOCAL_COMPILE_REQUIRE=1 is incompatible with LOCAL_COMPILE_GLUE=0")
+    """Parse ``LOCAL_COMPILE_GLUE`` and ``LOCAL_COMPILE_REQUIRE``."""
+    enabled = env_bool("LOCAL_COMPILE_GLUE", "0", strict_01=True)
+    require = env_bool("LOCAL_COMPILE_REQUIRE", "0", strict_01=True)
+    require_not_disabled("LOCAL_COMPILE_GLUE", enabled, "LOCAL_COMPILE_REQUIRE", require)
     return enabled, require
 
 

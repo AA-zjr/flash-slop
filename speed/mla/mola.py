@@ -74,19 +74,11 @@ def _record_cuda_glue_fallback(reason: str, *, require_cuda_glue: bool = False) 
 
 
 def _resolve_mola_backend() -> tuple[str, bool]:
-    backend = os.environ.get("MOLA_BACKEND", "auto").strip().lower()
-    if backend not in ("auto", "triton", "eager"):
-        raise RuntimeError(
-            f"MOLA_BACKEND must be one of: auto, triton, eager; got {backend!r}"
-        )
-    req_raw = os.environ.get("MOLA_REQUIRE_TRITON", "0").strip()
-    if req_raw not in ("0", "1"):
-        raise RuntimeError(
-            f"MOLA_REQUIRE_TRITON must be '0' or '1'; got {req_raw!r}"
-        )
-    req = req_raw == "1"
-    if req and backend == "eager":
-        raise RuntimeError("MOLA_REQUIRE_TRITON=1 conflicts with MOLA_BACKEND=eager")
+    from speed.runtime.env import env_bool, env_choice, require_not_disabled
+
+    backend = env_choice("MOLA_BACKEND", ("auto", "triton", "eager"), "auto")
+    req = env_bool("MOLA_REQUIRE_TRITON", "0", strict_01=True)
+    require_not_disabled("MOLA_BACKEND", backend != "eager", "MOLA_REQUIRE_TRITON", req, disabled_value="eager")
     return backend, req
 
 

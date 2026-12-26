@@ -5,6 +5,8 @@ import os
 import types
 from typing import Any, Callable
 
+from speed.runtime.env import env_tristate
+
 # ===========================================================================
 # Optional NVIDIA Transformer Engine backend & encapsulated FP8 runtime state
 #   - fused RMSNorm in BF16/FP16
@@ -116,26 +118,8 @@ def get_fp8_recipe() -> Any:
 
 
 def parse_te_fp8_reduce_amax_env(raw: str | None = None) -> bool:
-    """Resolve TE DelayedScaling ``reduce_amax`` setting (fail-closed).
-
-    Under pure DDP (no tensor parallelism), every rank holds identical weights after
-    gradient AllReduce (so weight amaxes already match across ranks), whereas local
-    per-rank activation/gradient amaxes eliminate ~990 redundant cross-rank NCCL
-    ``all_reduce`` calls per step (including nested ``te.checkpoint`` recompute exits)
-    and provide tighter per-rank FP8 dynamic range.
-    """
-    val = (
-        os.environ.get("TE_FP8_REDUCE_AMAX", "auto")
-        if raw is None
-        else str(raw)
-    ).strip().lower()
-    if val in ("", "auto", "0", "off", "false"):
-        return False
-    if val in ("1", "on", "true"):
-        return True
-    raise RuntimeError(
-        f"Invalid TE_FP8_REDUCE_AMAX={val!r}; expected one of: auto, 0, 1, off, on, false, true"
-    )
+    """Resolve TE DelayedScaling ``reduce_amax`` (default ``auto`` -> False under pure DDP)."""
+    return env_tristate("TE_FP8_REDUCE_AMAX", "auto", raw=raw, allow_yes_no=False) == "1"
 
 
 def get_fp8_reduce_amax_active() -> bool | None:
@@ -158,19 +142,7 @@ def get_fp8_recipe_margin() -> int | None:
 
 
 def set_fp8_recipe_margin(new_margin: int) -> int:
-    """Hot-update TE DelayedScaling ``margin`` on the active FP8 recipe in-place.
-
-    Mutates ``margin`` in-place on ``_fp8_recipe_object`` AND synchronizes any active
-    DelayedScaling recipe references stored in TE's ``FP8GlobalStateManager``
-    (``FP8_RECIPE`` and ``autocast_arguments``). In TE 2.10+, each module registers its
-    ``amax_history``/``scale`` tensors into ``global_amax_buffer`` once and
-    ``reduce_and_update_fp8_tensors`` reads ``recipe.margin`` from
-    ``autocast_arguments[autocast_key]`` — mutating in-place updates the fused scale
-    update kernel immediately without wiping ``amax_history`` or leaking stale buffer keys.
-
-    Invalidates cached FP8 weights via ``set_te_first_microbatch(True)`` and returns the
-    previous margin, or ``-1`` if no DelayedScaling recipe is active.
-    """
+    """Hot-update active TE DelayedScaling ``margin`` in-place and sync TE's global recipe refs."""
     if isinstance(new_margin, bool) or not isinstance(new_margin, int) or new_margin < 0:
         raise ValueError(f"new_margin must be a non-negative int, got {new_margin!r}")
     recipe = _fp8_recipe_object
@@ -209,12 +181,9 @@ def set_fp8_recipe_margin(new_margin: int) -> int:
 
     if _fp8_runtime_enabled:
         set_te_first_microbatch(True)
-    try:
-        from .scale_inv_cache import invalidate_fp8_scale_inv_cache
+    from .scale_inv_cache import invalidate_fp8_scale_inv_cache
 
-        invalidate_fp8_scale_inv_cache()
-    except Exception:
-        pass
+    invalidate_fp8_scale_inv_cache()
     return prev_margin
 
 
@@ -276,16 +245,13 @@ def configure_fp8_runtime(
     else:
         _te_first_microbatch = None
         _notify_first_microbatch_listeners(None)
-    try:
-        from .scale_inv_cache import invalidate_fp8_scale_inv_cache
+    from .scale_inv_cache import invalidate_fp8_scale_inv_cache
 
-        invalidate_fp8_scale_inv_cache()
-    except Exception:
-        pass
+    invalidate_fp8_scale_inv_cache()
 
 
 def reset_fp8_runtime_state() -> None:
-    """Reset all encapsulated TE FP8 runtime state to initial defaults."""
+    """Reset encapsulated TE FP8 runtime state."""
     global _fp8_runtime_enabled, _fp8_recipe_object, _fp8_cache_weights
     global _te_first_microbatch, _te_microbatch_is_first
     _fp8_runtime_enabled = False
@@ -294,22 +260,13 @@ def reset_fp8_runtime_state() -> None:
     _te_first_microbatch = None
     _te_microbatch_is_first = None
     _notify_first_microbatch_listeners(None)
-    try:
-        from .scale_inv_cache import reset_fp8_scale_inv_cache
+    from .scale_inv_cache import reset_fp8_scale_inv_cache
 
-        reset_fp8_scale_inv_cache()
-    except Exception:
-        pass
+    reset_fp8_scale_inv_cache()
 
 
 def set_te_is_first_fp8_module(flag: bool) -> bool | None:
-    """Explicitly set TE's FP8GlobalStateManager.IS_FIRST_FP8_MODULE (returns prior value).
-
-    Used by U-MoLT Loop Forcing (UMOLT_DETACH_LOOP_FEEDBACK=1) so intermediate loops
-    running inside a single microbatch-wide ``te_fp8_autocast_context()`` do not arm
-    premature ``reduce_and_update_fp8_tensors(forward=False)`` calls before the final
-    loop's backward finishes.
-    """
+    """Set TE's ``FP8GlobalStateManager.IS_FIRST_FP8_MODULE`` and return the previous value."""
     if not (USE_TE and _fp8_runtime_enabled):
         return None
     try:

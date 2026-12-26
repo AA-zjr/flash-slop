@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import math
 import os
 import time
 from typing import Any
@@ -11,6 +12,7 @@ import torch
 
 from speed.common import nvtx_range
 from speed.optim import prefetch_r17_muon_h2d
+from speed.runtime.env import env_bool, env_int
 from speed.runtime.profiling import StepTimingTracker
 
 _ATTN_GRAD_NAME_PATTERNS = (
@@ -91,7 +93,7 @@ def clip_and_scale_gradients(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compute global/attention L2 grad norms and apply fused clip+scale in-place."""
     clip_norm = float(max_grad_norm)
-    if not (clip_norm == clip_norm and clip_norm >= 0.0 and clip_norm != float("inf")):
+    if not (math.isfinite(clip_norm) and clip_norm >= 0.0):
         raise ValueError(f"max_grad_norm must be finite and >= 0, got {max_grad_norm!r}")
     inv_grad_denom = 1.0 / float(grad_denom)
     grad_groups: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
@@ -106,13 +108,8 @@ def clip_and_scale_gradients(
         group_l2_norms: list[torch.Tensor] = []
         attn_norm_slices: list[torch.Tensor] = []
         for key, grads_for_foreach in grad_groups.items():
-            if hasattr(torch, "_foreach_norm"):
-                group_norms = torch._foreach_norm(grads_for_foreach, 2)
-                stacked_f32 = torch.stack(group_norms).detach().float()
-            else:
-                stacked_f32 = torch.stack(
-                    [torch.linalg.vector_norm(g.detach().float()) for g in grads_for_foreach]
-                )
+            group_norms = torch._foreach_norm(grads_for_foreach, 2)
+            stacked_f32 = torch.stack(group_norms).detach().float()
             group_l2_norms.append(torch.linalg.vector_norm(stacked_f32))
             if will_log_this_step:
                 attn_idxs = [
@@ -143,13 +140,7 @@ def clip_and_scale_gradients(
             combined_scale = torch.tensor(inv_grad_denom, device=grad_norm.device, dtype=torch.float32)
         for key, grads_for_foreach in grad_groups.items():
             scale_for_group = combined_scale.to(device=key[0], dtype=key[1])
-            if hasattr(torch, "_foreach_mul_"):
-                # Match scalar tensor dtype to the grad group so PyTorch takes the
-                # fused multi-tensor CUDA fast route (1 kernel instead of N mul_ launches).
-                torch._foreach_mul_(grads_for_foreach, scale_for_group)
-            else:
-                for grad_tensor in grads_for_foreach:
-                    grad_tensor.mul_(scale_for_group)
+            torch._foreach_mul_(grads_for_foreach, scale_for_group)
     return grad_norm, native_mla_grad_norm
 
 
@@ -469,52 +460,17 @@ def parse_step_boundary_gc_env(
     enabled_raw: str | None = None,
     interval_raw: str | None = None,
 ) -> tuple[bool, int]:
-    """Parse ``STEP_BOUNDARY_GC`` and ``STEP_BOUNDARY_GC_INTERVAL`` (fail-closed)."""
-    en_s = (
-        os.environ.get("STEP_BOUNDARY_GC", "1")
-        if enabled_raw is None
-        else str(enabled_raw)
-    ).strip().lower()
-    if en_s in ("1", "on", "true"):
-        enabled = True
-    elif en_s in ("0", "off", "false"):
-        enabled = False
-    else:
-        raise RuntimeError(
-            f"Invalid STEP_BOUNDARY_GC={en_s!r}; expected one of: 0, 1, off, on, false, true"
-        )
-
-    iv_s = (
-        os.environ.get("STEP_BOUNDARY_GC_INTERVAL", "50")
-        if interval_raw is None
-        else str(interval_raw)
-    ).strip()
-    try:
-        interval = int(iv_s)
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Invalid STEP_BOUNDARY_GC_INTERVAL={iv_s!r}; expected non-negative integer"
-        ) from exc
-    if interval < 0:
-        raise RuntimeError(
-            f"Invalid STEP_BOUNDARY_GC_INTERVAL={interval}; must be >= 0"
-        )
+    """Parse ``STEP_BOUNDARY_GC`` and ``STEP_BOUNDARY_GC_INTERVAL``."""
+    enabled = env_bool("STEP_BOUNDARY_GC", "1", raw=enabled_raw)
+    interval = env_int("STEP_BOUNDARY_GC_INTERVAL", 50, raw=interval_raw, min_val=0)
     return enabled, interval
 
 
 class StepBoundaryGC:
-    """Exception-safe context manager that suppresses mid-step Python cyclic GC stalls.
-
-    In multi-GPU DDP training (especially long-context multi-chunk steps), uncoordinated
-    Gen2 cyclic GC pauses fire randomly mid-step on different ranks, creating 100-400ms
-    GPU idle gaps and rank straggler cascades. ``StepBoundaryGC`` runs one clean
-    ``gc.collect()`` on entry, disables automatic cyclic GC during step execution, runs
-    synchronized ``gc.collect()`` only at optimizer step boundaries every ``interval``
-    steps, and unconditionally restores prior ``gc.isenabled()`` state on exit.
-    """
+    """Disable automatic cyclic GC during steps and collect synchronously every ``interval`` steps."""
 
     def __init__(self, *, enabled: bool = True, interval: int = 50) -> None:
-        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 0:
+        if interval < 0:
             raise ValueError(f"interval must be a non-negative int, got {interval!r}")
         self.enabled: bool = bool(enabled)
         self.interval: int = int(interval)

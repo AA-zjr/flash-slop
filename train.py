@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Main training entrypoint for Loop2-Score v1 (R29 + Sparse64K + KDA/GDN2/MLA).
+"""Main training entrypoint (GDN-2 + MLA Landmark + U-MoLT + TE FP8 SM120).
 
-Bootstrap runs first (stdlib-only) to populate fixed production defaults and
-package overlays before importing torch or any GPU/operator package.
+Runs stdlib-only runtime bootstrap before importing torch or GPU extensions.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ def _apply_cli_overrides() -> None:
     """Parse optional turnkey CLI flags into env vars before bootstrap/torch import."""
     parser = argparse.ArgumentParser(
         prog="train.py",
-        description="Turnkey RTX 5090 Loop2 (GDN-2 + MLA Landmark + TE FP8 SM120) trainer.",
+        description="GDN-2 + MLA Landmark + U-MoLT + TE FP8 SM120 trainer.",
     )
     parser.add_argument(
         "--preset",

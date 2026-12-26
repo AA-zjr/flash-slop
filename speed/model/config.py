@@ -18,23 +18,7 @@ from .recompute_planner import (
 
 
 class GPTConfig:
-    """Fixed winning recipe config.
-
-    Fixed by design:
-      - Kimi Linear hybrid uses KDA layers plus periodic Native MLA layers
-      - Native MLA layers include the paper's SDPA-output gated attention by default
-      - optimizer recipe is Muon + Lion8bit auxiliary params
-      - FIM is always enabled with middle-only loss and EOS scoring
-      - SBSTRUCT1 source mix is fixed by validated preprocessing at code/web/math=20/55/25
-      - online semantic FIM curriculum is always enabled:
-          phase0 0%-20%:  FIM=0.50/0.00/0.25
-          phase1 20%-50%: FIM=0.75/0.00/0.50
-          phase2 50%-100%:FIM=1.00/0.00/1.00
-
-    Kept variable via env only for things that are still useful to sweep:
-      model scale, context length, MLA dimensions, Muon hyperparams, loss backend,
-      fallback CE chunk size, FIM span sizing/debugging, and bnb min_8bit_size.
-    """
+    """Model and training recipe configuration loaded from environment variables."""
 
     vocab_size_requested = int(os.environ.get("VOCAB_SIZE", "65536"))
     vocab_size_multiple = max(1, int(os.environ.get("VOCAB_SIZE_MULTIPLE", "128")))
@@ -92,14 +76,11 @@ class GPTConfig:
             raise RuntimeError(
                 f"UMOLT_DECODER_GDN2_MODE must be 'ct1', got {umolt_decoder_gdn2_mode!r}"
             )
-    # Stored-layer count stays 32; this flag changes executed depth only.
     dropout = 0.0
     bias = False
     tie_embeddings = True
     init_std = float(os.environ.get("INIT_STD", "0.02"))
 
-    # NVIDIA Transformer Engine FP8 Linear training. MODEL_DTYPE remains BF16;
-    # TE internally quantizes selected GEMMs and maintains scaling metadata.
     _fp8_env = os.environ.get("FP8_ENABLED")
     _sm120_env = os.environ.get("SM120_FP4_ENABLED")
     if _fp8_env is not None:
@@ -117,9 +98,6 @@ class GPTConfig:
             "choose either TE FP8 or SM120 NVFP4"
         )
 
-    # Large-vocab CE. Default is zero-atomic fused_chunked everywhere (cuBLAS BF16 or
-    # TE FP8 hybrid E4M3/E5M2 backward GEMMs with exact BF16 forward loss), avoiding the
-    # 5.9-7.8x FP32-atomic backward trap of legacy vendored CutCE 25.1.1 overlays.
     loss_backend = os.environ.get("LOSS_BACKEND", "fused_chunked").lower()
     lm_head_chunk_size = int(os.environ.get("LM_HEAD_CHUNK_SIZE", "512"))
     loss_sanity_max = float(os.environ.get("LOSS_SANITY_MAX", "50.0"))

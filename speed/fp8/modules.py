@@ -1294,20 +1294,12 @@ def _as_strided_2d_last_contig(x: torch.Tensor, in_features: int) -> torch.Tenso
 
 
 def parse_umolt_fused_mla_frontend_env() -> tuple[str, bool]:
-    """Parse UMOLT_FUSED_MLA_FRONTEND / UMOLT_REQUIRE_FUSED_MLA_FRONTEND (fail-closed)."""
-    mode = os.environ.get("UMOLT_FUSED_MLA_FRONTEND", "auto").strip().lower()
-    if mode not in ("auto", "1", "0"):
-        raise ValueError(f"Invalid UMOLT_FUSED_MLA_FRONTEND={mode!r}; expected auto|1|0")
-    req_raw = os.environ.get("UMOLT_REQUIRE_FUSED_MLA_FRONTEND", "0").strip()
-    if req_raw not in ("0", "1"):
-        raise ValueError(
-            f"Invalid UMOLT_REQUIRE_FUSED_MLA_FRONTEND={req_raw!r}; expected '0' or '1'"
-        )
-    req = req_raw == "1"
-    if req and mode == "0":
-        raise RuntimeError(
-            "UMOLT_REQUIRE_FUSED_MLA_FRONTEND=1 conflicts with UMOLT_FUSED_MLA_FRONTEND=0"
-        )
+    """Parse ``UMOLT_FUSED_MLA_FRONTEND`` / ``UMOLT_REQUIRE_FUSED_MLA_FRONTEND``."""
+    from speed.runtime.env import env_bool, env_choice, require_not_disabled
+
+    mode = env_choice("UMOLT_FUSED_MLA_FRONTEND", ("auto", "1", "0"), "auto", exc_type=ValueError)
+    req = env_bool("UMOLT_REQUIRE_FUSED_MLA_FRONTEND", "0", strict_01=True, exc_type=ValueError)
+    require_not_disabled("UMOLT_FUSED_MLA_FRONTEND", mode != "0", "UMOLT_REQUIRE_FUSED_MLA_FRONTEND", req)
     return mode, req
 
 

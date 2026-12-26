@@ -14,6 +14,7 @@ from .bootstrap import (
     REPO_ROOT,
     TRAIN_PRESETS,
     acquire_gpu_lock,
+    apply_gdn2_runtime_defaults,
     apply_production_defaults,
     bootstrap_package_paths,
     is_long_train,
@@ -27,8 +28,10 @@ from .bootstrap import (
 
 RUNTIME_SOURCE_FILES: tuple[str, ...] = (
     "speed/runtime/__init__.py",
+    "speed/runtime/act_offload.py",
     "speed/runtime/bootstrap.py",
     "speed/runtime/distributed.py",
+    "speed/runtime/env.py",
     "speed/runtime/grad_accum.py",
     "speed/runtime/longtrain.py",
     "speed/runtime/profiling.py",
@@ -45,6 +48,7 @@ __all__ = [
     "RUNTIME_SOURCE_FILES",
     "TRAIN_PRESETS",
     "acquire_gpu_lock",
+    "apply_gdn2_runtime_defaults",
     "apply_production_defaults",
     "bootstrap_package_paths",
     "is_long_train",

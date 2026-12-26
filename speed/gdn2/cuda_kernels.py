@@ -240,61 +240,30 @@ _GDN2_CUDA_ENV_CACHE_CFG: GDN2CudaConfig | None = None
 
 
 def parse_gdn2_cuda_env() -> GDN2CudaConfig:
-    """Parse and fail-closed validate all active GDN-2 CUDA kernel env vars."""
+    """Parse and validate GDN-2 CUDA kernel env vars."""
     global _GDN2_CUDA_ENV_CACHE_KEY, _GDN2_CUDA_ENV_CACHE_CFG
+    from speed.runtime.env import env_bool, env_choice, require_not_disabled
+
     env = os.environ
     cache_key = tuple(env.get(k) for k in _GDN2_CUDA_ENV_KEYS)
     if cache_key == _GDN2_CUDA_ENV_CACHE_KEY and _GDN2_CUDA_ENV_CACHE_CFG is not None:
         return _GDN2_CUDA_ENV_CACHE_CFG
 
-    conv_mode = (cache_key[0] if cache_key[0] is not None else "auto").strip().lower()
-    if conv_mode not in _VALID_MODES:
-        raise RuntimeError(
-            f"GDN2_CUDA_CONV_NORM_BWD must be one of {sorted(_VALID_MODES)}, got {conv_mode!r}"
-        )
-    conv_req_raw = (cache_key[1] if cache_key[1] is not None else "0").strip()
-    if conv_req_raw not in _VALID_BOOLS:
-        raise RuntimeError(
-            f"GDN2_REQUIRE_CUDA_CONV_NORM_BWD must be '0' or '1', got {conv_req_raw!r}"
-        )
-    conv_req = conv_req_raw == "1"
-    if conv_req and conv_mode == "0":
-        raise RuntimeError(
-            "GDN2_REQUIRE_CUDA_CONV_NORM_BWD=1 conflicts with GDN2_CUDA_CONV_NORM_BWD=0"
-        )
-    if conv_req and (cache_key[2] if cache_key[2] is not None else "0").strip() == "1":
-        raise RuntimeError(
-            "GDN2_REQUIRE_CUDA_CONV_NORM_BWD=1 conflicts with GDN2_REQUIRE_TILELANG_CONV_NORM=1"
-        )
-
-    ptxas_raw = (cache_key[3] if cache_key[3] is not None else "0").strip()
-    if ptxas_raw not in _VALID_BOOLS:
-        raise RuntimeError(
-            f"GDN2_CUDA_PTXAS_VERBOSE must be '0' or '1', got {ptxas_raw!r}"
-        )
-    bverb_raw = (cache_key[4] if cache_key[4] is not None else "0").strip()
-    if bverb_raw not in _VALID_BOOLS:
-        raise RuntimeError(
-            f"GDN2_CUDA_BUILD_VERBOSE must be '0' or '1', got {bverb_raw!r}"
-        )
-
     def _parse_pair(mode_idx: int, req_idx: int) -> tuple[str, bool]:
         mode_env = _GDN2_CUDA_ENV_KEYS[mode_idx]
         req_env = _GDN2_CUDA_ENV_KEYS[req_idx]
-        raw_m = cache_key[mode_idx]
-        raw_r = cache_key[req_idx]
-        mode = (raw_m if raw_m is not None else "auto").strip().lower()
-        if mode not in _VALID_MODES:
-            raise RuntimeError(
-                f"{mode_env} must be one of {sorted(_VALID_MODES)}, got {mode!r}"
-            )
-        req_raw = (raw_r if raw_r is not None else "0").strip()
-        if req_raw not in _VALID_BOOLS:
-            raise RuntimeError(f"{req_env} must be '0' or '1', got {req_raw!r}")
-        req = req_raw == "1"
-        if req and mode == "0":
-            raise RuntimeError(f"{req_env}=1 conflicts with {mode_env}=0")
+        mode = env_choice(mode_env, _VALID_MODES, "auto", raw=cache_key[mode_idx])
+        req = env_bool(req_env, "0", raw=cache_key[req_idx], strict_01=True)
+        require_not_disabled(mode_env, mode != "0", req_env, req)
         return mode, req
+
+    conv_mode, conv_req = _parse_pair(0, 1)
+    if conv_req and (cache_key[2] or "0").strip() == "1":
+        raise RuntimeError(
+            "GDN2_REQUIRE_CUDA_CONV_NORM_BWD=1 conflicts with GDN2_REQUIRE_TILELANG_CONV_NORM=1"
+        )
+    ptxas_raw = "1" if env_bool("GDN2_CUDA_PTXAS_VERBOSE", "0", raw=cache_key[3], strict_01=True) else "0"
+    bverb_raw = "1" if env_bool("GDN2_CUDA_BUILD_VERBOSE", "0", raw=cache_key[4], strict_01=True) else "0"
 
     rms_mode, rms_req = _parse_pair(5, 6)
     conv_lr_mode, conv_lr_req = _parse_pair(7, 8)

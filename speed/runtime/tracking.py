@@ -50,12 +50,12 @@ class SwanLabSettings:
 
 
 def _parse_bool_env(name: str, default: str = "0") -> bool:
-    raw = os.environ.get(name, default).strip().lower()
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off", ""):
+    from speed.runtime.env import env_bool
+
+    raw = os.environ.get(name, default).strip()
+    if not raw:
         return False
-    raise RuntimeError(f"{name} must be a boolean (0/1/true/false), got {raw!r}")
+    return env_bool(name, default, raw=raw, allow_yes_no=True)
 
 
 def _fmt_compact_float(value: float) -> str:

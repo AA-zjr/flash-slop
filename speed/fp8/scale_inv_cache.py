@@ -1,38 +1,21 @@
-"""Autograd-safe batched cache for Transformer Engine DelayedScaling FP8 ``scale_inv``.
+"""Autograd-safe batched cache for TE DelayedScaling FP8 ``scale_inv``.
 
-Under TE ``DelayedScaling``, each FP8 quantizer's 1-element float32 ``scale`` tensor is
-updated **only** during ``FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=...)``
-(once per microbatch at the end of forward, and once per microbatch at the end of backward).
-Without batching, our custom FP8 fusion sites call ``torch.reciprocal(q.scale)`` (and
-``q.scale.detach().clone()``) ~1,800+ times per step, generating ~1,800 tiny 1-element
-``aten::empty`` + ``reciprocal_kernel`` micro-launches.
-
-This module replaces those ~1,800 per-site calls with a single batched refresh per phase
-(``"fwd"`` / ``"bwd"``) hooked onto ``FP8GlobalStateManager.reduce_and_update_fp8_tensors``:
-
-1. Allocate **one** fresh contiguous ``pair_buf = torch.empty((2, N), float32)`` per refresh.
-2. Batch-copy all ``N`` live quantizer ``scale`` tensors into ``pair_buf[0]`` via a single
-   ``torch._foreach_copy_`` multi-tensor kernel.
-3. Compute ``torch.reciprocal(pair_buf[0], out=pair_buf[1])`` in a single CUDA kernel.
-4. Publish immutable 1-element views ``(scale_snap, scale_inv)`` into the lookup table.
-
-Because every refresh allocates a fresh ``pair_buf`` and **never** mutates a previously
-published buffer in-place, slices saved by autograd (``ctx.save_for_backward``) stay 100%
-immutable and bit-exact across future ``reduce_and_update_fp8_tensors`` updates. In addition,
-every lookup verifies object identity (via weakref), ``data_ptr()``, and PyTorch tensor
-``_version`` so external in-place mutations (e.g. ``load_state_dict`` or manual ``fill_``)
-are detected immediately in O(1) without returning stale values.
+Hooks ``FP8GlobalStateManager.reduce_and_update_fp8_tensors`` to refresh all live
+quantizer reciprocals in one ``_foreach_copy_`` + ``reciprocal`` pass per phase
+(``fwd``/``bwd``). Each refresh allocates a new backing buffer so autograd-saved
+views stay immutable; lookups verify weakref identity, ``data_ptr``, and ``_version``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from typing import Any
 import weakref
 
 import torch
 from torch import Tensor
+
+from speed.runtime.env import env_bool, require_not_disabled
 
 _VALID_PHASES = ("fwd", "bwd")
 
@@ -44,19 +27,10 @@ class Fp8BatchScaleInvConfig:
 
 
 def parse_fp8_batch_scale_inv_env() -> Fp8BatchScaleInvConfig:
-    """Parse ``FP8_BATCH_SCALE_INV`` and ``FP8_REQUIRE_BATCH_SCALE_INV`` fail-closed."""
-    raw_en = os.environ.get("FP8_BATCH_SCALE_INV", "1").strip()
-    if raw_en not in ("0", "1"):
-        raise RuntimeError(f"FP8_BATCH_SCALE_INV must be 0|1, got {raw_en!r}")
-    raw_req = os.environ.get("FP8_REQUIRE_BATCH_SCALE_INV", "0").strip()
-    if raw_req not in ("0", "1"):
-        raise RuntimeError(f"FP8_REQUIRE_BATCH_SCALE_INV must be 0|1, got {raw_req!r}")
-    enabled = raw_en == "1"
-    require = raw_req == "1"
-    if require and not enabled:
-        raise RuntimeError(
-            "FP8_REQUIRE_BATCH_SCALE_INV=1 is incompatible with FP8_BATCH_SCALE_INV=0"
-        )
+    """Parse ``FP8_BATCH_SCALE_INV`` and ``FP8_REQUIRE_BATCH_SCALE_INV``."""
+    enabled = env_bool("FP8_BATCH_SCALE_INV", "1", strict_01=True)
+    require = env_bool("FP8_REQUIRE_BATCH_SCALE_INV", "0", strict_01=True)
+    require_not_disabled("FP8_BATCH_SCALE_INV", enabled, "FP8_REQUIRE_BATCH_SCALE_INV", require)
     return Fp8BatchScaleInvConfig(enabled=enabled, require=require)
 
 

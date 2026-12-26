@@ -21,6 +21,8 @@ Checks (collect-all; prints every failure before exiting non-zero):
 from __future__ import annotations
 
 import argparse
+import ast
+import operator
 import os
 import py_compile
 import re
@@ -83,6 +85,29 @@ GPU_VERIFY_PREFIXES: tuple[str, ...] = (
 _STRICT_LAUNCH_BOUNDS_DIRS: frozenset[str] = frozenset(
     {"gdn2_cuda", "mla_landmark_sm120", "fp8_sm120_gemm"}
 )
+
+
+_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv,
+    ast.Div: operator.floordiv,
+}
+
+
+def _eval_int_expr(expr: str) -> int:
+    def _eval(node: ast.AST) -> int:
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+            return int(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            v = _eval(node.operand)
+            return v if isinstance(node.op, ast.UAdd) else -v
+        if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+            return int(_BIN_OPS[type(node.op)](_eval(node.left), _eval(node.right)))
+        raise ValueError(f"Unsupported constant expression: {expr!r}")
+
+    return _eval(ast.parse(expr, mode="eval").body)
 
 
 def _strip_cpp_comments(src: str) -> str:
@@ -195,9 +220,9 @@ def audit_cuda_source_text(
         )
         if m_smem:
             try:
-                val = int(eval(m_smem.group(1), {"__builtins__": {}}, {}))  # noqa: S307
+                val = _eval_int_expr(m_smem.group(1))
                 smem_fits_default = 0 < val <= 48_128
-            except Exception:
+            except (SyntaxError, ValueError, ZeroDivisionError):
                 smem_fits_default = False
         if not smem_fits_default and (
             "cudaFuncSetAttribute" not in stripped

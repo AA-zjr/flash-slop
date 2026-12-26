@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import importlib
 import importlib.util
 import json
 import math
@@ -34,6 +35,66 @@ from .hardware import (
     merge_intervals,
     resolve_nvml_device_index,
 )
+
+
+# Data-driven registry of runtime fast-path stat getters: (report_key, module, fn_name, has_reset_arg).
+_RUNTIME_STAT_PROVIDERS: tuple[tuple[str, str, str, bool], ...] = (
+    ("muon_triton", "speed.optim.newton_schulz", "get_muon_triton_stats", True),
+    ("gdn2", "speed.gdn2", "get_gdn2_runtime_stats", True),
+    ("rmsnorm", "speed.rmsnorm.triton_kernel", "get_rmsnorm_fusion_stats", True),
+    ("mla_gate", "speed.mla.gating", "get_fused_gate_stats", True),
+    ("gdn2_frontend", "speed.gdn2.triton.frontend_fusion", "get_gdn2_frontend_stats", True),
+    ("fp8_gemm_accum", "speed.fp8", "get_fp8_gemm_accum_config", False),
+    ("fp8_scale_inv_cache", "speed.fp8", "get_fp8_scale_inv_cache_stats", True),
+    ("sm120_fp8_gemm", "speed.fp8", "get_sm120_fp8_gemm_stats", True),
+    ("compressed_mlp", "speed.fp8", "get_compressed_mlp_stats", True),
+    ("wave19_defrag", "speed.fp8", "get_wave19_defrag_stats", True),
+    ("wave20_bw", "speed.fp8", "get_wave20_bw_stats", True),
+    ("wave23_fp8", "speed.fp8", "get_wave23_fp8_stats", True),
+    ("local_compile_glue", "speed.landmark.training", "get_local_compile_glue_stats", True),
+    ("mla_sm120_fp8", "speed.mla.sm120_fp8_attn", "get_mla_sm120_fp8_attn_stats", True),
+    ("fused_chunked_ce", "speed.loss.ce_kernels", "get_fused_chunked_ce_stats", True),
+    ("cutce", "speed.loss.linear_ce", "get_cutce_stats", True),
+    ("gdn2_cuda", "speed.gdn2.cuda_kernels", "get_gdn2_cuda_stats", True),
+    ("gdn2_intracard_cp", "speed.gdn2.cuda_intracard_cp", "get_intracard_cp_stats", True),
+    ("fused_mlp", "speed.mlp", "get_fused_mlp_stats", True),
+    ("act_offload", "speed.runtime.act_offload", "get_act_offload_stats", True),
+    ("gdn2_conv_norm", "speed.gdn2.triton.fused_conv_norm", "get_fused_conv_norm_stats", True),
+    ("mla_pipeline", "speed.mla", "get_mla_pipeline_stats", True),
+    ("wave24_mla", "speed.mla.fused_pipeline", "get_wave24_mla_stats", True),
+    ("mla_remote_router", "speed.mla.remote_router_triton", "get_mla_remote_router_stats", True),
+    ("mola", "speed.mla.mola", "get_mola_stats", True),
+    ("residual_passthrough", "speed.model.residual_passthrough", "get_residual_passthrough_stats", True),
+    ("kda_gate_bwd", "fla.ops.kda.gate", "get_kda_gate_bwd_stats", True),
+    ("gdn2_intra", "fla.ops.gdn2.chunk_intra", "get_gdn2_intra_stats", True),
+    ("gdn2_bwd", "fla.ops.gdn2.chunk_bwd", "get_gdn2_bwd_stats", True),
+    ("gdn2_delta_h", "fla.ops.common.chunk_delta_h", "get_delta_h_wave17_stats", True),
+    ("gla_fwd_o_norm", "fla.ops.gla.chunk", "get_gla_fwd_o_norm_stats", True),
+)
+
+
+def _reset_runtime_stats() -> None:
+    for _, mod_name, fn_name, has_reset in _RUNTIME_STAT_PROVIDERS:
+        if not has_reset:
+            continue
+        try:
+            fn = getattr(importlib.import_module(mod_name), fn_name, None)
+        except ImportError:
+            continue
+        if callable(fn):
+            fn(reset=True)
+
+
+def _collect_runtime_stats() -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, mod_name, fn_name, has_reset in _RUNTIME_STAT_PROVIDERS:
+        try:
+            fn = getattr(importlib.import_module(mod_name), fn_name, None)
+        except ImportError:
+            continue
+        if callable(fn):
+            out[key] = fn(reset=False) if has_reset else fn()
+    return out
 
 
 # ===========================================================================
@@ -1181,32 +1242,12 @@ def run_e2e_anatomy(
     nvml = NVMLHardwareMonitor(device_index=nvml_dev_idx, interval_s=0.05, enabled=enable_nvml)
 
     if str(mixer).strip().lower() == "gdn2":
-        # Match production speed/runtime/bootstrap.py defaults without overriding explicit user env vars.
-        os.environ.setdefault("GDN2_INTRACARD_CP", "1")
-        os.environ.setdefault("GDN2_INTRACARD_CP_CACHE", "1")
-        os.environ.setdefault("GDN2_INTRACARD_CP_PARTITIONS", "auto")
-        os.environ.setdefault("GDN2_INTRACARD_CP_REUSE_REPLAY", "1")
-        os.environ.setdefault("TE_FP8_REDUCE_AMAX", "auto")
-        os.environ.setdefault("STEP_BOUNDARY_GC", "1")
-        os.environ.setdefault("STEP_BOUNDARY_GC_INTERVAL", "50")
-        os.environ.setdefault("ACT_OFFLOAD_MLP", "auto")
-        os.environ.setdefault("ACT_OFFLOAD_PREFETCH_HORIZON", "2")
-        os.environ.setdefault("ACT_OFFLOAD_MIN_MIB", "8")
-        os.environ.setdefault("ACT_OFFLOAD_MAX_GIB", "auto")
-        os.environ.setdefault("ACT_OFFLOAD_REQUIRE", "0")
-        if (
-            (gpu.cc_major, gpu.cc_minor) == (12, 0)
-            and str(precision).strip().lower() in ("auto", "fp8")
-        ):
-            os.environ.setdefault("SM120_FP8_GEMM", "all")
-            if os.environ.get("SM120_FP8_GEMM", "0").strip().lower() != "0":
-                os.environ.setdefault("SM120_FP8_GEMM_MODE", "p8_k256")
-                os.environ.setdefault("TE_FP8_FORMAT", "e4m3")
-                os.environ.setdefault("TE_FP8_MARGIN", "5")
-                os.environ.setdefault("SM120_FP8_MLP_EPILOGUE", "1")
-                os.environ.setdefault("MLA_SM120_FP8_ATTN", "all")
-                os.environ.setdefault("SM120_FP8_CE_FWD", "1")
-                os.environ.setdefault("SM120_FP8_CE_FWD_MODE", "f32_ctrl")
+        from speed.runtime.bootstrap import apply_gdn2_runtime_defaults
+
+        apply_gdn2_runtime_defaults(
+            is_sm120=(gpu.cc_major, gpu.cc_minor) == (12, 0),
+            use_fp8=str(precision).strip().lower() in ("auto", "fp8"),
+        )
 
     if os.environ.get("UMOLT_ENABLED", "0").strip() == "1" and int(loop_steps) <= 1:
         os.environ["LOOP_STEPS"] = "1"
@@ -1976,106 +2017,7 @@ def run_e2e_anatomy(
         torch_mod.cuda.synchronize()
 
         # --- Phase B: Reset runtime counters & run saved_tensors + VRAM anatomy probe ---
-        try:
-            from speed.gdn2 import get_gdn2_runtime_stats
-            get_gdn2_runtime_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from fla.ops.common.chunk_delta_h import get_delta_h_wave17_stats
-            get_delta_h_wave17_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.gdn2.cuda_intracard_cp import get_intracard_cp_stats
-            get_intracard_cp_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.gdn2.cuda_kernels import get_gdn2_cuda_stats
-            get_gdn2_cuda_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from fla.ops.gdn2.chunk_intra import get_gdn2_intra_stats
-            get_gdn2_intra_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats
-            get_gdn2_bwd_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from fla.ops.gla.chunk import get_gla_fwd_o_norm_stats
-            get_gla_fwd_o_norm_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.loss.linear_ce import get_cutce_stats
-            get_cutce_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.loss.fused_chunked_ce import get_fused_chunked_ce_stats
-            get_fused_chunked_ce_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.landmark.hisa_training import get_hisa_runtime_stats
-            get_hisa_runtime_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.fp8 import (
-                get_compressed_mlp_stats,
-                get_fp8_scale_inv_cache_stats,
-                get_sm120_fp8_gemm_stats,
-                get_wave19_defrag_stats,
-                get_wave20_bw_stats,
-            )
-            get_compressed_mlp_stats(reset=True)
-            get_fp8_scale_inv_cache_stats(reset=True)
-            get_sm120_fp8_gemm_stats(reset=True)
-            get_wave19_defrag_stats(reset=True)
-            get_wave20_bw_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.landmark.training import get_local_compile_glue_stats
-            get_local_compile_glue_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.mla.fused_pipeline import get_wave24_mla_stats
-            get_wave24_mla_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.mla.remote_router_triton import get_mla_remote_router_stats
-            get_mla_remote_router_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.mla.sm120_fp8_attn import get_mla_sm120_fp8_attn_stats
-            get_mla_sm120_fp8_attn_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.mla.mola import get_mola_stats
-            get_mola_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.model.residual_passthrough import get_residual_passthrough_stats
-            get_residual_passthrough_stats(reset=True)
-        except Exception:
-            pass
-        try:
-            from speed.runtime.act_offload import get_act_offload_stats
-            get_act_offload_stats(reset=True)
-        except Exception:
-            pass
+        _reset_runtime_stats()
 
         saved_records: list[tuple[int, int, tuple[int, ...], str]] = []
         seen_ptrs: set[int] = set()
@@ -2706,181 +2648,17 @@ def run_e2e_anatomy(
             if dist_ctx.enabled:
                 dist_barrier(dist_ctx)
 
-        # Collect fail-closed fast-path hit counters
-        try:
-            from speed.optim.newton_schulz import get_muon_triton_stats
-            res["runtime_counters"]["muon_triton"] = get_muon_triton_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.gdn2 import get_gdn2_runtime_stats
-            res["runtime_counters"]["gdn2"] = get_gdn2_runtime_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.landmark.hisa_training import get_hisa_runtime_stats
-            res["runtime_counters"]["hisa"] = get_hisa_runtime_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            res["runtime_counters"]["loss"] = get_loss_backend_state()
-        except Exception:
-            pass
-        try:
-            from speed.rmsnorm.triton_kernel import get_rmsnorm_fusion_stats
-            res["runtime_counters"]["rmsnorm"] = get_rmsnorm_fusion_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.mla.gating import get_fused_gate_stats
-            res["runtime_counters"]["mla_gate"] = get_fused_gate_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            if hasattr(optimizer, "get_stats"):
-                res["runtime_counters"]["muon"] = optimizer.get_stats()
-        except Exception:
-            pass
-        try:
-            from speed.gdn2.triton.frontend_fusion import get_gdn2_frontend_stats
-            res["runtime_counters"]["gdn2_frontend"] = get_gdn2_frontend_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.fp8 import (
-                get_compressed_mlp_stats,
-                get_fp8_gemm_accum_config,
-                get_fp8_scale_inv_cache_stats,
-                get_sm120_fp8_gemm_stats,
-                get_wave19_defrag_stats,
-                get_wave20_bw_stats,
-                get_wave23_fp8_stats,
-            )
-            res["runtime_counters"]["fp8_gemm_accum"] = get_fp8_gemm_accum_config()
-            res["runtime_counters"]["fp8_scale_inv_cache"] = get_fp8_scale_inv_cache_stats(reset=False)
-            res["runtime_counters"]["sm120_fp8_gemm"] = get_sm120_fp8_gemm_stats(reset=False)
-            res["runtime_counters"]["compressed_mlp"] = get_compressed_mlp_stats(reset=False)
-            res["runtime_counters"]["wave19_defrag"] = get_wave19_defrag_stats(reset=False)
-            res["runtime_counters"]["wave20_bw"] = get_wave20_bw_stats(reset=False)
-            res["runtime_counters"]["wave23_fp8"] = get_wave23_fp8_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.landmark.training import get_local_compile_glue_stats
-            res["runtime_counters"]["local_compile_glue"] = get_local_compile_glue_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.mla.sm120_fp8_attn import get_mla_sm120_fp8_attn_stats
-            res["runtime_counters"]["mla_sm120_fp8"] = get_mla_sm120_fp8_attn_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.loss.ce_kernels import get_fused_chunked_ce_stats
-            res["runtime_counters"]["fused_chunked_ce"] = get_fused_chunked_ce_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.gdn2.cuda_kernels import get_gdn2_cuda_stats
-            res["runtime_counters"]["gdn2_cuda"] = get_gdn2_cuda_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.mla.rope import get_rope_stats
-            res["runtime_counters"]["rope"] = get_rope_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.landmark.mla_unified.router import get_hisa_router_stats
-            res["runtime_counters"]["hisa_router"] = get_hisa_router_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.mlp import get_fused_mlp_stats
-            res["runtime_counters"]["fused_mlp"] = get_fused_mlp_stats(reset=False)
-        except Exception:
-            pass
+        # Collect runtime fast-path counters
+        res["runtime_counters"].update(_collect_runtime_stats())
+        res["runtime_counters"]["loss"] = get_loss_backend_state()
+        if hasattr(optimizer, "get_stats"):
+            res["runtime_counters"]["muon"] = optimizer.get_stats()
         res["runtime_counters"]["umolt"] = {
             "enabled": bool(getattr(cfg, "umolt_enabled", False)),
             "encoder_layers": int(getattr(cfg, "umolt_encoder_layers", 0)),
             "num_loops": int(getattr(cfg, "umolt_num_loops", 1)),
             "stored_layers": int(cfg.n_layer),
         }
-        try:
-            from fla.ops.kda.gate import get_kda_gate_bwd_stats
-            res["runtime_counters"]["kda_gate_bwd"] = get_kda_gate_bwd_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from fla.ops.gdn2.chunk_intra import get_gdn2_intra_stats
-            res["runtime_counters"]["gdn2_intra"] = get_gdn2_intra_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from fla.ops.gdn2.chunk_bwd import get_gdn2_bwd_stats
-            res["runtime_counters"]["gdn2_bwd"] = get_gdn2_bwd_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from fla.ops.common.chunk_delta_h import get_delta_h_wave17_stats
-            res["runtime_counters"]["gdn2_delta_h"] = get_delta_h_wave17_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.gdn2.cuda_intracard_cp import get_intracard_cp_stats
-            res["runtime_counters"]["gdn2_intracard_cp"] = get_intracard_cp_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.gdn2.cuda_kernels import get_gdn2_cuda_stats
-            res["runtime_counters"]["gdn2_cuda"] = get_gdn2_cuda_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.runtime.act_offload import get_act_offload_stats
-            res["runtime_counters"]["act_offload"] = get_act_offload_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from fla.ops.gla.chunk import get_gla_fwd_o_norm_stats
-            res["runtime_counters"]["gla_fwd_o_norm"] = get_gla_fwd_o_norm_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.gdn2.triton.fused_conv_norm import get_fused_conv_norm_stats
-            res["runtime_counters"]["gdn2_conv_norm"] = get_fused_conv_norm_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.gdn2.triton.conv_norm_tilelang import get_tilelang_conv_norm_stats
-            res["runtime_counters"]["gdn2_tl_conv_norm"] = get_tilelang_conv_norm_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.mla import get_mla_pipeline_stats
-            res["runtime_counters"]["mla_pipeline"] = get_mla_pipeline_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.mla.fused_pipeline import get_wave24_mla_stats
-            res["runtime_counters"]["wave24_mla"] = get_wave24_mla_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.mla.remote_router_triton import get_mla_remote_router_stats
-            res["runtime_counters"]["mla_remote_router"] = get_mla_remote_router_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.mla.mola import get_mola_stats
-            res["runtime_counters"]["mola"] = get_mola_stats(reset=False)
-        except Exception:
-            pass
-        try:
-            from speed.model.residual_passthrough import get_residual_passthrough_stats
-            res["runtime_counters"]["residual_passthrough"] = get_residual_passthrough_stats(reset=False)
-        except Exception:
-            pass
 
     except Exception as exc:
         res["status"] = "error"

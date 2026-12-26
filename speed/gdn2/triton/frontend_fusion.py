@@ -101,25 +101,12 @@ def _get_cuda_cc(device: torch.device) -> tuple[int, int]:
 
 
 def parse_lowrank_gemm_env() -> tuple[str, bool]:
-    """Validate Wave 23 low-rank GEMM env flags fail-closed.
+    """Parse ``GDN2_FUSED_LOWRANK_GEMM`` / ``GDN2_REQUIRE_FUSED_LOWRANK_GEMM``."""
+    from speed.runtime.env import env_bool, env_choice, require_not_disabled
 
-    Returns ``(gemm_mode, require_gemm)``.
-    """
-    gemm_mode = os.environ.get("GDN2_FUSED_LOWRANK_GEMM", "auto").strip().lower()
-    if gemm_mode not in ("auto", "0", "1"):
-        raise ValueError(
-            f"Invalid GDN2_FUSED_LOWRANK_GEMM={gemm_mode!r}; expected 'auto', '0', or '1'"
-        )
-    req_raw = os.environ.get("GDN2_REQUIRE_FUSED_LOWRANK_GEMM", "0").strip()
-    if req_raw not in ("0", "1"):
-        raise ValueError(
-            f"Invalid GDN2_REQUIRE_FUSED_LOWRANK_GEMM={req_raw!r}; expected '0' or '1'"
-        )
-    require_gemm = req_raw == "1"
-    if require_gemm and gemm_mode == "0":
-        raise RuntimeError(
-            "GDN2_REQUIRE_FUSED_LOWRANK_GEMM=1 conflicts with GDN2_FUSED_LOWRANK_GEMM=0"
-        )
+    gemm_mode = env_choice("GDN2_FUSED_LOWRANK_GEMM", ("auto", "0", "1"), "auto", exc_type=ValueError)
+    require_gemm = env_bool("GDN2_REQUIRE_FUSED_LOWRANK_GEMM", "0", strict_01=True, exc_type=ValueError)
+    require_not_disabled("GDN2_FUSED_LOWRANK_GEMM", gemm_mode != "0", "GDN2_REQUIRE_FUSED_LOWRANK_GEMM", require_gemm)
     return gemm_mode, require_gemm
 
 

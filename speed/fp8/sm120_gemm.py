@@ -179,6 +179,9 @@ class Sm120Fp8GemmEnvConfig:
         return self.mode
 
 
+from speed.runtime.env import env_bool, env_choice, require_not_disabled
+
+
 def _parse_optional_layout_mode_env(env_key: str, default_mode: int) -> int:
     raw = os.environ.get(env_key, "auto").strip().lower()
     if raw in ("", "auto"):
@@ -187,37 +190,24 @@ def _parse_optional_layout_mode_env(env_key: str, default_mode: int) -> int:
 
 
 def parse_sm120_fp8_gemm_env() -> Sm120Fp8GemmEnvConfig:
-    """Parse canonical SM120 FP8 GEMM environment controls (fail-closed on invalid values)."""
-    scope = os.environ.get("SM120_FP8_GEMM", "0").strip().lower()
-    if scope not in VALID_SM120_FP8_GEMM_SCOPES:
-        raise ValueError(
-            f"Invalid SM120_FP8_GEMM={scope!r}; expected one of {VALID_SM120_FP8_GEMM_SCOPES}"
-        )
-    mode_raw = os.environ.get("SM120_FP8_GEMM_MODE", "p8_k256").strip().lower()
-    mode = _resolve_mode(mode_raw)
+    """Parse SM120 FP8 GEMM environment controls."""
+    scope = env_choice("SM120_FP8_GEMM", VALID_SM120_FP8_GEMM_SCOPES, "0", exc_type=ValueError)
+    mode = _resolve_mode(os.environ.get("SM120_FP8_GEMM_MODE", "p8_k256").strip().lower())
     fprop_mode = _parse_optional_layout_mode_env("SM120_FP8_FPROP_MODE", mode)
     dgrad_mode = _parse_optional_layout_mode_env("SM120_FP8_DGRAD_MODE", mode)
     wgrad_mode = _parse_optional_layout_mode_env("SM120_FP8_WGRAD_MODE", mode)
     tile_pref = os.environ.get("SM120_FP8_GEMM_TILE", "auto").strip().lower()
     if tile_pref != "auto":
         _resolve_tile(tile_pref)
-    req_raw = os.environ.get("SM120_REQUIRE_FP8_GEMM", "0").strip()
-    if req_raw not in ("0", "1"):
-        raise ValueError(
-            f"Invalid SM120_REQUIRE_FP8_GEMM={req_raw!r}; expected '0' or '1'"
-        )
-    splitk_raw = os.environ.get("SM120_FP8_SPLIT_K", "1").strip()
-    if splitk_raw not in ("0", "1"):
-        raise ValueError(
-            f"Invalid SM120_FP8_SPLIT_K={splitk_raw!r}; expected '0' or '1'"
-        )
+    require = env_bool("SM120_REQUIRE_FP8_GEMM", "0", strict_01=True, exc_type=ValueError)
+    split_k_enabled = env_bool("SM120_FP8_SPLIT_K", "1", strict_01=True, exc_type=ValueError)
     return Sm120Fp8GemmEnvConfig(
         scope=scope,
         mode=mode,
         mode_name=MODE_NAMES[mode],
         tile_pref=tile_pref,
-        require=(req_raw == "1"),
-        split_k_enabled=(splitk_raw == "1"),
+        require=require,
+        split_k_enabled=split_k_enabled,
         fprop_mode=fprop_mode,
         dgrad_mode=dgrad_mode,
         wgrad_mode=wgrad_mode,
@@ -244,25 +234,14 @@ class Sm120Fp8MlpEpilogueEnvConfig:
 
 
 def parse_sm120_fp8_mlp_epilogue_env() -> Sm120Fp8MlpEpilogueEnvConfig:
-    """Parse canonical SM120 fused MLP epilogue env controls (fail-closed)."""
-    en_raw = os.environ.get("SM120_FP8_MLP_EPILOGUE", "0").strip()
-    if en_raw not in ("0", "1"):
-        raise ValueError(
-            f"Invalid SM120_FP8_MLP_EPILOGUE={en_raw!r}; expected '0' or '1'"
-        )
-    req_raw = os.environ.get("SM120_REQUIRE_FP8_MLP_EPILOGUE", "0").strip()
-    if req_raw not in ("0", "1"):
-        raise ValueError(
-            f"Invalid SM120_REQUIRE_FP8_MLP_EPILOGUE={req_raw!r}; expected '0' or '1'"
-        )
-    if req_raw == "1" and en_raw != "1":
-        raise RuntimeError(
-            "SM120_REQUIRE_FP8_MLP_EPILOGUE=1 conflicts with SM120_FP8_MLP_EPILOGUE=0"
-        )
+    """Parse SM120 fused MLP epilogue env controls."""
+    enabled = env_bool("SM120_FP8_MLP_EPILOGUE", "0", strict_01=True, exc_type=ValueError)
+    require = env_bool("SM120_REQUIRE_FP8_MLP_EPILOGUE", "0", strict_01=True, exc_type=ValueError)
+    require_not_disabled("SM120_FP8_MLP_EPILOGUE", enabled, "SM120_REQUIRE_FP8_MLP_EPILOGUE", require)
     gemm_cfg = parse_sm120_fp8_gemm_env()
     return Sm120Fp8MlpEpilogueEnvConfig(
-        enabled=(en_raw == "1"),
-        require=(req_raw == "1"),
+        enabled=enabled,
+        require=require,
         mode=gemm_cfg.mode,
         mode_name=gemm_cfg.mode_name,
         tile_pref=gemm_cfg.tile_pref,
@@ -291,19 +270,14 @@ class Sm120Fp8CeEnvConfig:
 
 
 def parse_sm120_fp8_ce_env() -> Sm120Fp8CeEnvConfig:
-    """Parse canonical SM120 E5M2xE4M3 CE backward env controls (fail-closed)."""
-    en_raw = os.environ.get("SM120_FP8_CE", "0").strip()
-    if en_raw not in ("0", "1"):
-        raise ValueError(f"Invalid SM120_FP8_CE={en_raw!r}; expected '0' or '1'")
-    req_raw = os.environ.get("SM120_REQUIRE_FP8_CE", "0").strip()
-    if req_raw not in ("0", "1"):
-        raise ValueError(f"Invalid SM120_REQUIRE_FP8_CE={req_raw!r}; expected '0' or '1'")
-    if req_raw == "1" and en_raw != "1":
-        raise RuntimeError("SM120_REQUIRE_FP8_CE=1 conflicts with SM120_FP8_CE=0")
+    """Parse SM120 E5M2xE4M3 CE backward env controls."""
+    enabled = env_bool("SM120_FP8_CE", "0", strict_01=True, exc_type=ValueError)
+    require = env_bool("SM120_REQUIRE_FP8_CE", "0", strict_01=True, exc_type=ValueError)
+    require_not_disabled("SM120_FP8_CE", enabled, "SM120_REQUIRE_FP8_CE", require)
     gemm_cfg = parse_sm120_fp8_gemm_env()
     return Sm120Fp8CeEnvConfig(
-        enabled=(en_raw == "1"),
-        require=(req_raw == "1"),
+        enabled=enabled,
+        require=require,
         mode=gemm_cfg.mode,
         mode_name=gemm_cfg.mode_name,
         tile_pref=gemm_cfg.tile_pref,
@@ -322,21 +296,15 @@ class Sm120Fp8CeFwdEnvConfig:
 
 
 def parse_sm120_fp8_ce_fwd_env() -> Sm120Fp8CeFwdEnvConfig:
-    """Parse canonical SM120 E4M3xE4M3 CE forward (LM Head) env controls (fail-closed)."""
-    en_raw = os.environ.get("SM120_FP8_CE_FWD", "0").strip()
-    if en_raw not in ("0", "1"):
-        raise ValueError(f"Invalid SM120_FP8_CE_FWD={en_raw!r}; expected '0' or '1'")
-    req_raw = os.environ.get("SM120_REQUIRE_FP8_CE_FWD", "0").strip()
-    if req_raw not in ("0", "1"):
-        raise ValueError(f"Invalid SM120_REQUIRE_FP8_CE_FWD={req_raw!r}; expected '0' or '1'")
-    if req_raw == "1" and en_raw != "1":
-        raise RuntimeError("SM120_REQUIRE_FP8_CE_FWD=1 conflicts with SM120_FP8_CE_FWD=0")
-    mode_raw = os.environ.get("SM120_FP8_CE_FWD_MODE", "f32_ctrl").strip().lower()
-    mode = _resolve_mode(mode_raw)
+    """Parse SM120 E4M3xE4M3 CE forward (LM Head) env controls."""
+    enabled = env_bool("SM120_FP8_CE_FWD", "0", strict_01=True, exc_type=ValueError)
+    require = env_bool("SM120_REQUIRE_FP8_CE_FWD", "0", strict_01=True, exc_type=ValueError)
+    require_not_disabled("SM120_FP8_CE_FWD", enabled, "SM120_REQUIRE_FP8_CE_FWD", require)
+    mode = _resolve_mode(os.environ.get("SM120_FP8_CE_FWD_MODE", "f32_ctrl").strip().lower())
     gemm_cfg = parse_sm120_fp8_gemm_env()
     return Sm120Fp8CeFwdEnvConfig(
-        enabled=(en_raw == "1"),
-        require=(req_raw == "1"),
+        enabled=enabled,
+        require=require,
         mode=mode,
         mode_name=MODE_NAMES[mode],
         tile_pref=gemm_cfg.tile_pref,
@@ -505,7 +473,6 @@ def resolve_sm120_fp8_effective_mode(
     return eff, src
 
 
-# Lightweight runtime counters for fail-closed telemetry (per fail-closed-contract Rule 3).
 _SM120_FP8_GEMM_STATS: dict[str, Any] = {
     "fast_path_hits": 0,
     "tn_hits": 0,

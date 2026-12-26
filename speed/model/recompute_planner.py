@@ -2,7 +2,72 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
+
+_DEFAULT_BUDGET_FRAC: float = 0.78
+_MAX_AUTO_BUDGET_FRAC: float = 0.94
+_AUTO_VRAM_RESERVE_GIB: float = 3.45
+_MIN_UNCKPT_VRAM_BYTES: int = 20 << 30
+_MIN_GPU_MUON_VRAM_BYTES: int = 24 << 30
+
+_REF_EMBD: float = 1280.0
+_REF_HEADS: float = 20.0
+_REF_SEQ_LEN: float = 8192.0
+
+
+@dataclass(frozen=True)
+class _FootprintModel:
+    static_gib_offload: float
+    static_gib_resident: float
+    static_emb_gib: float
+    mla_slim_mib: float
+    mla_full_mib: float
+    misc_emb_mib: float
+    driver_fixed_gib: float
+    scratch_scale_gib: float
+
+
+_COMPRESSED_FP8_MODEL = _FootprintModel(
+    static_gib_offload=0.088,
+    static_gib_resident=0.176,
+    static_emb_gib=0.36,
+    mla_slim_mib=118.0,
+    mla_full_mib=215.0,
+    misc_emb_mib=120.0,
+    driver_fixed_gib=1.20,
+    scratch_scale_gib=2.05,
+)
+
+_STANDARD_MODEL = _FootprintModel(
+    static_gib_offload=0.115,
+    static_gib_resident=0.203,
+    static_emb_gib=0.50,
+    mla_slim_mib=150.0,
+    mla_full_mib=215.0,
+    misc_emb_mib=160.0,
+    driver_fixed_gib=0.0,
+    scratch_scale_gib=1.65,
+)
+
+_FP8_MLP_ACT_BYTES_PER_ELEM: float = 7.125
+_FP8_MLP_OUTER_SAVE_BYTES_PER_ELEM: float = 5.125
+_ACT_OFFLOAD_REAL_BYTES_PER_ELEM: float = 7.0
+_ACT_OFFLOAD_CREDIT_BYTES_PER_ELEM: float = 6.75
+_STD_MLP_MIB_AT_REF: float = 140.0
+
+
+def _detect_total_vram_bytes(total_vram_bytes: int | None) -> int | None:
+    if total_vram_bytes is not None:
+        return int(total_vram_bytes)
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.get_device_properties(0).total_memory)
+    except (ImportError, RuntimeError):
+        return None
+    return None
 
 
 def resolve_default_gdn2_checkpoint_stride(
@@ -17,28 +82,11 @@ def resolve_default_gdn2_checkpoint_stride(
     head_dim: int,
     total_vram_bytes: int | None = None,
 ) -> int:
-    """Resolve safe default GDN-2 block-checkpoint stride (1 or 2) from device VRAM.
-
-    Empirically measured on NVIDIA L4 (T=8192, H=20, D=128): one uncheckpointed
-    GDN-2 attention layer retains ~584 MiB (~29.2 * B * T * H * D bytes). Using a
-    conservative 32 * B * T * H * D estimate and capping extra SavedAct at <=25%
-    of device VRAM enables stride=2 wherever safe (e.g., 8L@8k on L4 22G,
-    32L@8k on RTX 5090 32G, 32L@16k on H100 80G) while keeping stride=1 on
-    tighter footprints (T4 16G, 32L@16k on 32G, 32L@8k on 24G, or SM120 FP4).
-    """
+    """Resolve default GDN-2 block-checkpoint stride (1 or 2) from available VRAM."""
     if str(kda_mixer).lower() != "gdn2" or bool(sm120_fp4_enabled):
         return 1
-    if total_vram_bytes is None:
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                total_vram_bytes = int(torch.cuda.get_device_properties(0).total_memory)
-            else:
-                return 1
-        except Exception:
-            return 1
-    if int(total_vram_bytes) < (20 << 30):
+    vram = _detect_total_vram_bytes(total_vram_bytes)
+    if vram is None or vram < _MIN_UNCKPT_VRAM_BYTES:
         return 1
     interval = max(1, int(kda_to_mla_ratio) + 1)
     n_mla = sum(1 for i in range(int(n_layer)) if ((i + 1) % interval) == 0)
@@ -49,7 +97,7 @@ def resolve_default_gdn2_checkpoint_stride(
     extra_bytes = (
         unckpt_layers * 32 * max(1, int(batch_size)) * int(seq_len) * int(n_head) * int(head_dim)
     )
-    return 2 if extra_bytes <= int(0.25 * int(total_vram_bytes)) else 1
+    return 2 if extra_bytes <= int(0.25 * vram) else 1
 
 
 def resolve_default_gdn2_checkpoint_policy(
@@ -65,37 +113,11 @@ def resolve_default_gdn2_checkpoint_policy(
     mtp_enabled: bool = True,
     total_vram_bytes: int | None = None,
 ) -> tuple[bool, int, bool]:
-    """Resolve full VRAM-aware GDN-2 checkpoint policy: ``(kda_ckpt, stride, mtp_ckpt)``.
-
-    Calibrated on NVIDIA L4 (8L@8K BF16, B=1, H=20, D=128):
-      - All checkpointed (stride=1):  7.05 GiB peak
-      - Half checkpointed (stride=2): 10.03 GiB peak
-      - Zero checkpointing (off):     13.29 GiB peak (+892 MiB/unckpt GDN-2 layer
-        including direct internal retain, -103.8 ms / -5.8% faster per step).
-
-    Using a conservative 51 * B * T * H * D (~1020 MiB/layer at 8K) estimate plus
-    base non-GDN2 footprint (5.0 GiB + 0.30 GiB * n_layer) capped strictly at <=72%
-    of device VRAM (leaving >=28% free headroom):
-      - Disables redundant GDN-2 + MTP recompute when full activations safely fit
-        (e.g., 8L@8K on L4 22G, 32L@8K BF16 on H100 80G, 32L@16K BF16 on H200 141G);
-      - Falls back to stride=2 or stride=1 on tighter envelopes (e.g., 32L@8K on 5090
-        32G stays stride=2, 32L@8K on 24G / T4 16G / SM120 FP4 stays stride=1).
-    """
+    """Resolve VRAM-aware GDN-2 checkpoint policy ``(kda_ckpt, stride, mtp_ckpt)``."""
     if str(kda_mixer).lower() != "gdn2" or bool(sm120_fp4_enabled):
         return True, 1, True
-    vram = total_vram_bytes
-    if vram is None:
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                vram = int(torch.cuda.get_device_properties(0).total_memory)
-            else:
-                return True, 1, True
-        except Exception:
-            return True, 1, True
-    vram = int(vram)
-    if vram < (20 << 30):
+    vram = _detect_total_vram_bytes(total_vram_bytes)
+    if vram is None or vram < _MIN_UNCKPT_VRAM_BYTES:
         return True, 1, True
 
     interval = max(1, int(kda_to_mla_ratio) + 1)
@@ -193,24 +215,14 @@ def resolve_recompute_vram_budget_frac(
     raw: str | float | None,
     total_vram_bytes: int | None = None,
 ) -> float:
-    """Resolve ``RECOMPUTE_VRAM_BUDGET_FRAC`` (`auto` or numeric `[0.40, 0.95]`).
-
-    In `auto` mode, keeps `0.78` when VRAM cannot be detected, and otherwise
-    reserves a fixed ~3.45 GiB safety margin (driver context ~1.09 GiB +
-    allocator fragmentation ~0.60 GiB + ~1.8–2.0 GiB target headroom) clamped
-    to `[0.78, 0.94]`.
-    """
-    if raw is None:
-        s = "auto"
-    else:
-        s = str(raw).strip().lower()
+    """Resolve ``RECOMPUTE_VRAM_BUDGET_FRAC`` (``auto`` or float in ``[0.40, 0.95]``)."""
+    s = "auto" if raw is None else str(raw).strip().lower()
     if s in ("", "auto"):
         if total_vram_bytes is None or int(total_vram_bytes) <= 0:
-            return 0.78
+            return _DEFAULT_BUDGET_FRAC
         vram_gib = float(int(total_vram_bytes)) / float(1 << 30)
-        reserve_gib = 3.45
-        frac = (vram_gib - reserve_gib) / max(1e-6, vram_gib)
-        return round(max(0.78, min(0.94, frac)), 4)
+        frac = (vram_gib - _AUTO_VRAM_RESERVE_GIB) / max(1e-6, vram_gib)
+        return round(max(_DEFAULT_BUDGET_FRAC, min(_MAX_AUTO_BUDGET_FRAC, frac)), 4)
     try:
         bf = float(s)
     except (TypeError, ValueError) as exc:
@@ -267,18 +279,7 @@ def plan_fine_grained_recompute_schedule(
     act_offload_prefetch_horizon: int = 2,
     act_offload_max_host_bytes: int | None = None,
 ) -> dict[str, object]:
-    """Pareto-optimal fine-grained recomputation planner ordered by empirical ms/GiB cost.
-
-    Empirical L4 BF16 Pareto ladder (measured end-to-end across 8L and 32L 1.07B):
-      1. MLA prefix recompute (@ >=16K prefix):      6.4 ms/GiB
-      2. GDN-2 h+v_new only (h_only):                7.3 ms/GiB (-120 MiB/L @ 8K, +0.73 ms)
-      3. GDN-2 full core internal (core):            5.3-11 ms/GiB (-285 MiB/L total @ 8K)
-      4. MLA prefix recompute (@ <16K prefix):      13.1 ms/GiB
-      5. GDN-2 outer ckpt excl. o_proj (outer_no_o):23.5 ms/GiB (-400 MiB/L more)
-      6. MTP outer block ckpt:                      25.3 ms/GiB
-      7. MLP fc1-only recompute (drop h_pre):       29.4 ms/GiB (-80 MiB/eff_L @ 8K, +2.30 ms)
-      8. GDN-2 outer_full (include o_proj):         25-30 ms/GiB fallback
-    """
+    """Plan fine-grained recomputation and activation offloading ordered by ms/GiB cost."""
     bf = resolve_recompute_vram_budget_frac(budget_frac, total_vram_bytes)
     loops = int(loop_steps)
     if (not bool(umolt_enabled)) and loops not in (1, 2):
@@ -377,68 +378,47 @@ def plan_fine_grained_recompute_schedule(
     elif mlp_req in ("1", "true") and explicit_mlp is None:
         explicit_mlp = tuple(range(n_mlp))
 
-    vram = total_vram_bytes
-    if vram is None:
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                vram = int(torch.cuda.get_device_properties(0).total_memory)
-        except Exception:
-            vram = None
+    vram = _detect_total_vram_bytes(total_vram_bytes)
 
     b = max(1, int(batch_size))
     s_len = max(1, int(seq_len))
     head_v_dim = max(1, int(round(int(head_dim) * float(expand_v))))
     bthk = b * s_len * max(1, int(n_head)) * max(1, int(head_dim))
     bthv = b * s_len * max(1, int(n_head)) * head_v_dim
-    scale = (b * s_len) / 8192.0
+    scale = (b * s_len) / _REF_SEQ_LEN
     nt = max(1, (s_len + 63) // 64)
 
-    # Calibrated to empirical L4 / RTX 5090 measurements across 8L, 16L, and 32L.
-    # Weights/grads/optimizer states scale with physical n_layer and (n_embd/1280)^2
-    # (Loop-2 shares all parameters), while trunk activations scale with effective depth
-    # (Sandwich Prelude/Coda execute once; Core executes `loops` times; MTP always runs once).
-    # Offloading Muon momentum buffers to pinned CPU RAM (R17) saves ~0.060 GiB/layer @ d=1280.
     eff_mlp = eff_trunk_layers + n_mtp
     eff_mla = eff_mla_layers
-    emb_width_scale = float(n_embd) / 1280.0
+    emb_width_scale = float(n_embd) / _REF_EMBD
     layer_width_scale = emb_width_scale * emb_width_scale
-    mla_head_scale = 0.35 + 0.65 * (float(max(1, int(n_head))) / 20.0)
+    mla_head_scale = 0.35 + 0.65 * (float(max(1, int(n_head))) / _REF_HEADS)
     ws_width_scale = 0.55 + 0.45 * emb_width_scale
+    fp = _COMPRESSED_FP8_MODEL if bool(fp8_mlp_compress_act) else _STANDARD_MODEL
+    static_per_layer_gib = (
+        fp.static_gib_offload if bool(muon_offload_cpu) else fp.static_gib_resident
+    ) * layer_width_scale
+    static_b = int((static_per_layer_gib * int(n_layer) + fp.static_emb_gib * emb_width_scale) * (1 << 30))
+    mla_per_eff_mib = (fp.mla_slim_mib if bool(mla_fp8_slim_act) else fp.mla_full_mib) * mla_head_scale
     if bool(fp8_mlp_compress_act):
-        # Empirically calibrated from RTX 5090 TE v2.10 FP8 16Lx2 (W+G=1.71G, Saved=16.82G, Peak=23.30G)
-        # and 32Lx2 (24 outer_full: Peak=21.42G/Drv=22.77G; 24 outer_no_o+4 save_o: Peak=23.62G/Drv=24.72G;
-        # 22 outer_no_o+2 h_only: Drv=27.09G):
-        #   - static W+G with pinned-host Muon: ~0.088*(d/1280)^2 GiB/L + 0.36*(d/1280) GiB (3.18 GiB @32L d1280)
-        #   - GPU-resident FP32 Muon adds +0.088*(d/1280)^2 GiB/L (+2.816 GiB @32L d1280; measured 2.805 GiB)
-        #   - compressed FP8 MLP: 7.125 * C * B * T (142.5 MiB/eff @16K); outer ckpt frees 5.125 * C * B * T
-        #   - Wave 24 slim MLA: ~230 MiB/eff @16K H=20 (scaled by head count for wider models)
-        #   - Transient peak above SavedAct+W+G (CE + backward scratch ~5.30 GiB @16K d=1280).
-        static_per_layer_gib = (0.088 if bool(muon_offload_cpu) else 0.176) * layer_width_scale
-        static_b = int((static_per_layer_gib * int(n_layer) + 0.36 * emb_width_scale) * (1 << 30))
-        mlp_per_eff_mib = 7.125 * int(n_embd) * 8192.0 / float(1 << 20)
-        fp8_mlp_outer_save_b = int(5.125 * b * s_len * int(n_embd))
-        mla_per_eff_mib = (118.0 if bool(mla_fp8_slim_act) else 215.0) * mla_head_scale
-        non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 120 * emb_width_scale) * scale * (1 << 20))
-        # Split fixed CUDA driver/context overhead (~1.20 GiB) from scale- and width-dependent
-        # transient scratch (2.05 * scale * (0.45 + 0.55 * width^2)): preserves exact 5.30 GiB
-        # at 16K d=1280 while preventing 4K/2B wide-model headroom under-estimation.
+        mlp_per_eff_mib = _FP8_MLP_ACT_BYTES_PER_ELEM * int(n_embd) * _REF_SEQ_LEN / float(1 << 20)
+        fp8_mlp_outer_save_b = int(_FP8_MLP_OUTER_SAVE_BYTES_PER_ELEM * b * s_len * int(n_embd))
         ws_b = int(
-            (1.20 + 2.05 * scale * (0.45 + 0.55 * layer_width_scale)) * (1 << 30)
+            (fp.driver_fixed_gib + fp.scratch_scale_gib * scale * (0.45 + 0.55 * layer_width_scale))
+            * (1 << 30)
         ) + max(0, int(extra_ce_scratch_b))
     else:
-        static_per_layer_gib = (0.115 if bool(muon_offload_cpu) else 0.203) * layer_width_scale
-        static_b = int((static_per_layer_gib * int(n_layer) + 0.50 * emb_width_scale) * (1 << 30))
-        mlp_per_eff_mib = 140.0 * emb_width_scale
+        mlp_per_eff_mib = _STD_MLP_MIB_AT_REF * emb_width_scale
         fp8_mlp_outer_save_b = 0
-        mla_per_eff_mib = (150.0 if bool(mla_fp8_slim_act) else 215.0) * mla_head_scale
-        non_gdn2_b = int((eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + 160 * emb_width_scale) * scale * (1 << 20))
-        ws_b = int(1.65 * scale * ws_width_scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
-    # P1a fused SM120 MLP epilogue eliminates the transient BF16 fc1_out buffer (~160 MiB @ 16K).
+        ws_b = int(fp.scratch_scale_gib * scale * ws_width_scale * (1 << 30)) + max(0, int(extra_ce_scratch_b))
+    non_gdn2_b = int(
+        (eff_mlp * mlp_per_eff_mib + eff_mla * mla_per_eff_mib + fp.misc_emb_mib * emb_width_scale)
+        * scale
+        * (1 << 20)
+    )
     if bool(sm120_fp8_mlp_epilogue):
-        p1a_ws_save_b = int(4 * b * s_len * int(n_embd) * 2)
-        ws_b = max(0, ws_b - min(ws_b, p1a_ws_save_b))
+        epilogue_ws_save_b = int(4 * b * s_len * int(n_embd) * 2)
+        ws_b = max(0, ws_b - min(ws_b, epilogue_ws_save_b))
     extra_loop_mem_b = (
         max(0, eff_lin_layers - n_lin) * (4 * b * int(n_head) * int(head_dim) * head_v_dim)
         if (loops > 1 and int(logical_chunks) > 1)
@@ -492,11 +472,6 @@ def plan_fine_grained_recompute_schedule(
         )
     )
     if is_calibrated_gdn2:
-        # Calibrated to L40S / RTX 5090 TE FP8 Option C (K=64, V=128, bw_rank=128) E2E:
-        # Under TE FP8 compressed MLP (measured 16Lx2 & 32Lx2 @16K on RTX 5090):
-        #   - outer_full: shared residual x + tiny conv/state (~10 MiB/eff_L = 0.25*bthk + 0.125*bthv)
-        #   - outer_no_o: TEManagedLinear saves only o_proj E4M3 colwise (40 MiB) + state (~50 MiB/eff_L)
-        #   - h_only (with lr_gates=True, skip_core=True): measured ~675 MiB/eff_L (modeled ~691 MiB/eff_L)
         if bool(fp8_mlp_compress_act):
             t3_b = int(0.25 * bthk + 0.125 * bthv)
             t2_b = int(0.25 * bthk + 1.125 * bthv)
@@ -514,16 +489,12 @@ def plan_fine_grained_recompute_schedule(
                 t1a_b = t1b_b + int(10.0 * bthk + 2.0 * bthv)
         t0_b = t1a_b + 2 * bthv + h_b
     else:
-        # Scaled by (bthk, bthv) so expand_v=1.0 reproduces exact Wave-9 numbers (37.5 / 23.25 / 3.25 / 1.25 * bthd).
         t0_b = int(19.5 * bthk + 14.0 * bthv + h_b)
         t1a_b = max(0, t0_b - h_only_save_b)
         t1b_b = int(12.25 * bthk + 11.0 * bthv)
         t2_b = int(1.25 * bthk + 2.0 * bthv)
         t3_b = int(0.625 * bthk + 0.625 * bthv)
     mlp_fc1_save_b = 4 * b * s_len * int(n_embd) * 2
-    # Under TE FP8 compressed MLP, g_up (2*bthv) is already fused/skipped in core via
-    # _can_fuse_lowrank_out_gate_in_core; calibrated against RTX 5090 32Lx2 @ 4Kxmb2 (20 h_only layers),
-    # true additional low-rank gate saving is 2*bthk + 2*bthv (vs 4*bthk + 4*bthv on legacy non-compressed path).
     lr_gate_save_b = (
         ((2 * bthk + 2 * bthv) if bool(fp8_mlp_compress_act) else (4 * bthk + 4 * bthv))
         if int(gdn2_bw_rank) > 0
@@ -549,12 +520,16 @@ def plan_fine_grained_recompute_schedule(
         else [False] * int(n_layer)
     )
     act_offload_mlp_flags: list[bool] = [False] * int(n_layer)
-    # Private compressed FP8 MLP activations offloaded over PCIe Gen5:
-    # fc1_out_fp8 (4*B*T*C) + x_sum (2*B*T*C) + ln_out_row (1*B*T*C) = 7.0*B*T*C real bytes.
-    # Credit a conservative 6.75*B*T*C and reserve (horizon + 2) transit slabs on GPU
-    # to absorb async D2H/H2D in-flight overlap with zero OOM risk.
-    act_offload_real_per_mlp_b = int(7.0 * b * s_len * int(n_embd)) if bool(fp8_mlp_compress_act) else 0
-    act_offload_credit_per_mlp_b = int(6.75 * b * s_len * int(n_embd)) if bool(fp8_mlp_compress_act) else 0
+    act_offload_real_per_mlp_b = (
+        int(_ACT_OFFLOAD_REAL_BYTES_PER_ELEM * b * s_len * int(n_embd))
+        if bool(fp8_mlp_compress_act)
+        else 0
+    )
+    act_offload_credit_per_mlp_b = (
+        int(_ACT_OFFLOAD_CREDIT_BYTES_PER_ELEM * b * s_len * int(n_embd))
+        if bool(fp8_mlp_compress_act)
+        else 0
+    )
     act_offload_transit_slabs = ao_horizon + 2
     act_offload_transit_b = act_offload_transit_slabs * act_offload_credit_per_mlp_b
 
@@ -650,7 +625,7 @@ def plan_fine_grained_recompute_schedule(
             if _est_bytes() > budget and n_mtp and not mtp_outer_ckpt and mtp_tier == "none":
                 mtp_tier = "h_only"
 
-            # Step 3: GDN-2 h_only -> core (skipped when skip_core_active because Wave 17+ core is Pareto-dominated)
+            # Step 3: GDN-2 h_only -> core (skipped when core tier is Pareto-dominated)
             if not skip_core_active:
                 for i in range(n_lin):
                     if _est_bytes() <= budget:
@@ -660,11 +635,11 @@ def plan_fine_grained_recompute_schedule(
                 if _est_bytes() > budget and n_mtp and not mtp_outer_ckpt and mtp_tier == "h_only":
                     mtp_tier = "core"
 
-        # Step 4: smaller MLA prefix (<16K, 13.1 ms/GiB)
+        # Step 4: smaller MLA prefix (<16K)
         if _est_bytes() > budget and mla_pref_req == "auto" and mla_prefix_b > 0:
             mla_recomp = True
 
-        # Step 4b: GDN-2 low-rank gate/bw activation recompute (~1.4 ms/GiB, -480 MiB/phys on Option C)
+        # Step 4b: GDN-2 low-rank gate/bw activation recompute
         if lr_req == "auto" and not lr_gates_active and lr_gate_save_b > 0 and _est_bytes() > budget:
             lr_gates_active = True
             t1b_b = max(t2_b, t1b_b - lr_gate_save_b)
@@ -672,16 +647,13 @@ def plan_fine_grained_recompute_schedule(
             t0_b = max(t2_b, t0_b - lr_gate_save_b)
             _refresh_g_map()
 
-        # Step 4c: Fine-grained async PCIe Gen5 activation offloading for compressed FP8 MLPs
-        # (~0 ms/GiB wall overhead when hidden behind compute, strictly dominates GDN-2 outer_no_o
-        # 23.5 ms/GiB, outer_full 25-30 ms/GiB, and FP8 MLP outer checkpoint 52.7 ms/GiB).
-        # Leaves final `ao_horizon` trunk blocks resident on GPU for zero-bubble backward prefetch.
+        # Step 4c: async PCIe activation offloading for compressed FP8 MLPs
         if (
             ao_cfg.mode != "0"
             and bool(fp8_mlp_compress_act)
             and fp8_mlp_req != "1"
             and act_offload_real_per_mlp_b > 0
-            and int(vram) >= (20 << 30)
+            and int(vram) >= _MIN_UNCKPT_VRAM_BYTES
         ):
             max_k_layers = max(0, int(n_layer) - ao_horizon)
             eff_loop_mult = max(1, loops)
@@ -708,7 +680,7 @@ def plan_fine_grained_recompute_schedule(
                 if eff_ao_passes * act_offload_credit_per_mlp_b <= act_offload_transit_b:
                     act_offload_mlp_flags = [False] * int(n_layer)
 
-        # Step 5: GDN-2 trunk -> outer_no_o (~23.5 ms/GiB measured on L4 8L/32L), spread evenly!
+        # Step 5: GDN-2 trunk -> outer_no_o (spread evenly across depth)
         if explicit_outer is None and _est_bytes() > budget and n_lin > 0:
             need_outer = 0
             cur_est = _est_bytes()
@@ -732,13 +704,40 @@ def plan_fine_grained_recompute_schedule(
                 if not upgraded_one:
                     break
 
-        # Step 6: MTP outer block ckpt (~25.3 ms/GiB)
+        # Step 6: MTP outer block checkpoint
         if _est_bytes() > budget and n_mtp and mtp_req == "auto":
             mtp_outer_ckpt = True
 
-        # Step 6b: When layer-quantized outer checkpointing left residual headroom under budget,
-        # promote highest-ROI tiers first. Under skip_core_active, outer_no_o -> outer_no_o_save_o
-        # (55.5 ms/GiB) strictly beats h_only -> none (26.5 ms/GiB).
+        # Step 6b: spend residual headroom under budget on highest-ROI promotions.
+        def _promote_save_o() -> None:
+            if (
+                outer_tier_label != "outer_no_o"
+                or save_o_req in ("0", "false", "no")
+                or save_o_extra_b <= 0
+            ):
+                return
+            outer_no_o_idxs = [i for i, t in enumerate(trunk_tiers) if t == "outer_no_o"]
+            if not outer_no_o_idxs:
+                return
+            if save_o_req in ("1", "true", "yes"):
+                for idx_so in outer_no_o_idxs:
+                    trunk_tiers[idx_so] = "outer_no_o_save_o"
+                return
+            for pick_j in _evenly_spaced_indices(len(outer_no_o_idxs), len(outer_no_o_idxs)):
+                idx_so = outer_no_o_idxs[pick_j]
+                trunk_tiers[idx_so] = "outer_no_o_save_o"
+                if _est_bytes() > budget:
+                    trunk_tiers[idx_so] = "outer_no_o"
+                    break
+
+        def _promote_tier(src_tier: str, dst_tier: str) -> None:
+            for i in range(n_lin):
+                if trunk_tiers[i] == src_tier:
+                    trunk_tiers[i] = dst_tier
+                    if _est_bytes() > budget:
+                        trunk_tiers[i] = src_tier
+                        break
+
         if (
             int_mode_req == "auto"
             and any(t in ("outer_no_o", "outer_full") for t in trunk_tiers)
@@ -755,61 +754,14 @@ def plan_fine_grained_recompute_schedule(
                             mtp_tier = prev_m
                             break
             if skip_core_active:
-                if (
-                    outer_tier_label == "outer_no_o"
-                    and save_o_req not in ("0", "false", "no")
-                    and save_o_extra_b > 0
-                ):
-                    outer_no_o_idxs = [i for i, t in enumerate(trunk_tiers) if t == "outer_no_o"]
-                    if outer_no_o_idxs:
-                        if save_o_req in ("1", "true", "yes"):
-                            for idx_so in outer_no_o_idxs:
-                                trunk_tiers[idx_so] = "outer_no_o_save_o"
-                        else:
-                            for pick_j in _evenly_spaced_indices(len(outer_no_o_idxs), len(outer_no_o_idxs)):
-                                idx_so = outer_no_o_idxs[pick_j]
-                                trunk_tiers[idx_so] = "outer_no_o_save_o"
-                                if _est_bytes() > budget:
-                                    trunk_tiers[idx_so] = "outer_no_o"
-                                    break
-                for i in range(n_lin):
-                    if trunk_tiers[i] == "h_only":
-                        trunk_tiers[i] = "none"
-                        if _est_bytes() > budget:
-                            trunk_tiers[i] = "h_only"
-                            break
+                _promote_save_o()
+                _promote_tier("h_only", "none")
             else:
-                for i in range(n_lin):
-                    if trunk_tiers[i] == "core":
-                        trunk_tiers[i] = "h_only"
-                        if _est_bytes() > budget:
-                            trunk_tiers[i] = "core"
-                            break
-                for i in range(n_lin):
-                    if trunk_tiers[i] == "h_only":
-                        trunk_tiers[i] = "none"
-                        if _est_bytes() > budget:
-                            trunk_tiers[i] = "h_only"
-                            break
-                if (
-                    outer_tier_label == "outer_no_o"
-                    and save_o_req not in ("0", "false", "no")
-                    and save_o_extra_b > 0
-                ):
-                    outer_no_o_idxs = [i for i, t in enumerate(trunk_tiers) if t == "outer_no_o"]
-                    if outer_no_o_idxs:
-                        if save_o_req in ("1", "true", "yes"):
-                            for idx_so in outer_no_o_idxs:
-                                trunk_tiers[idx_so] = "outer_no_o_save_o"
-                        else:
-                            for pick_j in _evenly_spaced_indices(len(outer_no_o_idxs), len(outer_no_o_idxs)):
-                                idx_so = outer_no_o_idxs[pick_j]
-                                trunk_tiers[idx_so] = "outer_no_o_save_o"
-                                if _est_bytes() > budget:
-                                    trunk_tiers[idx_so] = "outer_no_o"
-                                    break
+                _promote_tier("core", "h_only")
+                _promote_tier("h_only", "none")
+                _promote_save_o()
 
-        # Step 7: MLP fc1_only (~29.4 ms/GiB measured on L4 BF16 — bypassed when TE LayerNormMLP fuses norm+MLP)
+        # Step 7: MLP fc1_only recompute (skipped when TE LayerNormMLP fuses norm+MLP)
         if explicit_mlp is None and mlp_req == "auto" and bool(mlp_fc1_supported) and _est_bytes() > budget:
             cand_order = sorted(range(int(n_layer)), key=lambda i: (-block_passes[i], i))
             for blk_i in cand_order:
@@ -819,8 +771,7 @@ def plan_fine_grained_recompute_schedule(
             if _est_bytes() > budget and n_mtp:
                 mlp_flags[int(n_layer)] = True
 
-        # Step 8: outer_no_o -> outer_full if still over budget (global exclude_o_proj toggle;
-        # recomputing FP8 o_proj costs ~7-25 ms/GiB, strictly cheaper than MLP outer checkpointing ~52.7 ms/GiB).
+        # Step 8: outer_no_o -> outer_full if still over budget
         if explicit_outer is None and str(gdn2_exclude_o_proj or "auto").strip().lower() == "auto":
             if _est_bytes() > budget and any(t in ("outer_no_o", "outer_no_o_save_o") for t in trunk_tiers):
                 trunk_tiers = [
@@ -828,9 +779,7 @@ def plan_fine_grained_recompute_schedule(
                     for t in trunk_tiers
                 ]
 
-        # Step 9: per-layer TE compressed FP8 MLP outer checkpointing (~52.7 ms/GiB), only if still over budget.
-        # In Sandwich mode, prioritize high-pass Core blocks first (2x VRAM saved per block).
-        # Never double-select layers already handled by async PCIe activation offloading.
+        # Step 9: per-layer compressed FP8 MLP outer checkpointing (excluding offloaded blocks)
         if (
             fp8_mlp_req == "auto"
             and bool(fp8_mlp_compress_act)
@@ -951,19 +900,10 @@ def resolve_muon_offload_cpu(
     grad_accum_steps: int | None = None,
     **planner_kwargs: object,
 ) -> tuple[bool, dict[str, object]]:
-    """Resolve ``MUON_OFFLOAD_CPU`` (``auto`` | ``0`` | ``1``) jointly with the Pareto recompute plan.
+    """Resolve ``MUON_OFFLOAD_CPU`` (``auto`` | ``0`` | ``1``) jointly with the recompute plan.
 
-    Empirically verified on RTX 5090 (sm_120a, 32L 1.5B, ``turbo_aol``):
-    - ``R17PinnedHostMuon`` (CPU offload): ``optimizer_step = 119.93 ms`` (111 ms PCIe H2D+D2H
-      runs concurrently on dedicated DMA copy engines behind Muon compute).
-    - GPU-resident Muon: ``optimizer_step = 120.09 ms`` (0 ms wall saving), while losing
-      2.81 GiB of activation headroom adds +33.3 ms/step of GDN-2 recomputation.
-
-    Therefore ``auto`` keeps Muon GPU-resident (``False``) ONLY when it fits within
-    ``budget_gib`` WITHOUT adding any activation checkpointing / recomputation over CPU
-    offload (e.g. 80-96 GiB GPUs, smaller models, or ample-VRAM small-batch configs), and
-    keeps R17 pinned CPU offload (``True``) whenever the 2.81 GiB VRAM buys back GDN-2/MLP
-    recomputation.
+    In ``auto`` mode, keeps Muon GPU-resident (``False``) only when it fits within
+    ``budget_gib`` without adding any activation checkpointing or offloading over CPU offload.
     """
     _ = grad_accum_steps
     kw = dict(planner_kwargs)
@@ -984,16 +924,8 @@ def resolve_muon_offload_cpu(
         raise RuntimeError(f"MUON_OFFLOAD_CPU must be auto|0|1, got {raw!r}")
 
     plan_cpu = plan_fine_grained_recompute_schedule(muon_offload_cpu=True, **kw)
-    vram_b = kw.get("total_vram_bytes")
-    if vram_b is None:
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                vram_b = int(torch.cuda.get_device_properties(0).total_memory)
-        except Exception:
-            vram_b = None
-    if vram_b is None or int(vram_b) < (24 << 30):
+    vram_b = _detect_total_vram_bytes(kw.get("total_vram_bytes"))  # type: ignore[arg-type]
+    if vram_b is None or vram_b < _MIN_GPU_MUON_VRAM_BYTES:
         return True, plan_cpu
 
     plan_gpu = plan_fine_grained_recompute_schedule(muon_offload_cpu=False, **kw)

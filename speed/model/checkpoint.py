@@ -108,12 +108,28 @@ def _checkpoint_env_flags() -> tuple[bool, bool, str]:
     return use_reentrant, preserve_rng, determinism
 
 
+_TE_CKPT_CONTEXT_FN_CACHE: dict[int, bool] = {}
+
+
+def _te_checkpoint_supports_context_fn(ckpt_fn: Any) -> bool:
+    key = id(ckpt_fn)
+    cached = _TE_CKPT_CONTEXT_FN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    sig = inspect.signature(ckpt_fn)
+    supported = ("context_fn" in sig.parameters) or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    _TE_CKPT_CONTEXT_FN_CACHE[key] = supported
+    return supported
+
+
 def _default_replay_context_fn() -> tuple[Any, Any]:
     try:
         from fla.ops.kda.replay_cache import checkpoint_replay_contexts
 
         return checkpoint_replay_contexts()
-    except Exception:
+    except ImportError:
         return contextlib.nullcontext(), contextlib.nullcontext()
 
 
@@ -127,11 +143,7 @@ def activation_checkpoint(fn: Callable[..., Any], *args: Any):
     if is_fp8_runtime_enabled() and te is not None and hasattr(te, "checkpoint"):
         if use_reentrant:
             return te.checkpoint(fn, *args, use_reentrant=True)
-        sig = inspect.signature(te.checkpoint)
-        supports_context_fn = ("context_fn" in sig.parameters) or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
-        if supports_context_fn:
+        if _te_checkpoint_supports_context_fn(te.checkpoint):
             return te.checkpoint(
                 fn, *args, use_reentrant=False, context_fn=_default_replay_context_fn
             )

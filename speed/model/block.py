@@ -19,6 +19,11 @@ from speed.model.residual_passthrough import (
 from speed.rmsnorm.native import NativeRMSNorm
 
 
+_EXCLUDE_O_MIN_VRAM_BYTES: int = 20 << 30
+_FP8_MLP_CKPT_COMPRESSED_VRAM_BYTES: int = 24 << 30
+_FP8_MLP_CKPT_UNCOMPRESSED_VRAM_BYTES: int = 40 << 30
+
+
 class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
@@ -137,7 +142,7 @@ class Block(nn.Module):
             raise RuntimeError(f"GDN2_CHECKPOINT_EXCLUDE_O_PROJ must be auto|0|1, got {p!r}")
         if x.is_cuda and torch.cuda.is_available():
             total_mem = torch.cuda.get_device_properties(x.device).total_memory
-            if total_mem >= (20 << 30) and self._loop_steps <= 1:
+            if total_mem >= _EXCLUDE_O_MIN_VRAM_BYTES and self._loop_steps <= 1:
                 return True
         return bool(self._fp8_enabled and self._loop_steps <= 1)
 
@@ -252,8 +257,8 @@ class Block(nn.Module):
             if self._fp8_mlp_outer_ckpt is not None:
                 return bool(self._fp8_mlp_outer_ckpt)
             if self.mlp_fuses_norm and (os.environ.get("FP8_MLP_COMPRESS_ACT", "1") == "1"):
-                return torch.cuda.get_device_properties(x.device).total_memory < (24 << 30)
-            return torch.cuda.get_device_properties(x.device).total_memory < (40 << 30)
+                return torch.cuda.get_device_properties(x.device).total_memory < _FP8_MLP_CKPT_COMPRESSED_VRAM_BYTES
+            return torch.cuda.get_device_properties(x.device).total_memory < _FP8_MLP_CKPT_UNCOMPRESSED_VRAM_BYTES
         return False
 
     def forward(self, x, checkpoint_attention=False, checkpoint_mlp=False):

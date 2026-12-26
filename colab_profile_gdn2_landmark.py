@@ -182,34 +182,12 @@ def main(argv: list[str] | None = None) -> int:
     run_all = "all" in selected_suites
     want = lambda name: run_all or (name in selected_suites)
     if want("e2e") and str(args.mixer).strip().lower() == "gdn2":
-        # Match production speed/runtime/bootstrap.py defaults without overriding explicit user env vars.
-        os.environ.setdefault("GDN2_INTRACARD_CP", "1")
-        os.environ.setdefault("GDN2_INTRACARD_CP_CACHE", "1")
-        os.environ.setdefault("GDN2_INTRACARD_CP_PARTITIONS", "auto")
-        os.environ.setdefault("GDN2_INTRACARD_CP_REUSE_REPLAY", "1")
-        os.environ.setdefault("LOCAL_COMPILE_GLUE", "1")
-        os.environ.setdefault("FP8_BATCH_SCALE_INV", "1")
-        os.environ.setdefault("TE_FP8_REDUCE_AMAX", "auto")
-        os.environ.setdefault("STEP_BOUNDARY_GC", "1")
-        os.environ.setdefault("STEP_BOUNDARY_GC_INTERVAL", "50")
-        os.environ.setdefault("ACT_OFFLOAD_MLP", "auto")
-        os.environ.setdefault("ACT_OFFLOAD_PREFETCH_HORIZON", "2")
-        os.environ.setdefault("ACT_OFFLOAD_MIN_MIB", "8")
-        os.environ.setdefault("ACT_OFFLOAD_MAX_GIB", "auto")
-        os.environ.setdefault("ACT_OFFLOAD_REQUIRE", "0")
-        if (
-            (gpu.cc_major, gpu.cc_minor) == (12, 0)
-            and str(args.precision).strip().lower() in ("auto", "fp8")
-        ):
-            os.environ.setdefault("SM120_FP8_GEMM", "all")
-            if os.environ.get("SM120_FP8_GEMM", "0").strip().lower() != "0":
-                os.environ.setdefault("SM120_FP8_GEMM_MODE", "p8_k256")
-                os.environ.setdefault("TE_FP8_FORMAT", "e4m3")
-                os.environ.setdefault("TE_FP8_MARGIN", "5")
-                os.environ.setdefault("SM120_FP8_MLP_EPILOGUE", "1")
-                os.environ.setdefault("MLA_SM120_FP8_ATTN", "all")
-                os.environ.setdefault("SM120_FP8_CE_FWD", "1")
-                os.environ.setdefault("SM120_FP8_CE_FWD_MODE", "f32_ctrl")
+        from speed.runtime.bootstrap import apply_gdn2_runtime_defaults
+
+        apply_gdn2_runtime_defaults(
+            is_sm120=(gpu.cc_major, gpu.cc_minor) == (12, 0),
+            use_fp8=str(args.precision).strip().lower() in ("auto", "fp8"),
+        )
 
     env_diag = setup_repo_paths(repo_root)
 
@@ -277,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
     triton_ver = env_diag.get("backends", {}).get("triton", {}).get("version") or "unavailable"
     from speed.runtime.bootstrap import PINNED_TRITON_VERSION, validate_triton_version
 
-    expected_triton = os.environ.get("TRITON_REQUIRE_VERSION", PINNED_TRITON_VERSION).strip()
+    expected_triton = os.environ.get("TRITON_REQUIRE_VERSION", "").strip()
     if expected_triton:
         validate_triton_version(
             expected_triton,

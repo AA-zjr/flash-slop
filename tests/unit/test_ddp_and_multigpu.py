@@ -505,24 +505,33 @@ def test_p0_sm120_fp8_e4m3_and_mlp_epilogue_e2e_parity(monkeypatch: pytest.Monke
     assert cfg_l40s.fp8_format == "hybrid"
     assert cfg_l40s.fp8_margin == 0
 
-    # 3. Verify both entrypoints (colab_profile_gdn2_landmark + run_e2e_anatomy) align all SM120 defaults
+    # 3. Verify both entrypoints delegate to the single shared SM120/GDN-2 default helper
     import inspect
     import colab_profile_gdn2_landmark as prof_cli
     from scripts.bench.e2e import run_e2e_anatomy
+    from speed.runtime.bootstrap import apply_gdn2_runtime_defaults
 
     for fn in (prof_cli.main, run_e2e_anatomy):
-        src = inspect.getsource(fn)
-        for key in (
-            "SM120_FP8_GEMM",
-            "TE_FP8_FORMAT",
-            "TE_FP8_MARGIN",
-            "SM120_FP8_MLP_EPILOGUE",
-            "MLA_SM120_FP8_ATTN",
-            "TE_FP8_REDUCE_AMAX",
-            "STEP_BOUNDARY_GC",
-            "ACT_OFFLOAD_MLP",
-        ):
-            assert f'os.environ.setdefault("{key}"' in src, f"{fn.__name__} missing setdefault for {key}"
+        assert "apply_gdn2_runtime_defaults(" in inspect.getsource(fn)
+
+    expected_sm120_defaults = {
+        "SM120_FP8_GEMM": "all",
+        "TE_FP8_FORMAT": "e4m3",
+        "TE_FP8_MARGIN": "5",
+        "SM120_FP8_MLP_EPILOGUE": "1",
+        "MLA_SM120_FP8_ATTN": "all",
+        "TE_FP8_REDUCE_AMAX": "auto",
+        "STEP_BOUNDARY_GC": "1",
+        "ACT_OFFLOAD_MLP": "auto",
+    }
+    for key in expected_sm120_defaults:
+        monkeypatch.delenv(key, raising=False)
+    apply_gdn2_runtime_defaults(is_sm120=True, use_fp8=True)
+    for key, val in expected_sm120_defaults.items():
+        assert os.environ.get(key) == val, f"apply_gdn2_runtime_defaults missing {key}={val!r}"
+    monkeypatch.setenv("TE_FP8_MARGIN", "0")
+    apply_gdn2_runtime_defaults(is_sm120=True, use_fp8=True)
+    assert os.environ["TE_FP8_MARGIN"] == "0"
 
 
 @pytest.mark.cpu

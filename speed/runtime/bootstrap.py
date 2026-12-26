@@ -139,9 +139,6 @@ def resolve_default_tokenizer_path(repo_root: Path | None = None) -> str:
             cand = root / rel
             if cand.is_file() or (cand.is_dir() and (cand / "tokenizer.json").is_file()):
                 return str(cand)
-    legacy = Path("/home/zjr1236/data/tokenizer_64k/tokenizer.json")
-    if legacy.is_file():
-        return str(legacy)
     return str((Path.cwd() / "data" / "tokenizer_64k" / "tokenizer.json").resolve())
 
 
@@ -173,9 +170,6 @@ def resolve_default_structured_data_path(repo_root: Path | None = None) -> str:
             cand = root / rel
             if cand.is_dir():
                 return str(cand)
-    legacy = Path("/home/zjr1236/data/pretrain_semantic_structured_1b")
-    if legacy.is_dir():
-        return str(legacy)
     return str((Path.cwd() / "data" / "pretrain_semantic_structured_1b").resolve())
 
 LOCKED_OPTIMIZER_ENV: dict[str, str] = {
@@ -549,12 +543,8 @@ def apply_production_defaults(root: Path | None = None) -> None:
         sm120_gemm_default = "all" if fp8_default_on else "0"
     sm120_gemm_on = fp8_default_on and sm120_gemm_default != "0"
 
-    # Only require pip fla-core==0.5.1 when pip distribution is installed; allow bundled repo fla/.
-    try:
-        importlib_metadata.version("fla-core")
-        fla_req_ver_default = "0.5.1"
-    except importlib_metadata.PackageNotFoundError:
-        fla_req_ver_default = ""
+    # Keep version pinning opt-in via env vars so external environments are not blocked by default.
+    fla_req_ver_default = ""
 
     is_multi_gpu = int(os.environ.get("WORLD_SIZE", "1")) > 1
     fixed: dict[str, str] = {
@@ -833,11 +823,11 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "KDA_REQUIRE_FLA": "1",
         "KDA_REQUIRE_GATE_BETA_FUSION": "1",
         "FLA_REQUIRE_VERSION": fla_req_ver_default,
-        "TRITON_REQUIRE_VERSION": PINNED_TRITON_VERSION,
+        "TRITON_REQUIRE_VERSION": "",
         "TE_REQUIRE_VERSION": "",
         "CUTCE_REQUIRE_SM120_STATIC": "0",
         "CUTCE_ALLOW_LEGACY_OVERLAY": "0",
-        "CUTCE_REQUIRED_SM120_TUNING_ID": "rtx5090-b16384-v128256-d1280-bf16-v2",
+        "CUTCE_REQUIRED_SM120_TUNING_ID": "",
         "CUTCE_FUSE_MAIN_MTP": "1",
         "CUTCE_ZERO_SPILL": "1",
         "CUTCE_REQUIRE_ZERO_SPILL": "0",
@@ -1126,28 +1116,24 @@ def apply_production_defaults(root: Path | None = None) -> None:
         else:
             os.environ[name] = str(value)
 
-    if Path("/output/train").is_dir():
-        cur_triton_cache = os.environ.get("TRITON_CACHE_DIR", "").strip()
-        if not cur_triton_cache or cur_triton_cache == "/root/.triton" or cur_triton_cache.startswith("/root/.triton/"):
-            target_triton_cache = "/output/train/.triton_cache"
-            os.environ["TRITON_CACHE_DIR"] = target_triton_cache
-            try:
-                Path(target_triton_cache).mkdir(parents=True, exist_ok=True)
-            except OSError:
-                pass
-        target_build_dir = "/output/train/speed/build"
-        try:
-            Path(target_build_dir).mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
-        for bvar in (
-            "GDN2_CUDA_BUILD_DIR",
-            "GDN2_INTRACARD_CP_BUILD_DIR",
-            "FP8_SM120_GEMM_BUILD_DIR",
-            "MLA_SM120_ATTN_BUILD_DIR",
-        ):
-            if not os.environ.get(bvar, "").strip():
-                os.environ[bvar] = target_build_dir
+    persist_root_raw = os.environ.get("SPEED_PERSIST_DIR", "").strip()
+    if persist_root_raw:
+        persist_root = Path(persist_root_raw)
+        if persist_root.is_dir():
+            if not os.environ.get("TRITON_CACHE_DIR", "").strip():
+                triton_cache = persist_root / ".triton_cache"
+                os.environ["TRITON_CACHE_DIR"] = str(triton_cache)
+                triton_cache.mkdir(parents=True, exist_ok=True)
+            build_dir = persist_root / "speed" / "build"
+            build_dir.mkdir(parents=True, exist_ok=True)
+            for bvar in (
+                "GDN2_CUDA_BUILD_DIR",
+                "GDN2_INTRACARD_CP_BUILD_DIR",
+                "FP8_SM120_GEMM_BUILD_DIR",
+                "MLA_SM120_ATTN_BUILD_DIR",
+            ):
+                if not os.environ.get(bvar, "").strip():
+                    os.environ[bvar] = str(build_dir)
 
     if LONG_TRAIN:
         os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "1")
@@ -1155,16 +1141,51 @@ def apply_production_defaults(root: Path | None = None) -> None:
         os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "0")
 
 
+def apply_gdn2_runtime_defaults(*, is_sm120: bool, use_fp8: bool) -> None:
+    """Apply canonical GDN-2 + SM120 FP8 runtime defaults without overriding caller env vars."""
+    base_defaults = {
+        "GDN2_INTRACARD_CP": "1",
+        "GDN2_INTRACARD_CP_CACHE": "1",
+        "GDN2_INTRACARD_CP_PARTITIONS": "auto",
+        "GDN2_INTRACARD_CP_REUSE_REPLAY": "1",
+        "LOCAL_COMPILE_GLUE": "1",
+        "FP8_BATCH_SCALE_INV": "1",
+        "TE_FP8_REDUCE_AMAX": "auto",
+        "STEP_BOUNDARY_GC": "1",
+        "STEP_BOUNDARY_GC_INTERVAL": "50",
+        "ACT_OFFLOAD_MLP": "auto",
+        "ACT_OFFLOAD_PREFETCH_HORIZON": "2",
+        "ACT_OFFLOAD_MIN_MIB": "8",
+        "ACT_OFFLOAD_MAX_GIB": "auto",
+        "ACT_OFFLOAD_REQUIRE": "0",
+    }
+    for k, v in base_defaults.items():
+        os.environ.setdefault(k, v)
+    if is_sm120 and use_fp8:
+        os.environ.setdefault("SM120_FP8_GEMM", "all")
+        if os.environ.get("SM120_FP8_GEMM", "0").strip().lower() != "0":
+            for k, v in (
+                ("SM120_FP8_GEMM_MODE", "p8_k256"),
+                ("TE_FP8_FORMAT", "e4m3"),
+                ("TE_FP8_MARGIN", "5"),
+                ("SM120_FP8_MLP_EPILOGUE", "1"),
+                ("MLA_SM120_FP8_ATTN", "all"),
+                ("SM120_FP8_CE_FWD", "1"),
+                ("SM120_FP8_CE_FWD_MODE", "f32_ctrl"),
+            ):
+                os.environ.setdefault(k, v)
+
+
 def verify_local_runtime_files(root: Path | None = None) -> None:
     """Fail closed if a bundled kernel/overlay changed after packaging."""
     resolved_root = Path(root).resolve() if root is not None else REPO_ROOT
     manifest_path = resolved_root / "runtime_manifest.json"
     if not manifest_path.is_file():
-        raise RuntimeError(f"R24 runtime manifest is missing: {manifest_path}")
+        raise RuntimeError(f"Runtime manifest is missing: {manifest_path}")
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     files = payload.get("files", {})
     if not isinstance(files, dict) or not files:
-        raise RuntimeError("R24 runtime manifest contains no files")
+        raise RuntimeError("Runtime manifest contains no files")
     failures = []
     for relative, expected in sorted(files.items()):
         path = resolved_root / relative
@@ -1175,7 +1196,7 @@ def verify_local_runtime_files(root: Path | None = None) -> None:
         if digest != expected:
             failures.append(f"sha256:{relative}:{digest}!={expected}")
     if failures:
-        raise RuntimeError("R24 bundled runtime integrity failed: " + "; ".join(failures))
+        raise RuntimeError("Bundled runtime integrity failed: " + "; ".join(failures))
 
 
 def bootstrap_package_paths(root: Path | None = None) -> None:
@@ -1187,7 +1208,7 @@ def bootstrap_package_paths(root: Path | None = None) -> None:
         try:
             source_site = str(Path(importlib_metadata.distribution("fla-core").locate_file("")).resolve())
             os.environ["SOURCE_SITE"] = source_site
-        except Exception:
+        except importlib_metadata.PackageNotFoundError:
             source_site = ""
 
     desired = [
@@ -1206,10 +1227,10 @@ def bootstrap_package_paths(root: Path | None = None) -> None:
 
 
 def acquire_gpu_lock() -> None:
-    """Acquire one local process lock; no inherited fd/watchdog/provenance handoff."""
+    """Acquire an exclusive per-GPU flock for this process."""
     global _GPU_LOCK_FD
     if os.environ.get("KDA_DISABLE_GPU_LOCK", "0") == "1":
-        print("R24 GPU lock disabled by KDA_DISABLE_GPU_LOCK=1")
+        print("GPU lock disabled by KDA_DISABLE_GPU_LOCK=1")
         return
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -1237,18 +1258,18 @@ def acquire_gpu_lock() -> None:
             _GPU_LOCK_FD = None
 
     atexit.register(_release)
-    print(f"R24 GPU lock acquired | {lock_path}")
+    print(f"GPU lock acquired | {lock_path}")
 
 
 def prepare_run_controls() -> None:
-    """Resolve current run controls without any legacy launcher contract."""
+    """Resolve current run controls and strip conflicting CUDA debug overrides."""
     removed = []
     for name in FORBIDDEN_RUNTIME_ENV:
         if name in os.environ:
             removed.append(name)
             os.environ.pop(name, None)
     if removed:
-        print("R24 ignored stale CUDA debug overrides: " + ", ".join(sorted(removed)))
+        print("Ignored stale CUDA debug overrides: " + ", ".join(sorted(removed)))
 
     if LONG_TRAIN:
         total_steps = int(os.environ.get("LONG_TRAIN_TOTAL_STEPS", "500"))
@@ -1275,7 +1296,7 @@ def prepare_run_controls() -> None:
         if warmstart:
             os.environ["MODEL_WARMSTART"] = warmstart
         print(
-            "R28 no-replay long-train | "
+            "Long-train mode | "
             f"steps={total_steps} checkpoint_interval={checkpoint_interval} "
             f"checkpoint={checkpoint_path}"
         )
@@ -1286,7 +1307,7 @@ def prepare_run_controls() -> None:
         os.environ["MAX_STEPS"] = str(max_steps)
         os.environ.setdefault("CHECKPOINT_INTERVAL", "1000000")
         os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "0")
-        print(f"R28 short run | steps={max_steps}")
+        print(f"Short run | steps={max_steps}")
 
 
 def prepare_runtime(entry_file: Path | str | None = None) -> Path:
@@ -1308,5 +1329,5 @@ def prepare_runtime(entry_file: Path | str | None = None) -> Path:
     acquire_gpu_lock()
     prepare_run_controls()
     if entry_path is not None:
-        print(f"R28 source | {entry_path}")
+        print(f"Entrypoint | {entry_path}")
     return REPO_ROOT
