@@ -239,6 +239,8 @@ def adapt_loop1_state_dict_to_umolt(model, state):
 
     if "umolt_loop_output_norm.weight" in target and "umolt_loop_output_norm.weight" not in out:
         out["umolt_loop_output_norm.weight"] = torch.ones_like(target["umolt_loop_output_norm.weight"])
+        if "umolt_loop_output_norm._extra_state" in target and "umolt_loop_output_norm._extra_state" not in out:
+            allowed_new_extra.add("umolt_loop_output_norm._extra_state")
 
     transformer = getattr(model, "transformer", None)
     blocks = getattr(transformer, "h", ()) if transformer is not None else ()
@@ -254,10 +256,13 @@ def adapt_loop1_state_dict_to_umolt(model, state):
         gate_dim = int(getattr(attn, "sdpa_output_gate_dim", 0))
 
         # Initialize newly added per-head QK RMSNorm weights to identity (1.0).
-        for qk_name in ("q_qk_norm.weight", "k_loc_qk_norm.weight", "k_mem_qk_norm.weight", "k_enc_qk_norm.weight"):
-            k = prefix + qk_name
+        for qk_base in ("q_qk_norm", "k_loc_qk_norm", "k_mem_qk_norm", "k_enc_qk_norm"):
+            k = prefix + f"{qk_base}.weight"
             if k in target and k not in out:
                 out[k] = torch.ones_like(target[k])
+                ek = prefix + f"{qk_base}._extra_state"
+                if ek in target and ek not in out:
+                    allowed_new_extra.add(ek)
 
         if role == "encoder":
             kv_mem_a_k = prefix + "kv_mem_a_proj.weight"
@@ -278,6 +283,9 @@ def adapt_loop1_state_dict_to_umolt(model, state):
                 out[kv_mem_ln_k] = (
                     src_ln.detach().clone() if torch.is_tensor(src_ln) else torch.ones_like(target[kv_mem_ln_k])
                 )
+                ek = prefix + "kv_mem_a_layernorm._extra_state"
+                if ek in target and ek not in out:
+                    allowed_new_extra.add(ek)
             kv_mem_b_k = prefix + "kv_mem_b_proj.weight"
             if kv_mem_b_k in target and kv_mem_b_k not in out:
                 src_kvb = out.get(prefix + "kv_b_proj.weight")

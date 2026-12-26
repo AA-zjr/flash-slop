@@ -551,3 +551,75 @@ def test_te_fp8_autocast_local_only_disables_reduce_amax_without_calibration(
     assert captured["recipe"] is not orig_recipe
     assert getattr(captured["recipe"], "reduce_amax") is False
     assert orig_recipe.reduce_amax is True
+
+
+@pytest.mark.cpu
+def test_umolt_adaptation_whitelists_te_rmsnorm_extra_state() -> None:
+    """Loop-1 -> U-MoLT adaptation must whitelist TE RMSNorm ._extra_state keys for
+    newly created umolt_loop_output_norm, kv_mem_a_layernorm, and QK norms."""
+    from speed.checkpoint.weights import adapt_loop1_state_dict_to_umolt
+
+    class _FakeTENorm(nn.Module):
+        def __init__(self, dim: int) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(dim))
+
+        def get_extra_state(self):
+            return b"te_norm_extra"
+
+        def set_extra_state(self, state):
+            del state
+
+    enc_attn = nn.Module()
+    enc_attn.umolt_role = "encoder"
+    enc_attn.q_rank = 4
+    enc_attn.kv_rank = 4
+    enc_attn.qk_rope_head_dim = 2
+    enc_attn.sdpa_output_gate_dim = 0
+    enc_attn.q_qk_norm = _FakeTENorm(4)
+    enc_attn.k_loc_qk_norm = _FakeTENorm(4)
+    enc_attn.k_mem_qk_norm = _FakeTENorm(4)
+    enc_attn.kv_mem_a_layernorm = _FakeTENorm(4)
+    enc_attn.kv_mem_a_proj = nn.Linear(8, 6, bias=False)
+    enc_attn.kv_mem_b_proj = nn.Linear(4, 8, bias=False)
+
+    dec_attn = nn.Module()
+    dec_attn.umolt_role = "decoder"
+    dec_attn.q_rank = 4
+    dec_attn.kv_rank = 4
+    dec_attn.qk_rope_head_dim = 2
+    dec_attn.sdpa_output_gate_dim = 0
+    dec_attn.q_qk_norm = _FakeTENorm(4)
+    dec_attn.k_enc_qk_norm = _FakeTENorm(4)
+    dec_attn.q_a_proj = nn.Linear(8, 4, bias=False)
+    dec_attn.kv_a_proj_with_mqa = nn.Linear(8, 6, bias=False)
+
+    model = nn.Module()
+    model.umolt_enabled = True
+    model.umolt_loop_output_norm = _FakeTENorm(8)
+    model.transformer = nn.Module()
+    blk0 = nn.Module()
+    blk0.attn = enc_attn
+    blk1 = nn.Module()
+    blk1.attn = dec_attn
+    model.transformer.h = nn.ModuleList([blk0, blk1])
+
+    stage1_state = {
+        "transformer.h.0.attn.qkv_a_proj.weight": torch.randn(10, 8),
+        "transformer.h.0.attn.kv_a_layernorm.weight": torch.ones(4),
+        "transformer.h.0.attn.kv_b_proj.weight": torch.randn(8, 4),
+        "transformer.h.1.attn.qkv_a_proj.weight": torch.randn(10, 8),
+    }
+    adapted, allowed_extra = adapt_loop1_state_dict_to_umolt(model, stage1_state)
+    expected_extra = {
+        "umolt_loop_output_norm._extra_state",
+        "transformer.h.0.attn.q_qk_norm._extra_state",
+        "transformer.h.0.attn.k_loc_qk_norm._extra_state",
+        "transformer.h.0.attn.k_mem_qk_norm._extra_state",
+        "transformer.h.0.attn.kv_mem_a_layernorm._extra_state",
+        "transformer.h.1.attn.q_qk_norm._extra_state",
+        "transformer.h.1.attn.k_enc_qk_norm._extra_state",
+    }
+    assert expected_extra.issubset(allowed_extra)
+    assert "umolt_loop_output_norm.weight" in adapted
+    assert "transformer.h.0.attn.kv_mem_a_layernorm.weight" in adapted
