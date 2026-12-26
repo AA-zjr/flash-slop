@@ -513,3 +513,41 @@ def test_log_longtrain_optimizer_step_ddp_local_vs_global_valid_tokens(
     assert rec["local_valid_loss_tokens"] == 516_096
     assert rec["umolt_loop_losses"] == [5.1, 4.7]
     assert rec["fp8_precision_state"] == {"fp8_recovery/level": 0}
+
+
+@pytest.mark.cpu
+def test_te_fp8_autocast_local_only_disables_reduce_amax_without_calibration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """local_only=True must disable reduce_amax on a copied recipe WITHOUT enabling
+    calibrating=True (which would bypass fused MLA FP8 kernels into Python reference)."""
+    import contextlib
+
+    import speed.fp8.runtime as fp8_rt
+
+    captured: dict[str, object] = {}
+
+    class _FakeRecipe:
+        def __init__(self) -> None:
+            self.reduce_amax = True
+
+    class _FakeTE:
+        @staticmethod
+        def autocast(**kwargs: object):
+            captured.update(kwargs)
+            return contextlib.nullcontext()
+
+    orig_recipe = _FakeRecipe()
+    monkeypatch.setattr(fp8_rt, "USE_TE", True)
+    monkeypatch.setattr(fp8_rt, "te", _FakeTE())
+    monkeypatch.setattr(fp8_rt, "_fp8_runtime_enabled", True)
+    monkeypatch.setattr(fp8_rt, "_fp8_recipe_object", orig_recipe)
+
+    with fp8_rt.te_fp8_autocast_context(local_only=True):
+        pass
+
+    assert captured.get("enabled") is True
+    assert "calibrating" not in captured
+    assert captured["recipe"] is not orig_recipe
+    assert getattr(captured["recipe"], "reduce_amax") is False
+    assert orig_recipe.reduce_amax is True

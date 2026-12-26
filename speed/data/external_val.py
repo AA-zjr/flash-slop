@@ -300,9 +300,11 @@ def evaluate_external_val(
         set_te_first_microbatch = None
         fp8_ctx_factory = contextlib.nullcontext
 
+    any_multichunk = any(p.chunks_per_group > 1 for p in suite.axes.values())
     use_logical = bool(
         (logical_geometry is not None and getattr(logical_geometry, "enabled", False))
-        or hasattr(model, "forward_logical_chunk")
+        or any_multichunk
+        or bool(getattr(config, "umolt_enabled", False))
     )
     loss_backend = str(getattr(config, "loss_backend", "fused_chunked"))
     sanity_max = float(getattr(config, "loss_sanity_max", 50.0))

@@ -283,8 +283,8 @@ def te_fp8_autocast_context(*, local_only: bool = False):
     """Version-compatible TE quantization autocast context.
 
     When ``local_only=True`` (e.g. rank-0-only external evaluation under DDP), disables
-    cross-rank amax reduction and calibrates locally so non-zero ranks waiting at a barrier
-    cannot deadlock NCCL.
+    cross-rank amax reduction without enabling FP8 calibration mode so fused SM120/MLA
+    kernels stay active and non-zero ranks waiting at a barrier cannot deadlock NCCL.
     """
     if not (USE_TE and _fp8_runtime_enabled):
         return contextlib.nullcontext()
@@ -299,10 +299,7 @@ def te_fp8_autocast_context(*, local_only: bool = False):
         except Exception:
             recipe = _fp8_recipe_object
     if hasattr(te, "autocast"):
-        kwargs: dict[str, Any] = {"enabled": True, "recipe": recipe}
-        if local_only:
-            kwargs["calibrating"] = True
-        return te.autocast(**kwargs)
+        return te.autocast(enabled=True, recipe=recipe)
     return te.fp8_autocast(enabled=True, fp8_recipe=recipe)
 
 
