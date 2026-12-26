@@ -708,3 +708,27 @@ def test_progressive_context_presets_and_resume_compat(monkeypatch):
     bad_arch["n_embd"] = 1536
     with pytest.raises(RuntimeError, match="long-train resume recipe changed"):
         validate_resume_config(base_cfg, bad_arch, long_train=True)
+
+    # Full 3-stage 4-GPU progressive chain: S1 4K Linear -> S2 4K U-MoLT -> S3 128K U-MoLT
+    s1_4gpu = copy.deepcopy(base_cfg)
+    s1_4gpu["n_embd"] = 2048
+    s1_4gpu["training"].update({"world_size": 4, "global_gradient_accumulation_steps": 256, "gradient_accumulation_steps": 64, "max_steps": 300, "warmup_steps": 30})
+    s2_4gpu = copy.deepcopy(s1_4gpu)
+    s2_4gpu.update({"umolt_enabled": True, "umolt_encoder_layers": 16, "umolt_num_loops": 2, "umolt_loop_loss_weights": [1.0, 2.0]})
+    s2_4gpu["training"].update({"max_steps": 420, "lr_rewarmup_start_step": 300, "lr_rewarmup_steps": 20})
+    s3_4gpu = copy.deepcopy(s2_4gpu)
+    s3_4gpu.update({
+        "block_size": 16384, "training_real_context_size": 16128,
+        "logical_context_size": 131072, "logical_context_chunks": 8,
+        "logical_real_context_size": 129024, "logical_history_model_positions": 114688,
+        "landmark_num_blocks": 256, "hisa_enabled": True, "mtp_pad_to_multiple": 16384,
+    })
+    s3_4gpu["training"].update({"micro_batch_size": 1, "global_gradient_accumulation_steps": 128, "gradient_accumulation_steps": 32, "max_steps": 500, "lr_decay_steps": 60, "lr_decay_frac": 0.12})
+
+    monkeypatch.setenv("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0")
+    monkeypatch.setenv("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "1")
+    validate_resume_config(s1_4gpu, s2_4gpu, long_train=True)
+
+    monkeypatch.setenv("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "1")
+    monkeypatch.setenv("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "1")
+    validate_resume_config(s2_4gpu, s3_4gpu, long_train=True)

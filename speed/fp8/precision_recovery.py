@@ -544,8 +544,15 @@ class DynamicFP8PrecisionController:
         if not mod_names:
             return None
 
-        # Single packed D2H transfer for all FP8 modules.
-        packed = torch.stack(nz_tensors + amax_ratio_tensors).cpu().tolist()
+        # Single packed D2H transfer for all FP8 modules (DDP-synced so all ranks stay in lockstep).
+        packed_t = torch.stack(nz_tensors + amax_ratio_tensors)
+        if (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            torch.distributed.all_reduce(packed_t, op=torch.distributed.ReduceOp.MAX)
+        packed = packed_t.cpu().tolist()
         n = len(mod_names)
         nz_vals = packed[:n]
         ratio_vals = packed[n:]
@@ -640,6 +647,19 @@ class DynamicFP8PrecisionController:
                 reason = f"wsd_anneal_precision_completion(step={step}/{max_steps},frac={self.cfg.anneal_frac:.2f})"
                 transitioned = self._promote(PrecisionLevel.L3_FULL_F32_M0, step=step, reason=reason)
                 return self._event_payload(step=step, transitioned=transitioned, reason=reason)
+            self._sync_global_stats()
+        elif self.anneal_locked:
+            self.anneal_locked = False
+            if self.level > PrecisionLevel.L0_FAST_P8 or self._last_margin < self.cfg.base_margin:
+                was_low_margin = self._last_margin < self.cfg.base_margin
+                self.level = PrecisionLevel.L0_FAST_P8
+                self.healthy_streak = 0
+                if was_low_margin:
+                    self.settling_remaining = max(1, int(self.cfg.margin_settle_steps))
+                    _FP8_PRECISION_RECOVERY_STATS["margin_settle_cycles"] += 1
+                reason = f"stage_resume_unlock_anneal(step={step}/{max_steps},frac={self.cfg.anneal_frac:.2f})"
+                self._apply_runtime_state(margin_target=self.cfg.base_margin, reason=reason, step=step)
+                return self._event_payload(step=step, transitioned=True, reason=reason)
             self._sync_global_stats()
         return self._event_payload(step=step, transitioned=False, reason=None)
 

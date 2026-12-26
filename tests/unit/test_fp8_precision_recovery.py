@@ -948,3 +948,79 @@ def test_rtx5090_gradient_underflow_recovery_vs_fp32_golden_gpu(monkeypatch):
     finally:
         reset_sm120_fp8_runtime_precision()
         reset_fp8_runtime_state()
+
+
+@pytest.mark.cpu
+def test_ddp_underflow_allreduce_and_stage_resume_anneal_unlock(monkeypatch) -> None:
+    """Verify DDP MAX-allreduce lockstep on underflow metrics and safe anneal unlock on stage extension."""
+    monkeypatch.setenv("SM120_FP8_GEMM", "all")
+    monkeypatch.setenv("SM120_FP8_GEMM_MODE", "p8_k256")
+    monkeypatch.setenv("SM120_FP8_PRECISION_RECOVERY", "1")
+    monkeypatch.setenv("SM120_FP8_RECOVERY_CHECK_INTERVAL", "1")
+    monkeypatch.setenv("SM120_FP8_RECOVERY_ANNEAL_FRAC", "0.15")
+    monkeypatch.setenv("SM120_FP8_RECOVERY_MARGIN_SETTLE_STEPS", "2")
+
+    margin_box = [5]
+
+    def _set_m(m: int) -> int:
+        prev = margin_box[0]
+        margin_box[0] = int(m)
+        return prev
+
+    def _get_m() -> int:
+        return margin_box[0]
+
+    mod = nn.Linear(8, 8, bias=False)
+    mod._is_fp8_precision_tracked = True
+    mod.weight.grad = torch.ones_like(mod.weight)
+    mod._fp8_bwd_amax_history = torch.tensor([[1.0], [10.0]], dtype=torch.float32)
+
+    ctrl = DynamicFP8PrecisionController(
+        mod,
+        set_margin_fn=_set_m,
+        get_margin_fn=_get_m,
+        invalidate_weight_cache_fn=lambda _: None,
+    )
+    try:
+        # 1. Mock distributed initialized -> sample_grad_underflow_metrics must MAX-allreduce packed tensor
+        calls = []
+
+        def _fake_all_reduce(t: torch.Tensor, op=None):
+            calls.append((tuple(t.shape), op))
+            t.mul_(2.0)
+
+        monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
+        monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
+
+        rep = ctrl.sample_grad_underflow_metrics(step=0, force=True)
+        assert rep is not None
+        assert len(calls) == 1 and calls[0][1] == torch.distributed.ReduceOp.MAX
+        assert abs(rep["max_amax_spike_ratio"] - 20.0) < 1e-4
+
+        # 2. Enter anneal lock at end of stage 1 (step=260/300 -> L3 + margin=0)
+        ev_lock = ctrl.sync_for_step(step=260, max_steps=300)
+        assert ev_lock["transitioned"] is True
+        assert ctrl.anneal_locked is True
+        assert ctrl.level == PrecisionLevel.L3_FULL_F32_M0
+        assert margin_box[0] == 0
+
+        # 3. Resume into extended next stage (step=300/420 -> unlocks safely with margin settling!)
+        saved = ctrl.state_dict()
+        ctrl2 = DynamicFP8PrecisionController(
+            mod,
+            set_margin_fn=_set_m,
+            get_margin_fn=_get_m,
+            invalidate_weight_cache_fn=lambda _: None,
+        )
+        ctrl2.load_state_dict(saved)
+        ev_unlock = ctrl2.sync_for_step(step=300, max_steps=420)
+        assert ev_unlock["transitioned"] is True
+        assert ctrl2.anneal_locked is False
+        assert ctrl2.level == PrecisionLevel.L0_FAST_P8
+        assert margin_box[0] == 5
+        assert ctrl2.is_margin_settling is True
+    finally:
+        reset_sm120_fp8_runtime_precision()
+        reset_fp8_precision_recovery_stats()

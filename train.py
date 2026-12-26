@@ -1041,6 +1041,10 @@ def main():
                         chunk_normal_tokens_accum = [0] * logical_geometry.chunks
                     if umolt_enabled:
                         umolt_loop_loss_accum = [None] * umolt_num_loops
+                    if use_cuda:
+                        from speed.runtime.act_offload import get_activation_offloader
+
+                        get_activation_offloader(opts.device).reset_pending_groups()
                     profiler.on_microbatch_end()
                     continue
 
@@ -1396,6 +1400,10 @@ def main():
             })
         dist_barrier(dist_ctx)
     finally:
+        if use_cuda:
+            from speed.runtime.act_offload import get_activation_offloader
+
+            get_activation_offloader(opts.device).reset_pending_groups()
         step_gc.__exit__(None, None, None)
         _close_dataset_once()
         if tracker is not None:
