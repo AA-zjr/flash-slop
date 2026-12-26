@@ -426,3 +426,90 @@ def test_e2e_multigpu_ddp_report_nvml_and_nccl_categorization(monkeypatch: pytes
     good_areas = {d["area"] for d in diagnose_bottlenecks(good_rep)}
     assert "DDP_COMM" not in good_areas
     assert "DDP_SKEW" not in good_areas
+
+
+@pytest.mark.cpu
+def test_log_longtrain_optimizer_step_ddp_local_vs_global_valid_tokens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """In 4-GPU DDP --long-train, rank-0 dataset counters track local valid tokens while
+    step_valid_loss_tokens holds the all-reduced global sum across all ranks."""
+    import json
+
+    from speed.runtime.step_ops import log_longtrain_optimizer_step
+    from speed.training_metrics import dataset_counters
+
+    metrics_file = tmp_path / "metrics.jsonl"
+    monkeypatch.setenv("LONG_TRAIN", "1")
+    monkeypatch.setenv("LONG_TRAIN_METRICS_PATH", str(metrics_file))
+    monkeypatch.setattr("speed.runtime.bootstrap.LONG_TRAIN", True)
+
+    class _FakeDataset:
+        def __init__(self, valid_total: int) -> None:
+            self.documents_consumed = 10
+            self.fim_docs = 3
+            self.normal_docs = 7
+            self.short_docs = 0
+            self.valid_tokens_total = valid_total
+            self.total_label_tokens = valid_total
+            self.fim_valid_tokens_total = valid_total // 4
+            self.normal_valid_tokens_total = valid_total - self.fim_valid_tokens_total
+            self.source_tokens_total = [valid_total, 0, 0]
+            self.fim_by_source = [3, 0, 0]
+            self.normal_by_source = [7, 0, 0]
+            self.mode_docs = {"clm": 7, "fim": 3}
+
+    ds = _FakeDataset(valid_total=1000)
+    prev_counters = dataset_counters(ds)
+    # Rank 0 processed 516096 local valid tokens; 4 ranks summed to 2064384 global valid tokens
+    ds.valid_tokens_total += 516_096
+    ds.total_label_tokens += 516_096
+    ds.fim_valid_tokens_total += 100_000
+    ds.normal_valid_tokens_total += 416_096
+
+    fake_opt = SimpleNamespace(
+        named_optimizers=[("muon", SimpleNamespace(param_groups=[{"lr": 0.012}]))]
+    )
+    fake_cfg = SimpleNamespace(mtp_loss_weight=0.1)
+    mem_rep = {
+        "current_allocated_gib": 10.0,
+        "current_reserved_gib": 12.0,
+        "peak_allocated_gib": 20.0,
+        "peak_reserved_gib": 22.0,
+    }
+
+    # Without local_valid_loss_tokens, passing 4x global tokens must still fail closed!
+    with pytest.raises(RuntimeError, match="logged dataset valid tokens disagree"):
+        log_longtrain_optimizer_step(
+            step=1, max_steps=10, config=fake_cfg, optimizer=fake_opt, lr=1.2e-4,
+            train_loss=5.0, train_main_loss=4.8, train_mtp_loss=2.0, ema_loss=5.0,
+            step_grad_norm=1.0, step_attn_grad=0.1, just_logged=True,
+            tokens_per_step=2_064_384, step_valid_loss_tokens=2_064_384,
+            step_mtp_valid_tokens=2_000_000, step_fim_valid_tokens=400_000,
+            step_normal_valid_tokens=1_664_384, loss_token_ratio=1.0,
+            curriculum_phase_used=0, fim_ratios_used=(0.25, 0.0, 0.15),
+            step_chunks=None, dataset=ds, previous_data_counters=prev_counters,
+            hisa_stats=None, memory_report=mem_rep, interval_metrics=None,
+        )
+
+    # With local_valid_loss_tokens=516_096, DDP step logs cleanly and records loop losses + FP8 state
+    cur = log_longtrain_optimizer_step(
+        step=1, max_steps=10, config=fake_cfg, optimizer=fake_opt, lr=1.2e-4,
+        train_loss=5.0, train_main_loss=4.8, train_mtp_loss=2.0, ema_loss=5.0,
+        step_grad_norm=1.0, step_attn_grad=0.1, just_logged=True,
+        tokens_per_step=2_064_384, step_valid_loss_tokens=2_064_384,
+        local_valid_loss_tokens=516_096,
+        umolt_loop_losses=(5.1, 4.7),
+        fp8_precision_state={"fp8_recovery/level": 0},
+        step_mtp_valid_tokens=2_000_000, step_fim_valid_tokens=400_000,
+        step_normal_valid_tokens=1_664_384, loss_token_ratio=1.0,
+        curriculum_phase_used=0, fim_ratios_used=(0.25, 0.0, 0.15),
+        step_chunks=None, dataset=ds, previous_data_counters=prev_counters,
+        hisa_stats=None, memory_report=mem_rep, interval_metrics=None,
+    )
+    assert cur["valid_loss_tokens"] == 517_096
+    rec = json.loads(metrics_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert rec["valid_loss_tokens"] == 2_064_384
+    assert rec["local_valid_loss_tokens"] == 516_096
+    assert rec["umolt_loop_losses"] == [5.1, 4.7]
+    assert rec["fp8_precision_state"] == {"fp8_recovery/level": 0}

@@ -1045,6 +1045,8 @@ def main():
                         from speed.runtime.act_offload import get_activation_offloader
 
                         get_activation_offloader(opts.device).reset_pending_groups()
+                    if long_train and dist_ctx.is_main:
+                        previous_data_counters = dataset_counters(dataset)
                     profiler.on_microbatch_end()
                     continue
 
@@ -1243,6 +1245,9 @@ def main():
                         hisa_stats=hisa_stats,
                         memory_report=memory_report,
                         interval_metrics=interval_metrics,
+                        local_valid_loss_tokens=local_valid_loss_tokens,
+                        umolt_loop_losses=step_umolt_loop_losses,
+                        fp8_precision_state=fp8_precision_ctrl.swanlab_metrics(),
                     )
 
                 if tracker is not None:

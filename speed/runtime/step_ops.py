@@ -384,6 +384,9 @@ def log_longtrain_optimizer_step(
     hisa_stats: Any,
     memory_report: dict[str, Any],
     interval_metrics: dict[str, Any] | None,
+    local_valid_loss_tokens: int | None = None,
+    umolt_loop_losses: tuple[float, ...] | None = None,
+    fp8_precision_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify dataset step token count and append optimizer_step JSONL metric record."""
     from speed.runtime.longtrain import append_longtrain_metric
@@ -392,8 +395,16 @@ def log_longtrain_optimizer_step(
     assert previous_data_counters is not None
     current_data_counters = dataset_counters(dataset)
     data_counts = dataset_step_counts(previous_data_counters, current_data_counters)
-    if data_counts["valid_loss_tokens"] != step_valid_loss_tokens:
-        raise RuntimeError("logged dataset valid tokens disagree with optimizer step")
+    expected_rank_valid = (
+        int(step_valid_loss_tokens)
+        if local_valid_loss_tokens is None
+        else int(local_valid_loss_tokens)
+    )
+    if data_counts["valid_loss_tokens"] != expected_rank_valid:
+        raise RuntimeError(
+            "logged dataset valid tokens disagree with optimizer step: "
+            f"dataset={data_counts['valid_loss_tokens']} expected={expected_rank_valid}"
+        )
     append_longtrain_metric({
         "event": "optimizer_step",
         "step": int(step),
@@ -412,6 +423,7 @@ def log_longtrain_optimizer_step(
         "attn_grad": float(step_attn_grad) if just_logged else None,
         "raw_tokens": int(tokens_per_step),
         "valid_loss_tokens": int(step_valid_loss_tokens),
+        "local_valid_loss_tokens": int(expected_rank_valid),
         "mtp_valid_tokens": int(step_mtp_valid_tokens),
         "fim_valid_tokens": int(step_fim_valid_tokens),
         "normal_valid_tokens": int(step_normal_valid_tokens),
@@ -423,6 +435,8 @@ def log_longtrain_optimizer_step(
             name: float(value)
             for name, value in zip(("code", "web", "math"), fim_ratios_used)
         },
+        "umolt_loop_losses": [float(v) for v in umolt_loop_losses] if umolt_loop_losses else None,
+        "fp8_precision_state": fp8_precision_state,
         "logical_chunks": step_chunks,
         "data_step": data_counts,
         "data_total": current_data_counters,
