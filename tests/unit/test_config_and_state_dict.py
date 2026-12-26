@@ -45,7 +45,7 @@ def _small_block_cfg() -> SimpleNamespace:
 
 
 @pytest.mark.cpu
-def test_gpt_config_wave15_defaults() -> None:
+def test_gpt_config_default_values() -> None:
     cfg = GPTConfig()
     assert cfg.gdn2_head_dim == 64
     assert cfg.gdn2_expand_v == 2.0
@@ -414,7 +414,7 @@ def test_lr_schedules_cosine_wsd_constant_and_fail_closed() -> None:
 
 
 @pytest.mark.cpu
-def test_r17_muon_unlocked_custom_recipe_and_aux_1d_no_decay_split(
+def test_muon_custom_recipe_and_aux_1d_no_decay_split(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify R17 Muon accepts custom LR/WD/momentum, fails closed on invalid values, and splits aux 2D vs 1D/conv."""

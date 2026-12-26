@@ -1,4 +1,4 @@
-"""Wave 23 GDN-2 fused low-rank GEMM tests (CPU env/fallback + GPU parity/PTX audit)."""
+"""GDN-2 fused low-rank GEMM tests (CPU env/fallback + GPU parity/PTX audit)."""
 
 from __future__ import annotations
 

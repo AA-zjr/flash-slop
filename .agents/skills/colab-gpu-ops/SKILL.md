@@ -43,7 +43,7 @@ python3 .agents/skills/colab-gpu-ops/scripts/local_preflight.py
 2. **`py_compile`** across modified tracked `.py` files plus all `--drivers` scripts.
 3. **AST syntax + scope-aware undefined-name lint** on `--drivers` files and embedded Python worker string literals (`WORKER_SCRIPT`, `DIAG_WORKER`, `REMOTE_SCRIPT`, etc.).
 4. **Overlay ↔ bundled `fla/` mirror check (`cmp -s`)** whenever files under `speed/overlays/fla/fla/...` or `fla/fla/...` are edited.
-5. **`colab_profile_gdn2_landmark.py --dry-run-check`** (verifies pure-Python profiler imports, overlay precedence, and diagnosis rules).
+5. **`bench.py --dry-run-check`** (verifies pure-Python profiler imports, overlay precedence, and diagnosis rules).
 6. **Unified local CPU + contract pytest suite (`pytest -m "cpu or contract" -q`)** using an auto-discovered local PyTorch Python binary.
 7. **Zero-hardcode kernel discipline + CUDA static safety + OpenBayes R1 discipline audit**: runs `audit_hardcode_and_antipatterns.py --changed`, scans ALL `speed/src/gdn2_cuda/*.{cu,cuh,cpp}` and `speed/src/gdn2_intracard_cp/*.{cu,cuh,cpp}` (`alignas(16)`, `__launch_bounds__`, zero `cudaDeviceSynchronize()`, zero `&local_var`, static `__shared__ <= 48,128 B` / `extern __shared__` + `cudaFuncSetAttribute`), and verifies `colab-gpu-discipline.md` & `SKILL.md` R1 contracts.
 
@@ -118,7 +118,7 @@ Execute all remote RTX 5090 verification and benchmarking in a single boot (`<OP
   export GDN2_CUDA_BUILD_DIR=/output/train/speed/build
   export GDN2_INTRACARD_CP_BUILD_DIR=/output/train/speed/build
   export PYTHONPATH=/output/train:/output/train/speed/overlays/fla:/output/train/fla
-  python3 colab_profile_gdn2_landmark.py \
+  python3 bench.py \
     --suite e2e --mixer gdn2 --e2e-layers 16 --loop-steps 2 \
     --logical-chunks 2 --seq-len 16384 --batch-size 1 --grad-accum 2 \
     --checkpoint-mode block --real-data --e2e-warmup 1 --e2e-steps 3 \

@@ -84,7 +84,7 @@ _GEMM_TC_TOKENS: tuple[str, ...] = (
 
 
 def canonical_categorize_kernel(name: str) -> str:
-    """Canonical kernel family bucketing (matches fixed colab_profile_gdn2_landmark)."""
+    """Canonical kernel family bucketing (matches scripts/bench/hardware.py)."""
     n = str(name or "").lower()
     if any(
         k in n

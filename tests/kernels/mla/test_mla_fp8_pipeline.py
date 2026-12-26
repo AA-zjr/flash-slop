@@ -1,4 +1,4 @@
-"""Wave 24 MLA FP8 fused pipeline tests (CPU contracts + SM89 TE DelayedScaling parity)."""
+"""MLA FP8 fused pipeline tests (CPU contracts + TE DelayedScaling parity)."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Independent anti-cheating Gate tests for all U-MoLT-CT1 P0, P1, and P2 fixes."""
+"""Integration and contract tests for U-MoLT-CT1 encoder/decoder loops, MoLA, and FP8 runtime."""
 
 from __future__ import annotations
 
@@ -551,7 +551,7 @@ def test_gpu_mola_sm120_fp8_fwd_bwd_parity_and_prefix_recompute(strict_causal: b
 
 
 @pytest.mark.gpu
-def test_gpu_umolt_p0_te_fp8_mem_kv_cache_and_single_amax_reduce():
+def test_gpu_umolt_te_fp8_mem_kv_cache_and_single_amax_reduce():
     dev = require_cuda()
     require_triton()
     require_te()
@@ -698,7 +698,7 @@ def test_gpu_umolt_p0_te_fp8_mem_kv_cache_and_single_amax_reduce():
 
 
 @pytest.mark.gpu
-def test_gpu_r17_muon_gpu_resident_vs_cpu_offload_bit_exact() -> None:
+def test_gpu_muon_gpu_resident_vs_cpu_offload_bit_exact() -> None:
     """Verify R17PinnedHostMuon(offload_to_cpu=False) matches CPU-offloaded R17 bit-exact across
     single and grouped shapes, and round-trips RAW_CHECKPOINT_SCHEMA seamlessly in both directions."""
     if not torch.cuda.is_available():
@@ -815,7 +815,7 @@ def test_gpu_r17_muon_gpu_resident_vs_cpu_offload_bit_exact() -> None:
 
 @pytest.mark.cpu
 @pytest.mark.contract
-def test_p1_env_fail_closed_and_bootstrap_registry() -> None:
+def test_mola_and_mla_frontend_env_fail_closed_and_bootstrap_registry() -> None:
     from speed.fp8.modules import _as_strided_2d_last_contig, parse_umolt_fused_mla_frontend_env
     from speed.mla.sm120_fp8_attn import can_use_mola_cuda_glue_device, parse_mola_cuda_glue_env
     from speed.runtime import bootstrap
@@ -871,7 +871,7 @@ def test_p1_env_fail_closed_and_bootstrap_registry() -> None:
 @pytest.mark.gpu
 @pytest.mark.parametrize("shape_cfg", [(1, 65, 20), (2, 128, 8)])
 @pytest.mark.parametrize("w_dtype", [torch.float32, torch.bfloat16])
-def test_gpu_p1_umolt_pack_qknorm_and_rmsnorm64_cuda_parity(
+def test_gpu_umolt_pack_qknorm_and_rmsnorm64_cuda_parity(
     shape_cfg: tuple[int, int, int], w_dtype: torch.dtype
 ) -> None:
     dev = require_cuda()
@@ -976,7 +976,7 @@ def test_gpu_p1_umolt_pack_qknorm_and_rmsnorm64_cuda_parity(
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("loop0_own_is_seq", [True, False])
-def test_gpu_p1_mola_depth_merge_cuda_passthrough_and_do_handoff(loop0_own_is_seq: bool) -> None:
+def test_gpu_mola_depth_merge_cuda_passthrough_and_do_handoff(loop0_own_is_seq: bool) -> None:
     dev = require_cuda()
     require_triton()
     if torch.cuda.get_device_capability(dev) < (12, 0):
@@ -1115,7 +1115,7 @@ def test_gpu_p1_mola_depth_merge_cuda_passthrough_and_do_handoff(loop0_own_is_se
 
 
 @pytest.mark.gpu
-def test_gpu_p1_umolt_full_model_on_vs_off_differential() -> None:
+def test_gpu_umolt_full_model_on_vs_off_differential() -> None:
     """Gate 2 differential: 8L U-MoLT FP8+Landmark across 2 loops x 2 chunks (P1 ON vs OFF)."""
     dev = require_cuda()
     require_triton()

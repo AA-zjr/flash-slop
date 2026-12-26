@@ -1,4 +1,4 @@
-"""Independent L0/L1/L2 Tests for M4b Pure CUDA `fwd_h_o_rmsnorm`.
+"""L0/L1/L2 tests for CUDA fused `fwd_h_o_rmsnorm`.
 
 Covers:
   - L0 CPU/Contract: `can_use_cuda_fwd_h_o_rmsnorm` disabled mode, fail-closed `REQUIRE=1`,

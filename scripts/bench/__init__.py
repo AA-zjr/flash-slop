@@ -1,4 +1,4 @@
-"""Modular hardware profiler and E2E benchmark package backing colab_profile_gdn2_landmark.py."""
+"""Modular hardware profiler and E2E benchmark package backing bench.py."""
 
 from __future__ import annotations
 

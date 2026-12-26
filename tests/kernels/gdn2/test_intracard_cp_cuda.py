@@ -1,4 +1,4 @@
-"""Verification Suite for CUDA Intra-Card CP + Decay-Aware Truncated Preparation (P0/P1).
+"""Verification suite for CUDA Intra-Card CP and decay-aware truncated preparation.
 
 Gate 0 (@pytest.mark.cpu): Env parsing, bootstrap.py registration, fail-closed REQUIRE=1,
     AutoCP partition resolution, and pure-Python decay-window math.

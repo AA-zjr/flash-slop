@@ -33,15 +33,14 @@ Coverage:
   [10] Automated Top-N Bottleneck Diagnosis & Actionable Recommendations
 
 Usage:
-    python3 colab_profile_gdn2_landmark.py
-    python3 colab_profile_gdn2_landmark.py --suite calib,e2e --mixer gdn2 --e2e-layers 16
-    python3 colab_profile_gdn2_landmark.py --seq-len 16384 --prefix-len 49152 --trace-out e2e.json --json-out audit.json
-    python3 colab_profile_gdn2_landmark.py --dry-run-check
+    python3 bench.py
+    python3 bench.py --suite calib,e2e --mixer gdn2 --e2e-layers 16
+    python3 bench.py --seq-len 16384 --prefix-len 49152 --trace-out e2e.json --json-out audit.json
+    python3 bench.py --dry-run-check
 """
 
 from __future__ import annotations
 
-import argparse
 import argparse
 import json
 import os

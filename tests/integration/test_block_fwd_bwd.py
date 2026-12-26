@@ -1,4 +1,4 @@
-"""Block-level forward/backward parity (Wave 26 residual passthrough & GDN-2 Intra-Card CP)."""
+"""Block-level forward/backward parity (residual passthrough & GDN-2 Intra-Card CP)."""
 
 from __future__ import annotations
 

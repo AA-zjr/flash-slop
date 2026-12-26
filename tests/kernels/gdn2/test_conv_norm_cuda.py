@@ -1,4 +1,4 @@
-"""Phase 1 M3b Pure CUDA W=4 causal conv1d + SiLU + QK-L2Norm backward tests.
+"""CUDA W=4 causal conv1d + SiLU + QK-L2Norm backward tests.
 
 Covers:
   - L0 CPU: `parse_gdn2_cuda_env()` fail-closed validation, `get_gdn2_cuda_stats`

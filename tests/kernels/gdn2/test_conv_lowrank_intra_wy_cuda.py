@@ -1,4 +1,4 @@
-"""Independent L0/L1/L2 Tests for M3a 4-in-1 `conv_lowrank_intra_wy` & `recompute_gate_wy`.
+"""L0/L1/L2 tests for CUDA fused `conv_lowrank_intra_wy` & `recompute_gate_wy`.
 
 Covers:
   - L0 CPU: `can_use_cuda_conv_lowrank_intra_wy_fwd` & `can_use_cuda_recompute_gate_wy`

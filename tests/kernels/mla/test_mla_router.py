@@ -1,4 +1,4 @@
-"""Wave 24 MLA fused remote landmark top-M router tests (CPU contract + GPU bit-exact parity)."""
+"""MLA fused remote landmark top-M router tests (CPU contract + GPU bit-exact parity)."""
 
 from __future__ import annotations
 

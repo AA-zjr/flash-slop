@@ -16,7 +16,7 @@ import pytest
 
 import audit_gdn2_cuobjdump as agc
 import audit_kernel_fragmentation as akf
-import colab_profile_gdn2_landmark as prof
+import bench as prof
 from speed.gdn2 import cuda_kernels as gdn2_ck
 from speed.mla import compute_sdpa_output_gate_dim
 from speed.mla.native import NativeMLASelfAttention
@@ -1311,7 +1311,7 @@ def test_umolt_e2e_config_builder_with_unset_loop_steps(monkeypatch: pytest.Monk
 
 
 @pytest.mark.cpu
-def test_p0_resolve_muon_offload_cpu_pareto_policy() -> None:
+def test_resolve_muon_offload_cpu_pareto_policy() -> None:
     """Verify Pareto MUON_OFFLOAD_CPU=auto keeps FP32 Muon on GPU for U-MoLT/4K and offloads on tight Legacy 16Kx2."""
     from speed.model.recompute_planner import resolve_muon_offload_cpu
 

@@ -9,7 +9,7 @@ Checks (collect-all; never exits before printing every failure):
      `DIAG_WORKER`, etc.) to catch missing imports / `NameError` before upload.
   4. `cmp -s` byte-identity between modified `speed/overlays/fla/fla/...` files
      and their `fla/fla/...` mirrors (checked in both directions).
-  5. `colab_profile_gdn2_landmark.py --dry-run-check`.
+  5. `bench.py --dry-run-check`.
   6. Unified local CPU + contract pytest suite (`pytest -m "cpu or contract" -q`)
      using an auto-discovered local Python interpreter with `torch` (or `uv run`
      bridging that interpreter with `pytest`).
@@ -942,12 +942,12 @@ def main() -> int:
     else:
         print(f"[4/7 PASS] FLA mirror cmp -s ({len(mirror_checked)} modified pairs verified)")
 
-    # 5. colab_profile_gdn2_landmark.py --dry-run-check
+    # 5. bench.py --dry-run-check
     sub_env = os.environ.copy()
     sub_env["PYTHONPATH"] = f"{repo_root}:{repo_root / 'speed/overlays/fla'}:{repo_root / 'fla'}"
     dry_py = sys.executable if args.skip_gate0 else (_find_torch_python(repo_root)[0] or sys.executable)
     r_dry = subprocess.run(
-        [dry_py, str(repo_root / "colab_profile_gdn2_landmark.py"), "--dry-run-check"],
+        [dry_py, str(repo_root / "bench.py"), "--dry-run-check"],
         cwd=str(repo_root),
         env=sub_env,
         capture_output=True,
@@ -955,11 +955,11 @@ def main() -> int:
         check=False,
     )
     if r_dry.returncode != 0:
-        failures.append(f"[5/7] colab_profile_gdn2_landmark.py --dry-run-check failed (rc={r_dry.returncode}):\n{(r_dry.stdout + r_dry.stderr).strip()}")
-        print("[5/7 FAIL] colab_profile_gdn2_landmark.py --dry-run-check")
+        failures.append(f"[5/7] bench.py --dry-run-check failed (rc={r_dry.returncode}):\n{(r_dry.stdout + r_dry.stderr).strip()}")
+        print("[5/7 FAIL] bench.py --dry-run-check")
     else:
         last_line = [ln for ln in r_dry.stdout.splitlines() if ln.strip()][-1] if r_dry.stdout.strip() else "ok"
-        print(f"[5/7 PASS] colab_profile_gdn2_landmark.py --dry-run-check | {last_line}")
+        print(f"[5/7 PASS] bench.py --dry-run-check | {last_line}")
 
     # 6. Unified local CPU + contract pytest suite
     if args.skip_gate0:

@@ -1,4 +1,4 @@
-"""CPU unit & contract tests for train.py bug fixes and EXTVAL1 external validation kit."""
+"""CPU unit and contract tests for checkpoint resume compatibility and EXTVAL1 external validation."""
 
 from __future__ import annotations
 

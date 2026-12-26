@@ -1,4 +1,4 @@
-"""Independent L0/L1/L2 Tests for M2 Pure CUDA 5-in-1 `rmsnorm_gate_lowrank_bwd`.
+"""L0/L1/L2 tests for CUDA fused `rmsnorm_gate_lowrank_bwd`.
 
 Covers:
   - L0 CPU: `can_use_cuda_rmsnorm_gate_lowrank_bwd` disabled / fail-closed `REQUIRE=1`.

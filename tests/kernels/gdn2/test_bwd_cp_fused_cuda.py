@@ -1,4 +1,4 @@
-"""Independent L0/L1/L2 Tests for M1b Wave-Aligned CP-Fused Backward (`bwd_cp_fused`).
+"""L0/L1/L2 tests for CUDA CP-fused GDN-2 backward (`bwd_cp_fused`).
 
 Covers:
   - L0 CPU: `can_use_cuda_bwd_cp_fused` disabled mode and fail-closed `REQUIRE=1`,
@@ -438,7 +438,7 @@ def test_cuda_bwd_cp_fused_gqa_strided_direct_gpu() -> None:
 @pytest.mark.triton
 @pytest.mark.parametrize("T,P_cp", [(2048, 4), (4096, 8)])
 @pytest.mark.parametrize("cp_flag", ["1", "0"])
-def test_cuda_bwd_cp_fused_vs_m1a_and_fp32_e2e_gpu(T: int, P_cp: int, cp_flag: str) -> None:
+def test_cuda_bwd_cp_fused_vs_reference_and_fp32_e2e_gpu(T: int, P_cp: int, cp_flag: str) -> None:
     """L2 GPU: chunk_gdn2_bwd M1b (REQUIRE=1) vs M1a & FP32 at NT=32,64 with CP=1 and CP=0."""
     device = require_cuda()
     require_triton()
@@ -911,7 +911,7 @@ def test_cuda_bwd_cp_fused_tail_gqa_sigmoid_betaguard_parity_gpu(
         ("h_only_recomp_T2048_P4", 2048, "4", False),
     ],
 )
-def test_gdn2_layer_full_lifecycle_cp_m4b_m2_m1b_cp_cache_gpu(
+def test_gdn2_layer_full_lifecycle_cuda_cp_cache_gpu(
     tag: str, T: int, p_cfg: str, outer_ckpt: bool
 ) -> None:
     """L2 GPU (Opt-1/2/3): Full GDN2Attention forward -> recompute/replay -> backward lifecycle

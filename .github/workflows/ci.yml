@@ -47,7 +47,7 @@ jobs:
       - name: Profiler dry-run self-check (zero-GPU)
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/speed/overlays/fla
-        run: python colab_profile_gdn2_landmark.py --dry-run-check
+        run: python bench.py --dry-run-check
 
   cpu-tests:
     name: CPU Contract & Unit Tests (Python ${{ matrix.python-version }})

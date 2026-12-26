@@ -1,4 +1,4 @@
-"""Anti-cheating contract, CPU, and GPU tests for launch reduction, local compile glue,
+"""CPU, contract, and GPU tests for FP8 scale_inv batch cache, local torch.compile glue,
 autograd-safe FP8 scale_inv batch caching, and GA-aware Muon CPU offload.
 """
 

@@ -351,7 +351,7 @@ def test_te_general_gemm_sm120_dispatcher_routing_and_fail_closed_cpu(monkeypatc
 
 @pytest.mark.cpu
 @pytest.mark.contract
-def test_m3_mlp_epilogue_and_ce_contracts_cpu(monkeypatch):
+def test_mlp_epilogue_and_ce_contracts_cpu(monkeypatch):
     # 1) Mathematical FP16 overflow-free bound for SM120 CE E5M2 x E4M3 under p8_k256
     assert 256.0 * SM120_CE_E5M2_Q_SCALE * SM120_CE_E4M3_MAX_VAL < FP16_MAX_FINITE
     assert 32.0 * SM120_CE_E4M3_MAX_VAL < FP16_MAX_FINITE

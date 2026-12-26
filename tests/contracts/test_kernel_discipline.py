@@ -476,7 +476,7 @@ def _parse_bootstrap_fixed_values(bootstrap_path: Path) -> dict[str, str]:
 
 @pytest.mark.contract
 @pytest.mark.cpu
-def test_p0_p1_env_flags_dual_registered_in_bootstrap() -> None:
+def test_runtime_env_flags_dual_registered_in_bootstrap() -> None:
     """Verify P0-1/P0-2/P1-2 env flags are registered in BOTH fixed and caller_overrides."""
     bootstrap_path = REPO_ROOT / "speed" / "runtime" / "bootstrap.py"
     fixed_keys, override_keys = parse_bootstrap_registries(bootstrap_path)

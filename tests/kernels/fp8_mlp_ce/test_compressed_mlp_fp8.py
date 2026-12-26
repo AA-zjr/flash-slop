@@ -52,7 +52,7 @@ def _reset_te_fp8_state() -> None:
 
 @pytest.mark.cpu
 @pytest.mark.unit
-def test_wave23_fp8_stats_keys_and_reset() -> None:
+def test_fp8_frontend_stats_keys_and_reset() -> None:
     from speed.fp8.compressed_mlp import get_wave23_fp8_stats, record_wave23_hit
 
     get_wave23_fp8_stats(reset=True)
