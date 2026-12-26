@@ -15,19 +15,59 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  cpu-ci:
-    name: CPU Compile, Contract & Unit Tests
+  static-hygiene:
+    name: Static Hygiene, Kernel Discipline & CUDA Safety
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Set up Python 3.10 (production runtime floor)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Repo hygiene, secret scan, full py_compile & all-CUDA static safety
+        run: |
+          BASE_ARGS=""
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+            BASE_ARGS="--base-ref origin/${{ github.base_ref }}"
+          fi
+          python scripts/ci_hygiene.py $BASE_ARGS --github-step-summary
+
+      - name: Zero-hardcode & kernel-discipline AST audit (all active speed/ packages)
+        run: |
+          python .agents/skills/no-hardcode-kernel-discipline/scripts/audit_hardcode_and_antipatterns.py \
+            speed/gdn2 speed/overlays speed/model speed/mla speed/fp8 speed/optim speed/loss speed/rmsnorm speed/runtime
+
+      - name: Profiler dry-run self-check (zero-GPU)
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/speed/overlays/fla
+        run: python colab_profile_gdn2_landmark.py --dry-run-check
+
+  cpu-tests:
+    name: CPU Contract & Unit Tests (Python ${{ matrix.python-version }})
+    needs: static-hygiene
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install CPU test dependencies
         run: |
@@ -35,11 +75,12 @@ jobs:
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install pytest numpy triton
 
-      - name: Syntax check (compileall)
-        run: python -m compileall -q speed tests scripts train.py
-
       - name: Verify full test collection & strict markers
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/speed/overlays/fla
         run: python -m pytest --collect-only -q
 
-      - name: Run CPU and contract tests
+      - name: Run CPU and contract test suite
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/speed/overlays/fla
         run: python -m pytest -m "cpu or contract" -v

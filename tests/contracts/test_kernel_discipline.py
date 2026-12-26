@@ -834,3 +834,41 @@ def test_gdn2_cuda_static_safety_contracts() -> None:
     py_wrapper_path = REPO_ROOT / "speed" / "gdn2" / "cuda_kernels.py"
     errors = check_gdn2_cuda_static_contracts(cuda_src_dir, py_wrapper_path)
     assert not errors, "Phase 1 GDN-2 CUDA static safety contract violations:\n" + "\n".join(errors)
+
+
+@pytest.mark.contract
+@pytest.mark.cpu
+def test_ci_hygiene_all_cuda_license_and_secret_guard() -> None:
+    """Verify scripts/ci_hygiene.py passes on the real repo and catches injected violations."""
+    from scripts import ci_hygiene
+
+    # 1. Real repository passes all hygiene, Apache-2.0 LICENSE, and all-CUDA static checks
+    assert ci_hygiene.check_license(REPO_ROOT) == []
+    cuda_n, cuda_errs = ci_hygiene.check_all_cuda_sources(REPO_ROOT)
+    assert cuda_n >= 20, f"Expected >=20 CUDA/C++ files under speed/src/, got {cuda_n}"
+    assert not cuda_errs, "All-CUDA static safety violations:\n" + "\n".join(cuda_errs)
+
+    # 2. Negative/mutation checks: prove each detector catches broken inputs
+    bad_cuda = """
+    __global__ void bad_kernel(float* x) {
+        __shared__ float s_unaligned[32];
+        cudaDeviceSynchronize();
+    }
+    """
+    bad_errs = ci_hygiene.audit_cuda_source_text(
+        bad_cuda, rel="speed/src/mla_landmark_sm120/bad.cu", subdir_name="mla_landmark_sm120", suffix=".cu"
+    )
+    joined = "\n".join(bad_errs)
+    assert "cudaDeviceSynchronize" in joined
+    assert "missing 16B+ alignment" in joined
+    assert "missing __launch_bounds__" in joined
+
+    bad_extern = "extern __shared__ __align__(128) uint8_t s[];\n__global__ void __launch_bounds__(128) k() {}"
+    ext_errs = ci_hygiene.audit_cuda_source_text(
+        bad_extern, rel="speed/src/fp8_sm120_gemm/bad.cu", subdir_name="fp8_sm120_gemm", suffix=".cu"
+    )
+    assert any("cudaFuncAttributeMaxDynamicSharedMemorySize" in e for e in ext_errs)
+
+    fake_secret = "token = 'hf_" + "A" * 24 + "'\nhost = 'ssh.open" + "bayes.com'\n"
+    sec_hits = ci_hygiene.scan_text_for_secrets(fake_secret, label="fake.py")
+    assert len(sec_hits) == 2
