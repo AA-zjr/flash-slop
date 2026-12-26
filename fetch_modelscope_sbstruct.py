@@ -125,8 +125,20 @@ def stream_shard_slice(
 
     req = urllib.request.Request(url, headers=headers)
     t0 = time.perf_counter()
+    wall_limit_s = max(float(timeout), 180.0 if (max_bytes is None or max_bytes <= 0) else 30.0)
+    deadline = t0 + wall_limit_s
+    chunks: list[bytes] = []
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
+        while True:
+            if time.perf_counter() > deadline:
+                raise TimeoutError(
+                    f"Download wall-clock deadline ({wall_limit_s:.0f}s) exceeded for {rel_path}"
+                )
+            buf = resp.read(1 << 20)
+            if not buf:
+                break
+            chunks.append(buf)
+    raw = b"".join(chunks)
     dl_s = max(1e-6, time.perf_counter() - t0)
 
     if len(raw) < len(SBSTRUCT_MAGIC) or raw[: len(SBSTRUCT_MAGIC)] != SBSTRUCT_MAGIC:
@@ -135,40 +147,46 @@ def stream_shard_slice(
         )
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = out_file.with_suffix(out_file.suffix + ".part")
     pos = len(SBSTRUCT_MAGIC)
     records = 0
     base_tokens = 0
     source_counts: dict[str, int] = {}
 
-    with out_file.open("wb") as fout:
-        fout.write(SBSTRUCT_MAGIC)
-        while pos + _SBSTRUCT_FRAME.size <= len(raw):
-            (frame_len,) = _SBSTRUCT_FRAME.unpack_from(raw, pos)
-            if frame_len <= 0:
-                raise RuntimeError(f"Invalid frame length {frame_len} in {rel_path}")
-            payload_start = pos + _SBSTRUCT_FRAME.size
-            payload_end = payload_start + frame_len
-            if payload_end > len(raw):
-                # Reached end of HTTP Range slice cleanly; drop incomplete trailing frame.
-                break
-            payload = raw[payload_start:payload_end]
-            row = msgpack.unpackb(payload, raw=False, strict_map_key=False)
-            if row.get("schema") != SBSTRUCT_SCHEMA:
-                raise RuntimeError(f"Bad record schema in {rel_path}: {row.get('schema')!r}")
-            fout.write(_SBSTRUCT_FRAME.pack(frame_len))
-            fout.write(payload)
-            records += 1
-            base_tokens += int(row.get("base_tokens", row.get("tokens", 0)))
-            src = str(row.get("source", "unknown"))
-            source_counts[src] = source_counts.get(src, 0) + 1
-            pos = payload_end
-            if max_records is not None and records >= max_records:
-                break
+    try:
+        with tmp_file.open("wb") as fout:
+            fout.write(SBSTRUCT_MAGIC)
+            while pos + _SBSTRUCT_FRAME.size <= len(raw):
+                (frame_len,) = _SBSTRUCT_FRAME.unpack_from(raw, pos)
+                if frame_len <= 0:
+                    raise RuntimeError(f"Invalid frame length {frame_len} in {rel_path}")
+                payload_start = pos + _SBSTRUCT_FRAME.size
+                payload_end = payload_start + frame_len
+                if payload_end > len(raw):
+                    # Reached end of HTTP Range slice cleanly; drop incomplete trailing frame.
+                    break
+                payload = raw[payload_start:payload_end]
+                row = msgpack.unpackb(payload, raw=False, strict_map_key=False)
+                if row.get("schema") != SBSTRUCT_SCHEMA:
+                    raise RuntimeError(f"Bad record schema in {rel_path}: {row.get('schema')!r}")
+                fout.write(_SBSTRUCT_FRAME.pack(frame_len))
+                fout.write(payload)
+                records += 1
+                base_tokens += int(row.get("base_tokens", row.get("tokens", 0)))
+                src = str(row.get("source", "unknown"))
+                source_counts[src] = source_counts.get(src, 0) + 1
+                pos = payload_end
+                if max_records is not None and records >= max_records:
+                    break
 
-    if records == 0:
-        raise RuntimeError(
-            f"0 complete records fit in {len(raw)} bytes from {rel_path}; increase --mb-per-shard."
-        )
+        if records == 0:
+            raise RuntimeError(
+                f"0 complete records fit in {len(raw)} bytes from {rel_path}; increase --mb-per-shard."
+            )
+        tmp_file.replace(out_file)
+    except Exception:
+        tmp_file.unlink(missing_ok=True)
+        raise
 
     written_bytes = out_file.stat().st_size
     return {

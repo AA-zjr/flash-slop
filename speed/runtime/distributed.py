@@ -61,6 +61,12 @@ def init_distributed(device: str = "cuda") -> DistContext:
     if not (0 <= rank < world_size):
         raise RuntimeError(f"Invalid distributed RANK={rank} for WORLD_SIZE={world_size}")
 
+    from .bootstrap import configure_ddp_cpu_threads
+
+    cpu_threads = configure_ddp_cpu_threads()
+    if cpu_threads is not None and cpu_threads >= 1:
+        torch.set_num_threads(int(cpu_threads))
+
     use_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
     if use_cuda:
         n_dev = torch.cuda.device_count()
@@ -92,7 +98,8 @@ def init_distributed(device: str = "cuda") -> DistContext:
     if ctx.is_main:
         print(
             f"🌐 Distributed DDP initialized | world_size={ctx.world_size} | "
-            f"backend={ctx.backend} | bucket_mb={float(os.environ.get('DDP_BUCKET_MB', '64')):.0f}MiB"
+            f"backend={ctx.backend} | bucket_mb={float(os.environ.get('DDP_BUCKET_MB', '64')):.0f}MiB | "
+            f"cpu_threads={torch.get_num_threads()}"
         )
     return ctx
 

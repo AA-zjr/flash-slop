@@ -761,6 +761,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "LR_REWARMUP_START_STEP": "-1",
         "LR_REWARMUP_STEPS": "0",
         "DDP_BUCKET_MB": "64",
+        "DDP_CPU_THREADS_PER_RANK": "auto",
         "GDN2_CUDA_RMSNORM_GATE_BWD": "auto",
         "GDN2_REQUIRE_CUDA_RMSNORM_GATE_BWD": "0",
         "GDN2_CUDA_CONV_LOWRANK_INTRA_WY": "auto",
@@ -982,7 +983,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "MUON_WEIGHT_DECAY", "MUON_AUX_WEIGHT_DECAY",
         "LEARNING_RATE", "MIN_LR", "WARMUP_STEPS",
         "LR_SCHEDULE", "LR_DECAY_FRAC", "LR_DECAY_STEPS", "LR_DECAY_SHAPE",
-        "LR_REWARMUP_START_STEP", "LR_REWARMUP_STEPS", "DDP_BUCKET_MB",
+        "LR_REWARMUP_START_STEP", "LR_REWARMUP_STEPS", "DDP_BUCKET_MB", "DDP_CPU_THREADS_PER_RANK",
         "GRAD_CLIP_NORM", "LION_BETA1", "LION_BETA2", "BNB_MIN_8BIT_SIZE",
         "MICRO_BATCH_SIZE", "GRAD_ACCUM_STEPS", "MTP_LOSS_WEIGHT", "INIT_STD", "SEED",
         "SWANLAB_ENABLED", "SWANLAB_PROJECT", "SWANLAB_EXPERIMENT_NAME",
@@ -1143,6 +1144,79 @@ def apply_production_defaults(root: Path | None = None) -> None:
         os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "1")
     else:
         os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "0")
+    configure_ddp_cpu_threads()
+
+
+def _visible_cpu_count() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, int(os.cpu_count() or 1))
+
+
+def configure_ddp_cpu_threads() -> int | None:
+    """Cap per-rank OpenMP/BLAS threads under multi-GPU DDP before torch/numpy import.
+
+    Container environments often export ``OMP_NUM_THREADS=<all_cpus>`` (e.g. 64). Under
+    multi-rank DDP (e.g. 4 ranks x 64 threads = 256 threads on 64 vCPUs), CPU grad flushes
+    and host-offloaded Muon steps suffer severe OpenMP spin-lock thrashing.
+    """
+    local_ws_raw = os.environ.get("LOCAL_WORLD_SIZE", os.environ.get("WORLD_SIZE", "1")).strip()
+    try:
+        local_ws = max(1, int(local_ws_raw or "1"))
+    except ValueError:
+        local_ws = 1
+    if local_ws <= 1:
+        return None
+
+    policy = os.environ.get("DDP_CPU_THREADS_PER_RANK", "auto").strip().lower()
+    if policy in ("0", "off", "false", "none"):
+        return None
+
+    thread_vars = (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    )
+    avail_cpus = _visible_cpu_count()
+    if policy in ("", "auto"):
+        # Reserve half of visible CPUs for DataLoader workers, NCCL proxy threads, and OS.
+        max_safe = max(1, min(16, avail_cpus // (2 * local_ws)))
+        clamped_from: int | None = None
+        eff_target = max_safe
+        for var in thread_vars:
+            raw = os.environ.get(var, "").strip()
+            try:
+                cur = int(raw) if raw else 0
+            except ValueError:
+                cur = 0
+            if cur <= 0 or cur > max_safe:
+                if cur > max_safe and (clamped_from is None or cur > clamped_from):
+                    clamped_from = cur
+                os.environ[var] = str(max_safe)
+            elif var == "OMP_NUM_THREADS":
+                eff_target = cur
+        if clamped_from is not None and os.environ.get("RANK", "0") == "0":
+            print(
+                f"⚙️ Capped multi-GPU CPU threads/rank: {clamped_from} -> {max_safe} "
+                f"(local_world_size={local_ws}, cpus={avail_cpus})"
+            )
+        return eff_target
+
+    try:
+        explicit = int(policy)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"DDP_CPU_THREADS_PER_RANK must be 'auto', '0'/'off', or a positive int, got {policy!r}"
+        ) from exc
+    if explicit < 1:
+        raise RuntimeError(
+            f"DDP_CPU_THREADS_PER_RANK must be >= 1 when numeric, got {explicit}"
+        )
+    for var in thread_vars:
+        os.environ[var] = str(explicit)
+    return explicit
 
 
 def apply_gdn2_runtime_defaults(*, is_sm120: bool, use_fp8: bool) -> None:

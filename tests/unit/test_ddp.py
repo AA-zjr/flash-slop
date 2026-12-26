@@ -623,3 +623,86 @@ def test_umolt_adaptation_whitelists_te_rmsnorm_extra_state() -> None:
     assert expected_extra.issubset(allowed_extra)
     assert "umolt_loop_output_norm.weight" in adapted
     assert "transformer.h.0.attn.kv_mem_a_layernorm.weight" in adapted
+
+
+@pytest.mark.cpu
+def test_configure_ddp_cpu_threads_caps_oversubscribed_container_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-GPU bootstrap must cap container OMP/MKL/OPENBLAS=64 to prevent 4x64 thrashing."""
+    import speed.runtime.bootstrap as boot
+
+    monkeypatch.setattr(boot, "_visible_cpu_count", lambda: 64)
+    thread_vars = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+
+    # 1) Single-GPU: untouched
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("DDP_CPU_THREADS_PER_RANK", "auto")
+    for v in thread_vars:
+        monkeypatch.setenv(v, "64")
+    assert boot.configure_ddp_cpu_threads() is None
+    assert os.environ["OMP_NUM_THREADS"] == "64"
+
+    # 2) 4-GPU on 64 vCPU with container OMP=64 -> capped to 8 (64 // (2*4))
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    assert boot.configure_ddp_cpu_threads() == 8
+    for v in thread_vars:
+        assert os.environ[v] == "8"
+
+    # 3) Smaller caller-specified OMP_NUM_THREADS=4 is preserved
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    assert boot.configure_ddp_cpu_threads() == 4
+    assert os.environ["OMP_NUM_THREADS"] == "4"
+
+    # 4) Explicit numeric override
+    monkeypatch.setenv("DDP_CPU_THREADS_PER_RANK", "6")
+    assert boot.configure_ddp_cpu_threads() == 6
+    for v in thread_vars:
+        assert os.environ[v] == "6"
+
+    # 5) Disabled override leaves env untouched
+    monkeypatch.setenv("DDP_CPU_THREADS_PER_RANK", "0")
+    monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    assert boot.configure_ddp_cpu_threads() is None
+    assert os.environ["OMP_NUM_THREADS"] == "64"
+
+    # 6) Invalid policy fails closed
+    monkeypatch.setenv("DDP_CPU_THREADS_PER_RANK", "bogus")
+    with pytest.raises(RuntimeError, match="DDP_CPU_THREADS_PER_RANK"):
+        boot.configure_ddp_cpu_threads()
+
+
+@pytest.mark.cpu
+def test_build_external_val_local_code_clm_parses_jsonl_without_json_wrapper(
+    tmp_path: Path,
+) -> None:
+    """_iter_local_dir(..., repo_format=True) must unwrap .jsonl text fields cleanly."""
+    import importlib.util
+    import json
+
+    spec = importlib.util.spec_from_file_location(
+        "build_external_val_mod",
+        Path(__file__).resolve().parents[2] / "scripts" / "data" / "build_external_val.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    sample_code = "def compute_sum(xs):\n    total = 0\n    for x in xs:\n        total += x * 2\n    return total\n" * 3
+    (code_dir / "holdout.jsonl").write_text(
+        json.dumps({"text": sample_code}) + "\n",
+        encoding="utf-8",
+    )
+
+    docs = list(mod._iter_local_dir(code_dir, source_tag="local:code", repo_format=True))
+    assert len(docs) == 1
+    text, ans, src = docs[0]
+    assert ans is None
+    assert src == "local:code:holdout.jsonl"
+    assert "<|repo_start|>" in text and "<|file_start|>" in text and "<|repo_end|>" in text
+    assert "def compute_sum(xs):" in text
+    assert '{"text":' not in text

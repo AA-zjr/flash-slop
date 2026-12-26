@@ -303,9 +303,14 @@ def _iter_local_dir(dir_path: Path, *, source_tag: str, repo_format: bool = Fals
         return
     files = sorted(p for p in dir_path.rglob("*") if p.is_file() and not p.name.startswith("."))
     if repo_format:
-        # Group by top-level directory under dir_path into repo-formatted documents
+        # Group non-JSONL files by top-level directory into repo-formatted documents,
+        # and parse .jsonl records cleanly into synthetic repo chunks (never raw JSON text).
         repos: dict[str, list[Path]] = {}
+        jsonl_files: list[Path] = []
         for p in files:
+            if p.suffix == ".jsonl":
+                jsonl_files.append(p)
+                continue
             rel = p.relative_to(dir_path)
             repo_name = rel.parts[0] if len(rel.parts) > 1 else dir_path.name
             repos.setdefault(repo_name, []).append(p)
@@ -324,6 +329,38 @@ def _iter_local_dir(dir_path: Path, *, source_tag: str, repo_format: bool = Fals
             text = "".join(chunks)
             if len(text) >= 200:
                 yield (text, None, f"{source_tag}:{repo_name}")
+        for jf in jsonl_files:
+            group_idx = 0
+            rec_chunks: list[str] = []
+            with jf.open("r", encoding="utf-8", errors="ignore") as handle:
+                for line_idx, line in enumerate(handle):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    txt = obj.get("text") or obj.get("content") or ""
+                    if not isinstance(txt, str) or len(txt.strip()) < 40:
+                        continue
+                    rec_chunks.append(f"<|file_start|>doc_{line_idx:05d}\n{txt}\n<|file_end|>\n")
+                    if len(rec_chunks) >= 20:
+                        repo_name = f"{jf.stem}_{group_idx:03d}"
+                        yield (
+                            f"<|repo_start|>{repo_name}\n" + "".join(rec_chunks) + "<|repo_end|>\n",
+                            None,
+                            f"{source_tag}:{jf.name}",
+                        )
+                        rec_chunks = []
+                        group_idx += 1
+            if rec_chunks:
+                repo_name = f"{jf.stem}_{group_idx:03d}"
+                text = f"<|repo_start|>{repo_name}\n" + "".join(rec_chunks) + "<|repo_end|>\n"
+                if len(text) >= 200:
+                    yield (text, None, f"{source_tag}:{jf.name}")
         return
 
     for f in files:
