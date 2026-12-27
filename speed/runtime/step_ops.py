@@ -387,6 +387,7 @@ def log_longtrain_optimizer_step(
     local_valid_loss_tokens: int | None = None,
     umolt_loop_losses: tuple[float, ...] | None = None,
     fp8_precision_state: dict[str, Any] | None = None,
+    fp32_grad_flush_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Verify dataset step token count and append optimizer_step JSONL metric record."""
     from speed.runtime.longtrain import append_longtrain_metric
@@ -437,6 +438,11 @@ def log_longtrain_optimizer_step(
         },
         "umolt_loop_losses": [float(v) for v in umolt_loop_losses] if umolt_loop_losses else None,
         "fp8_precision_state": fp8_precision_state,
+        "fp32_grad_flush_seconds": (
+            round(float(fp32_grad_flush_seconds), 4)
+            if fp32_grad_flush_seconds is not None
+            else None
+        ),
         "logical_chunks": step_chunks,
         "data_step": data_counts,
         "data_total": current_data_counters,

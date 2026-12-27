@@ -732,3 +732,227 @@ def test_progressive_context_presets_and_resume_compat(monkeypatch):
     monkeypatch.setenv("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "1")
     monkeypatch.setenv("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "1")
     validate_resume_config(s2_4gpu, s3_4gpu, long_train=True)
+
+
+def test_hierarchical_fp32_grad_accumulator_multi_bucket_sparse_ddp_and_reset():
+    """Verify multi-bucket split, intermittent None grads, DDP grad_denom=1, zero-flush path, and reset()."""
+    from speed.runtime.grad_accum import (
+        HierarchicalFP32GradAccumulator,
+        resolve_fp32_grad_flush_interval,
+    )
+
+    # Smart auto interval: bounds BF16 adds <= 32 per flush
+    assert resolve_fp32_grad_flush_interval("auto", grad_accum_steps=64, model_dtype_label="bf16", bwd_passes_per_microbatch=1) == 32
+    assert resolve_fp32_grad_flush_interval("auto", grad_accum_steps=32, model_dtype_label="bf16", bwd_passes_per_microbatch=1) == 0
+    assert resolve_fp32_grad_flush_interval("auto", grad_accum_steps=32, model_dtype_label="bf16", bwd_passes_per_microbatch=2) == 16
+    assert resolve_fp32_grad_flush_interval("auto", grad_accum_steps=64, model_dtype_label="bf16", bwd_passes_per_microbatch=2) == 16
+
+    class _MixedSplitModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            # Large BF16 tensor that must split across multiple buckets under tiny bucket_mb
+            self.big_bf16 = nn.Parameter(torch.zeros(600, dtype=torch.bfloat16))
+            self.tied_ref = self.big_bf16
+            self.small_bf16 = nn.Parameter(torch.zeros(75, dtype=torch.bfloat16))
+            self.sparse_bf16 = nn.Parameter(torch.zeros(50, dtype=torch.bfloat16))
+            self.f32_param = nn.Parameter(torch.zeros(40, dtype=torch.float32))
+            self.never_used = nn.Parameter(torch.zeros(30, dtype=torch.bfloat16))
+
+    torch.manual_seed(7)
+    m = _MixedSplitModel()
+    # Tiny bucket (~1024 bytes = 256 FP32 elems) forces big_bf16 to split across 3 buckets
+    acc = HierarchicalFP32GradAccumulator(m, flush_interval=4, device="cpu", bucket_mb=1024.0 / (1 << 20))
+    assert acc.enabled is True
+    st0 = acc.stats()
+    assert st0["bucket_count"] >= 3
+
+    def _run_step(n_micro: int, *, grad_denom: int, seed: int) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        ref_big = torch.zeros(600, dtype=torch.float64)
+        ref_small = torch.zeros(75, dtype=torch.float64)
+        ref_sparse = torch.zeros(50, dtype=torch.float64)
+        ref_f32 = torch.zeros(40, dtype=torch.float64)
+        sparse_touched = False
+
+        for mb in range(n_micro):
+            g_big = (torch.randn(600, generator=gen) * 0.25 + 1.0).to(torch.bfloat16)
+            g_small = (torch.randn(75, generator=gen) * 0.5).to(torch.bfloat16)
+            g_f32 = torch.randn(40, generator=gen) * 0.3
+            ref_big += g_big.double()
+            ref_small += g_small.double()
+            ref_f32 += g_f32.double()
+
+            m.big_bf16.grad = g_big.clone() if m.big_bf16.grad is None else (m.big_bf16.grad + g_big)
+            m.small_bf16.grad = g_small.clone() if m.small_bf16.grad is None else (m.small_bf16.grad + g_small)
+            m.f32_param.grad = g_f32.clone() if m.f32_param.grad is None else (m.f32_param.grad + g_f32)
+            # Intermittent None grad: only populated in middle microbatches (between flush 1 and 2)
+            if 4 <= mb < 8:
+                g_sp = (torch.randn(50, generator=gen) * 0.2 + 0.5).to(torch.bfloat16)
+                ref_sparse += g_sp.double()
+                m.sparse_bf16.grad = g_sp.clone() if m.sparse_bf16.grad is None else (m.sparse_bf16.grad + g_sp)
+                sparse_touched = True
+            elif mb == 8:
+                # Explicitly set to None after flush 2 to verify finalize still restores accumulated grad!
+                m.sparse_bf16.grad = None
+
+            acc.on_microbatch_end(is_optimizer_boundary=(mb == n_micro - 1))
+
+        assert acc.finalize_to_model_grads(grad_denom=grad_denom) is True
+        inv = 1.0 / float(grad_denom)
+        assert torch.allclose(m.big_bf16.grad.float(), (ref_big * inv).float(), rtol=2e-2, atol=2e-2)
+        assert torch.allclose(m.small_bf16.grad.float(), (ref_small * inv).float(), rtol=2e-2, atol=2e-2)
+        assert torch.allclose(m.f32_param.grad, (ref_f32 * inv).float(), rtol=1e-5, atol=1e-5)
+        if sparse_touched:
+            assert m.sparse_bf16.grad is not None
+            assert torch.allclose(m.sparse_bf16.grad.float(), (ref_sparse * inv).float(), rtol=2e-2, atol=2e-2)
+        assert m.never_used.grad is None
+        for p in m.parameters():
+            p.grad = None
+
+    # Step 1: single-GPU normalized finalize (grad_denom=12) across 3 flushes
+    _run_step(12, grad_denom=12, seed=101)
+    # Step 2: DDP un-normalized sum mode (grad_denom=1) -> must NOT leak Step 1 host buffer!
+    _run_step(12, grad_denom=1, seed=202)
+    # Step 3: aborted step with mid-step flush + reset(), followed by clean step
+    m.big_bf16.grad = torch.full((600,), 999.0, dtype=torch.bfloat16)
+    acc.flush(zero_model_grads=True)
+    acc.reset()
+    for p in m.parameters():
+        p.grad = None
+    _run_step(12, grad_denom=12, seed=303)
+    # Step 4: zero mid-step flushes (n_micro=2 < flush_interval=4) -> fast zero-PCIe path
+    _run_step(2, grad_denom=2, seed=404)
+
+    st = acc.stats()
+    assert st["fast_path_hits"] > 0
+    assert st["fallback_hits"] == 0
+    assert st["step_finalize_count"] == 4
+
+
+def test_curriculum_monotonic_guard_and_total_steps_registry(monkeypatch):
+    """Multi-stage max_steps expansion must never rewind curriculum phase P3 -> P2 on resume."""
+    import ast
+    from collections import Counter, deque
+    import array
+    import sys
+    import types
+
+    try:
+        import msgpack  # noqa: F401
+    except ModuleNotFoundError:
+        monkeypatch.setitem(sys.modules, "msgpack", types.SimpleNamespace())
+
+    from speed.data.sbstruct import (
+        DEFAULT_4PHASE_BOUNDARIES,
+        DEFAULT_4PHASE_FIM,
+        DEFAULT_4PHASE_WEIGHTS,
+        StructuredOnlinePacker,
+    )
+
+    # 1. Verify CURRICULUM_TOTAL_STEPS is in both bootstrap.py registries
+    src = (Path(__file__).resolve().parents[2] / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fixed_keys = override_keys = None
+    for node in ast.walk(tree):
+        target_name = None
+        val = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            val = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            val = node.value
+        if target_name == "fixed" and isinstance(val, ast.Dict):
+            fixed_keys = {k.value for k in val.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+        elif target_name == "caller_overrides" and isinstance(val, ast.Set):
+            override_keys = {e.value for e in val.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+    assert fixed_keys is not None and override_keys is not None
+    assert "CURRICULUM_TOTAL_STEPS" in fixed_keys
+    assert "CURRICULUM_TOTAL_STEPS" in override_keys
+
+    # 2. Simulate Stage 1 end (step=300/300 -> P3) resumed into Stage 2 (max_steps=420, raw 300/420 -> P2!)
+    def _make_stub_packer(max_steps: int) -> StructuredOnlinePacker:
+        p = object.__new__(StructuredOnlinePacker)
+        p.data_root = "/fake/data"
+        p.index = SimpleNamespace(manifest_sha256="deadbeef")
+        p.block_size = 4032
+        p.logical_continuation = False
+        p.logical_chunks = 1
+        p.rank = 0
+        p.world_size = 4
+        p.train_step = 0
+        p.data_seed = 1234
+        p.documents_consumed = 0
+        p.curriculum_max_steps = max_steps
+        p._curriculum_phase_floor = 0
+        p.curriculum_boundary_fracs = DEFAULT_4PHASE_BOUNDARIES
+        p.curriculum_phase_weights = DEFAULT_4PHASE_WEIGHTS
+        p.curriculum_fim_ratios = DEFAULT_4PHASE_FIM
+        p.curriculum_source_sampling = "weighted"
+        p._committed_group_cursors = [10, 20, 30]
+        p._committed_sched_phase = 0
+        p._committed_sched_phase_tokens = [1.0, 2.0, 3.0]
+        p.tokens = array.array("q")
+        p.labels = array.array("q")
+        p.tasks = array.array("q")
+        p.fim_docs = p.normal_docs = p.short_docs = 0
+        p.fim_by_source = [0, 0, 0]
+        p.normal_by_source = [0, 0, 0]
+        p.source_tokens_total = [0, 0, 0]
+        p.valid_tokens_total = p.total_label_tokens = p.fim_valid_tokens_total = p.normal_valid_tokens_total = 0
+        p.mode_docs = Counter()
+        p._logical_batch_queue = deque()
+        p._reset_prefetch = lambda: None
+        return p
+
+    s1 = _make_stub_packer(max_steps=300)
+    s1.set_train_step(300)
+    s1._committed_sched_phase = s1._curriculum_phase()
+    assert s1._curriculum_phase() == 3
+    saved = s1.state_dict()
+    assert saved["curriculum_phase_high_water"] == 3
+
+    # Resume with new checkpoint format into max_steps=420 (raw phase would be P2!)
+    s2 = _make_stub_packer(max_steps=420)
+    s2.load_state_dict(saved)
+    assert s2._raw_curriculum_phase() == 2
+    assert s2._curriculum_phase() == 3
+    s2.set_train_step(301)
+    assert s2._curriculum_phase() == 3
+
+    # Resume with LEGACY checkpoint (omitting curriculum_phase_high_water, only committed_sched_phase=3)
+    legacy_saved = dict(saved)
+    legacy_saved.pop("curriculum_phase_high_water")
+    s2_legacy = _make_stub_packer(max_steps=420)
+    s2_legacy.load_state_dict(legacy_saved)
+    assert s2_legacy._curriculum_phase() == 3
+
+
+def test_bench_e2e_matches_train_production_defaults(monkeypatch):
+    """Ensure bench.py/e2e.py aligns with train.py FP32 grad flush and SM120 FP8 defaults."""
+    import os
+    from speed.runtime.bootstrap import apply_gdn2_runtime_defaults
+
+    saved = dict(os.environ)
+    try:
+        for k in (
+            "SM120_FP8_GEMM", "SM120_FP8_GEMM_MODE", "TE_FP8_FORMAT", "TE_FP8_MARGIN",
+            "SM120_FP8_MLP_EPILOGUE", "MLA_SM120_FP8_ATTN", "MLA_SM120_FP8_ACCUM",
+            "FP32_GRAD_FLUSH_INTERVAL",
+        ):
+            os.environ.pop(k, None)
+        apply_gdn2_runtime_defaults(is_sm120=True, use_fp8=True)
+        assert os.environ["MLA_SM120_FP8_ACCUM"] == "f32"
+        assert os.environ["TE_FP8_FORMAT"] == "e4m3"
+        assert os.environ["TE_FP8_MARGIN"] == "5"
+        assert os.environ["SM120_FP8_MLP_EPILOGUE"] == "1"
+        assert os.environ["FP32_GRAD_FLUSH_INTERVAL"] == "auto"
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+    e2e_src = (Path(__file__).resolve().parents[2] / "scripts" / "bench" / "e2e.py").read_text(encoding="utf-8")
+    assert "HierarchicalFP32GradAccumulator" in e2e_src
+    assert "fp32_grad_accum.on_microbatch_end" in e2e_src
+    assert "fp32_grad_accum.finalize_to_model_grads" in e2e_src
+    assert '"fp32_grad_flush"' in e2e_src

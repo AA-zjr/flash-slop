@@ -414,6 +414,7 @@ class StructuredOnlinePacker:
             self.data_seed = int(data_seed)
             self.train_step = int(start_step)
             self.curriculum_max_steps = max(1, int(curriculum_max_steps))
+            self._curriculum_phase_floor = 0
             self.curriculum_boundary_fracs = tuple(float(x) for x in curriculum_boundary_fracs)
             prev_b = 0.0
             for b in self.curriculum_boundary_fracs:
@@ -531,16 +532,23 @@ class StructuredOnlinePacker:
     def current_train_step(self) -> int:
         return int(self.train_step)
 
-    def _curriculum_phase(self) -> int:
+    def _raw_curriculum_phase(self) -> int:
         for p, frac in enumerate(self.curriculum_boundary_fracs):
             if self.train_step < int(self.curriculum_max_steps * frac):
                 return p
         return len(self.curriculum_boundary_fracs)
 
+    def _curriculum_phase(self) -> int:
+        raw = self._raw_curriculum_phase()
+        max_phase = len(self.curriculum_boundary_fracs)
+        floor = min(max_phase, max(0, int(getattr(self, "_curriculum_phase_floor", 0))))
+        return max(raw, floor)
+
     def set_train_step(self, step: int) -> None:
         old = self._curriculum_phase()
         self.train_step = int(step)
         new = self._curriculum_phase()
+        self._curriculum_phase_floor = max(int(getattr(self, "_curriculum_phase_floor", 0)), new)
         if new != old:
             self._reset_prefetch()
 
@@ -809,6 +817,7 @@ class StructuredOnlinePacker:
             "data_seed": self.data_seed,
             "documents_consumed": self.documents_consumed,
             "curriculum_source_sampling": self.curriculum_source_sampling,
+            "curriculum_phase_high_water": int(self._curriculum_phase()),
             "committed_group_cursors": list(self._committed_group_cursors),
             "committed_sched_phase": int(self._committed_sched_phase),
             "committed_sched_phase_tokens": [float(x) for x in self._committed_sched_phase_tokens],
@@ -879,6 +888,20 @@ class StructuredOnlinePacker:
 
         self.train_step = int(state["train_step"])
         self.documents_consumed = int(state["documents_consumed"])
+        max_phase = len(self.curriculum_boundary_fracs)
+        saved_floor = max(
+            int(state.get("curriculum_phase_high_water", 0)),
+            int(state.get("committed_sched_phase", 0)),
+        )
+        saved_floor = min(max_phase, max(0, saved_floor))
+        raw_phase = self._raw_curriculum_phase()
+        self._curriculum_phase_floor = max(saved_floor, raw_phase)
+        if raw_phase < saved_floor and self.rank == 0:
+            print(
+                f"🔒 SBSTRUCT1 monotonic curriculum guard: preserved phase P{saved_floor} "
+                f"(prevented rewind to P{raw_phase} at step={self.train_step}/"
+                f"curriculum_max_steps={self.curriculum_max_steps})."
+            )
         if self.curriculum_source_sampling == "weighted":
             cursors = state.get("committed_group_cursors")
             phase_toks = state.get("committed_sched_phase_tokens")

@@ -277,7 +277,7 @@ TRAIN_PRESETS: dict[str, dict[str, str]] = {
         "LR_DECAY_FRAC": "0.15",
         "LR_DECAY_SHAPE": "cosine",
         "GRAD_CLIP_NORM": "1.0",
-        "FP32_GRAD_FLUSH_INTERVAL": "16",
+        "FP32_GRAD_FLUSH_INTERVAL": "auto",
         "LONG_TRAIN_ALLOW_CONTEXT_EXTENSION": "1",
     },
     "250b_4m_s1_4k": {
@@ -321,7 +321,7 @@ TRAIN_PRESETS: dict[str, dict[str, str]] = {
         "LR_DECAY_FRAC": "0.15",
         "LR_DECAY_SHAPE": "cosine",
         "GRAD_CLIP_NORM": "1.0",
-        "FP32_GRAD_FLUSH_INTERVAL": "16",
+        "FP32_GRAD_FLUSH_INTERVAL": "auto",
         "LONG_TRAIN_ALLOW_CONTEXT_EXTENSION": "1",
     },
     # 1.96B (32L, d=2048, H=32) Stage-1 linear preset (4K + loop=1, 32 eff layers);
@@ -351,7 +351,7 @@ TRAIN_PRESETS: dict[str, dict[str, str]] = {
         "LR_DECAY_SHAPE": "cosine",
         "SM120_FP8_RECOVERY_ANNEAL_FRAC": "0.0",
         "GRAD_CLIP_NORM": "1.0",
-        "FP32_GRAD_FLUSH_INTERVAL": "16",
+        "FP32_GRAD_FLUSH_INTERVAL": "auto",
     },
     # U-MoLT-CT1 (arXiv:2611.34923) presets:
     # Half-Encoder (12 GDN-2 + 4 MoLA MLA) + Half-Decoder (12 GDN-2 self + 4 MLA re-proj Cross-Attn),
@@ -421,7 +421,7 @@ TRAIN_PRESETS: dict[str, dict[str, str]] = {
         "LR_REWARMUP_START_STEP": "33000",
         "LR_REWARMUP_STEPS": "300",
         "GRAD_CLIP_NORM": "1.0",
-        "FP32_GRAD_FLUSH_INTERVAL": "16",
+        "FP32_GRAD_FLUSH_INTERVAL": "auto",
         "LONG_TRAIN_ALLOW_UMOLT_ADAPTATION": "1",
     },
     "2b_s3_64k_umolt": {
@@ -456,7 +456,7 @@ TRAIN_PRESETS: dict[str, dict[str, str]] = {
         "LR_DECAY_FRAC": "0.08",
         "LR_DECAY_SHAPE": "cosine",
         "GRAD_CLIP_NORM": "1.0",
-        "FP32_GRAD_FLUSH_INTERVAL": "16",
+        "FP32_GRAD_FLUSH_INTERVAL": "auto",
         "LONG_TRAIN_ALLOW_CONTEXT_EXTENSION": "1",
         "LONG_TRAIN_ALLOW_UMOLT_ADAPTATION": "1",
     },
@@ -935,6 +935,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "EVAL_MAX_GROUPS": "0",
         "SAVE_BEST_CHECKPOINT": "1",
         "BEST_CHECKPOINT_PATH": "",
+        "CURRICULUM_TOTAL_STEPS": "0",
         "CURRICULUM_SOURCE_SAMPLING": "weighted",
         "CURRICULUM_BOUNDARY_FRACS": "0.33,0.66,0.85",
         "CURRICULUM_PHASE0_WEIGHTS": "15,75,10",
@@ -994,6 +995,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "TRAIN_PRESET", "FP32_GRAD_FLUSH_INTERVAL",
         "EXTERNAL_VAL_DIR", "EVAL_INTERVAL", "EVAL_MAX_GROUPS",
         "SAVE_BEST_CHECKPOINT", "BEST_CHECKPOINT_PATH",
+        "CURRICULUM_TOTAL_STEPS",
         "CURRICULUM_SOURCE_SAMPLING", "CURRICULUM_BOUNDARY_FRACS",
         "CURRICULUM_PHASE0_WEIGHTS", "CURRICULUM_PHASE1_WEIGHTS",
         "CURRICULUM_PHASE2_WEIGHTS", "CURRICULUM_PHASE3_WEIGHTS",
@@ -1236,6 +1238,7 @@ def apply_gdn2_runtime_defaults(*, is_sm120: bool, use_fp8: bool) -> None:
         "ACT_OFFLOAD_MIN_MIB": "8",
         "ACT_OFFLOAD_MAX_GIB": "auto",
         "ACT_OFFLOAD_REQUIRE": "0",
+        "FP32_GRAD_FLUSH_INTERVAL": "auto",
     }
     for k, v in base_defaults.items():
         os.environ.setdefault(k, v)
@@ -1248,6 +1251,7 @@ def apply_gdn2_runtime_defaults(*, is_sm120: bool, use_fp8: bool) -> None:
                 ("TE_FP8_MARGIN", "5"),
                 ("SM120_FP8_MLP_EPILOGUE", "1"),
                 ("MLA_SM120_FP8_ATTN", "all"),
+                ("MLA_SM120_FP8_ACCUM", "f32"),
                 ("SM120_FP8_CE_FWD", "1"),
                 ("SM120_FP8_CE_FWD_MODE", "f32_ctrl"),
             ):

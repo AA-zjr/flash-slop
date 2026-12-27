@@ -1263,6 +1263,10 @@ def run_e2e_anatomy(
         from speed.model.gpt import GPT
         from speed.optim.composite import split_muon_aux_params
         from speed.optimize import install_model_optimizations
+        from speed.runtime.grad_accum import (
+            HierarchicalFP32GradAccumulator,
+            resolve_fp32_grad_flush_interval,
+        )
         from speed.runtime.step_ops import StepBoundaryGC, clip_and_scale_gradients
 
         reset_loss_backend_state()
@@ -1352,7 +1356,8 @@ def run_e2e_anatomy(
             "sm120_fp8_split_k": os.environ.get("SM120_FP8_SPLIT_K", "1"),
             "sm120_fp8_mlp_epilogue": os.environ.get("SM120_FP8_MLP_EPILOGUE", "0"),
             "mla_sm120_fp8_attn": os.environ.get("MLA_SM120_FP8_ATTN", "0"),
-            "mla_sm120_fp8_accum": os.environ.get("MLA_SM120_FP8_ACCUM", "f16_safe"),
+            "mla_sm120_fp8_accum": os.environ.get("MLA_SM120_FP8_ACCUM", "f32"),
+            "sm120_fp8_precision_recovery": os.environ.get("SM120_FP8_PRECISION_RECOVERY", "auto"),
             "step_boundary_gc": os.environ.get("STEP_BOUNDARY_GC", "1"),
             "step_boundary_gc_interval": os.environ.get("STEP_BOUNDARY_GC_INTERVAL", "50"),
             "hisa_top_k": cfg.hisa_token_top_k,
@@ -1558,7 +1563,7 @@ def run_e2e_anatomy(
         )
         _eff_sm120_gemm_mode = os.environ.get("SM120_FP8_GEMM_MODE", "p8_k256").strip().lower()
         _eff_mla_sm120_scope = "0"
-        _eff_mla_sm120_accum = "f16_safe"
+        _eff_mla_sm120_accum = "f32"
         if cfg.fp8_enabled and _is_sm120:
             try:
                 from speed.mla.sm120_fp8_attn import parse_mla_sm120_fp8_attn_env
@@ -1675,6 +1680,27 @@ def run_e2e_anatomy(
             umolt_detach_loop_feedback=bool(getattr(cfg, "umolt_detach_loop_feedback", True)),
         )
         res["flops_model"] = flops_info
+
+        # Match train.py hierarchical FP32 gradient accumulator contract so E2E timing reflects production
+        _total_micros_per_step = grad_accum * max(1, int(cfg.logical_context_chunks))
+        _bwd_passes_per_micro = (
+            int(getattr(cfg, "umolt_num_loops", 2))
+            if bool(cfg.umolt_enabled)
+            else max(1, int(cfg.loop_steps))
+        )
+        _dtype_label = "bf16" if dtype == torch_mod.bfloat16 else "fp32"
+        _fp32_flush_interval = resolve_fp32_grad_flush_interval(
+            os.environ.get("FP32_GRAD_FLUSH_INTERVAL", "auto"),
+            grad_accum_steps=_total_micros_per_step,
+            model_dtype_label=_dtype_label,
+            bwd_passes_per_microbatch=_bwd_passes_per_micro,
+        )
+        fp32_grad_accum = HierarchicalFP32GradAccumulator(
+            model,
+            flush_interval=_fp32_flush_interval,
+            device=device_str,
+        )
+        res["config"]["fp32_grad_flush_interval"] = int(fp32_grad_accum.flush_interval)
 
         # Single-step executor (parameterized with optional event recorder)
         def _run_one_step(ev_log: dict[str, list[tuple[Any, Any]]] | None, state_flags: dict[str, Any] | None):
@@ -1976,8 +2002,19 @@ def run_e2e_anatomy(
                         ce_ev.record()
                         chunk_events.append((cs_ev, ce_ev))
 
+                    if fp32_grad_accum.enabled:
+                        _micro_idx = _ga_idx * cfg.logical_context_chunks + c_idx
+                        _is_opt_b = (_micro_idx + 1) >= _total_micros_per_step
+                        t_fl = _mark("fp32_grad_flush")
+                        fp32_grad_accum.on_microbatch_end(is_optimizer_boundary=_is_opt_b)
+                        _end(t_fl)
+
             logical_state = None
             if dist_ctx.enabled:
+                if fp32_grad_accum.enabled:
+                    t_fl = _mark("fp32_grad_flush")
+                    fp32_grad_accum.finalize_to_model_grads(grad_denom=1)
+                    _end(t_fl)
                 t_ddp = _mark("ddp_allreduce")
                 allreduce_model_grads(model, dist_ctx, bucket_mb=ddp_bucket_mb)
                 synced_scalars = allreduce_step_scalars(
@@ -1993,13 +2030,20 @@ def run_e2e_anatomy(
                 )
                 step_grad_denom = max(1, int(synced_scalars["valid_tokens"]))
                 _end(t_ddp)
+                _pre_scaled_fp32 = False
             else:
                 step_grad_denom = max(1, total_valid)
+                if fp32_grad_accum.enabled:
+                    t_fl = _mark("fp32_grad_flush")
+                    _pre_scaled_fp32 = fp32_grad_accum.finalize_to_model_grads(grad_denom=step_grad_denom)
+                    _end(t_fl)
+                else:
+                    _pre_scaled_fp32 = False
 
             t_clip = _mark("grad_clip_scale")
             clip_and_scale_gradients(
                 model,
-                grad_denom=step_grad_denom,
+                grad_denom=(1 if _pre_scaled_fp32 else step_grad_denom),
                 device=device_str,
                 will_log_this_step=False,
             )
@@ -2258,6 +2302,7 @@ def run_e2e_anatomy(
 
         ddp_stats_timed = get_ddp_stats()
         res["runtime_counters"]["step_boundary_gc"] = step_gc.get_stats()
+        res["runtime_counters"]["fp32_grad_accum"] = fp32_grad_accum.stats()
         meminfo_mib = _read_proc_meminfo_mib()
 
         host_health: dict[str, Any] = {
@@ -2591,6 +2636,7 @@ def run_e2e_anatomy(
                     f"({res['step_timing'].get('cluster_real_tok_per_s')} real tok/s) | "
                     f"AllReduce={res['distributed'].get('allreduce_ms_median')} ms "
                     f"({res['distributed'].get('allreduce_pct_of_step')}%, busbw={res['distributed'].get('busbw_gbs')} GB/s) | "
+                    f"FP32Flush={phases_ms.get('fp32_grad_flush', 0.0)} ms | "
                     f"Opt={phases_ms.get('optimizer_step', 0.0)} ms",
                     flush=True,
                 )

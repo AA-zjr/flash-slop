@@ -147,6 +147,7 @@ class TrainOptions:
     lr_rewarmup_start_step: int = -1
     lr_rewarmup_steps: int = 0
     ddp_bucket_mb: float = 64.0
+    curriculum_total_steps: int = 0
 
 
 def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
@@ -355,6 +356,10 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         )
     gradient_accumulation_steps = global_gradient_accumulation_steps // world_size
     max_steps = int(os.environ.get("MAX_STEPS", "50"))
+    raw_curr_total = int(os.environ.get("CURRICULUM_TOTAL_STEPS", "0"))
+    if raw_curr_total < 0:
+        raise RuntimeError(f"CURRICULUM_TOTAL_STEPS must be >= 0, got {raw_curr_total!r}")
+    curriculum_total_steps = raw_curr_total if raw_curr_total > 0 else max_steps
     warmup_steps = int(os.environ.get("WARMUP_STEPS", "10"))
     lr_rewarmup_start_step = int(os.environ.get("LR_REWARMUP_START_STEP", "-1"))
     lr_rewarmup_steps = int(os.environ.get("LR_REWARMUP_STEPS", "0"))
@@ -673,10 +678,16 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         best_checkpoint_path = f"{ckpt_base}_best{ckpt_ext or '.pt'}"
     from speed.runtime.grad_accum import resolve_fp32_grad_flush_interval
 
+    bwd_passes_per_microbatch = (
+        int(getattr(config, "umolt_num_loops", 2))
+        if bool(getattr(config, "umolt_enabled", False))
+        else max(1, int(getattr(config, "loop_steps", 1)))
+    )
     fp32_grad_flush_interval = resolve_fp32_grad_flush_interval(
         os.environ.get("FP32_GRAD_FLUSH_INTERVAL", "auto"),
         grad_accum_steps=gradient_accumulation_steps,
         model_dtype_label=model_dtype_label,
+        bwd_passes_per_microbatch=bwd_passes_per_microbatch,
     )
     tokens_per_step = micro_batch_size * global_gradient_accumulation_steps * int(
         getattr(config, "training_real_context_size", config.block_size)
@@ -786,6 +797,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         lr_rewarmup_start_step=lr_rewarmup_start_step,
         lr_rewarmup_steps=lr_rewarmup_steps,
         ddp_bucket_mb=ddp_bucket_mb,
+        curriculum_total_steps=curriculum_total_steps,
     )
 
 
@@ -802,6 +814,11 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
         if opts.lr_rewarmup_steps > 0 and opts.lr_rewarmup_start_step >= 0
         else ""
     )
+    curr_s = (
+        f", CurrSteps={opts.curriculum_total_steps}"
+        if opts.curriculum_total_steps > 0 and opts.curriculum_total_steps != opts.max_steps
+        else ""
+    )
     print(
         f"🔧 Config: MicroBatch={opts.micro_batch_size}, "
         f"GradAccum={opts.gradient_accumulation_steps}{ddp_s}, "
@@ -813,7 +830,7 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
             if opts.lr_schedule == "wsd"
             else ""
         )
-        + f", Warmup={opts.warmup_steps}{rw_s}, GradClip={opts.grad_clip_norm}"
+        + f", Warmup={opts.warmup_steps}{rw_s}{curr_s}, GradClip={opts.grad_clip_norm}"
     )
     print(
         "🧠 Logical context: "

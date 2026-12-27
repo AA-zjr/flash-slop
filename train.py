@@ -45,6 +45,7 @@ def _apply_cli_overrides() -> None:
     parser.add_argument("--block-size", type=int, default=None, help="Physical chunk model positions (sets BLOCK_SIZE, e.g. 4096 or 16384)")
     parser.add_argument("--logical-ctx", type=int, default=None, help="Total logical context model positions (sets LOGICAL_CONTEXT_SIZE, e.g. 4096 or 65536)")
     parser.add_argument("--steps", type=int, default=None, help="Optimizer steps (sets MAX_STEPS / LONG_TRAIN_TOTAL_STEPS)")
+    parser.add_argument("--curriculum-total-steps", type=int, default=None, help="Anchor total steps for curriculum phase fractions across multi-stage runs (sets CURRICULUM_TOTAL_STEPS)")
     parser.add_argument("--micro-batch", type=int, default=None, help="Micro-batch size per forward pass (sets MICRO_BATCH_SIZE)")
     parser.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation micro-steps (multiple of 4 for 64K logical ctx)")
     parser.add_argument("--workers", type=int, default=None, help="DataLoader online-FIM worker processes (sets DATALOADER_NUM_WORKERS)")
@@ -91,6 +92,8 @@ def _apply_cli_overrides() -> None:
     is_lt = _os.environ.get("LONG_TRAIN", "0") == "1"
     if args.steps is not None:
         _os.environ["LONG_TRAIN_TOTAL_STEPS" if is_lt else "MAX_STEPS"] = str(args.steps)
+    if args.curriculum_total_steps is not None:
+        _os.environ["CURRICULUM_TOTAL_STEPS"] = str(args.curriculum_total_steps)
     if args.micro_batch is not None:
         _os.environ["MICRO_BATCH_SIZE"] = str(args.micro_batch)
     if args.grad_accum is not None:
@@ -350,7 +353,7 @@ def main():
         fim_loss_mode=config.fim_loss_mode,
         fim_score_eos=config.fim_score_eos,
         fim_debug_samples=config.fim_debug_samples,
-        curriculum_max_steps=opts.max_steps,
+        curriculum_max_steps=opts.curriculum_total_steps,
         curriculum_boundary_fracs=data_spec.curriculum_boundary_fracs,
         curriculum_phase_weights=data_spec.curriculum_phase_weights,
         curriculum_fim_ratios=data_spec.curriculum_fim_ratios,
@@ -439,9 +442,12 @@ def main():
         device=opts.device,
     )
     if fp32_grad_accum.enabled and dist_ctx.is_main:
+        _ga_st = fp32_grad_accum.stats()
         print(
             f"🧮 Hierarchical FP32 grad flush enabled | interval={fp32_grad_accum.flush_interval} "
-            f"| host_ram={fp32_grad_accum.host_bytes / 1024**3:.2f}GiB | extra_gpu_vram=0.00GiB"
+            f"| buckets={_ga_st['bucket_count']}x{_ga_st['bucket_mb']:.0f}MiB "
+            f"| pinned_host={_ga_st['pinned_host']} "
+            f"| host_ram={fp32_grad_accum.host_bytes / 1024**3:.2f}GiB | extra_peak_gpu_vram=0.00GiB"
         )
     timing = StepTimingTracker(enabled=(os.environ.get("STEP_TIMING", "0") == "1"), device=opts.device)
     profiler = StepProfiler(opts.gradient_accumulation_steps)
@@ -1031,6 +1037,7 @@ def main():
                             f"and promoted -> {fp8_precision_ctrl.summary_str()} | {diag}"
                         )
                     optimizer.zero_grad(set_to_none=True)
+                    fp32_grad_accum.reset()
                     train_loss_accum = main_loss_accum = mtp_loss_accum = mtp_valid_tokens_accum = None
                     valid_loss_tokens_accum = fim_valid_tokens_accum = normal_valid_tokens_accum = 0
                     if long_train:
@@ -1248,6 +1255,11 @@ def main():
                         local_valid_loss_tokens=local_valid_loss_tokens,
                         umolt_loop_losses=step_umolt_loop_losses,
                         fp8_precision_state=fp8_precision_ctrl.swanlab_metrics(),
+                        fp32_grad_flush_seconds=(
+                            fp32_grad_accum.last_step_flush_seconds + fp32_grad_accum.last_step_finalize_seconds
+                            if fp32_grad_accum.enabled
+                            else 0.0
+                        ),
                     )
 
                 if tracker is not None:

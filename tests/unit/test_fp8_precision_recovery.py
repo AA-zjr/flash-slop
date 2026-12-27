@@ -1024,3 +1024,153 @@ def test_ddp_underflow_allreduce_and_stage_resume_anneal_unlock(monkeypatch) -> 
     finally:
         reset_sm120_fp8_runtime_precision()
         reset_fp8_precision_recovery_stats()
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_te_rolled_zero_row0_amax_history_no_false_spike_and_real_spike_caught_cpu(monkeypatch):
+    """TE DelayedScaling rolls amax_history[0] to 0.0 on fp8_autocast exit; must not report 1e12 spike."""
+    monkeypatch.setenv("SM120_FP8_GEMM", "all")
+    monkeypatch.setenv("SM120_FP8_GEMM_MODE", "p8_k256")
+    monkeypatch.setenv("SM120_FP8_PRECISION_RECOVERY", "1")
+    monkeypatch.setenv("SM120_FP8_RECOVERY_UNDERFLOW_THRESH", "0.35")
+    monkeypatch.setenv("SM120_FP8_RECOVERY_CHECK_INTERVAL", "1")
+    monkeypatch.setenv("SM120_FP8_RECOVERY_ANNEAL_FRAC", "0.0")
+
+    margin_box = [5]
+
+    def _set_m(m: int) -> int:
+        prev = margin_box[0]
+        margin_box[0] = int(m)
+        return prev
+
+    model = _DummyModel(n_layers=8)
+    for mod in model.layers:
+        # Healthy grads with 25% near-zero (< 0.35 thresh, but > 0.45*0.35 = 0.1575!).
+        # Under the old row-0 bug (ar=1e12), EVERY layer tripped the 0.1575 threshold -> false L3!
+        g = torch.ones_like(mod.weight)
+        g[:8, :] = 0.0  # exactly 8/32 = 25% zeros
+        mod.weight.grad = g
+        # Real TE 2.10 post-exit layout: row 0 rolled to 0.0, rows 1..15 hold healthy history (~1.0..1.2)
+        ah = torch.zeros((16, 1), dtype=torch.float32)
+        ah[1:, 0] = 1.0
+        ah[3, 0] = 1.2
+        mod._fp8_bwd_amax_history = ah
+
+    ctrl = DynamicFP8PrecisionController(
+        model,
+        set_margin_fn=_set_m,
+        get_margin_fn=lambda: margin_box[0],
+        invalidate_weight_cache_fn=lambda _: None,
+    )
+    # 1. Healthy TE rolled history -> true ratio 1.2 (NOT 1e12), no false promotion!
+    rep = ctrl.sample_grad_underflow_metrics(step=0, force=True)
+    assert rep is not None
+    assert rep["max_amax_spike_ratio"] == pytest.approx(1.2, rel=1e-4)
+    for s in range(1, 5):
+        r = ctrl.sample_grad_underflow_metrics(step=s, force=True)
+        ev = ctrl.on_step_end(step=s, max_steps=100, train_loss=3.0, grad_norm=1.0, underflow_report=r)
+        assert ev["level"] == PrecisionLevel.L0_FAST_P8
+
+    # 2. Single populated row (step 1 warmup) -> ratio == 1.0 (no false spike)
+    for mod in model.layers:
+        ah1 = torch.zeros((16, 1), dtype=torch.float32)
+        ah1[1, 0] = 0.5
+        mod._fp8_bwd_amax_history = ah1
+    rep_single = ctrl.sample_grad_underflow_metrics(step=5, force=True)
+    assert rep_single is not None
+    assert rep_single["max_amax_spike_ratio"] == pytest.approx(1.0, rel=1e-4)
+
+    # 3. Genuine 100x spike in populated history (row 0 still 0.0!) -> MUST still trigger!
+    for mod in model.layers:
+        ah_spike = torch.zeros((16, 1), dtype=torch.float32)
+        ah_spike[1:, 0] = 0.1
+        ah_spike[4, 0] = 10.0
+        mod._fp8_bwd_amax_history = ah_spike
+    rep_spike = ctrl.sample_grad_underflow_metrics(step=6, force=True)
+    assert rep_spike is not None
+    assert rep_spike["max_amax_spike_ratio"] == pytest.approx(100.0, rel=1e-4)
+    ctrl.on_step_end(step=6, max_steps=100, train_loss=3.0, grad_norm=1.0, underflow_report=rep_spike)
+    ev2 = ctrl.on_step_end(step=7, max_steps=100, train_loss=3.0, grad_norm=1.0, underflow_report=rep_spike)
+    assert ev2["level"] > PrecisionLevel.L0_FAST_P8
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_repeated_underflow_bounce_exponential_backoff_and_state_dict_cpu(monkeypatch):
+    """Rapid L3 -> L2 -> systemic_underflow -> L3 bounce must back off cooldown exponentially."""
+    monkeypatch.setenv("SM120_FP8_GEMM", "all")
+    monkeypatch.setenv("SM120_FP8_GEMM_MODE", "p8_k256")
+    monkeypatch.setenv("SM120_FP8_PRECISION_RECOVERY", "1")
+    monkeypatch.setenv("SM120_FP8_RECOVERY_COOLDOWN_STEPS", "4")
+    monkeypatch.setenv("SM120_FP8_RECOVERY_MARGIN_SETTLE_STEPS", "1")
+    monkeypatch.setenv("SM120_FP8_RECOVERY_CHECK_INTERVAL", "2")
+    monkeypatch.setenv("SM120_FP8_RECOVERY_ANNEAL_FRAC", "0.0")
+
+    margin_box = [5]
+
+    def _set_m(m: int) -> int:
+        prev = margin_box[0]
+        margin_box[0] = int(m)
+        return prev
+
+    model = _DummyModel(n_layers=8)
+    ctrl = DynamicFP8PrecisionController(
+        model,
+        set_margin_fn=_set_m,
+        get_margin_fn=lambda: margin_box[0],
+        invalidate_weight_cache_fn=lambda _: None,
+    )
+    # Force into L3
+    ctrl._promote(PrecisionLevel.L3_FULL_F32_M0, step=1, reason="init_l3")
+    assert ctrl._effective_cooldown_steps() == 4
+
+    # Run 4 healthy steps -> begin settling; 1 more step -> demoted to L2
+    step = 2
+    for _ in range(5):
+        ctrl.on_step_end(step=step, max_steps=500, train_loss=3.0, grad_norm=1.0)
+        step += 1
+    assert ctrl.level == PrecisionLevel.L2_BWD_F32
+
+    # Immediate systemic_underflow bounce back to L3 -> cooldown doubles 4 -> 8!
+    bad_uf = {
+        "step": step,
+        "modules_scanned": 8,
+        "max_near_zero_frac": 0.6,
+        "max_amax_spike_ratio": 1.0,
+        "per_module": {f"layers.{i}": {"near_zero_frac": 0.6, "amax_spike_ratio": 1.0} for i in range(8)},
+    }
+    ctrl.on_step_end(step=step, max_steps=500, train_loss=3.0, grad_norm=1.0, underflow_report=bad_uf)
+    step += 1
+    ev = ctrl.on_step_end(step=step, max_steps=500, train_loss=3.0, grad_norm=1.0, underflow_report=bad_uf)
+    step += 1
+    assert ev["level"] == PrecisionLevel.L3_FULL_F32_M0
+    assert ctrl._effective_cooldown_steps() == 8
+
+    # Checkpoint round-trip preserves backoff multiplier
+    sd = ctrl.state_dict()
+    assert sd["demote_backoff_mult"] == 2
+    ctrl2 = DynamicFP8PrecisionController(
+        model,
+        set_margin_fn=_set_m,
+        get_margin_fn=lambda: margin_box[0],
+        invalidate_weight_cache_fn=lambda _: None,
+    )
+    ctrl2.load_state_dict(sd)
+    assert ctrl2._effective_cooldown_steps() == 8
+
+    # After 4 healthy steps (< 8), must NOT start settling yet; after 8 healthy steps, settles & demotes!
+    for _ in range(4):
+        ctrl2.on_step_end(step=step, max_steps=500, train_loss=3.0, grad_norm=1.0)
+        step += 1
+    assert ctrl2.is_margin_settling is False
+    for _ in range(5):  # 4 more to hit 8 + 1 settle step
+        ctrl2.on_step_end(step=step, max_steps=500, train_loss=3.0, grad_norm=1.0)
+        step += 1
+    assert ctrl2.level == PrecisionLevel.L2_BWD_F32
+
+    # Survive full 8 healthy steps at L2 -> backoff resets back to 1x (cooldown=4)!
+    for _ in range(8):
+        ctrl2.on_step_end(step=step, max_steps=500, train_loss=3.0, grad_norm=1.0)
+        step += 1
+    assert ctrl2._effective_cooldown_steps() == 4

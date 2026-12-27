@@ -320,6 +320,8 @@ class DynamicFP8PrecisionController:
         self.healthy_streak: int = 0
         self.consecutive_nonfinite: int = 0
         self.anneal_locked: bool = False
+        self._demote_backoff_mult: int = 1
+        self._steps_since_demote: int = -1
 
         self.ema_grad_norm: float | None = None
         self.ema_loss: float | None = None
@@ -531,11 +533,21 @@ class DynamicFP8PrecisionController:
 
             ah = _extract_module_bwd_amax_history(tm.module)
             if ah is not None and ah.device == dev and ah.shape[0] >= 2:
-                # ah shape: [history_len, num_bwd_tensors]; row 0 is most recent.
-                ah_f = ah.detach().float()
-                amax_max = ah_f.amax()
-                amax_recent = ah_f[0].amax().clamp_min(1e-12)
-                ratio = torch.where(amax_max > 1e-12, amax_max / amax_recent, amax_max.new_ones(()))
+                # TE DelayedScaling rolls amax_history at fp8_autocast exit, leaving row 0 at 0.0
+                # for the next iteration while populated history resides in rows 1..H-1. Pick the
+                # most recent populated row (> 1e-12) without per-module host syncs.
+                ah_f = ah.detach().float().abs()
+                row_max = ah_f.reshape(ah_f.shape[0], -1).amax(dim=1)
+                populated = row_max > 1e-12
+                pop_count = populated.sum()
+                first_pop_idx = populated.to(torch.int64).argmax()
+                amax_recent = row_max.index_select(0, first_pop_idx.reshape(1)).squeeze(0).clamp_min(1e-12)
+                amax_max = row_max.amax()
+                ratio = torch.where(
+                    pop_count >= 2,
+                    amax_max / amax_recent,
+                    amax_max.new_ones(()),
+                )
                 amax_ratio_tensors.append(ratio.reshape(()))
             else:
                 amax_ratio_tensors.append(torch.ones((), device=dev, dtype=torch.float32))
@@ -663,11 +675,20 @@ class DynamicFP8PrecisionController:
             self._sync_global_stats()
         return self._event_payload(step=step, transitioned=False, reason=None)
 
+    def _effective_cooldown_steps(self) -> int:
+        return int(self.cfg.cooldown_steps) * max(1, int(self._demote_backoff_mult))
+
     def _promote(self, target_level: PrecisionLevel, *, step: int, reason: str) -> bool:
         target = PrecisionLevel(min(int(PrecisionLevel.L3_FULL_F32_M0), int(target_level)))
         was_settling = self.settling_remaining > 0
         self.settling_remaining = 0
         self.healthy_streak = 0
+        if self._steps_since_demote >= 0:
+            if reason.startswith("systemic_underflow"):
+                rapid_window = max(2 * max(1, int(self.cfg.check_interval)), 16)
+                if self._steps_since_demote <= rapid_window:
+                    self._demote_backoff_mult = min(8, max(1, int(self._demote_backoff_mult)) * 2)
+            self._steps_since_demote = -1
         if target > self.level or was_settling or (
             target == PrecisionLevel.L3_FULL_F32_M0 and self._last_margin > 0
         ):
@@ -827,6 +848,13 @@ class DynamicFP8PrecisionController:
             self.ema_loss = ema_beta * self.ema_loss + (1.0 - ema_beta) * float(train_loss)
         self.ema_steps += 1
         self.healthy_streak += 1
+        eff_cooldown = self._effective_cooldown_steps()
+        if self._steps_since_demote >= 0:
+            self._steps_since_demote += 1
+            if self._steps_since_demote >= eff_cooldown:
+                self._demote_backoff_mult = 1
+                self._steps_since_demote = -1
+                eff_cooldown = self._effective_cooldown_steps()
 
         # 5a. Active safe two-phase margin settling (margin already raised to base_margin,
         # GEMM locked to f32_ctrl until settling_remaining reaches 0).
@@ -835,6 +863,7 @@ class DynamicFP8PrecisionController:
             if self.settling_remaining == 0:
                 self.level = PrecisionLevel.L2_BWD_F32
                 self.healthy_streak = 0
+                self._steps_since_demote = 0
                 _FP8_PRECISION_RECOVERY_STATS["demotions"] += 1
                 reason = f"margin_settled_demote_to_{LEVEL_NAMES[int(self.level)]}"
                 self._apply_runtime_state(margin_target=self.cfg.base_margin, reason=reason, step=step)
@@ -843,8 +872,8 @@ class DynamicFP8PrecisionController:
                 self._sync_global_stats()
             return self._event_payload(step=step, transitioned=transitioned, reason=reason)
 
-        # 5b. Hysteresis demotion after cooldown_steps consecutive healthy steps
-        if self.level > PrecisionLevel.L0_FAST_P8 and self.healthy_streak >= int(self.cfg.cooldown_steps):
+        # 5b. Hysteresis demotion after effective cooldown consecutive healthy steps
+        if self.level > PrecisionLevel.L0_FAST_P8 and self.healthy_streak >= eff_cooldown:
             if self.level == PrecisionLevel.L3_FULL_F32_M0 and self.cfg.base_margin > 0:
                 # Two-phase demotion: raise margin FIRST while staying in f32_ctrl + margin_settling=True!
                 self.settling_remaining = int(self.cfg.margin_settle_steps)
@@ -859,6 +888,7 @@ class DynamicFP8PrecisionController:
             else:
                 self.level = PrecisionLevel(int(self.level) - 1)
                 self.healthy_streak = 0
+                self._steps_since_demote = 0
                 _FP8_PRECISION_RECOVERY_STATS["demotions"] += 1
                 reason = f"healthy_cooldown_demote_to_{LEVEL_NAMES[int(self.level)]}"
                 self._apply_runtime_state(margin_target=self.cfg.base_margin, reason=reason, step=step)
@@ -1027,7 +1057,7 @@ class DynamicFP8PrecisionController:
             f"enabled={int(self.cfg.enabled)} level={LEVEL_NAMES[int(self.level)]} "
             f"modes=(TN={MODE_NAMES[fprop_m]},NN={MODE_NAMES[dgrad_m]},NT={MODE_NAMES[wgrad_m]}) "
             f"margin={self._last_margin} settling={self.settling_remaining} "
-            f"anneal_frac={self.cfg.anneal_frac:.2f} cooldown={self.cfg.cooldown_steps} "
+            f"anneal_frac={self.cfg.anneal_frac:.2f} cooldown={self._effective_cooldown_steps()} "
             f"check_interval={self.cfg.check_interval} tracked_fp8={len(self._tracked)} "
             f"isolated={len(self._isolated_modules)}"
         )
@@ -1044,6 +1074,8 @@ class DynamicFP8PrecisionController:
             "ema_loss": self.ema_loss,
             "ema_steps": int(self.ema_steps),
             "last_margin": int(self._last_margin),
+            "demote_backoff_mult": int(self._demote_backoff_mult),
+            "steps_since_demote": int(self._steps_since_demote),
             "isolated_modules": sorted(self._isolated_modules),
             "layer_flag_streaks": dict(self._layer_flag_streaks),
             "layer_healthy_checks": dict(self._layer_healthy_checks),
@@ -1061,6 +1093,8 @@ class DynamicFP8PrecisionController:
         self.ema_grad_norm = state.get("ema_grad_norm", None)
         self.ema_loss = state.get("ema_loss", None)
         self.ema_steps = max(0, int(state.get("ema_steps", 0)))
+        self._demote_backoff_mult = max(1, min(8, int(state.get("demote_backoff_mult", 1))))
+        self._steps_since_demote = int(state.get("steps_since_demote", -1))
         self._isolated_modules = {
             str(n) for n in (state.get("isolated_modules") or ()) if str(n) in self._tracked_by_name
         }
