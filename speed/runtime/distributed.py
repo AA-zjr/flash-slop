@@ -85,7 +85,18 @@ def init_distributed(device: str = "cuda") -> DistContext:
         backend = "gloo"
 
     if not dist.is_initialized():
-        dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+        if use_cuda:
+            try:
+                dist.init_process_group(
+                    backend=backend,
+                    rank=rank,
+                    world_size=world_size,
+                    device_id=torch.device("cuda", local_rank),
+                )
+            except TypeError:
+                dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+        else:
+            dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
         atexit.register(cleanup_distributed)
 
     ctx = DistContext(

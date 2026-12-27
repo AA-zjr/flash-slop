@@ -50,6 +50,7 @@ from speed.optimize import OPTIMIZE_SOURCE_FILES
 from speed.rmsnorm import RMSNORM_SOURCE_FILES, TE_RMSNORM_BACKEND
 from speed.runtime import RUNTIME_SOURCE_FILES
 from speed.runtime.bootstrap import REPO_ROOT, is_long_train
+from speed.runtime.logging import log_rank0
 from speed.runtime.validation import TrainOptions, parse_csv_floats
 
 
@@ -78,7 +79,7 @@ def _longtrain_signal_handler(signum: int, _frame: Any) -> None:
         raise KeyboardInterrupt("Second SIGINT received; aborting immediately.")
     _LONGTRAIN_STOP_REQUESTED = True
     _LONGTRAIN_STOP_SIGNAL = int(signum)
-    print(
+    log_rank0(
         f"graceful stop requested by signal {signum}; "
         "will commit clean exit at the next optimizer-step boundary (press Ctrl-C again to abort now)"
     )
@@ -274,7 +275,7 @@ def resume_or_warmstart(
             restore_longtrain_runtime_step(start_step, resume_ckpt.get("runtime_state"))
         elif long_train:
             restore_longtrain_runtime_step(start_step, None)
-        print(f"🔄 Resumed from {checkpoint_path} at step {start_step} schema={schema}")
+        log_rank0(f"🔄 Resumed from {checkpoint_path} at step {start_step} schema={schema}")
         append_longtrain_metric({
             "event": "resume",
             "step": int(start_step),
@@ -291,17 +292,17 @@ def resume_or_warmstart(
             ckpt = _torch_load_checkpoint_file(model_warmstart, map_location="cpu")
             state = ckpt.get("model", ckpt)
             missing, unexpected, skipped = load_matching_model_weights(model, state)
-            print(
+            log_rank0(
                 f"🌱 Model-only warm-started matching weights from {model_warmstart}; "
                 "optimizer state was intentionally reset."
             )
-            print(f"   Loaded keys: {len(state) - len(skipped)} | Skipped keys: {len(skipped)}")
+            log_rank0(f"   Loaded keys: {len(state) - len(skipped)} | Skipped keys: {len(skipped)}")
             if missing:
-                print(f"   Missing keys during model warm-start: {missing[:20]}{' ...' if len(missing) > 20 else ''}")
+                log_rank0(f"   Missing keys during model warm-start: {missing[:20]}{' ...' if len(missing) > 20 else ''}")
             if unexpected:
-                print(f"   Unexpected keys during model warm-start: {unexpected[:20]}{' ...' if len(unexpected) > 20 else ''}")
+                log_rank0(f"   Unexpected keys during model warm-start: {unexpected[:20]}{' ...' if len(unexpected) > 20 else ''}")
         else:
-            print("🌱 Fresh init for fixed full-MLA Muon curriculum recipe.")
+            log_rank0("🌱 Fresh init for fixed full-MLA Muon curriculum recipe.")
     return start_step, resume_ckpt
 
 
@@ -339,11 +340,11 @@ def resolve_data_and_holdout(config: Any, opts: TrainOptions) -> DataSourcesSpec
     if not os.path.isdir(structured_data_path):
         raise RuntimeError(f"STRUCTURED_DATA_PATH does not exist: {structured_data_path}")
     sources = [structured_data_path]
-    print(f"Training data: SBSTRUCT1={structured_data_path}")
+    log_rank0(f"Training data: SBSTRUCT1={structured_data_path}")
 
     validation_path = os.environ.get("LONG_TRAIN_VALIDATION_PATH", "").strip()
     if validation_path and raw_mode:
-        print("⚠️ RAW_DATA_SOURCES mode: structured web-holdout validation unavailable; ignoring LONG_TRAIN_VALIDATION_PATH")
+        log_rank0("⚠️ RAW_DATA_SOURCES mode: structured web-holdout validation unavailable; ignoring LONG_TRAIN_VALIDATION_PATH")
         validation_path = ""
     validation_info = None
     validation_groups = int(os.environ.get("LONG_TRAIN_VALIDATION_GROUPS", "4"))
@@ -363,7 +364,7 @@ def resolve_data_and_holdout(config: Any, opts: TrainOptions) -> DataSourcesSpec
         validation_info["dataset_manifest"] = _dataset_manifest_signature(validation_path)
         validation_info["logical_groups"] = validation_groups
         validation_info["data_seed"] = validation_seed
-        print(
+        log_rank0(
             f"Fixed web-only holdout: split={validation_info['split_id'][:12]} "
             f"groups={validation_groups} tokens~={validation_groups * opts.logical_geometry.total_real_tokens:,} "
             f"path={validation_path}"
@@ -634,7 +635,7 @@ def run_holdout_validation(
         "split_id": data_spec.validation_info["split_id"],
         "validation_trainpack_sha256": data_spec.validation_info["validation_trainpack_sha256"],
     })
-    print(
+    log_rank0(
         f"Holdout step {step} | val_main_loss={result['val_main_loss']:.6f} | "
         f"valid_tokens={result['valid_loss_tokens']:,} | "
         f"logical_groups={data_spec.validation_groups}"
@@ -663,7 +664,7 @@ def load_external_val_if_configured(
     axis_desc = ", ".join(
         f"{name}({pack.num_groups}g)" for name, pack in suite.axes.items()
     )
-    print(
+    log_rank0(
         f"📊 External EXTVAL1 suite verified: dir={suite.root} | "
         f"axes=[{axis_desc}] | eval_interval={opts.eval_interval} | "
         f"max_groups={opts.eval_max_groups or 'all'}"
@@ -707,7 +708,7 @@ def run_external_validation(
             extra = f",c0->last={entry['gain_c0_to_last']:+.4f}"
         axis_parts.append(f"{axis_name}={entry['loss']:.4f}(bpb={bpb_s}{extra})")
     macro_bpb_s = f"{result['val_macro_bpb']:.4f}" if result.get("val_macro_bpb") is not None else "n/a"
-    print(
+    log_rank0(
         f"🧪 ExternalVal step {step} ({result['elapsed_seconds']:.1f}s) | "
         f"macro_loss={result['val_macro_loss']:.4f} macro_bpb={macro_bpb_s} | "
         + " | ".join(axis_parts)

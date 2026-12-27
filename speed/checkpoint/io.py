@@ -12,6 +12,8 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
+from speed.runtime.logging import log_rank0
+
 LONGTRAIN_CHECKPOINT_SCHEMA = 3
 LONGTRAIN_BACKEND_STATE_SCHEMA = 2
 
@@ -101,10 +103,10 @@ def maybe_create_milestone(path: str, step: int, *, long_train: bool = False) ->
     try:
         os.link(path, target)
         _fsync_parent_directory(target)
-        print(f"📌 Long-train milestone hardlink created: {target}")
+        log_rank0(f"📌 Long-train milestone hardlink created: {target}")
     except OSError as exc:
         # Milestones are extra retention, not part of the rolling checkpoint commit.
-        print(f"⚠️ Could not create checkpoint milestone hardlink: {exc!r}")
+        log_rank0(f"⚠️ Could not create checkpoint milestone hardlink: {exc!r}")
 
 
 def validate_checkpoint_payload(payload: dict[str, Any], *, long_train: bool = False) -> None:
@@ -159,7 +161,7 @@ def capture_rng_state() -> dict[str, Any]:
 
 def restore_rng_state(state: dict[str, Any] | None) -> None:
     if not state:
-        print("Checkpoint has no RNG state; resume data order and FIM sampling cannot be exact.")
+        log_rank0("Checkpoint has no RNG state; resume data order and FIM sampling cannot be exact.")
         return
     if state.get("python") is not None:
         random.setstate(state["python"])
@@ -193,7 +195,7 @@ def load_checkpoint(
             if long_train:
                 validate_checkpoint_payload(payload, long_train=True)
             if candidate != str(path):
-                print(f"⚠️ Primary checkpoint unavailable/corrupt; resumed fallback {candidate}")
+                log_rank0(f"⚠️ Primary checkpoint unavailable/corrupt; resumed fallback {candidate}")
             return payload
         except Exception as exc:
             errors.append((candidate, repr(exc)))

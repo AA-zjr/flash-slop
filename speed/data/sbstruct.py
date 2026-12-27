@@ -870,7 +870,7 @@ class StructuredOnlinePacker:
             raise RuntimeError("structured data block size changed across resume")
         if bool(state.get("logical_continuation", False)) != self.logical_continuation and not allow_ctx_ext:
             raise RuntimeError("structured data logical-continuation mode changed across resume")
-        if ctx_geometry_changed and allow_ctx_ext:
+        if ctx_geometry_changed and allow_ctx_ext and self.rank == 0:
             print(
                 f"🔄 SBSTRUCT1 context extension resume: block_size={state.get('block_size')}->{self.block_size}, "
                 f"logical_continuation={state.get('logical_continuation')}->{self.logical_continuation} "

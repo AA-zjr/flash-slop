@@ -25,6 +25,7 @@ from .bootstrap import (
     suppress_pynvml_deprecation_warning,
     verify_local_runtime_files,
 )
+from .logging import is_rank0, is_verbose_logging, log_rank0, log_verbose
 
 RUNTIME_SOURCE_FILES: tuple[str, ...] = (
     "speed/runtime/__init__.py",
@@ -32,7 +33,9 @@ RUNTIME_SOURCE_FILES: tuple[str, ...] = (
     "speed/runtime/bootstrap.py",
     "speed/runtime/distributed.py",
     "speed/runtime/env.py",
+    "speed/runtime/gpu_tier.py",
     "speed/runtime/grad_accum.py",
+    "speed/runtime/logging.py",
     "speed/runtime/longtrain.py",
     "speed/runtime/profiling.py",
     "speed/runtime/step_ops.py",
@@ -52,6 +55,10 @@ __all__ = [
     "apply_production_defaults",
     "bootstrap_package_paths",
     "is_long_train",
+    "is_rank0",
+    "is_verbose_logging",
+    "log_rank0",
+    "log_verbose",
     "prepare_run_controls",
     "prepare_runtime",
     "resolve_default_structured_data_path",

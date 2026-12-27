@@ -436,18 +436,22 @@ def main():
         torch.cuda.reset_peak_memory_stats()
 
     optimizer.zero_grad(set_to_none=True)
+    _recomp_sum = getattr(config, "recompute_plan_summary", None) or {}
+    _est_peak_gib = _recomp_sum.get("est_peak_gib") if isinstance(_recomp_sum, dict) else None
     fp32_grad_accum = HierarchicalFP32GradAccumulator(
         model,
         flush_interval=opts.fp32_grad_flush_interval,
         device=opts.device,
+        storage=opts.fp32_grad_accum_storage,
+        est_peak_gib=_est_peak_gib,
     )
     if fp32_grad_accum.enabled and dist_ctx.is_main:
         _ga_st = fp32_grad_accum.stats()
         print(
             f"🧮 Hierarchical FP32 grad flush enabled | interval={fp32_grad_accum.flush_interval} "
-            f"| buckets={_ga_st['bucket_count']}x{_ga_st['bucket_mb']:.0f}MiB "
+            f"| storage={_ga_st['storage']} | buckets={_ga_st['bucket_count']}x{_ga_st['bucket_mb']:.0f}MiB "
             f"| pinned_host={_ga_st['pinned_host']} "
-            f"| host_ram={fp32_grad_accum.host_bytes / 1024**3:.2f}GiB | extra_peak_gpu_vram=0.00GiB"
+            f"| host_ram={_ga_st['host_gib']:.2f}GiB | extra_gpu_vram={_ga_st['gpu_gib']:.2f}GiB"
         )
     timing = StepTimingTracker(enabled=(os.environ.get("STEP_TIMING", "0") == "1"), device=opts.device)
     profiler = StepProfiler(opts.gradient_accumulation_steps)

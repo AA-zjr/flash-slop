@@ -479,6 +479,9 @@ def is_long_train() -> bool:
     return bool(LONG_TRAIN)
 
 
+from .logging import is_rank0, log_rank0, log_verbose
+
+
 def suppress_pynvml_deprecation_warning() -> None:
     """Suppress PyTorch's legacy pynvml FutureWarning to keep production logs clean."""
     warnings.filterwarnings(
@@ -502,7 +505,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
             )
         for p_key, p_val in TRAIN_PRESETS[preset_name].items():
             os.environ.setdefault(p_key, p_val)
-        print(f"🎛️  Applied TRAIN_PRESET={preset_name} (caller overrides preserved)")
+        log_rank0(f"🎛️  Applied TRAIN_PRESET={preset_name} (caller overrides preserved)")
 
     mode = os.environ.get("KDA_MODE", "r29_fused")
     os.environ["KDA_MODE"] = mode
@@ -558,6 +561,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "MICRO_BATCH_SIZE": "1",
         "GRAD_ACCUM_STEPS": "64",
         "LOG_INTERVAL": "10",
+        "LOG_VERBOSE": "0",
         "BLOCK_SIZE": "16384",
         "LOGICAL_CONTEXT_SIZE": "65536",
         "N_LAYER": "32",
@@ -930,6 +934,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "SAVE_ON_STOP": "0",
         "TRAIN_PRESET": "",
         "FP32_GRAD_FLUSH_INTERVAL": "auto",
+        "FP32_GRAD_ACCUM_STORAGE": "auto",
         "EXTERNAL_VAL_DIR": "",
         "EVAL_INTERVAL": "0",
         "EVAL_MAX_GROUPS": "0",
@@ -979,7 +984,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "MOLA_BACKEND", "MOLA_REQUIRE_TRITON",
         "MOLA_CUDA_GLUE", "MOLA_REQUIRE_CUDA_GLUE",
         "UMOLT_FUSED_MLA_FRONTEND", "UMOLT_REQUIRE_FUSED_MLA_FRONTEND",
-        "LOG_INTERVAL",
+        "LOG_INTERVAL", "LOG_VERBOSE",
         "MUON_LR", "MUON_MOMENTUM", "MUON_NS_STEPS", "MUON_NESTEROV",
         "MUON_WEIGHT_DECAY", "MUON_AUX_WEIGHT_DECAY",
         "LEARNING_RATE", "MIN_LR", "WARMUP_STEPS",
@@ -992,7 +997,7 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "SWANLAB_TAGS", "SWANLAB_WORKSPACE", "SWANLAB_LOG_INTERVAL",
         "LONG_TRAIN_SAVE_FINAL_CHECKPOINT", "LONG_TRAIN_SAVE_ON_STOP",
         "SAVE_ON_STOP",
-        "TRAIN_PRESET", "FP32_GRAD_FLUSH_INTERVAL",
+        "TRAIN_PRESET", "FP32_GRAD_FLUSH_INTERVAL", "FP32_GRAD_ACCUM_STORAGE",
         "EXTERNAL_VAL_DIR", "EVAL_INTERVAL", "EVAL_MAX_GROUPS",
         "SAVE_BEST_CHECKPOINT", "BEST_CHECKPOINT_PATH",
         "CURRICULUM_TOTAL_STEPS",
@@ -1199,8 +1204,8 @@ def configure_ddp_cpu_threads() -> int | None:
                 os.environ[var] = str(max_safe)
             elif var == "OMP_NUM_THREADS":
                 eff_target = cur
-        if clamped_from is not None and os.environ.get("RANK", "0") == "0":
-            print(
+        if clamped_from is not None and is_rank0():
+            log_rank0(
                 f"⚙️ Capped multi-GPU CPU threads/rank: {clamped_from} -> {max_safe} "
                 f"(local_world_size={local_ws}, cpus={avail_cpus})"
             )
@@ -1239,6 +1244,7 @@ def apply_gdn2_runtime_defaults(*, is_sm120: bool, use_fp8: bool) -> None:
         "ACT_OFFLOAD_MAX_GIB": "auto",
         "ACT_OFFLOAD_REQUIRE": "0",
         "FP32_GRAD_FLUSH_INTERVAL": "auto",
+        "FP32_GRAD_ACCUM_STORAGE": "auto",
     }
     for k, v in base_defaults.items():
         os.environ.setdefault(k, v)
@@ -1312,7 +1318,7 @@ def acquire_gpu_lock() -> None:
     """Acquire an exclusive per-GPU flock for this process."""
     global _GPU_LOCK_FD
     if os.environ.get("KDA_DISABLE_GPU_LOCK", "0") == "1":
-        print("GPU lock disabled by KDA_DISABLE_GPU_LOCK=1")
+        log_verbose("GPU lock disabled by KDA_DISABLE_GPU_LOCK=1")
         return
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -1340,7 +1346,7 @@ def acquire_gpu_lock() -> None:
             _GPU_LOCK_FD = None
 
     atexit.register(_release)
-    print(f"GPU lock acquired | {lock_path}")
+    log_verbose(f"GPU lock acquired | {lock_path}")
 
 
 def prepare_run_controls() -> None:
@@ -1351,7 +1357,7 @@ def prepare_run_controls() -> None:
             removed.append(name)
             os.environ.pop(name, None)
     if removed:
-        print("Ignored stale CUDA debug overrides: " + ", ".join(sorted(removed)))
+        log_rank0("Ignored stale CUDA debug overrides: " + ", ".join(sorted(removed)))
 
     if LONG_TRAIN:
         total_steps = int(os.environ.get("LONG_TRAIN_TOTAL_STEPS", "500"))
@@ -1377,7 +1383,7 @@ def prepare_run_controls() -> None:
         warmstart = os.environ.get("LONG_TRAIN_MODEL_WARMSTART", "").strip()
         if warmstart:
             os.environ["MODEL_WARMSTART"] = warmstart
-        print(
+        log_rank0(
             "Long-train mode | "
             f"steps={total_steps} checkpoint_interval={checkpoint_interval} "
             f"checkpoint={checkpoint_path}"
@@ -1389,7 +1395,7 @@ def prepare_run_controls() -> None:
         os.environ["MAX_STEPS"] = str(max_steps)
         os.environ.setdefault("CHECKPOINT_INTERVAL", "1000000")
         os.environ.setdefault("SAVE_FINAL_CHECKPOINT", "0")
-        print(f"Short run | steps={max_steps}")
+        log_rank0(f"Short run | steps={max_steps}")
 
 
 def prepare_runtime(entry_file: Path | str | None = None) -> Path:
@@ -1411,5 +1417,5 @@ def prepare_runtime(entry_file: Path | str | None = None) -> Path:
     acquire_gpu_lock()
     prepare_run_controls()
     if entry_path is not None:
-        print(f"Entrypoint | {entry_path}")
+        log_verbose(f"Entrypoint | {entry_path}")
     return REPO_ROOT

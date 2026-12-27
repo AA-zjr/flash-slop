@@ -13,6 +13,7 @@ import torch
 from speed.common import nvtx_range
 from speed.optim import prefetch_r17_muon_h2d
 from speed.runtime.env import env_bool, env_int
+from speed.runtime.logging import is_verbose_logging, log_rank0
 from speed.runtime.profiling import StepTimingTracker
 
 _ATTN_GRAD_NAME_PATTERNS = (
@@ -241,6 +242,25 @@ def sync_step_metric_packet(
     }
 
 
+def _format_compact_curriculum_phase(dataset: Any) -> str:
+    """Extract compact curriculum phase tag (e.g. 'P3') without breaking lightweight mocks."""
+    fn = getattr(dataset, "_curriculum_phase", None)
+    if callable(fn):
+        return f"P{int(fn())}"
+    wf_fn = getattr(dataset, "current_weights_and_fim_ratios", None)
+    if callable(wf_fn):
+        _, _, phase = wf_fn()
+        return f"P{int(phase)}"
+    status_fn = getattr(dataset, "curriculum_status_string", None)
+    if callable(status_fn):
+        raw = str(status_fn()).strip()
+        for tok in raw.split():
+            if len(tok) >= 2 and tok[0] == "P" and tok[1].isdigit():
+                return tok.split("(", 1)[0]
+        return raw
+    return ""
+
+
 def log_step_interval(
     *,
     step: int,
@@ -295,48 +315,65 @@ def log_step_interval(
             f"GPUUsed {driver_used_gib:.1f}/{driver_total_gib:.1f}GB | "
             f"GPUFree {driver_free_gib:.1f}GB"
         )
+        mem_compact = f"Peak {max_mem_alloc:.1f}G (Drv {driver_used_gib:.1f}/{driver_total_gib:.1f}G)"
     else:
         mem_s = "Mem n/a"
-
-    if use_stateless_data_pipeline or dataloader_num_workers == 0:
-        fim_stats = f" | FIM {dataset.fim_docs}/{dataset.fim_docs + dataset.normal_docs}"
-        token_mix_stats = " | " + dataset.source_token_mix_string()
-    else:
-        fim_stats = " | FIM worker-local"
-        token_mix_stats = " | TokMix worker-local"
-    curriculum_stats = " | " + dataset.curriculum_status_string()
+        mem_compact = "Mem n/a"
 
     timing_stats, timing_breakdown = timing_tracker.format_and_reset(opt_steps_since_log)
-    umolt_loop_s = (
-        " | LoopL " + "/".join(f"{v:.4f}" for v in umolt_loop_losses)
-        if umolt_loop_losses
-        else ""
-    )
 
-    print(
-        f"Step {step}/{max_steps} | "
-        f"TrainLoss {train_loss:.4f} | "
-        f"MainLoss {train_main_loss:.4f}"
-        f"{umolt_loop_s} | "
-        f"MTPLoss {train_mtp_loss:.4f} | "
-        f"EMA {ema_loss:.4f} | "
-        f"LR {lr:.2e} | "
-        f"GradNorm {step_grad_norm:.2f} | "
-        f"AttnGrad {step_attn_grad:.3e} | "
-        f"ValidTok {step_valid_loss_tokens:,} | "
-        f"LossTokRatio {loss_token_ratio:.2%} | "
-        f"MTPValid {step_mtp_valid_tokens:,} | "
-        f"FIMValid {step_fim_valid_tokens:,} | "
-        f"NormalValid {step_normal_valid_tokens:,} | "
-        f"{tps:,.0f} raw tok/s | "
-        f"{loss_tps:,.0f} loss tok/s | "
-        f"{sec_per_step:.2f}s/step | "
-        f"{mem_s}"
-        f"{timing_stats}"
-        f"{fim_stats}"
-        f"{curriculum_stats}"
-        f"{token_mix_stats}"
-    )
+    if is_verbose_logging():
+        if use_stateless_data_pipeline or dataloader_num_workers == 0:
+            fim_stats = f" | FIM {dataset.fim_docs}/{dataset.fim_docs + dataset.normal_docs}"
+            token_mix_stats = " | " + dataset.source_token_mix_string()
+        else:
+            fim_stats = " | FIM worker-local"
+            token_mix_stats = " | TokMix worker-local"
+        curriculum_stats = " | " + dataset.curriculum_status_string()
+        umolt_loop_s = (
+            " | LoopL " + "/".join(f"{v:.4f}" for v in umolt_loop_losses)
+            if umolt_loop_losses
+            else ""
+        )
+        log_rank0(
+            f"Step {step}/{max_steps} | "
+            f"TrainLoss {train_loss:.4f} | "
+            f"MainLoss {train_main_loss:.4f}"
+            f"{umolt_loop_s} | "
+            f"MTPLoss {train_mtp_loss:.4f} | "
+            f"EMA {ema_loss:.4f} | "
+            f"LR {lr:.2e} | "
+            f"GradNorm {step_grad_norm:.2f} | "
+            f"AttnGrad {step_attn_grad:.3e} | "
+            f"ValidTok {step_valid_loss_tokens:,} | "
+            f"LossTokRatio {loss_token_ratio:.2%} | "
+            f"MTPValid {step_mtp_valid_tokens:,} | "
+            f"FIMValid {step_fim_valid_tokens:,} | "
+            f"NormalValid {step_normal_valid_tokens:,} | "
+            f"{tps:,.0f} raw tok/s | "
+            f"{loss_tps:,.0f} loss tok/s | "
+            f"{sec_per_step:.2f}s/step | "
+            f"{mem_s}"
+            f"{timing_stats}"
+            f"{fim_stats}"
+            f"{curriculum_stats}"
+            f"{token_mix_stats}"
+        )
+    else:
+        loop_part = (
+            ", Loop " + "/".join(f"{v:.4f}" for v in umolt_loop_losses)
+            if umolt_loop_losses
+            else ""
+        )
+        phase_tag = _format_compact_curriculum_phase(dataset)
+        phase_part = f" | {phase_tag}" if phase_tag else ""
+        log_rank0(
+            f"Step {step}/{max_steps} | "
+            f"Loss {train_loss:.4f} (Main {train_main_loss:.4f}{loop_part}, MTP {train_mtp_loss:.4f}) | "
+            f"LR {lr:.2e} | GN {step_grad_norm:.2f} | "
+            f"{tps:,.0f} tok/s ({sec_per_step:.1f}s) | "
+            f"{mem_compact}{phase_part}{timing_stats}"
+        )
 
     interval_metrics: dict[str, Any] = {
         "steps": int(opt_steps_since_log),

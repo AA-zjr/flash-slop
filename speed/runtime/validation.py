@@ -48,6 +48,7 @@ from speed.runtime.bootstrap import (
     validate_te_version,
     validate_triton_version,
 )
+from speed.runtime.logging import log_rank0, log_verbose
 from speed.runtime.profiling import (
     CHECKPOINT_DETERMINISM_CHECK,
     CHECKPOINT_PRESERVE_RNG_STATE,
@@ -148,6 +149,7 @@ class TrainOptions:
     lr_rewarmup_steps: int = 0
     ddp_bucket_mb: float = 64.0
     curriculum_total_steps: int = 0
+    fp32_grad_accum_storage: str = "auto"
 
 
 def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
@@ -241,7 +243,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
                 )
     validate_triton_version(getattr(config, "triton_expected_version", ""))
     validate_te_version(actual_version=TE_VERSION if USE_TE else None)
-    print(
+    log_verbose(
         "Strict backend requirements: "
         f"mixer=gdn2 | "
         f"loss_backend={LOSS_REQUIRE_BACKEND}"
@@ -622,10 +624,11 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
     if dataloader_num_workers < 0:
         raise RuntimeError("DATALOADER_NUM_WORKERS must be >= 0")
     if use_compile_cudagraphs and config.activation_checkpoint_mode != "off":
-        print(
-            "⚠️ Disabling torch.compile CUDA Graphs because activation checkpointing "
-            f"({config.activation_checkpoint_mode}) re-enters forward during backward and can overwrite graph outputs."
-        )
+        if use_torch_compile:
+            log_rank0(
+                "⚠️ Disabling torch.compile CUDA Graphs because activation checkpointing "
+                f"({config.activation_checkpoint_mode}) re-enters forward during backward and can overwrite graph outputs."
+            )
         use_compile_cudagraphs = False
 
     precision_tag = (
@@ -689,6 +692,11 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         model_dtype_label=model_dtype_label,
         bwd_passes_per_microbatch=bwd_passes_per_microbatch,
     )
+    fp32_grad_accum_storage = os.environ.get("FP32_GRAD_ACCUM_STORAGE", "auto").strip().lower() or "auto"
+    if fp32_grad_accum_storage not in ("auto", "host", "gpu"):
+        raise RuntimeError(
+            f"FP32_GRAD_ACCUM_STORAGE must be one of auto|host|gpu, got {fp32_grad_accum_storage!r}"
+        )
     tokens_per_step = micro_batch_size * global_gradient_accumulation_steps * int(
         getattr(config, "training_real_context_size", config.block_size)
     )
@@ -798,12 +806,14 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         lr_rewarmup_steps=lr_rewarmup_steps,
         ddp_bucket_mb=ddp_bucket_mb,
         curriculum_total_steps=curriculum_total_steps,
+        fp32_grad_accum_storage=fp32_grad_accum_storage,
     )
 
 
 def print_startup_summary(config: Any, opts: TrainOptions) -> None:
-    """Print pre-model-build configuration and backend summary banners."""
+    """Print concise pre-model-build summary on rank 0 (full dump under LOG_VERBOSE=1)."""
     logical_geometry = opts.logical_geometry
+    global_batch_size = opts.micro_batch_size * opts.global_gradient_accumulation_steps
     ddp_s = (
         f" (global={opts.global_gradient_accumulation_steps} across {opts.world_size} GPUs)"
         if opts.world_size > 1
@@ -819,54 +829,35 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
         if opts.curriculum_total_steps > 0 and opts.curriculum_total_steps != opts.max_steps
         else ""
     )
-    print(
-        f"🔧 Config: MicroBatch={opts.micro_batch_size}, "
-        f"GradAccum={opts.gradient_accumulation_steps}{ddp_s}, "
-        f"FP32GradFlush={opts.fp32_grad_flush_interval}, "
-        f"LR={opts.learning_rate}, MinLR={opts.min_lr}, "
-        f"Schedule={opts.lr_schedule}"
-        + (
-            f"(decay_steps={opts.lr_decay_steps},decay_frac={opts.lr_decay_frac},shape={opts.lr_decay_shape})"
-            if opts.lr_schedule == "wsd"
-            else ""
+    sched_s = (
+        f"{opts.lr_schedule}(decay={opts.lr_decay_steps or opts.lr_decay_frac},{opts.lr_decay_shape})"
+        if opts.lr_schedule == "wsd"
+        else str(opts.lr_schedule)
+    )
+    from speed.runtime.gpu_tier import detect_active_gpu_tier
+
+    _gpu_det = detect_active_gpu_tier(opts.device)
+    if _gpu_det is not None:
+        _gp, _gi = _gpu_det
+        log_rank0(
+            f"🖥️  Hardware tier: {_gp.tier}({_gp.variant}) | {_gi['name']} "
+            f"(CC {_gi['cc_major']}.{_gi['cc_minor']}, {_gi['sm_count']} SMs, {_gi['vram_gib']:.1f} GiB) | "
+            f"rec_4k_mb={_gp.recommended_4k_micro_batch} | gpu_fp32_grad_pref={int(_gp.prefer_gpu_fp32_grad_accum)}"
         )
-        + f", Warmup={opts.warmup_steps}{rw_s}{curr_s}, GradClip={opts.grad_clip_norm}"
+    log_rank0(
+        f"🔧 Config: Steps={opts.max_steps}{curr_s} | "
+        f"MicroBatch={opts.micro_batch_size}, GradAccum={opts.gradient_accumulation_steps}{ddp_s} | "
+        f"GlobalBatch={global_batch_size} ({opts.tokens_per_step:,} tok/step) | "
+        f"LR={opts.learning_rate}->{opts.min_lr} {sched_s} Warmup={opts.warmup_steps}{rw_s} "
+        f"Clip={opts.grad_clip_norm} | FP32GradFlush={opts.fp32_grad_flush_interval}"
     )
-    print(
-        "🧠 Logical context: "
-        f"total_model_pos={logical_geometry.total_model_positions} | "
-        f"total_real_tok={logical_geometry.total_real_tokens} | "
-        f"physical_chunk_model_pos={logical_geometry.chunk_model_positions} | "
-        f"physical_chunk_real_tok={logical_geometry.chunk_real_tokens} | "
-        f"chunks={logical_geometry.chunks} | "
-        f"history_model_pos={logical_geometry.history_model_positions} | "
-        f"tbptt={'detached-chunk' if opts.logical_context_enabled else 'single-chunk'} | "
-        f"remote_top_m={int(getattr(config, 'landmark_remote_top_m', 0))} | "
-        f"remote_route_tile={int(getattr(config, 'landmark_remote_route_tile', 16))}"
-    )
-    print(
-        f"🧠 Attention: Kimi Linear hybrid={config.kimi_linear_enabled} | GDN2={opts.kda_layers} | MLA={opts.mla_layers} | "
-        f"layers={config.n_layer} | n_head={config.n_head} | n_embd={config.n_embd} | "
-        f"gdn2_head_dim={config.gdn2_head_dim} | gdn2_conv={config.kda_short_conv_kernel_size} | "
-        f"rmsnorm={opts.effective_rmsnorm_backend} | "
-        f"activation_ckpt={config.activation_checkpoint_mode} | "
-        f"gdn2_block_ckpt={opts.kda_block_ckpt_layers}/{opts.kda_layers} | "
-        f"gdn2_ckpt_scope={config.kda_checkpoint_scope} | "
-        f"gdn2_block_stride={opts.kda_block_stride} | gdn2_block_offset={opts.kda_block_offset} | "
-        f"mla_attn_backend={config.mla_attention_backend} | mla_attn_effective={opts.effective_mla_attention_backend} | "
-        f"landmark={config.landmark_enabled}/{config.landmark_backend}/block{config.landmark_block_size} | "
-        f"chunk_real_ctx={config.training_real_context_size}/chunk_model_pos={config.block_size} | "
-        f"logical_real_ctx={config.logical_real_context_size}/logical_model_pos={config.logical_context_size} | "
-        f"gated_attn={config.gated_attention_enabled} | gate={config.gated_attention_position}/"
-        f"{config.gated_attention_granularity}/head_specific={config.gated_attention_head_specific}/"
-        f"{config.gated_attention_activation} | "
-        f"mla_nope={config.mla_use_nope} | mla_kv_rank={config.mla_kv_rank} | mla_q_rank={config.mla_q_rank} | "
-        f"mla_qk_nope={config.mla_qk_nope_head_dim} | mla_qk_extra={config.mla_qk_rope_head_dim} | mla_v_dim={config.mla_v_head_dim}"
-    )
-    print(
-        f"🔗 Weight tying: {config.tie_embeddings} | init_std={config.init_std} | "
-        f"Vocab={config.vocab_size_requested}->{config.vocab_size} (multiple={config.vocab_size_multiple}) | "
-        f"Loss backend={config.loss_backend} | fallback chunk={config.lm_head_chunk_size}"
+    log_rank0(format_architecture_summary(config, kda_layers=opts.kda_layers, mla_layers=opts.mla_layers))
+    log_rank0(
+        f"🧠 Stack: chunk={logical_geometry.chunk_real_tokens} (pos={logical_geometry.chunk_model_positions}) "
+        f"x{logical_geometry.chunks} -> logical={logical_geometry.total_real_tokens} | "
+        f"dtype={opts.model_dtype_label} fp8={int(bool(config.fp8_enabled))}({config.fp8_recipe}/{config.fp8_format}) | "
+        f"rmsnorm={opts.effective_rmsnorm_backend} | loss={config.loss_backend} | "
+        f"mtp=d{config.mtp_depth}(w={config.mtp_loss_weight}) | vocab={config.vocab_size}"
     )
     curr_sampling = str(getattr(config, "curriculum_source_sampling", "weighted")).strip().lower()
     curr_bounds = [
@@ -900,29 +891,14 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
             f"W(c/n/m)={int(round(w_norm[0]*100))}/{int(round(w_norm[1]*100))}/{int(round(w_norm[2]*100))} "
             f"FIM={f_raw[0]:.2f}/{f_raw[1]:.2f}/{f_raw[2]:.2f}"
         )
-    print(
+    log_rank0(
         f"📚 Curriculum [{curr_sampling}] (cum code/NL/math="
         f"{cum_mix[0]*100:.1f}%/{cum_mix[1]*100:.1f}%/{cum_mix[2]*100:.1f}%): "
         + " | ".join(phase_strs)
     )
-    print(
-        f"🧩 FIM fixed: enabled=True | loss_mode={config.fim_loss_mode} | score_eos={config.fim_score_eos} | "
-        f"tokens={config.fim_prefix_token},{config.fim_suffix_token},{config.fim_middle_token}"
-    )
-    print(
-        f"🔭 MTP: enabled={config.mtp_enabled} | depth={config.mtp_depth} | "
-        f"weight={config.mtp_loss_weight} | chain_mask={config.mtp_chain_mask} | "
-        f"boundary_mask={config.mtp_boundary_mask} | compile={config.mtp_compile} | "
-        f"checkpoint_block={config.mtp_checkpoint_block} | pad_to_multiple={config.mtp_pad_to_multiple} | "
-        f"debug_validate_idx={config.mtp_debug_validate_idx} | shared_embedding=True | shared_lm_head=True"
-    )
-    print(
-        f"🧱 MLA checkpoint: block={bool(getattr(config, 'mla_block_checkpoint', True))} | "
-        f"MLA layers={opts.mla_layers}"
-    )
     _rp_summary = getattr(config, "recompute_plan_summary", None)
     if isinstance(_rp_summary, dict):
-        print(
+        log_rank0(
             "🧮 Recompute planner: "
             f"budget={_rp_summary.get('budget_gib')}GiB (frac={_rp_summary.get('budget_frac')}) | "
             f"est_peak={_rp_summary.get('est_peak_gib')}GiB | "
@@ -932,39 +908,85 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
             f"fp8_mlp_outer_ckpt={_rp_summary.get('fp8_mlp_outer_ckpt_count')} | "
             f"mla_recomp_prefix={_rp_summary.get('mla_recompute_prefix')}"
         )
-    print("🧲 Optimizer fixed: Muon + Lion8bit aux")
-    print(f"🧮 Model main weight dtype: {opts.model_dtype_label}")
-    print(
+
+    # Full detailed startup dump gated behind LOG_VERBOSE=1
+    log_verbose(
+        "🧠 Logical context: "
+        f"total_model_pos={logical_geometry.total_model_positions} | "
+        f"total_real_tok={logical_geometry.total_real_tokens} | "
+        f"physical_chunk_model_pos={logical_geometry.chunk_model_positions} | "
+        f"physical_chunk_real_tok={logical_geometry.chunk_real_tokens} | "
+        f"chunks={logical_geometry.chunks} | "
+        f"history_model_pos={logical_geometry.history_model_positions} | "
+        f"tbptt={'detached-chunk' if opts.logical_context_enabled else 'single-chunk'} | "
+        f"remote_top_m={int(getattr(config, 'landmark_remote_top_m', 0))} | "
+        f"remote_route_tile={int(getattr(config, 'landmark_remote_route_tile', 16))}"
+    )
+    log_verbose(
+        f"🧠 Attention: Kimi Linear hybrid={config.kimi_linear_enabled} | GDN2={opts.kda_layers} | MLA={opts.mla_layers} | "
+        f"layers={config.n_layer} | n_head={config.n_head} | n_embd={config.n_embd} | "
+        f"gdn2_head_dim={config.gdn2_head_dim} | gdn2_conv={config.kda_short_conv_kernel_size} | "
+        f"rmsnorm={opts.effective_rmsnorm_backend} | "
+        f"activation_ckpt={config.activation_checkpoint_mode} | "
+        f"gdn2_block_ckpt={opts.kda_block_ckpt_layers}/{opts.kda_layers} | "
+        f"gdn2_ckpt_scope={config.kda_checkpoint_scope} | "
+        f"gdn2_block_stride={opts.kda_block_stride} | gdn2_block_offset={opts.kda_block_offset} | "
+        f"mla_attn_backend={config.mla_attention_backend} | mla_attn_effective={opts.effective_mla_attention_backend} | "
+        f"landmark={config.landmark_enabled}/{config.landmark_backend}/block{config.landmark_block_size} | "
+        f"gated_attn={config.gated_attention_enabled} | gate={config.gated_attention_position}/"
+        f"{config.gated_attention_granularity}/head_specific={config.gated_attention_head_specific}/"
+        f"{config.gated_attention_activation} | "
+        f"mla_nope={config.mla_use_nope} | mla_kv_rank={config.mla_kv_rank} | mla_q_rank={config.mla_q_rank} | "
+        f"mla_qk_nope={config.mla_qk_nope_head_dim} | mla_qk_extra={config.mla_qk_rope_head_dim} | mla_v_dim={config.mla_v_head_dim}"
+    )
+    log_verbose(
+        f"🔗 Weight tying: {config.tie_embeddings} | init_std={config.init_std} | "
+        f"Vocab={config.vocab_size_requested}->{config.vocab_size} (multiple={config.vocab_size_multiple}) | "
+        f"Loss backend={config.loss_backend} | fallback chunk={config.lm_head_chunk_size}"
+    )
+    log_verbose(
+        f"🧩 FIM fixed: enabled=True | loss_mode={config.fim_loss_mode} | score_eos={config.fim_score_eos} | "
+        f"tokens={config.fim_prefix_token},{config.fim_suffix_token},{config.fim_middle_token}"
+    )
+    log_verbose(
+        f"🔭 MTP: enabled={config.mtp_enabled} | depth={config.mtp_depth} | "
+        f"weight={config.mtp_loss_weight} | chain_mask={config.mtp_chain_mask} | "
+        f"boundary_mask={config.mtp_boundary_mask} | compile={config.mtp_compile} | "
+        f"checkpoint_block={config.mtp_checkpoint_block} | pad_to_multiple={config.mtp_pad_to_multiple} | "
+        f"debug_validate_idx={config.mtp_debug_validate_idx} | shared_embedding=True | shared_lm_head=True"
+    )
+    log_verbose(
+        f"🧱 MLA checkpoint: block={bool(getattr(config, 'mla_block_checkpoint', True))} | "
+        f"MLA layers={opts.mla_layers}"
+    )
+    log_verbose(
         f"🔢 Transformer Engine: available={USE_TE} | version={TE_VERSION} | "
         f"FP8={config.fp8_enabled} | recipe={config.fp8_recipe}/{config.fp8_format} | "
         f"scope={config.fp8_scope} | cache_weights={config.fp8_cache_weights} | "
         f"include_mtp={config.fp8_include_mtp} | RMSNorm={opts.effective_rmsnorm_backend}"
     )
-    print(
+    log_verbose(
         "⚡ Active dataflow: "
         f"mixer=GDN2 | precision={'TE_FP8' if config.fp8_enabled else opts.model_dtype_label} | "
         f"muon_schedule={os.environ.get('MUON_MATRIX_SCHEDULE', 'production')}/group={R22_MUON_GROUP_SIZE}(max_min_dim={R22_MUON_GROUP_MAX_MIN_DIM}) | "
         f"grouped_muon={'on' if R22_MUON_GROUP_SIZE > 1 else 'off'}"
     )
-    print(
+    log_verbose(
         f"🧬 Fusion islands: MLP={config.fused_mlp_enabled}:{config.fused_mlp_backend} | "
         f"MLA_QK_RoPE_pack={config.mla_fuse_qkv_rope_pack} | "
         f"MLA_gate_o_proj={config.mla_fuse_gate_o_proj}"
     )
-    print(
+    log_verbose(
         f"🧱 DenseMLP compile: enabled={opts.compile_dense_mlp} | "
         f"include_mtp={opts.compile_dense_mlp_include_mtp} | fullgraph={opts.compile_dense_mlp_fullgraph} | "
         f"fp8_policy={opts.compile_dense_mlp_fp8_policy} | "
         f"fp8_attn_compile={opts.compile_fp8_attention_linears}:{opts.compile_fp8_attention_scope}"
     )
-    print(f"📦 Global Batch Size = {opts.micro_batch_size * opts.gradient_accumulation_steps}")
-    print(format_architecture_summary(config, kda_layers=opts.kda_layers, mla_layers=opts.mla_layers))
-    print(f"🧮 Tokens/Step = {opts.tokens_per_step:,}")
-    print(f"🎯 Target Steps: {opts.max_steps}")
+    log_verbose(f"📦 Global Batch Size = {global_batch_size}")
 
 
 def verify_model_layout_and_contract(model: Any, config: Any, opts: TrainOptions) -> None:
-    """Verify the 24-linear / 8-MLA layout and print the Kimi Linear shape contract."""
+    """Verify the 24-linear / 8-MLA layout and log the Kimi Linear shape contract under LOG_VERBOSE=1."""
     actual_kda = sum(1 for block in model.transformer.h if getattr(block.attn, "attention_kind", "") == "kda")
     actual_gdn2 = sum(1 for block in model.transformer.h if getattr(block.attn, "attention_kind", "") == "gdn2")
     actual_mla = sum(1 for block in model.transformer.h if getattr(block.attn, "attention_kind", "") == "native_mla")
@@ -974,8 +996,8 @@ def verify_model_layout_and_contract(model: Any, config: Any, opts: TrainOptions
         raise RuntimeError(
             f"Production attention layout mismatch: actual {linear_label}/MLA={actual_linear}/{actual_mla}, expected 24/8"
         )
-    print(f"🧠 Actual attention layers: {linear_label}={actual_linear} | Native-MLA={actual_mla} / {config.n_layer}")
-    print(f"🧱 Actual FFN layers: DenseMLP={config.n_layer} / {config.n_layer}")
+    log_verbose(f"🧠 Actual attention layers: {linear_label}={actual_linear} | Native-MLA={actual_mla} / {config.n_layer}")
+    log_verbose(f"🧱 Actual FFN layers: DenseMLP={config.n_layer} / {config.n_layer}")
     if opts.use_gdn2:
         if str(opts.device).startswith("cuda"):
             from speed.gdn2.triton.chunk_gdn2 import FLA_GDN2_IMPORT_ERROR, USE_FLA_GDN2
@@ -986,7 +1008,7 @@ def verify_model_layout_and_contract(model: Any, config: Any, opts: TrainOptions
                 )
         gdn2_v_dim = int(config.gdn2_head_dim * config.gdn2_expand_v)
         gdn2_v_heads = int(config.gdn2_num_v_heads or config.n_head)
-        print(
+        log_verbose(
             "🔬 Kimi Linear shape contract: "
             f"GDN2 q/k=[B,T,{config.n_head},{config.gdn2_head_dim}], v=[B,T,{gdn2_v_heads},{gdn2_v_dim}], "
             f"state=[B,{gdn2_v_heads},{config.gdn2_head_dim},{gdn2_v_dim}], "
@@ -1000,7 +1022,7 @@ def verify_model_layout_and_contract(model: Any, config: Any, opts: TrainOptions
             f"fused_into_query_side_projection=True"
         )
     else:
-        print(
+        log_verbose(
             "🔬 Kimi Linear shape contract: "
             f"KDA q/k/v=[B,T,{config.n_head},{config.kda_head_dim}], state=[B,{config.n_head},{config.kda_head_dim},{config.kda_head_dim}] | "
             f"MLA q=[B,T,{config.n_head},{config.mla_qk_nope_head_dim + config.mla_qk_rope_head_dim}], "
@@ -1015,7 +1037,7 @@ def verify_model_layout_and_contract(model: Any, config: Any, opts: TrainOptions
 def log_post_optimization_summary(
     model: Any, config: Any, opts: TrainOptions, opt_summary: dict[str, Any]
 ) -> None:
-    """Log active precision backend and HISA status."""
+    """Log active precision backend and HISA status under LOG_VERBOSE=1."""
     del opt_summary
     active_precision_backend = "TE_FP8" if bool(config.fp8_enabled) else "BF16"
     padded_te_linears = int(getattr(model, "_te_fp8_padded_linear_count", 0))
@@ -1031,7 +1053,7 @@ def log_post_optimization_summary(
             f"coarse_block_only (token_prune=inactive, block_top_m={int(config.hisa_block_top_m)}, "
             f"token_top_k={int(config.hisa_token_top_k)}, route_tile={int(config.landmark_remote_route_tile)})"
         )
-    print(
+    log_verbose(
         f"🎯 Active precision backend: {active_precision_backend} | "
         f"fp8_mlp_checkpoint={getattr(config, 'fp8_mlp_checkpoint', 'auto')} | "
         f"padded_te_linears={padded_te_linears} | "
@@ -1040,32 +1062,32 @@ def log_post_optimization_summary(
 
 
 def select_loss_backend(config: Any, device: str) -> Any:
-    """Build optional Liger FLCE module and log selected loss backend."""
+    """Build optional Liger FLCE module and log selected loss backend under LOG_VERBOSE=1."""
     liger_flce_loss = build_liger_flce_loss(ignore_index=-1)
     if config.loss_backend == "liger" and liger_flce_loss is not None:
         liger_flce_loss = liger_flce_loss.to(device)
-        print("🧩 Loss selected: Liger FusedLinearCrossEntropyLoss.")
+        log_verbose("🧩 Loss selected: Liger FusedLinearCrossEntropyLoss.")
     elif config.loss_backend == "fused_chunked" and USE_FUSED_CHUNKED_CE:
-        print(
+        log_verbose(
             "🧩 Loss selected: Fused Chunked Linear CE (zero-atomic cuBLAS + Triton) | "
             f"chunk_size={FUSED_CHUNKED_CE_CHUNK_SIZE} | "
             f"triton={FUSED_CHUNKED_CE_TRITON_AVAILABLE} | "
             f"fuse_main_mtp={CUTCE_FUSE_MAIN_MTP}."
         )
     elif config.loss_backend == "cut" and USE_CUT_CE:
-        print(
+        log_verbose(
             "🧩 Loss selected: Cut Cross Entropy "
             f"version={CUT_CE_VERSION} | impl={CUTCE_IMPL} | filter_eps={CUTCE_FILTER_EPS} | "
             f"sm120_static={CUTCE_SM120_STATIC_TUNED}:{CUTCE_SM120_STATIC_TUNING_ID} | "
             f"fuse_main_mtp={CUTCE_FUSE_MAIN_MTP}."
         )
     else:
-        print("🧩 Loss selected: safe eager chunked CE outside torch.compile.")
+        log_verbose("🧩 Loss selected: safe eager chunked CE outside torch.compile.")
     return liger_flce_loss
 
 
 def verify_and_log_model_stats(model: Any, config: Any, opts: TrainOptions) -> None:
-    """Verify production parameter-count bounds and log storage/embedding stats."""
+    """Verify production parameter-count bounds and log consolidated storage stats."""
     from speed.runtime_contracts import production_parameter_bounds
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -1080,11 +1102,6 @@ def verify_and_log_model_stats(model: Any, config: Any, opts: TrainOptions) -> N
                 f"Production parameter-count contract failed: {n_params:,} is outside "
                 f"[{contract_low:,}, {contract_high:,}]"
             )
-    else:
-        print(
-            f"📏 GDN2 parameter count: {n_params:,} "
-            "(KDA production_parameter_bounds bypassed for KDA_MIXER=gdn2)"
-        )
 
     eff_remote_top_m = effective_remote_top_m(
         config.hisa_enabled,
@@ -1103,24 +1120,23 @@ def verify_and_log_model_stats(model: Any, config: Any, opts: TrainOptions) -> N
             f"sparse_top{eff_remote_top_m}_"
             f"tile{int(config.landmark_remote_route_tile)}"
         )
-    print(
-        "Performance backends | landmark_bwd=" + os.environ.get("LANDMARK_BWD_IMPL", "split")
-        + f" | landmark_remote={remote_backend_tag}"
-        + f" | cutce_dense_ignore={CUTCE_DENSE_IGNORE} | filter_eps={CUTCE_FILTER_EPS}"
-        + " | mixer=gdn2"
-    )
-    print(f"📏 Parameters: {n_params / 1e6:.2f}M")
     param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
     param_dtype_counts: dict[str, int] = {}
     for p in model.parameters():
         key = str(p.dtype).replace("torch.", "")
         param_dtype_counts[key] = param_dtype_counts.get(key, 0) + p.numel()
     param_dtype_s = ", ".join(f"{k}:{v / 1e6:.2f}M" for k, v in sorted(param_dtype_counts.items()))
-    print(f"📏 Parameter storage: {param_bytes / 1024**3:.2f}GB | dtypes={param_dtype_s}")
+    log_rank0(f"📏 Model: {n_params / 1e6:.2f}M params ({param_bytes / 1024**3:.2f}GB: {param_dtype_s})")
+    log_verbose(
+        "Performance backends | landmark_bwd=" + os.environ.get("LANDMARK_BWD_IMPL", "split")
+        + f" | landmark_remote={remote_backend_tag}"
+        + f" | cutce_dense_ignore={CUTCE_DENSE_IGNORE} | filter_eps={CUTCE_FILTER_EPS}"
+        + " | mixer=gdn2"
+    )
     with torch.no_grad():
         emb_std = model.transformer.wte.weight.detach().float().std().item()
         emb_absmax = model.transformer.wte.weight.detach().float().abs().max().item()
-        print(f"🔎 Embedding/lm_head stats before load: std={emb_std:.5f} | absmax={emb_absmax:.5f}")
+        log_verbose(f"🔎 Embedding/lm_head stats before load: std={emb_std:.5f} | absmax={emb_absmax:.5f}")
 
 
 def verify_post_load_embedding_stats(model: Any) -> None:
@@ -1128,7 +1144,7 @@ def verify_post_load_embedding_stats(model: Any) -> None:
     with torch.no_grad():
         emb_std = model.transformer.wte.weight.detach().float().std().item()
         emb_absmax = model.transformer.wte.weight.detach().float().abs().max().item()
-        print(f"🔎 Embedding/lm_head stats after load: std={emb_std:.5f} | absmax={emb_absmax:.5f}")
+        log_verbose(f"🔎 Embedding/lm_head stats after load: std={emb_std:.5f} | absmax={emb_absmax:.5f}")
         if emb_std > 0.10:
             raise RuntimeError(
                 f"Embedding std is too large for tied lm_head: std={emb_std:.5f}. "
@@ -1137,23 +1153,21 @@ def verify_post_load_embedding_stats(model: Any) -> None:
 
 
 def print_training_start_banner(config: Any, opts: TrainOptions, *, use_mtp_compile: bool) -> None:
-    """Print the consolidated training-start logging summary."""
-    print("🚀 Training Started...")
-    print(
+    """Print the concise training-start banner (detailed legacy telemetry under LOG_VERBOSE=1)."""
+    log_rank0(
+        f"🚀 Training Started | log_every={opts.log_interval} steps | "
+        f"{opts.tokens_per_step:,} tok/step"
+    )
+    linear_tag = "GDN2" if opts.use_gdn2 else "KDA"
+    log_verbose(
         f"📊 Logging: every {opts.log_interval} optimizer steps | "
-        f"tokens/step={opts.tokens_per_step:,} | micro_batch={opts.micro_batch_size} | grad_accum={opts.gradient_accumulation_steps} | "
-        f"attn=KimiLinear(KDA={opts.kda_layers}, MLA={opts.mla_layers}, heads={config.n_head}, kda_d={config.kda_head_dim}, "
-        f"kda_conv={opts.effective_kda_conv_backend}, "
-        f"kda_dao_causal_conv1d={opts.effective_kda_causal_conv1d}, "
-        f"kda_fused_conv_l2norm={opts.effective_kda_fused_conv_l2norm}, "
-        f"kda_gate_beta_fuse={opts.effective_kda_gate_beta_fusion}, "
-        f"kda_norm_gate_fuse={opts.effective_kda_norm_gate_fusion}, "
+        f"tokens/step={opts.tokens_per_step:,} | micro_batch={opts.micro_batch_size} | "
+        f"grad_accum={opts.gradient_accumulation_steps} (global={opts.global_gradient_accumulation_steps}) | "
+        f"attn=KimiLinear({linear_tag}={opts.kda_layers}, MLA={opts.mla_layers}, heads={config.n_head}, "
         f"rmsnorm={opts.effective_rmsnorm_backend}, "
         f"activation_ckpt={config.activation_checkpoint_mode}, "
-        f"kda_block_ckpt={opts.kda_block_ckpt_layers}/{opts.kda_layers}, "
-        f"kda_ckpt_scope={config.kda_checkpoint_scope}, "
-        f"kda_block_stride={opts.kda_block_stride}, "
-        f"kda_strided_uncheckpointed={config.kda_strided_uncheckpointed}, "
+        f"block_ckpt={opts.kda_block_ckpt_layers}/{opts.kda_layers}, "
+        f"ckpt_scope={config.kda_checkpoint_scope}, "
         f"mla_attn={opts.effective_mla_attention_backend}, "
         f"mla_kv_rank={config.mla_kv_rank}, mla_nope={config.mla_use_nope}, "
         f"gated_attn={config.gated_attention_enabled}:{config.gated_attention_granularity}:"

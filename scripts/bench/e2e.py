@@ -102,21 +102,27 @@ def _collect_runtime_stats() -> dict[str, Any]:
 # ===========================================================================
 
 def _auto_e2e_preset(gpu: GpuSpec) -> dict[str, Any]:
-    """Select safe, representative E2E model geometry based on GPU VRAM."""
-    v = gpu.vram_gib
-    if v >= 70.0:
-        return {"layers": 32, "seq_len": 16384, "logical_chunks": 4, "checkpoint_mode": "block", "mtp": True}
-    if v >= 38.0:
-        return {"layers": 16, "seq_len": 16384, "logical_chunks": 2, "checkpoint_mode": "block", "mtp": True}
-    if v >= 28.0:
-        # RTX 5090 32GB: 16L@16K*2chunks fits comfortably with full optimizer + CUPTI headroom;
-        # pass --e2e-layers 32 --logical-chunks 4 for full production envelope.
-        return {"layers": 16, "seq_len": 16384, "logical_chunks": 2, "checkpoint_mode": "block", "mtp": True}
-    if v >= 20.0:
-        # L4 / 4090 24GB
-        return {"layers": 8, "seq_len": 8192, "logical_chunks": 2, "checkpoint_mode": "block", "mtp": True}
-    # T4 / V100 15-16GB
-    return {"layers": 4, "seq_len": 4096, "logical_chunks": 2, "checkpoint_mode": "block", "mtp": True}
+    """Select safe, representative E2E model geometry from the canonical GPU hardware tier."""
+    from speed.runtime.gpu_tier import classify_gpu_tier
+
+    prof = classify_gpu_tier(
+        name=gpu.name,
+        cc_major=gpu.cc_major,
+        cc_minor=gpu.cc_minor,
+        sm_count=gpu.sm_count,
+        vram_gib=gpu.vram_gib,
+    )
+    return {
+        "tier": prof.tier,
+        "variant": prof.variant,
+        "layers": prof.e2e_layers,
+        "seq_len": prof.e2e_seq_len,
+        "logical_chunks": prof.e2e_logical_chunks,
+        "checkpoint_mode": prof.e2e_checkpoint_mode,
+        "prefix_len": prof.e2e_prefix_len,
+        "recommended_4k_micro_batch": prof.recommended_4k_micro_batch,
+        "mtp": True,
+    }
 
 
 class _SimpleGPUMuonAdamW:
@@ -1695,12 +1701,17 @@ def run_e2e_anatomy(
             model_dtype_label=_dtype_label,
             bwd_passes_per_microbatch=_bwd_passes_per_micro,
         )
+        _recomp_meta = cfg_meta.get("recompute_plan") if isinstance(cfg_meta, dict) else None
+        _e2e_est_peak = _recomp_meta.get("est_peak_gib") if isinstance(_recomp_meta, dict) else None
         fp32_grad_accum = HierarchicalFP32GradAccumulator(
             model,
             flush_interval=_fp32_flush_interval,
             device=device_str,
+            storage=os.environ.get("FP32_GRAD_ACCUM_STORAGE", "auto"),
+            est_peak_gib=_e2e_est_peak,
         )
         res["config"]["fp32_grad_flush_interval"] = int(fp32_grad_accum.flush_interval)
+        res["config"]["fp32_grad_accum_storage"] = fp32_grad_accum.stats()["storage"]
 
         # Single-step executor (parameterized with optional event recorder)
         def _run_one_step(ev_log: dict[str, list[tuple[Any, Any]]] | None, state_flags: dict[str, Any] | None):

@@ -25,6 +25,57 @@ import torch
 
 DEFAULT_GRAD_ACCUM_BUCKET_MIB: float = 32.0
 _TARGET_MAX_BF16_ADDS_PER_FLUSH: int = 32
+_GPU_RESIDENT_SAFETY_MARGIN_BYTES: int = 4 << 30
+
+
+def resolve_fp32_grad_accum_storage(
+    raw: str | None,
+    *,
+    device: str = "cuda",
+    buffer_bytes: int = 0,
+    total_vram_bytes: int | None = None,
+    est_peak_gib: float | None = None,
+    prefer_gpu: bool | None = None,
+) -> str:
+    """Resolve FP32 grad accumulator storage (``'host'`` | ``'gpu'``).
+
+    Under ``auto``, enables zero-PCIe GPU-resident FP32 storage ONLY on high-VRAM tiers
+    (e.g. RTX PRO 6000 Blackwell 96 GiB, H100/A100 80 GiB+) with >= ``buffer_bytes + 4 GiB``
+    spare VRAM headroom; otherwise keeps 0-extra-peak-VRAM pinned host storage.
+    """
+    mode = str("auto" if raw is None else raw).strip().lower()
+    if mode == "":
+        mode = "auto"
+    if mode not in ("auto", "host", "gpu"):
+        raise RuntimeError(
+            f"FP32_GRAD_ACCUM_STORAGE must be one of auto|host|gpu, got {raw!r}"
+        )
+    use_cuda = str(device).startswith("cuda")
+    if mode == "host" or not use_cuda:
+        return "host"
+    if mode == "gpu":
+        return "gpu"
+
+    if prefer_gpu is None or total_vram_bytes is None:
+        from speed.runtime.gpu_tier import detect_active_gpu_tier
+
+        detected = detect_active_gpu_tier(device)
+        if detected is not None:
+            prof, info = detected
+            if prefer_gpu is None:
+                prefer_gpu = prof.prefer_gpu_fp32_grad_accum
+            if total_vram_bytes is None:
+                total_vram_bytes = int(info["total_vram_bytes"])  # type: ignore[arg-type]
+
+    if not prefer_gpu or total_vram_bytes is None or int(total_vram_bytes) <= 0:
+        return "host"
+
+    need_bytes = int(buffer_bytes) + _GPU_RESIDENT_SAFETY_MARGIN_BYTES
+    if est_peak_gib is not None and float(est_peak_gib) > 0.0:
+        headroom = int(total_vram_bytes) - int(float(est_peak_gib) * float(1 << 30))
+        return "gpu" if headroom >= need_bytes else "host"
+    # Conservative fallback when planner peak estimate is unavailable
+    return "gpu" if (int(total_vram_bytes) >= (80 << 30) and int(buffer_bytes) <= int(0.15 * int(total_vram_bytes))) else "host"
 
 
 def resolve_fp32_grad_flush_interval(
@@ -146,6 +197,8 @@ class HierarchicalFP32GradAccumulator:
         flush_interval: int,
         device: str = "cuda",
         bucket_mb: float = DEFAULT_GRAD_ACCUM_BUCKET_MIB,
+        storage: str = "auto",
+        est_peak_gib: float | None = None,
     ) -> None:
         self.flush_interval = max(0, int(flush_interval))
         self.enabled = self.flush_interval > 0
@@ -162,6 +215,7 @@ class HierarchicalFP32GradAccumulator:
         self._has_grad: list[bool] = []
         self._flat_fp32: torch.Tensor | None = None
         self._pinned_host: bool = False
+        self._gpu_resident: bool = False
         self._max_bucket_len: int = 0
 
         self._h2d_stream: Any = None
@@ -213,24 +267,38 @@ class HierarchicalFP32GradAccumulator:
         self._has_grad = [False] * len(params)
 
         if self._use_cuda:
-            try:
-                self._flat_fp32 = torch.empty(
-                    total_elems, dtype=torch.float32, device="cpu", pin_memory=True
-                )
-                self._pinned_host = True
-            except RuntimeError as exc:
-                self._flat_fp32 = torch.empty(total_elems, dtype=torch.float32, device="cpu")
-                self._pinned_host = False
-                self.fallback_hits += 1
-                self.last_fallback_reason = f"pinned_host_alloc_failed:{exc}"
             self._cuda_device = (
                 params[0].device if params[0].is_cuda else torch.device(self.device)
             )
-            self._h2d_stream = torch.cuda.Stream(device=self._cuda_device)
-            self._d2h_stream = torch.cuda.Stream(device=self._cuda_device)
+            resolved_storage = resolve_fp32_grad_accum_storage(
+                storage,
+                device=str(self._cuda_device),
+                buffer_bytes=total_elems * 4,
+                est_peak_gib=est_peak_gib,
+            )
+            if resolved_storage == "gpu":
+                self._flat_fp32 = torch.empty(
+                    total_elems, dtype=torch.float32, device=self._cuda_device
+                )
+                self._gpu_resident = True
+                self._pinned_host = False
+            else:
+                try:
+                    self._flat_fp32 = torch.empty(
+                        total_elems, dtype=torch.float32, device="cpu", pin_memory=True
+                    )
+                    self._pinned_host = True
+                except RuntimeError as exc:
+                    self._flat_fp32 = torch.empty(total_elems, dtype=torch.float32, device="cpu")
+                    self._pinned_host = False
+                    self.fallback_hits += 1
+                    self.last_fallback_reason = f"pinned_host_alloc_failed:{exc}"
+                self._h2d_stream = torch.cuda.Stream(device=self._cuda_device)
+                self._d2h_stream = torch.cuda.Stream(device=self._cuda_device)
         else:
             self._flat_fp32 = torch.empty(total_elems, dtype=torch.float32, device="cpu")
             self._pinned_host = False
+            self._gpu_resident = False
 
         self._host_bucket_views = [
             self._flat_fp32.narrow(0, b.host_offset, b.length) for b in buckets
@@ -238,7 +306,13 @@ class HierarchicalFP32GradAccumulator:
 
     @property
     def host_bytes(self) -> int:
-        if not self.enabled or self._flat_fp32 is None:
+        if not self.enabled or self._flat_fp32 is None or self._gpu_resident:
+            return 0
+        return int(self._flat_fp32.numel() * self._flat_fp32.element_size())
+
+    @property
+    def gpu_bytes(self) -> int:
+        if not self.enabled or self._flat_fp32 is None or not self._gpu_resident:
             return 0
         return int(self._flat_fp32.numel() * self._flat_fp32.element_size())
 
@@ -443,16 +517,18 @@ class HierarchicalFP32GradAccumulator:
         compute_stream.wait_stream(h2d_stream)
         self.fast_path_hits += 1
 
-    def _flush_cpu(self, grad_views: list[torch.Tensor | None], *, zero_model_grads: bool) -> None:
-        stage = torch.empty(self._max_bucket_len, dtype=torch.float32, device="cpu")
+    def _flush_on_device(self, grad_views: list[torch.Tensor | None], *, zero_model_grads: bool) -> None:
+        assert self._flat_fp32 is not None
+        dev = self._flat_fp32.device
+        stage = torch.empty(self._max_bucket_len, dtype=torch.float32, device=dev)
         for b_idx, bucket in enumerate(self._buckets):
-            host_view = self._host_bucket_views[b_idx]
+            buf_view = self._host_bucket_views[b_idx]
             if self._bucket_written[b_idx]:
                 stage_view = stage.narrow(0, 0, bucket.length)
                 self._pack_bucket_to_fp32(bucket, grad_views, stage_view)
-                host_view.add_(stage_view)
+                buf_view.add_(stage_view)
             else:
-                self._pack_bucket_to_fp32(bucket, grad_views, host_view)
+                self._pack_bucket_to_fp32(bucket, grad_views, buf_view)
                 self._bucket_written[b_idx] = True
         if zero_model_grads:
             self._zero_grad_views(grad_views)
@@ -460,16 +536,16 @@ class HierarchicalFP32GradAccumulator:
 
     @torch.no_grad()
     def flush(self, *, zero_model_grads: bool = True) -> None:
-        """Accumulate current ``param.grad`` into host FP32 buffer and optionally zero."""
+        """Accumulate current ``param.grad`` into host/GPU FP32 buffer and optionally zero."""
         if not self.enabled:
             return
         t0 = time.perf_counter()
         grad_views = self._prepare_flat_grad_views()
         if any(gv is not None for gv in grad_views):
-            if self._use_cuda:
+            if self._use_cuda and not self._gpu_resident:
                 self._flush_cuda(grad_views, zero_model_grads=zero_model_grads)
             else:
-                self._flush_cpu(grad_views, zero_model_grads=zero_model_grads)
+                self._flush_on_device(grad_views, zero_model_grads=zero_model_grads)
         self._micro_since_flush = 0
         self.flush_count += 1
         dt = time.perf_counter() - t0
@@ -571,25 +647,27 @@ class HierarchicalFP32GradAccumulator:
         compute_stream.wait_stream(h2d_stream)
         self.fast_path_hits += 1
 
-    def _finalize_cpu(
+    def _finalize_on_device(
         self,
         grad_views: list[torch.Tensor | None],
         *,
         add_current_grads: bool,
         inv_denom: float,
     ) -> None:
-        stage = torch.empty(self._max_bucket_len, dtype=torch.float32, device="cpu")
+        assert self._flat_fp32 is not None
+        dev = self._flat_fp32.device
+        stage = torch.empty(self._max_bucket_len, dtype=torch.float32, device=dev)
         need_scale = inv_denom != 1.0
         for b_idx, bucket in enumerate(self._buckets):
-            host_view = self._host_bucket_views[b_idx]
+            buf_view = self._host_bucket_views[b_idx]
             if self._bucket_written[b_idx]:
                 if add_current_grads:
                     stage_view = stage.narrow(0, 0, bucket.length)
                     self._pack_bucket_to_fp32(bucket, grad_views, stage_view)
-                    host_view.add_(stage_view)
+                    buf_view.add_(stage_view)
                 if need_scale:
-                    host_view.mul_(inv_denom)
-                self._unpack_fp32_to_grads(bucket, grad_views, host_view)
+                    buf_view.mul_(inv_denom)
+                self._unpack_fp32_to_grads(bucket, grad_views, buf_view)
             elif add_current_grads and need_scale:
                 stage_view = stage.narrow(0, 0, bucket.length)
                 self._pack_bucket_to_fp32(bucket, grad_views, stage_view)
@@ -599,7 +677,7 @@ class HierarchicalFP32GradAccumulator:
 
     @torch.no_grad()
     def finalize_to_model_grads(self, *, grad_denom: int) -> bool:
-        """Fold remaining grads with host FP32 buffer, divide by ``grad_denom``, write back to ``p.grad``."""
+        """Fold remaining grads with FP32 buffer, divide by ``grad_denom``, write back to ``p.grad``."""
         if not self.enabled:
             return False
         t0 = time.perf_counter()
@@ -623,10 +701,10 @@ class HierarchicalFP32GradAccumulator:
                     g = torch.empty_like(p)
                     p.grad = g
                     grad_views[idx] = g.detach().view(-1)
-            if self._use_cuda:
+            if self._use_cuda and not self._gpu_resident:
                 self._finalize_cuda(grad_views, add_current_grads=add_current, inv_denom=inv_denom)
             else:
-                self._finalize_cpu(grad_views, add_current_grads=add_current, inv_denom=inv_denom)
+                self._finalize_on_device(grad_views, add_current_grads=add_current, inv_denom=inv_denom)
             if add_current:
                 self.flush_count += 1
 
@@ -651,6 +729,7 @@ class HierarchicalFP32GradAccumulator:
             "flush_interval": int(self.flush_interval),
             "bucket_mb": float(self.bucket_mb),
             "bucket_count": len(self._buckets),
+            "storage": "gpu" if self._gpu_resident else "host",
             "pinned_host": bool(self._pinned_host),
             "flush_count": int(self.flush_count),
             "step_finalize_count": int(self.step_finalize_count),
@@ -662,4 +741,5 @@ class HierarchicalFP32GradAccumulator:
             "last_step_flush_seconds": round(float(self.last_step_flush_seconds), 4),
             "last_step_finalize_seconds": round(float(self.last_step_finalize_seconds), 4),
             "host_gib": round(self.host_bytes / (1024.0 ** 3), 3),
+            "gpu_gib": round(self.gpu_bytes / (1024.0 ** 3), 3),
         }

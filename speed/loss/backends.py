@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from speed.runtime.logging import log_rank0, log_verbose
+
 from .fused_chunked_ce import (
     TRITON_AVAILABLE as _FUSED_CHUNKED_CE_TRITON_AVAILABLE,
     TRITON_IMPORT_ERROR as _FUSED_CHUNKED_CE_TRITON_ERROR,
@@ -105,12 +107,12 @@ try:
 
     LigerFusedLinearCrossEntropyLoss = _LigerFLCE
     USE_LIGER_FLCE = True
-    print("✅ Liger FusedLinearCrossEntropyLoss detected.")
+    log_verbose("✅ Liger FusedLinearCrossEntropyLoss detected.")
 except Exception as _exc:
     LigerFusedLinearCrossEntropyLoss = None
     USE_LIGER_FLCE = False
     LIGER_FLCE_IMPORT_ERROR = repr(_exc)
-    print(f"⚠️ Liger FusedLinearCrossEntropyLoss unavailable: {LIGER_FLCE_IMPORT_ERROR}")
+    log_verbose(f"⚠️ Liger FusedLinearCrossEntropyLoss unavailable: {LIGER_FLCE_IMPORT_ERROR}")
 
 USE_CUT_CE: bool = False
 CUT_CE_IMPORT_ERROR: str | None = None
@@ -291,7 +293,7 @@ try:
         CUTCE_ZERO_SPILL_ERROR,
     ) = _apply_cutce_zero_spill_patch()
     USE_CUT_CE = True
-    print(
+    log_verbose(
         f"✅ Cut Cross Entropy detected: version={CUT_CE_VERSION} | "
         f"kind={CUTCE_SOURCE_KIND} | source={CUT_CE_SOURCE} | "
         f"sm120_static={CUTCE_SM120_STATIC_TUNED} | blockmax={CUTCE_BLOCKMAX_ACTIVE} | "
@@ -302,7 +304,7 @@ except Exception as _exc:
     LinearCrossEntropyImpl = None
     USE_CUT_CE = False
     CUT_CE_IMPORT_ERROR = repr(_exc)
-    print(f"⚠️ Cut Cross Entropy unavailable: {CUT_CE_IMPORT_ERROR}")
+    log_verbose(f"⚠️ Cut Cross Entropy unavailable: {CUT_CE_IMPORT_ERROR}")
 
 if (
     USE_CUT_CE
@@ -527,7 +529,7 @@ def validate_loss_backend_config(loss_backend: str) -> None:
             CUTCE_IS_LEGACY_FP32_ATOMIC_OVERLAY
             and not is_legacy_cutce_overlay_explicitly_allowed()
         ):
-            print(
+            log_rank0(
                 "⚠️ LOSS_BACKEND=cut resolved to legacy vendored CutCE 25.1.1 FP32-atomic "
                 "overlay (5.9-7.8x slower backward); validation will fall back to zero-atomic "
                 "fused_chunked unless CUTCE_ALLOW_LEGACY_OVERLAY=1 is set."

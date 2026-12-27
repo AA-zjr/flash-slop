@@ -20,6 +20,8 @@ from typing import Any, Callable, Iterable, Sequence
 import torch
 from torch.optim.optimizer import Optimizer
 
+from speed.runtime.logging import log_rank0
+
 from .newton_schulz import (
     batched_zeropower_via_newtonschulz5,
     fused_muon_step_2d,
@@ -873,7 +875,7 @@ class R17PinnedHostMuon(Optimizer):
                 else:
                     target.zero_()
                     fresh += 1
-            print(
+            log_rank0(
                 f"🔄 R17 Muon partial-name adaptation: restored {matched}/{len(self._specs)} "
                 f"momentum buffers, zero-initialized {fresh} newly added/split 2D matrices."
             )
@@ -1005,7 +1007,7 @@ def verify_r17_optimizer_topology(composite_optimizer: Any) -> dict[str, Any]:
             )
     diagnostics = mapping["muon"].diagnostics()
     mode_tag = "cpu_pinned" if diagnostics.get("offload_to_cpu", True) else "gpu_fp32"
-    print(
+    log_rank0(
         f"R17 optimizer verified | mode={mode_tag} | keys=muon,aux_lion8bit | "
         f"aux_groups={len(aux_groups)} | "
         f"raw_host_fp32={diagnostics['host_pinned_gib']:.3f}GiB | "

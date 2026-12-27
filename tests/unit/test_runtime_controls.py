@@ -513,3 +513,345 @@ def test_gdn2_bwd_cp_fused_static_contract() -> None:
     assert "constexpr bool kCacheQInDo = (kDoBytes >= 2 * kTile64KBytes);" in src
     assert "load_bf16_64xC_swz<K_DIM>(s_p2_k_all" in src
     assert "load_bf16_64xC_swz<K_DIM>(s_p2_q_all" in src
+
+
+@pytest.mark.cpu
+def test_rank0_logging_compact_console_and_ddp_device_id(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify rank-0/LOG_VERBOSE logging contract, 4-GPU GlobalBatch summary fix,
+    compact vs verbose step lines with identical metrics, and DDP device_id fallback."""
+    import speed.runtime as runtime_pkg
+    from speed.logical_context import LogicalContextGeometry
+    from speed.runtime.distributed import init_distributed
+    from speed.runtime.logging import is_rank0, is_verbose_logging, log_rank0, log_verbose
+    from speed.runtime.profiling import StepTimingTracker
+    from speed.runtime.step_ops import log_step_interval
+    from speed.runtime.validation import (
+        TrainOptions,
+        print_startup_summary,
+        verify_post_load_embedding_stats,
+    )
+
+    # 1. Rank-0 and LOG_VERBOSE gating before torch.distributed init
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.setenv("LOG_VERBOSE", "0")
+    assert is_rank0() is True
+    assert is_verbose_logging() is False
+    log_rank0("rank0-visible")
+    log_verbose("verbose-hidden")
+    out = capsys.readouterr().out
+    assert "rank0-visible" in out
+    assert "verbose-hidden" not in out
+
+    monkeypatch.setenv("RANK", "2")
+    monkeypatch.setenv("LOG_VERBOSE", "1")
+    assert is_rank0() is False
+    assert is_verbose_logging() is True
+    log_rank0("rank2-suppressed")
+    log_verbose("rank2-verbose-suppressed")
+    assert capsys.readouterr().out == ""
+
+    monkeypatch.setenv("RANK", "0")
+    log_verbose("rank0-verbose-visible")
+    assert "rank0-verbose-visible" in capsys.readouterr().out
+
+    # 2. Single-registry LOG_VERBOSE in bootstrap.py (fixed + caller_overrides) and RUNTIME_SOURCE_FILES
+    assert "speed/runtime/logging.py" in runtime_pkg.RUNTIME_SOURCE_FILES
+    saved_env = dict(os.environ)
+    try:
+        os.environ.pop("LOG_VERBOSE", None)
+        apply_production_defaults()
+        assert os.environ["LOG_VERBOSE"] == "0"
+        os.environ["LOG_VERBOSE"] = "1"
+        apply_production_defaults()
+        assert os.environ["LOG_VERBOSE"] == "1"
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+
+    # 3. Compact startup summary fixes 4-GPU GlobalBatch (2 * 256 = 512, not 2 * 64 = 128)
+    #    and hides verbose dumps when LOG_VERBOSE=0; fail-closed embedding guard stays active.
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOG_VERBOSE", "0")
+    fake_cfg = SimpleNamespace(
+        n_layer=32,
+        n_embd=2048,
+        n_head=32,
+        loop_steps=1,
+        umolt_enabled=True,
+        umolt_encoder_layers=16,
+        umolt_num_loops=2,
+        umolt_loop_loss_weights=(1.0, 2.0),
+        umolt_detach_loop_feedback=True,
+        umolt_qk_norm=True,
+        umolt_depth_sources="all",
+        umolt_decoder_gdn2_mode="ct1",
+        kimi_linear_enabled=True,
+        kda_mixer="gdn2",
+        gdn2_head_dim=64,
+        kda_short_conv_kernel_size=4,
+        activation_checkpoint_mode="selective",
+        kda_checkpoint_scope="attention",
+        mla_attention_backend="flash",
+        landmark_enabled=True,
+        landmark_backend="triton",
+        landmark_block_size=64,
+        landmark_remote_top_m=0,
+        landmark_remote_route_tile=64,
+        gated_attention_enabled=True,
+        gated_attention_position="after_sdpa",
+        gated_attention_granularity="headwise",
+        gated_attention_head_specific=True,
+        gated_attention_activation="sigmoid",
+        mla_use_nope=True,
+        mla_kv_rank=256,
+        mla_q_rank=256,
+        mla_qk_nope_head_dim=48,
+        mla_qk_rope_head_dim=16,
+        mla_v_head_dim=64,
+        tie_embeddings=True,
+        init_std=0.02,
+        vocab_size_requested=65536,
+        vocab_size=65536,
+        vocab_size_multiple=128,
+        loss_backend="fused_chunked",
+        lm_head_chunk_size=1024,
+        curriculum_source_sampling="weighted",
+        curriculum_boundary_fracs="0.33,0.66,0.85",
+        curriculum_phase0_weights="15,75,10",
+        curriculum_phase1_weights="75,15,10",
+        curriculum_phase2_weights="20,10,70",
+        curriculum_phase3_weights="35,33,32",
+        curriculum_phase0_fim="0.25,0.00,0.15",
+        curriculum_phase1_fim="0.75,0.00,0.50",
+        curriculum_phase2_fim="0.85,0.00,0.90",
+        curriculum_phase3_fim="0.80,0.00,0.80",
+        fim_loss_mode="full",
+        fim_score_eos=True,
+        fim_prefix_token="<|fim_prefix|>",
+        fim_suffix_token="<|fim_suffix|>",
+        fim_middle_token="<|fim_middle|>",
+        mtp_enabled=True,
+        mtp_depth=1,
+        mtp_loss_weight=0.1,
+        mtp_chain_mask=True,
+        mtp_boundary_mask=True,
+        mtp_compile=False,
+        mtp_checkpoint_block=False,
+        mtp_pad_to_multiple=4096,
+        mtp_debug_validate_idx=False,
+        mla_block_checkpoint=False,
+        fp8_enabled=True,
+        fp8_recipe="delayed",
+        fp8_format="e4m3",
+        fp8_scope="mlp_mla_kda_qkv_o",
+        fp8_cache_weights=True,
+        fp8_include_mtp=True,
+        fused_mlp_enabled=True,
+        fused_mlp_backend="te",
+        mla_fuse_qkv_rope_pack=True,
+        mla_fuse_gate_o_proj=False,
+    )
+    geom = LogicalContextGeometry(
+        total_model_positions=4096,
+        total_real_tokens=4096,
+        chunk_model_positions=4096,
+        chunk_real_tokens=4096,
+        chunks=1,
+    )
+    opts = TrainOptions(
+        device="cpu",
+        model_dtype=torch.bfloat16,
+        model_dtype_label="bf16",
+        micro_batch_size=2,
+        gradient_accumulation_steps=64,
+        max_steps=420,
+        warmup_steps=800,
+        checkpoint_interval=30,
+        save_final_checkpoint=True,
+        log_interval=10,
+        learning_rate=1.2e-4,
+        min_lr=1.2e-5,
+        lr_schedule="wsd",
+        lr_decay_frac=0.0,
+        lr_decay_steps=0,
+        lr_decay_shape="cosine",
+        grad_clip_norm=1.0,
+        tokens_per_step=2 * 256 * 4096,
+        use_torch_compile=False,
+        use_cuda_graph_model=False,
+        kda_slot_graph=False,
+        use_cuda_graph_mtp_cutce=False,
+        cuda_graph_cache_quantized_params=False,
+        cuda_graph_warmup_iters=0,
+        torch_compile_granularity="block",
+        use_compile_cudagraphs=False,
+        use_compile_max_autotune=False,
+        use_compile_coordinate_descent=False,
+        use_compile_dynamic=False,
+        compile_dense_mlp=False,
+        compile_dense_mlp_include_mtp=False,
+        compile_dense_mlp_fullgraph=False,
+        compile_dense_mlp_fp8_policy="static_split",
+        compile_dense_mlp_static_tokens=0,
+        compile_fp8_attention_linears=False,
+        compile_fp8_attention_scope="all",
+        disable_compile_lru_cache=True,
+        pin_memory=False,
+        non_blocking_transfer=False,
+        dataloader_num_workers=4,
+        dataloader_prefetch_factor=4,
+        dataloader_persistent_workers=True,
+        checkpoint_path="ckpt.pt",
+        final_checkpoint_path="final.pt",
+        external_val_dir="",
+        eval_interval=0,
+        eval_max_groups=0,
+        save_best_checkpoint=True,
+        best_checkpoint_path="best.pt",
+        fp32_grad_flush_interval=16,
+        logical_geometry=geom,
+        logical_context_enabled=False,
+        use_gdn2=True,
+        hisa_prune_active=False,
+        kda_layers=24,
+        mla_layers=8,
+        kda_block_ckpt_layers=0,
+        kda_block_stride=1,
+        kda_block_offset=0,
+        effective_kda_gate_beta_fusion=False,
+        effective_kda_norm_gate_fusion=False,
+        effective_kda_causal_conv1d=False,
+        effective_kda_fused_conv_l2norm=False,
+        effective_kda_conv_backend="gdn2_cuda_triton",
+        effective_mla_attention_backend="landmark_triton",
+        effective_rmsnorm_backend="te",
+        world_size=4,
+        global_gradient_accumulation_steps=256,
+        curriculum_total_steps=420,
+    )
+    print_startup_summary(fake_cfg, opts)
+    compact_startup = capsys.readouterr().out
+    compact_lines = [ln for ln in compact_startup.splitlines() if ln.strip()]
+    assert len(compact_lines) <= 6
+    assert "GlobalBatch=512" in compact_startup
+    assert "GlobalBatch=128" not in compact_startup
+    assert "DenseMLP compile:" not in compact_startup
+
+    monkeypatch.setenv("LOG_VERBOSE", "1")
+    print_startup_summary(fake_cfg, opts)
+    verbose_startup = capsys.readouterr().out
+    assert "Global Batch Size = 512" in verbose_startup
+    assert "DenseMLP compile:" in verbose_startup
+
+    # Fail-closed embedding std guard stays active under LOG_VERBOSE=0
+    monkeypatch.setenv("LOG_VERBOSE", "0")
+    bad_emb_model = SimpleNamespace(
+        transformer=SimpleNamespace(wte=SimpleNamespace(weight=torch.randn(32, 16) * 0.5))
+    )
+    with pytest.raises(RuntimeError, match="Embedding std is too large"):
+        verify_post_load_embedding_stats(bad_emb_model)
+
+    # 4. Compact vs verbose per-step console output with identical interval_metrics
+    class _FakeDataset:
+        fim_docs = 30
+        normal_docs = 70
+
+        def _curriculum_phase(self) -> int:
+            return 3
+
+        def curriculum_status_string(self) -> str:
+            return "Curr[weighted] P3(ANNEAL) W(c/n/m)=0.35/0.33/0.32 FIM=0.80/0.00/0.80"
+
+        def source_token_mix_string(self) -> str:
+            return "TokMix(c/n/m)=0.35/0.33/0.32"
+
+    step_kw = dict(
+        step=390,
+        max_steps=420,
+        train_loss=3.0089,
+        train_main_loss=2.7174,
+        train_mtp_loss=2.9153,
+        ema_loss=3.0211,
+        lr=1.2e-4,
+        step_grad_norm=0.49,
+        step_attn_grad=1.23e-2,
+        step_valid_loss_tokens=2090000,
+        loss_token_ratio=0.9966,
+        step_mtp_valid_tokens=2080000,
+        step_fim_valid_tokens=500000,
+        step_normal_valid_tokens=1590000,
+        opt_steps_since_log=10,
+        loss_tokens_since_log=20900000,
+        last_log_time=1000.0,
+        tokens_per_step=2097152,
+        device="cpu",
+        dataset=_FakeDataset(),
+        use_stateless_data_pipeline=True,
+        dataloader_num_workers=4,
+        timing_tracker=StepTimingTracker(enabled=False, device="cpu"),
+        umolt_loop_losses=(2.6758, 2.7067),
+    )
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOG_VERBOSE", "0")
+    m_compact, _ = log_step_interval(**step_kw)
+    compact_step = capsys.readouterr().out.strip()
+    assert len(compact_step) < 160
+    assert "Step 390/420" in compact_step
+    assert "Loss 3.0089 (Main 2.7174, Loop 2.6758/2.7067, MTP 2.9153)" in compact_step
+    assert "LR 1.20e-04 | GN 0.49" in compact_step
+    assert compact_step.endswith("| P3")
+    assert "ValidTok" not in compact_step and "Curr[" not in compact_step
+
+    monkeypatch.setenv("LOG_VERBOSE", "1")
+    m_verbose, _ = log_step_interval(**step_kw)
+    verbose_step = capsys.readouterr().out.strip()
+    assert "TrainLoss 3.0089" in verbose_step
+    assert "LoopL 2.6758/2.7067" in verbose_step
+    assert "ValidTok 2,090,000" in verbose_step
+    assert "Curr[weighted] P3(ANNEAL)" in verbose_step
+    assert set(m_compact.keys()) == set(m_verbose.keys())
+
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("LOG_VERBOSE", "0")
+    m_rank1, _ = log_step_interval(**step_kw)
+    assert capsys.readouterr().out == ""
+    assert set(m_rank1.keys()) == set(m_compact.keys())
+
+    # 5. init_distributed passes device_id=cuda:<local_rank> and falls back cleanly on TypeError
+    import torch.distributed as dist
+
+    recorded_calls: list[dict[str, object]] = []
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("RANK", "2")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    monkeypatch.setenv("DDP_CPU_THREADS_PER_RANK", "0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda idx: None)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+
+    def _fake_init_pg(**kwargs):
+        recorded_calls.append(dict(kwargs))
+
+    monkeypatch.setattr(dist, "init_process_group", _fake_init_pg)
+    ctx = init_distributed(device="cuda")
+    assert ctx.enabled and ctx.rank == 2 and ctx.local_rank == 2 and ctx.backend == "nccl"
+    assert len(recorded_calls) == 1
+    assert recorded_calls[0].get("device_id") == torch.device("cuda", 2)
+
+    recorded_calls.clear()
+
+    def _fake_init_pg_legacy(**kwargs):
+        recorded_calls.append(dict(kwargs))
+        if "device_id" in kwargs:
+            raise TypeError("init_process_group() got an unexpected keyword argument 'device_id'")
+
+    monkeypatch.setattr(dist, "init_process_group", _fake_init_pg_legacy)
+    ctx2 = init_distributed(device="cuda")
+    assert ctx2.enabled and ctx2.backend == "nccl"
+    assert len(recorded_calls) == 2
+    assert "device_id" in recorded_calls[0]
+    assert "device_id" not in recorded_calls[1]

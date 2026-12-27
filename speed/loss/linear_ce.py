@@ -7,6 +7,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from speed.runtime.logging import log_rank0
+
 from .backends import (
     CUTCE_BLOCKMAX_ACTIVE,
     CUTCE_DENSE_IGNORE,
@@ -208,7 +210,7 @@ def _validate_linear_ce_backend_once(
                 )
             _CUTCE_STATS["fallback_hits"] += 1
             _CUTCE_STATS["last_fallback_reason"] = "legacy_25.1.1_overlay_rejected"
-            print(
+            log_rank0(
                 "⚠️ Rejecting legacy CutCE 25.1.1 FP32-atomic overlay; redirecting to "
                 "zero-atomic fused_chunked CE (set CUTCE_ALLOW_LEGACY_OVERLAY=1 to override)."
             )
@@ -271,7 +273,7 @@ def _validate_linear_ce_backend_once(
                 elif name == "chunked":
                     _LOSS_BACKEND_STATE["active"] = "chunked"
                     _LOSS_BACKEND_STATE["validated"] = True
-                    print("🛟 Loss backend forced to safe chunked CE.")
+                    log_rank0("🛟 Loss backend forced to safe chunked CE.")
                     return
                 else:
                     raise RuntimeError(f"Unknown LOSS_BACKEND={name!r}")
@@ -284,7 +286,7 @@ def _validate_linear_ce_backend_once(
                 if torch.isfinite(cand) and diff <= tol:
                     _LOSS_BACKEND_STATE["active"] = name
                     _LOSS_BACKEND_STATE["validated"] = True
-                    print(
+                    log_rank0(
                         f"✅ Loss backend validated: {name} | ref={ref.item():.4f} | "
                         f"backend={cand.item():.4f} | diff={diff.item():.4f}"
                     )
@@ -294,10 +296,10 @@ def _validate_linear_ce_backend_once(
                     f"diff={diff.item():.4f} tol={tol.item():.4f}"
                 )
                 failure_reasons.append(reason)
-                print(f"⚠️ Loss backend rejected: {name} | {reason}")
+                log_rank0(f"⚠️ Loss backend rejected: {name} | {reason}")
             except Exception as e:
                 failure_reasons.append(repr(e))
-                print(f"⚠️ Loss backend validation failed: {name} | {repr(e)}")
+                log_rank0(f"⚠️ Loss backend validation failed: {name} | {repr(e)}")
 
         failure_summary = "; ".join(failure_reasons) or "unknown validation failure"
         if LOSS_REQUIRE_BACKEND:
@@ -310,7 +312,7 @@ def _validate_linear_ce_backend_once(
         _LOSS_BACKEND_STATE["disabled_reason"] = (
             f"Requested backend {requested!r} failed validation ({failure_summary}); using safe chunked CE."
         )
-        print(f"🛟 {_LOSS_BACKEND_STATE['disabled_reason']}")
+        log_rank0(f"🛟 {_LOSS_BACKEND_STATE['disabled_reason']}")
 
 
 @_dynamo_disable

@@ -21,6 +21,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from speed.runtime.gpu_tier import (
+    TIER_RTX_5090_BLACKWELL,
+    TIER_RTX_PRO_6000_BLACKWELL,
+    classify_gpu_tier,
+    detect_rtx_pro_6000_variant,
+)
+
 
 # ===========================================================================
 # 1. Hardware Specs, Occupancy Modeling, Roofline & CUPTI Interval Math
@@ -47,6 +54,8 @@ class GpuSpec:
     max_ctas_per_sm: int
     peak_fp8_f16_tflops: float = 0.0  # Dense FP8 TC with FP16 accumulation (4x BF16-FP32 on GeForce 4090/5090)
     peak_nvfp4_tflops: float = 0.0    # Dense NVFP4 TC (Blackwell SM120)
+    tier: str = ""
+    tier_variant: str = ""
 
 
 SM120_REF = GpuSpec(
@@ -69,6 +78,32 @@ SM120_REF = GpuSpec(
     max_ctas_per_sm=24,
     peak_fp8_f16_tflops=838.0,   # FP16-accum dense FP8 TC (SM120_FP8_GEMM / mla_sm120_fp8 f16_safe)
     peak_nvfp4_tflops=1676.0,    # Dense NVFP4 TC (3352 sparse / 2)
+    tier=TIER_RTX_5090_BLACKWELL,
+    tier_variant="geforce",
+)
+
+SM120_PRO6000_REF = GpuSpec(
+    name="RTX PRO 6000 Blackwell (sm_120a ref)",
+    cc_major=12,
+    cc_minor=0,
+    sm_count=188,
+    vram_gib=96.0,
+    peak_bw_gbs=1792.0,
+    peak_bf16_tflops=252.0,
+    peak_fp16_tflops=252.0,
+    peak_fp8_tflops=504.0,
+    tdp_w=600.0,
+    pcie_gen_bw_gbs=56.0,
+    max_warps_per_sm=48,
+    regs_per_sm=65536,
+    max_regs_per_thread=255,
+    max_smem_per_sm=131072,
+    max_smem_per_cta=101376,
+    max_ctas_per_sm=24,
+    peak_fp8_f16_tflops=1008.0,
+    peak_nvfp4_tflops=2016.0,
+    tier=TIER_RTX_PRO_6000_BLACKWELL,
+    tier_variant="workstation",
 )
 
 
@@ -76,9 +111,18 @@ def _lookup_gpu_spec(name: str, cc_major: int, cc_minor: int, sm_count: int, vra
     u = name.upper()
     fp8_f16 = 0.0
     nvfp4 = 0.0
-    if "PRO 6000" in u or ("6000" in u and cc_major == 12):
-        # RTX PRO 6000 Blackwell Workstation (GB202, 188 SMs, 96 GiB GDDR7 ECC, 600W)
-        bw, bf16, fp16, fp8, fp8_f16, nvfp4, tdp, pcie = 1792.0, 252.0, 252.0, 504.0, 1008.0, 2016.0, 600.0, 56.0
+    pro6000_var = detect_rtx_pro_6000_variant(name, cc_major, cc_minor, sm_count, vram_gib)
+    tier_prof = classify_gpu_tier(
+        name=name, cc_major=cc_major, cc_minor=cc_minor, sm_count=sm_count, vram_gib=vram_gib
+    )
+    if pro6000_var is not None:
+        # RTX PRO 6000 Blackwell (GB202, 188 SMs, 96 GiB GDDR7 ECC): Workstation / Server / Max-Q
+        if pro6000_var == "server":
+            bw, bf16, fp16, fp8, fp8_f16, nvfp4, tdp, pcie = 1597.0, 240.0, 240.0, 480.0, 960.0, 1920.0, 600.0, 56.0
+        elif pro6000_var == "max_q":
+            bw, bf16, fp16, fp8, fp8_f16, nvfp4, tdp, pcie = 1792.0, 210.0, 210.0, 420.0, 840.0, 1680.0, 300.0, 56.0
+        else:
+            bw, bf16, fp16, fp8, fp8_f16, nvfp4, tdp, pcie = 1792.0, 252.0, 252.0, 504.0, 1008.0, 2016.0, 600.0, 56.0
         warps, smem_sm, smem_cta, ctas = 48, 131072, 101376, 24
     elif "5090" in u or (cc_major == 12 and cc_minor == 0):
         bw, bf16, fp16, fp8, fp8_f16, nvfp4, tdp, pcie = 1792.0, 209.5, 209.5, 419.0, 838.0, 1676.0, 575.0, 56.0
@@ -145,6 +189,8 @@ def _lookup_gpu_spec(name: str, cc_major: int, cc_minor: int, sm_count: int, vra
         max_ctas_per_sm=ctas,
         peak_fp8_f16_tflops=fp8_f16,
         peak_nvfp4_tflops=nvfp4,
+        tier=tier_prof.tier,
+        tier_variant=tier_prof.variant,
     )
 
 

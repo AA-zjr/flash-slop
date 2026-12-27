@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from speed.runtime.logging import log_rank0, log_verbose
+
 from .muon_offload import R17PinnedHostMuon
 from .newton_schulz import (
     MUON_COMPILE_COORDINATE_DESCENT,
@@ -22,10 +24,10 @@ try:
     import bitsandbytes as bnb  # type: ignore[no-redef]
 
     USE_BNB = True
-    print("✅ bitsandbytes detected. Lion8bit optimizer is available.")
+    log_verbose("✅ bitsandbytes detected. Lion8bit optimizer is available.")
 except Exception as exc:
     BNB_IMPORT_ERROR = repr(exc)
-    print(f"⚠️ bitsandbytes unavailable: {BNB_IMPORT_ERROR}")
+    log_verbose(f"⚠️ bitsandbytes unavailable: {BNB_IMPORT_ERROR}")
 
 
 class CompositeOptimizer:
@@ -123,7 +125,7 @@ class CompositeOptimizer:
                             sub_sd["param_groups"][-1]["params"] = list(
                                 range(next_id, next_id + cur_last_n)
                             )
-                            print(
+                            log_rank0(
                                 f"🔄 CompositeOptimizer ({name}): preserved 2D decay aux states and "
                                 f"re-initialized {cur_last_n} 1D no-decay aux params for U-MoLT adaptation."
                             )
@@ -136,7 +138,7 @@ class CompositeOptimizer:
                             extra_n = cur_last_n - len(saved_last_params)
                             for offset in range(1, extra_n + 1):
                                 sub_sd["param_groups"][-1]["params"].append(max_id + offset)
-                            print(
+                            log_rank0(
                                 f"🔄 CompositeOptimizer ({name}): preserved all existing states and "
                                 f"initialized {extra_n} new trailing no-decay aux param(s) fresh."
                             )
@@ -356,23 +358,19 @@ def build_optimizer(
         )
         named_opts = [("muon", muon_opt), ("aux_lion8bit", aux_opt)]
 
-    print(
-        f"🧲 Optimizer: Muon + Lion8bit aux | "
-        f"muon_lr={config.muon_lr} | aux_lr={learning_rate} | "
-        f"momentum={config.muon_momentum} | ns_steps={config.muon_ns_steps} | "
-        f"muon_wd={config.muon_weight_decay} | aux_wd={config.muon_aux_weight_decay} (2D only, 1D/conv=0) | "
-        f"lion_betas={betas} | bnb_min_8bit_size={config.bnb_min_8bit_size} | "
-        f"muon_compile={_zeropower_via_newtonschulz5_compiled is not None} | "
-        f"muon_ns_dtype={MUON_NS_DTYPE} | "
-        f"fullgraph={MUON_COMPILE_FULLGRAPH} | max_autotune={MUON_COMPILE_MAX_AUTOTUNE} | "
-        f"coordinate_descent={MUON_COMPILE_COORDINATE_DESCENT}"
+    log_rank0(
+        f"🧲 Optimizer: Muon ({_param_count(muon_params)/1e6:.1f}M/{len(muon_params)}t, "
+        f"lr={config.muon_lr}, wd={config.muon_weight_decay}, mom={config.muon_momentum}, ns={config.muon_ns_steps}) + "
+        f"Lion8bit aux (2D={_param_count(aux_decay_params)/1e6:.1f}M wd={config.muon_aux_weight_decay}, "
+        f"1D={_param_count(aux_no_decay_params)/1e6:.1f}M wd=0, lr={learning_rate}, betas={betas})"
     )
-    print(
-        f"   Muon params: {_param_count(muon_params)/1e6:.2f}M across {len(muon_params)} tensors | "
-        f"Aux decay (2D): {_param_count(aux_decay_params)/1e6:.2f}M ({len(aux_decay_params)}) | "
-        f"Aux no-decay (1D/conv): {_param_count(aux_no_decay_params)/1e6:.2f}M ({len(aux_no_decay_params)})"
+    log_verbose(
+        f"   Muon compile: active={_zeropower_via_newtonschulz5_compiled is not None} | "
+        f"ns_dtype={MUON_NS_DTYPE} | fullgraph={MUON_COMPILE_FULLGRAPH} | "
+        f"max_autotune={MUON_COMPILE_MAX_AUTOTUNE} | coord_descent={MUON_COMPILE_COORDINATE_DESCENT} | "
+        f"bnb_min_8bit={config.bnb_min_8bit_size}"
     )
-    print(
+    log_verbose(
         "   Muon sample params: "
         + ", ".join(muon_names[:8])
         + (" ..." if len(muon_names) > 8 else "")

@@ -6,6 +6,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from speed.runtime.logging import log_rank0, log_verbose
+
 from .modules import (
     PaddedTEManagedLinear,
     TEManagedLinear,
@@ -216,7 +218,7 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
         configure_fp8_runtime(enabled=False)
         model._te_fp8_padded_linear_count = 0
         model._te_fp8_unaligned_in_skipped = []
-        print("🔢 TE FP8: disabled")
+        log_rank0("🔢 TE FP8: disabled")
         return model
     if not USE_TE:
         raise RuntimeError(
@@ -452,7 +454,7 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
         )
         if require_full_coverage:
             raise RuntimeError(msg)
-        print(f"⚠️ {msg}")
+        log_rank0(f"⚠️ {msg}")
 
     already_fused_te = any(
         is_te_fused_mlp(m) or is_te_fused_norm_linear(m) for m in model.modules()
@@ -472,15 +474,13 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
     coverage = summarize_fp8_coverage(model)
     model._te_fp8_coverage = coverage
 
-    print(
-        f"🔢 TE FP8: enabled | TE={TE_VERSION} | recipe={normalized_recipe_name} | "
-        f"format={getattr(config, 'fp8_format', 'hybrid')} | scope={scope} | "
-        f"cache_weights={get_fp8_cache_weights()} | "
-        f"include_mtp={bool(getattr(config, 'fp8_include_mtp', False))} | "
-        f"converted_linear={len(converted_names)} | padded_te_linears={len(padded_names)} | "
-        f"fused_te_mlp={coverage['te_fused_mlp_count']} | "
-        f"fused_te_norm_linear={coverage['te_fused_norm_linear_count']} | "
-        f"hidden_2d_fp8={coverage['active_fp8_hidden_2d_pct']:.2f}%"
+    log_rank0(
+        f"🔢 TE FP8: TE={TE_VERSION} | {normalized_recipe_name}/{getattr(config, 'fp8_format', 'hybrid')} | "
+        f"scope={scope} (mtp={int(bool(getattr(config, 'fp8_include_mtp', False)))}, "
+        f"cache_w={int(bool(get_fp8_cache_weights()))}) | "
+        f"linear={len(converted_names)} (pad={len(padded_names)}), "
+        f"fused_mlp={coverage['te_fused_mlp_count']}, fused_norm={coverage['te_fused_norm_linear_count']} | "
+        f"hidden_2d_fp8={coverage['active_fp8_hidden_2d_pct']:.1f}%"
     )
     comp_parts = [
         f"{k}={v['fp8_pct']:.1f}%({v['fp8_modules']}fp8/{v['bf16_modules']}bf16)"
@@ -488,19 +488,19 @@ def apply_fp8_training_if_enabled(model: nn.Module, config: Any) -> nn.Module:
         if (v["fp8_modules"] + v["bf16_modules"]) > 0
     ]
     if comp_parts:
-        print("   TE FP8 by component: " + " | ".join(comp_parts))
-    print(
+        log_verbose("   TE FP8 by component: " + " | ".join(comp_parts))
+    log_verbose(
         "   TE FP8 policies: "
         f"gdn2_decay={policies['gdn2_decay']} gdn2_bw={policies['gdn2_bw']} "
         f"gdn2_out_gate={policies['gdn2_out_gate']} mla_qkv_a={policies['mla_qkv_a']}"
     )
-    print(
+    log_verbose(
         "   TE FP8 sample modules: "
         + ", ".join(converted_names[:12])
         + (" ..." if len(converted_names) > 12 else "")
     )
     if unaligned_in_skipped_names:
-        print(
+        log_rank0(
             "⚠️ TE FP8 skipped "
             f"{len(unaligned_in_skipped_names)} in-scope Linear modules due to in_features % 16 != 0: "
             + ", ".join(unaligned_in_skipped_names[:12])

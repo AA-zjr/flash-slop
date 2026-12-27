@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from speed.runtime.logging import log_rank0
+
 _MISSING = object()
 
 # Core config schema serialized into every checkpoint: (attr_name, cast, default_or_MISSING).
@@ -333,7 +335,7 @@ def validate_resume_config(
                     f"umolt({bool(saved.get('umolt_enabled', False))}->{bool(current.get('umolt_enabled', False))}, "
                     f"enc={current.get('umolt_encoder_layers')}, loops={current.get('umolt_num_loops')})"
                 )
-            print("Long-train progressive stage transition accepted: " + " + ".join(tags))
+            log_rank0("Long-train progressive stage transition accepted: " + " + ".join(tags))
             return
 
     if os.environ.get("LONG_TRAIN_ALLOW_LEGACY_RESUME", "0") == "1":
@@ -349,7 +351,7 @@ def validate_resume_config(
                 for k in ("datasets", "pyarrow", "tokenizers"):
                     runtime_signature.pop(k, None)
         if saved_legacy == current_legacy:
-            print("Long-train config migration accepted: data pipeline migrated to stateless Parquet.")
+            log_rank0("Long-train config migration accepted: data pipeline migrated to stateless Parquet.")
             return
 
     keys = sorted(set(saved) | set(current))

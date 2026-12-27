@@ -1394,3 +1394,104 @@ def test_resolve_muon_offload_cpu_pareto_policy() -> None:
     assert off_force1 is True and off_force0 is False
     with pytest.raises(RuntimeError, match="MUON_OFFLOAD_CPU"):
         resolve_muon_offload_cpu("invalid_mode", loop_steps=1, **common)
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_rtx_pro_6000_blackwell_dedicated_tier_autocp_and_storage_contract() -> None:
+    """Dedicated RTX PRO 6000 Blackwell tiering covers Workstation/Server/Max-Q, AutoCP 188 SMs, and 96G storage."""
+    import ast
+    from pathlib import Path
+    from scripts.bench import SM120_PRO6000_REF, SM120_REF, _auto_e2e_preset, _lookup_gpu_spec
+    from speed.gdn2.autocp import load_coefs_csv, normalize_arch
+    from speed.runtime.gpu_tier import (
+        TIER_ADA_WORKSTATION,
+        TIER_HOPPER_DATACENTER,
+        TIER_RTX_5090_BLACKWELL,
+        TIER_RTX_PRO_6000_BLACKWELL,
+        classify_gpu_tier,
+        detect_rtx_pro_6000_variant,
+        is_rtx_pro_6000_blackwell,
+    )
+    from speed.runtime.grad_accum import resolve_fp32_grad_accum_storage
+
+    # 1. Variant recognition (Workstation / Server / Max-Q / masked PCI hardware fingerprint)
+    ws = _lookup_gpu_spec("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 12, 0, 188, 96.0)
+    srv = _lookup_gpu_spec("NVIDIA RTX PRO 6000 Blackwell Server Edition", 12, 0, 188, 96.0)
+    mq = _lookup_gpu_spec("NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition", 12, 0, 188, 96.0)
+    masked = _lookup_gpu_spec("NVIDIA Graphics Device", 12, 0, 188, 95.0)
+    for spec, exp_var, exp_bw, exp_tdp in (
+        (ws, "workstation", 1792.0, 600.0),
+        (srv, "server", 1597.0, 600.0),
+        (mq, "max_q", 1792.0, 300.0),
+        (masked, "workstation", 1792.0, 600.0),
+    ):
+        assert spec.tier == TIER_RTX_PRO_6000_BLACKWELL
+        assert spec.tier_variant == exp_var
+        assert spec.peak_bw_gbs == pytest.approx(exp_bw)
+        assert spec.tdp_w == pytest.approx(exp_tdp)
+
+    # Negative guards: RTX 6000 Ada (CC 8.9 48G) and RTX 5090 (CC 12.0 32G) must NOT mis-match PRO 6000 Blackwell
+    ada6000 = _lookup_gpu_spec("NVIDIA RTX 6000 Ada Generation", 8, 9, 142, 48.0)
+    assert ada6000.tier == TIER_ADA_WORKSTATION
+    assert not is_rtx_pro_6000_blackwell("NVIDIA RTX 6000 Ada Generation", 8, 9, 142, 48.0)
+    rtx5090 = _lookup_gpu_spec("NVIDIA GeForce RTX 5090", 12, 0, 170, 32.0)
+    assert rtx5090.tier == TIER_RTX_5090_BLACKWELL
+    assert detect_rtx_pro_6000_variant("NVIDIA GeForce RTX 5090", 12, 0, 170, 32.0) is None
+
+    # 2. Dedicated E2E auto-preset unlocks full 32L 128K (16K x 8) on RTX PRO 6000 Blackwell
+    p_pro = _auto_e2e_preset(SM120_PRO6000_REF)
+    p_5090 = _auto_e2e_preset(SM120_REF)
+    p_h100 = _auto_e2e_preset(_lookup_gpu_spec("NVIDIA H100 80GB HBM3", 9, 0, 132, 80.0))
+    assert p_pro["tier"] == TIER_RTX_PRO_6000_BLACKWELL
+    assert (p_pro["layers"], p_pro["seq_len"], p_pro["logical_chunks"], p_pro["recommended_4k_micro_batch"]) == (32, 16384, 8, 4)
+    assert p_5090["tier"] == TIER_RTX_5090_BLACKWELL
+    assert (p_5090["layers"], p_5090["logical_chunks"], p_5090["recommended_4k_micro_batch"]) == (16, 2, 2)
+    assert p_h100["tier"] == TIER_HOPPER_DATACENTER
+    assert (p_h100["layers"], p_h100["logical_chunks"]) == (32, 4)
+
+    # 3. AutoCP SM120 188-SM recognition & live sm_count preservation over sm120.csv's 170 SMs
+    assert normalize_arch(sm_count=188) == "sm120"
+    coefs_pro = load_coefs_csv(arch="sm120", sm_count=188)
+    assert coefs_pro.arch == "sm120"
+    assert coefs_pro.sm_count == 188
+
+    # 4. 96 GiB GPU-resident FP32 grad accum resolution + bootstrap env registry contract
+    prof_pro = classify_gpu_tier(name=ws.name, cc_major=12, cc_minor=0, sm_count=188, vram_gib=95.0)
+    prof_5090 = classify_gpu_tier(name=rtx5090.name, cc_major=12, cc_minor=0, sm_count=170, vram_gib=31.4)
+    buf_2b = int(7.45 * (1 << 30))
+    # PRO 6000 with ample headroom (est 63G / 95G -> 32G free >= 7.45 + 4G) -> GPU-resident
+    assert resolve_fp32_grad_accum_storage(
+        "auto", device="cuda", buffer_bytes=buf_2b, total_vram_bytes=int(95.0 * (1 << 30)),
+        est_peak_gib=63.0, prefer_gpu=prof_pro.prefer_gpu_fp32_grad_accum,
+    ) == "gpu"
+    # PRO 6000 with tight B=8 (est 89.3G / 95G -> 5.7G free < 11.45G) -> fail-safe host!
+    assert resolve_fp32_grad_accum_storage(
+        "auto", device="cuda", buffer_bytes=buf_2b, total_vram_bytes=int(95.0 * (1 << 30)),
+        est_peak_gib=89.3, prefer_gpu=prof_pro.prefer_gpu_fp32_grad_accum,
+    ) == "host"
+    # RTX 5090 -> always host under auto
+    assert resolve_fp32_grad_accum_storage(
+        "auto", device="cuda", buffer_bytes=buf_2b, total_vram_bytes=int(31.4 * (1 << 30)),
+        est_peak_gib=27.5, prefer_gpu=prof_5090.prefer_gpu_fp32_grad_accum,
+    ) == "host"
+    with pytest.raises(RuntimeError, match="FP32_GRAD_ACCUM_STORAGE"):
+        resolve_fp32_grad_accum_storage("bogus", device="cuda")
+
+    # Single-registry check for FP32_GRAD_ACCUM_STORAGE in speed/runtime/bootstrap.py
+    bs_src = (Path(__file__).resolve().parents[2] / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
+    tree = ast.parse(bs_src)
+    fixed_keys = override_keys = None
+    for node in ast.walk(tree):
+        tname = val = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            tname, val = node.targets[0].id, node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            tname, val = node.target.id, node.value
+        if tname == "fixed" and isinstance(val, ast.Dict):
+            fixed_keys = {k.value for k in val.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+        elif tname == "caller_overrides" and isinstance(val, ast.Set):
+            override_keys = {e.value for e in val.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+    assert fixed_keys is not None and override_keys is not None
+    assert "FP32_GRAD_ACCUM_STORAGE" in fixed_keys
+    assert "FP32_GRAD_ACCUM_STORAGE" in override_keys

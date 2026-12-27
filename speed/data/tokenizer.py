@@ -7,6 +7,7 @@ import hashlib
 from pathlib import Path
 from typing import Any, Mapping
 
+from speed.runtime.logging import log_rank0
 from speed.sbstruct_worker import validate_tokenizer_contract
 
 _DEFAULT_FIM_TOKENS: dict[str, str] = {
@@ -165,11 +166,6 @@ def load_tokenizer(
             tokenizer.backend_tokenizer.to_str().encode("utf-8")
         ).hexdigest()
 
-    print(
-        f"🔤 Structured tokenizer vocab={len(tokenizer)} | model vocab={expected_vocab} | "
-        f"sha256={tokenizer_sha256[:16]}..."
-    )
-
     tokens_cfg = dict(_DEFAULT_FIM_TOKENS)
     if fim_tokens is not None:
         tokens_cfg.update(fim_tokens)
@@ -185,9 +181,10 @@ def load_tokenizer(
                 f"FIM special id drift for {key}: expected {expected}, got {fim_token_ids[key]}"
             )
 
-    print(
-        "🧩 Online semantic FIM token ids | "
-        f"prefix={fim_token_ids['prefix']} middle={fim_token_ids['middle']} suffix={fim_token_ids['suffix']}"
+    log_rank0(
+        f"🔤 Tokenizer: vocab={len(tokenizer)} (model={expected_vocab}) | "
+        f"sha256={tokenizer_sha256[:12]} | "
+        f"FIM ids=({fim_token_ids['prefix']},{fim_token_ids['middle']},{fim_token_ids['suffix']})"
     )
 
     sig = _runtime_signature(tokenizer, special_ids, fim_token_ids)

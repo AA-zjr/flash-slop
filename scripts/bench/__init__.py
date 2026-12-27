@@ -12,6 +12,7 @@ from .e2e import (
 from .hardware import (
     GpuSpec,
     NVMLHardwareMonitor,
+    SM120_PRO6000_REF,
     SM120_REF,
     _cleanup_cuda,
     _extract_kernel_stats,

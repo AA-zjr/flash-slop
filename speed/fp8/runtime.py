@@ -6,6 +6,7 @@ import types
 from typing import Any, Callable
 
 from speed.runtime.env import env_tristate
+from speed.runtime.logging import log_rank0, log_verbose
 
 # ===========================================================================
 # Optional NVIDIA Transformer Engine backend & encapsulated FP8 runtime state
@@ -85,7 +86,7 @@ try:
     except Exception:
         TE_VERSION = "unknown"
     USE_TE = True
-    print(f"✅ NVIDIA Transformer Engine detected: version={TE_VERSION}.")
+    log_verbose(f"✅ NVIDIA Transformer Engine detected: version={TE_VERSION}.")
 except Exception as _exc:
     te = None
     TEFormat = None
@@ -95,7 +96,7 @@ except Exception as _exc:
     _te_in_fp8_activation_recompute_phase = None
     USE_TE = False
     TE_IMPORT_ERROR = repr(_exc)
-    print(f"⚠️ NVIDIA Transformer Engine unavailable: {TE_IMPORT_ERROR}")
+    log_verbose(f"⚠️ NVIDIA Transformer Engine unavailable: {TE_IMPORT_ERROR}")
 
 
 # Encapsulated mutable FP8 runtime state (always access via getters/setters).
@@ -355,7 +356,7 @@ def _resolve_effective_fp8_margin(config: Any) -> int:
         return margin
     explicit_env = os.environ.get("TE_FP8_MARGIN", "").strip()
     if margin == 0 and explicit_env == "":
-        print(
+        log_rank0(
             f"ℹ️ SM120_FP8_GEMM={sm120_cfg.scope} ({sm120_cfg.mode_name}) auto-raised "
             f"TE DelayedScaling margin: 0 -> {req_margin} "
             f"(E4M3 cap {448.0 / float(1 << req_margin):.1f})."
@@ -366,7 +367,7 @@ def _resolve_effective_fp8_margin(config: Any) -> int:
             f"SM120_REQUIRE_FP8_GEMM=1 with SM120_FP8_GEMM_MODE={sm120_cfg.mode_name} "
             f"requires TE DelayedScaling margin >= {req_margin} (got margin={margin})."
         )
-    print(
+    log_rank0(
         f"⚠️ TE DelayedScaling margin={margin} < {req_margin} required for "
         f"SM120_FP8_GEMM_MODE={sm120_cfg.mode_name}; SM120 FP8 GEMM will bypass to TE cuBLASLt."
     )
@@ -409,7 +410,7 @@ def build_te_fp8_recipe(config: Any) -> tuple[Any, str]:
                 raise RuntimeError(
                     "This Transformer Engine build does not provide Float8CurrentScaling"
                 )
-            print(
+            log_rank0(
                 "⚠️ TE Float8CurrentScaling unavailable in this TE build; "
                 "falling back to TEDelayedScaling (set TE_REQUIRE_CURRENT_SCALING=1 to fail closed)."
             )

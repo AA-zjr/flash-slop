@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import functools
 import heapq
 import math
@@ -72,6 +72,7 @@ _SM_COUNT_TO_ARCH: dict[int, str] = {
     142: "sm89",   # NVIDIA L40S
     132: "sm90",   # NVIDIA H100 SXM
     170: "sm120",  # NVIDIA GeForce RTX 5090
+    188: "sm120",  # NVIDIA RTX PRO 6000 Blackwell
 }
 
 _ARCH_DEFAULT_SM_COUNT: dict[str, int] = {
@@ -384,7 +385,10 @@ def _read_coefs_csv_uncached(path: Path, expected_arch: str | None = None) -> GD
 def _load_default_coefs_cached(norm_arch: str, sm_count: int | None) -> GDN2AutoCPCoefs:
     path = coefs_path_for(norm_arch)
     if path is not None:
-        return _read_coefs_csv_uncached(path, expected_arch=norm_arch)
+        coefs = _read_coefs_csv_uncached(path, expected_arch=norm_arch)
+        if sm_count is not None and int(sm_count) >= 1 and int(sm_count) != coefs.sm_count:
+            return replace(coefs, sm_count=int(sm_count))
+        return coefs
     return analytic_prior_coefs(norm_arch, sm_count=sm_count)
 
 

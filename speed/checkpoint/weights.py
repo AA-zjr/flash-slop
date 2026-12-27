@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from speed.runtime.logging import log_rank0, log_verbose
+
 _LAST_FUSED_MLP_MIGRATED = False
 
 
@@ -64,7 +66,7 @@ def migrate_legacy_mlp_state_for_fusion(model, state):
                 out.pop(src, None)
     if migrated:
         _LAST_FUSED_MLP_MIGRATED = True
-        print(f"   Migrated {len(migrated)} legacy RMSNorm/MLP tensors into fused TE LayerNormMLP.")
+        log_rank0(f"   Migrated {len(migrated)} legacy RMSNorm/MLP tensors into fused TE LayerNormMLP.")
     return out
 
 
@@ -139,11 +141,11 @@ def load_matching_model_weights(model, state, skip_lm_head_if_tied=True):
             if tuple(fused_bias.shape) == tuple(target[bias_key].shape):
                 state[bias_key] = fused_bias
     if migrated_fgb:
-        print(
+        log_rank0(
             f"   Migrated old KDA f_a/b/g_a warm-start weights into fgb_proj for {len(migrated_fgb)} layers."
         )
     if migrated_qkv_a:
-        print(
+        log_rank0(
             f"   Migrated old MLA q_a/kv_a warm-start weights into qkv_a_proj for {len(migrated_qkv_a)} layers."
         )
 
@@ -172,12 +174,12 @@ def load_matching_model_weights(model, state, skip_lm_head_if_tied=True):
             state[key] = merged
             partial_loaded.append((key, tuple(old.shape), tuple(cur.shape)))
     if partial_loaded:
-        print(
+        log_rank0(
             f"   Partially warm-started {len(partial_loaded)} expanded Gated-Attention projection tensors; "
             "old query/KV rows were copied and new gate rows kept freshly initialized."
         )
         for key, old_shape, new_shape in partial_loaded[:8]:
-            print(f"      {key}: {old_shape} -> {new_shape}")
+            log_verbose(f"      {key}: {old_shape} -> {new_shape}")
 
     filtered = {}
     skipped = []
@@ -314,7 +316,7 @@ def adapt_loop1_state_dict_to_umolt(model, state):
                 adapted_dec += 1
 
     if adapted_enc or adapted_dec:
-        print(
+        log_rank0(
             f"🔄 U-MoLT-CT1 adaptation: initialized {adapted_enc} Encoder MLA Memory-KV blocks "
             f"(from Local KV) and split {adapted_dec} Decoder MLA qkv_a_proj blocks into Q/KV cross-attn."
         )
@@ -359,7 +361,7 @@ def load_model_state_for_resume(
             )
         te_metadata_missing = [key for key in eff_missing if key.endswith("._extra_state")]
         if te_metadata_missing:
-            print(
+            log_rank0(
                 f"⚠️ Checkpoint has no Transformer Engine metadata for {len(te_metadata_missing)} modules; "
                 "weights were restored, but FP8 scaling history starts fresh."
             )

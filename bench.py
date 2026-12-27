@@ -206,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     seq_len = int(args.seq_len) if args.seq_len > 0 else int(preset["seq_len"])
     if seq_len % args.block_size != 0:
         seq_len = max(args.block_size, (seq_len // args.block_size) * args.block_size)
-    prefix_len = int(args.prefix_len) if args.prefix_len > 0 else (49152 if gpu.vram_gib >= 28.0 else (24576 if gpu.vram_gib >= 20.0 else 12288))
+    prefix_len = int(args.prefix_len) if args.prefix_len > 0 else int(preset["prefix_len"])
     if prefix_len % args.block_size != 0:
         prefix_len = max(args.block_size, (prefix_len // args.block_size) * args.block_size)
     e2e_layers = int(args.e2e_layers) if args.e2e_layers > 0 else int(preset["layers"])
@@ -291,7 +291,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if is_main:
         world_tag = f" x {dist_ctx.world_size} GPUs (DDP {dist_ctx.backend})" if dist_ctx.enabled else ""
-        print(f"[profiler] Active GPU: {gpu.name}{world_tag} (CC {gpu.cc_major}.{gpu.cc_minor}, {gpu.vram_gib:.1f} GiB) | dtype={dtype_str} | T={seq_len} NP={prefix_len}")
+        tier_tag = f" | tier={gpu.tier}" + (f"({gpu.tier_variant})" if gpu.tier_variant else "") if gpu.tier else ""
+        print(f"[profiler] Active GPU: {gpu.name}{world_tag} (CC {gpu.cc_major}.{gpu.cc_minor}, {gpu.sm_count} SMs, {gpu.vram_gib:.1f} GiB){tier_tag} | dtype={dtype_str} | T={seq_len} NP={prefix_len}")
 
     # [0] Hardware Calibration (run uncontended on rank 0, then broadcast to all ranks under DDP)
     calib: dict[str, Any] = {}

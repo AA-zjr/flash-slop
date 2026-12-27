@@ -6,6 +6,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from speed.runtime.logging import log_rank0
+
 from .native import NativeRMSNorm, rmsnorm_ref
 from .triton_kernel import (
     MAX_FUSED_RMSNORM_COLS,
@@ -133,7 +135,7 @@ def validate_rmsnorm_backend(
     if resolved not in ("auto", "te", "triton", "eager"):
         raise RuntimeError("RMSNORM_BACKEND must be one of: auto, te, triton, eager")
     if resolved == "te" and not te_available:
-        print(
+        log_rank0(
             "⚠️ RMSNORM_BACKEND=te requested but Transformer Engine is unavailable; "
             "using Triton RMSNorm fallback."
         )
