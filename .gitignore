@@ -33,6 +33,7 @@ build.ninja
 /.idea/
 .openbayesgear
 .openbayesignore
+openbayes.yaml
 
 # Local secrets & credentials
 .env

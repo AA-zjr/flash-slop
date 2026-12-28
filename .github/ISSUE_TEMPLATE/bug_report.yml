@@ -1,0 +1,40 @@
+name: Bug 反馈
+description: 反馈数值异常、显存问题、训练崩溃或算子错误
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 请提供最小可复现命令与软硬件环境信息，方便快速定位。
+  - type: input
+    id: env
+    attributes:
+      label: 软硬件环境
+      description: 显卡型号、驱动、CUDA、PyTorch、Triton、Transformer Engine 版本及 git commit SHA
+      placeholder: "例如: RTX 5090 32G / CUDA 12.9 / PyTorch 2.7 / TE 2.10 / commit 5881119"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 问题现象与复现命令
+      description: 简述异常现象，并附上复现命令与关键环境变量
+      placeholder: |
+        命令：
+        LOG_VERBOSE=1 python3 train.py --steps 5 ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错栈或关键日志
+      description: 粘贴完整 traceback、单步输出或相关 metrics.jsonl 片段（注意脱敏私有路径/密钥）
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为（可选）
+      description: 期望输出、参考数值或排查线索
+    validations:
+      required: false

@@ -1,0 +1,35 @@
+name: L4 架构 / 配方变更提案
+description: 提交新架构、checkpoint schema 或核心训练默认配方改动前先在此对齐（见 CONTRIBUTING.md）
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: 仓库主要面向 `sm_120a`（RTX 5090 / RTX PRO 6000）维护，涉及 L4 级较大改动请先对齐范围与收益，避免无效投入。
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 目标与背景
+      description: 要解决什么瓶颈或痛点？如有论文、基准或外部参考请附链接
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 拟改动模块与契约影响
+      description: 列出预计修改的模块、新增/变更的环境变量、checkpoint 兼容性及对 sm_120a 显存/吞吐的影响
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: 验证计划
+      description: 计划如何验证正确性与收益（CPU 单测、前/反向数值对齐、`bench.py` 口径），以及是否具备 sm_120 实卡验证条件
+    validations:
+      required: true
+  - type: checkboxes
+    id: pr_plan
+    attributes:
+      label: 后续计划
+      options:
+        - label: 方向确认后我愿意提交 PR（支持按 AGENTS.md 使用 AI 辅助实现）
+          required: false
