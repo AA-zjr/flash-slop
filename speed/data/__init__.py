@@ -15,6 +15,7 @@ from .external_val import (
 
 DATA_SOURCE_FILES = (
     "speed/data/__init__.py",
+    "speed/data/curriculum.py",
     "speed/data/external_val.py",
     "speed/data/pipeline.py",
     "speed/data/sbstruct.py",

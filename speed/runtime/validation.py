@@ -418,7 +418,7 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         raise RuntimeError(
             f"CURRICULUM_SOURCE_SAMPLING must be 'weighted' or 'fixed', got {curr_sampling!r}"
         )
-    raw_curr_bounds = str(getattr(config, "curriculum_boundary_fracs", "0.33,0.66,0.85")).strip()
+    raw_curr_bounds = str(getattr(config, "curriculum_boundary_fracs", "0.75")).strip()
     try:
         curr_bounds = [float(x.strip()) for x in raw_curr_bounds.split(",") if x.strip()]
     except ValueError as exc:
@@ -427,13 +427,35 @@ def validate_training_config(config: Any, *, long_train: bool) -> TrainOptions:
         raise RuntimeError(
             f"CURRICULUM_BOUNDARY_FRACS must have 1..3 fractions, got {raw_curr_bounds!r}"
         )
-    prev_bound = 0.0
-    for b in curr_bounds:
-        if not (math.isfinite(b) and prev_bound < b < 1.0):
-            raise RuntimeError(
-                f"CURRICULUM_BOUNDARY_FRACS must be strictly increasing in (0, 1), got {curr_bounds!r}"
-            )
-        prev_bound = b
+    curr_trans_frac = float(getattr(config, "curriculum_transition_frac", 0.05))
+    curr_struct_margin = float(getattr(config, "curriculum_structural_margin_frac", 0.02))
+    from speed.data.curriculum import (
+        compute_curriculum_transition_windows,
+        validate_structural_data_switch_separation,
+    )
+    try:
+        compute_curriculum_transition_windows(curr_bounds, curr_trans_frac)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if not (math.isfinite(curr_struct_margin) and 0.0 <= curr_struct_margin < 0.5):
+        raise RuntimeError(
+            f"CURRICULUM_STRUCTURAL_MARGIN_FRAC must be finite and in [0, 0.5), got {curr_struct_margin!r}"
+        )
+    # Fail closed if a configured structural/context re-warmup switch overlaps a data-mix ramp window.
+    _allow_struct_switch = (
+        os.environ.get("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "0") == "1"
+        or os.environ.get("LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "0") == "1"
+    )
+    if _allow_struct_switch and lr_rewarmup_start_step >= 0:
+        validate_structural_data_switch_separation(
+            switch_step=lr_rewarmup_start_step,
+            curriculum_total_steps=curriculum_total_steps,
+            boundary_fracs=curr_bounds,
+            transition_frac=curr_trans_frac,
+            switch_span_steps=lr_rewarmup_steps,
+            margin_frac=curr_struct_margin,
+            reason="configured_stage_rewarmup",
+        )
     for p_idx in range(len(curr_bounds) + 1):
         w_vals = parse_csv_floats(
             getattr(config, f"curriculum_phase{p_idx}_weights"),
@@ -862,11 +884,12 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
     curr_sampling = str(getattr(config, "curriculum_source_sampling", "weighted")).strip().lower()
     curr_bounds = [
         float(x.strip())
-        for x in str(getattr(config, "curriculum_boundary_fracs", "0.33,0.66,0.85")).split(",")
+        for x in str(getattr(config, "curriculum_boundary_fracs", "0.75")).split(",")
         if x.strip()
     ]
+    curr_trans = float(getattr(config, "curriculum_transition_frac", 0.05))
     edges = [0.0, *curr_bounds, 1.0]
-    phase_names = ("NL", "CODE", "MATH", "ANNEAL")
+    phase_names = ("MAIN", "ANNEAL") if len(edges) - 1 == 2 else ("NL", "CODE", "MATH", "ANNEAL")
     phase_strs = []
     cum_mix = [0.0, 0.0, 0.0]
     for p_idx in range(len(edges) - 1):
@@ -891,8 +914,9 @@ def print_startup_summary(config: Any, opts: TrainOptions) -> None:
             f"W(c/n/m)={int(round(w_norm[0]*100))}/{int(round(w_norm[1]*100))}/{int(round(w_norm[2]*100))} "
             f"FIM={f_raw[0]:.2f}/{f_raw[1]:.2f}/{f_raw[2]:.2f}"
         )
+    ramp_tag = f", ramp={curr_trans*100:.1f}%" if curr_trans > 0.0 else ", ramp=hard"
     log_rank0(
-        f"📚 Curriculum [{curr_sampling}] (cum code/NL/math="
+        f"📚 Curriculum [{curr_sampling}{ramp_tag}] (cum code/NL/math="
         f"{cum_mix[0]*100:.1f}%/{cum_mix[1]*100:.1f}%/{cum_mix[2]*100:.1f}%): "
         + " | ".join(phase_strs)
     )

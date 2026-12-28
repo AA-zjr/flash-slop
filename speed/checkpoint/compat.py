@@ -223,19 +223,20 @@ def build_checkpoint_config(
         "source_sampling": str(getattr(config, "curriculum_source_sampling", "weighted")),
         "boundary_fracs": [
             float(x.strip())
-            for x in str(getattr(config, "curriculum_boundary_fracs", "0.33,0.66,0.85")).split(",")
+            for x in str(getattr(config, "curriculum_boundary_fracs", "0.75")).split(",")
             if x.strip()
         ],
+        "transition_frac": float(getattr(config, "curriculum_transition_frac", 0.05)),
         "phase_weights": [
-            str(getattr(config, "curriculum_phase0_weights", "15,75,10")),
-            str(getattr(config, "curriculum_phase1_weights", "75,15,10")),
-            str(getattr(config, "curriculum_phase2_weights", "20,10,70")),
-            str(getattr(config, "curriculum_phase3_weights", "35,33,32")),
+            str(getattr(config, "curriculum_phase0_weights", "38,40,22")),
+            str(getattr(config, "curriculum_phase1_weights", "41,26,33")),
+            str(getattr(config, "curriculum_phase2_weights", "41,26,33")),
+            str(getattr(config, "curriculum_phase3_weights", "41,26,33")),
         ],
         "phase0_fim": config.curriculum_phase0_fim,
         "phase1_fim": config.curriculum_phase1_fim,
         "phase2_fim": config.curriculum_phase2_fim,
-        "phase3_fim": str(getattr(config, "curriculum_phase3_fim", "0.80,0.00,0.80")),
+        "phase3_fim": str(getattr(config, "curriculum_phase3_fim", "0.75,0.00,0.70")),
     }
 
     if str(getattr(config, "kda_mixer", "kda")).lower() == "gdn2":
@@ -271,8 +272,14 @@ def build_checkpoint_config(
 
 
 def _normalize_resume_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Backfill schema defaults for older checkpoints omitting newer optional FP8/GDN-2 keys."""
+    """Backfill schema defaults for older checkpoints omitting newer optional FP8/GDN-2/curriculum keys."""
     out = copy.deepcopy(cfg)
+    cur_blk = out.get("curriculum")
+    if isinstance(cur_blk, dict):
+        cur_blk.setdefault("transition_frac", 0.0)
+    sd_blk = out.get("structured_data")
+    if isinstance(sd_blk, dict) and sd_blk.get("schema") == "SBSTRUCT1":
+        sd_blk.setdefault("curriculum_transition_frac", 0.0)
     if bool(out.get("fp8_enabled", False)):
         if str(out.get("kda_mixer", "kda")).lower() == "gdn2":
             out.setdefault("gdn2_fgbw_down_precision", "bf16")

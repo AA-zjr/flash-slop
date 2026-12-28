@@ -201,25 +201,28 @@ class GPTConfig:
         "MLA_FUSE_GATE_O_PROJ", "0" if _mla_in_fp8 else "1"
     ) == "1"
 
-    # 4-phase curriculum recipe (NL -> Code -> Math -> Annealing), calibrated to
-    # conserve the zzzibbr/250b-clean-pretrain natural token mix (code 38.7% / NL 36.6% / math 24.7%).
+    # Mainstream WSD curriculum (steady balanced main mix -> cosine-ramped gentle anneal),
+    # conserving the 250B natural token mix (code 38.75% / NL 36.50% / math 24.75%) while
+    # keeping the data transition ramp [72.5%, 77.5%] disjoint from Stage 2/3 structural switches.
     curriculum_enabled = True
     curriculum_source_sampling = os.environ.get("CURRICULUM_SOURCE_SAMPLING", "weighted").strip().lower()
-    curriculum_boundary_fracs = os.environ.get("CURRICULUM_BOUNDARY_FRACS", "0.33,0.66,0.85").strip()
+    curriculum_boundary_fracs = os.environ.get("CURRICULUM_BOUNDARY_FRACS", "0.75").strip()
+    curriculum_transition_frac = float(os.environ.get("CURRICULUM_TRANSITION_FRAC", "0.05"))
+    curriculum_structural_margin_frac = float(os.environ.get("CURRICULUM_STRUCTURAL_MARGIN_FRAC", "0.02"))
     _parsed_b = [float(x.strip()) for x in curriculum_boundary_fracs.split(",") if x.strip()]
-    curriculum_boundary1_frac = _parsed_b[0] if len(_parsed_b) >= 1 else 0.33
-    curriculum_boundary2_frac = _parsed_b[1] if len(_parsed_b) >= 2 else 0.66
-    curriculum_boundary3_frac = _parsed_b[2] if len(_parsed_b) >= 3 else 0.85
+    curriculum_boundary1_frac = _parsed_b[0] if len(_parsed_b) >= 1 else 0.75
+    curriculum_boundary2_frac = _parsed_b[1] if len(_parsed_b) >= 2 else 0.85
+    curriculum_boundary3_frac = _parsed_b[2] if len(_parsed_b) >= 3 else 0.95
     # Weights order per phase: code, web(NL: general+academic+wiki), math(nemotron+finemath)
-    curriculum_phase0_weights = os.environ.get("CURRICULUM_PHASE0_WEIGHTS", "15,75,10").strip()
-    curriculum_phase1_weights = os.environ.get("CURRICULUM_PHASE1_WEIGHTS", "75,15,10").strip()
-    curriculum_phase2_weights = os.environ.get("CURRICULUM_PHASE2_WEIGHTS", "20,10,70").strip()
-    curriculum_phase3_weights = os.environ.get("CURRICULUM_PHASE3_WEIGHTS", "35,33,32").strip()
-    # Progressive online FIM ratios per phase (code, web/NL, math)
-    curriculum_phase0_fim = os.environ.get("CURRICULUM_PHASE0_FIM", "0.25,0.00,0.15").strip()
-    curriculum_phase1_fim = os.environ.get("CURRICULUM_PHASE1_FIM", "0.75,0.00,0.50").strip()
-    curriculum_phase2_fim = os.environ.get("CURRICULUM_PHASE2_FIM", "0.85,0.00,0.90").strip()
-    curriculum_phase3_fim = os.environ.get("CURRICULUM_PHASE3_FIM", "0.80,0.00,0.80").strip()
+    curriculum_phase0_weights = os.environ.get("CURRICULUM_PHASE0_WEIGHTS", "38,40,22").strip()
+    curriculum_phase1_weights = os.environ.get("CURRICULUM_PHASE1_WEIGHTS", "41,26,33").strip()
+    curriculum_phase2_weights = os.environ.get("CURRICULUM_PHASE2_WEIGHTS", "41,26,33").strip()
+    curriculum_phase3_weights = os.environ.get("CURRICULUM_PHASE3_WEIGHTS", "41,26,33").strip()
+    # Smooth online FIM ratios per phase (code, web/NL, math)
+    curriculum_phase0_fim = os.environ.get("CURRICULUM_PHASE0_FIM", "0.55,0.00,0.45").strip()
+    curriculum_phase1_fim = os.environ.get("CURRICULUM_PHASE1_FIM", "0.75,0.00,0.70").strip()
+    curriculum_phase2_fim = os.environ.get("CURRICULUM_PHASE2_FIM", "0.75,0.00,0.70").strip()
+    curriculum_phase3_fim = os.environ.get("CURRICULUM_PHASE3_FIM", "0.75,0.00,0.70").strip()
 
     # Fixed FIM objective. Span sizing/debug can still be adjusted.
     fim_enabled = True

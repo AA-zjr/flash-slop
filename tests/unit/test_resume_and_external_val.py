@@ -947,6 +947,73 @@ def test_curriculum_monotonic_guard_and_total_steps_registry(monkeypatch):
     s2_legacy.load_state_dict(legacy_saved)
     assert s2_legacy._curriculum_phase() == 3
 
+    # 3. End-to-end longtrain resume guard rejects structural/context switch inside data ramp window
+    import copy
+    from speed.runtime.longtrain import DataSourcesSpec, validate_resume_if_needed
+
+    monkeypatch.setenv("LONG_TRAIN_ALLOW_UMOLT_ADAPTATION", "1")
+    monkeypatch.setattr(lt_mod, "is_long_train", lambda: True)
+    base_ckpt_cfg = {
+        "n_layer": 32,
+        "n_embd": 2048,
+        "vocab_size": 65536,
+        "block_size": 4096,
+        "logical_context_size": 4096,
+        "umolt_enabled": False,
+        "umolt_num_loops": 1,
+        "curriculum": {
+            "source_sampling": "weighted",
+            "boundary_fracs": [0.75],
+            "transition_frac": 0.05,
+        },
+        "training": {"max_steps": 1000},
+    }
+    cur_ckpt_cfg = copy.deepcopy(base_ckpt_cfg)
+    cur_ckpt_cfg["umolt_enabled"] = True
+    cur_ckpt_cfg["umolt_num_loops"] = 2
+    ds_spec = DataSourcesSpec(
+        raw_mode=False,
+        sources=["data"],
+        raw_source_weights=None,
+        structured_data_path="data",
+        validation_path="",
+        validation_info=None,
+        validation_groups=0,
+        validation_seed=1234,
+        curriculum_source_sampling="weighted",
+        curriculum_boundary_fracs=(0.75,),
+        curriculum_phase_weights=[[38.0, 40.0, 22.0], [41.0, 26.0, 33.0]],
+        curriculum_fim_ratios=[[0.55, 0.0, 0.45], [0.75, 0.0, 0.70]],
+        curriculum_transition_frac=0.05,
+        curriculum_structural_margin_frac=0.02,
+    )
+    opts_bad = SimpleNamespace(
+        curriculum_total_steps=1000,
+        lr_rewarmup_start_step=750,
+        lr_rewarmup_steps=20,
+    )
+    with pytest.raises(RuntimeError, match="umolt_architecture_switch.*overlaps curriculum data-mix"):
+        validate_resume_if_needed(
+            {"step": 750, "config": base_ckpt_cfg},
+            cur_ckpt_cfg,
+            start_step=750,
+            opts=opts_bad,
+            data_spec=ds_spec,
+        )
+    # Cleanly separated structural switch at step 825 (82.5% > 79.5% guard end) passes!
+    opts_ok = SimpleNamespace(
+        curriculum_total_steps=1000,
+        lr_rewarmup_start_step=825,
+        lr_rewarmup_steps=20,
+    )
+    validate_resume_if_needed(
+        {"step": 825, "config": base_ckpt_cfg},
+        cur_ckpt_cfg,
+        start_step=825,
+        opts=opts_ok,
+        data_spec=ds_spec,
+    )
+
 
 def test_bench_e2e_matches_train_production_defaults(monkeypatch):
     """Ensure bench.py/e2e.py aligns with train.py FP32 grad flush and SM120 FP8 defaults."""

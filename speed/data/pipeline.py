@@ -13,9 +13,10 @@ import weakref
 import torch
 
 from .sbstruct import (
-    DEFAULT_4PHASE_BOUNDARIES,
-    DEFAULT_4PHASE_FIM,
-    DEFAULT_4PHASE_WEIGHTS,
+    DEFAULT_WSD_BOUNDARIES,
+    DEFAULT_WSD_FIM,
+    DEFAULT_WSD_TRANSITION_FRAC,
+    DEFAULT_WSD_WEIGHTS,
     StructuredOnlinePacker,
 )
 
@@ -56,9 +57,10 @@ def open_train_stream(
     fim_score_eos: bool = True,
     fim_debug_samples: int = 0,
     curriculum_max_steps: int = 500,
-    curriculum_boundary_fracs: Sequence[float] = DEFAULT_4PHASE_BOUNDARIES,
-    curriculum_phase_weights: Sequence[Sequence[float]] | None = DEFAULT_4PHASE_WEIGHTS,
-    curriculum_fim_ratios: Sequence[Sequence[float]] = DEFAULT_4PHASE_FIM,
+    curriculum_boundary_fracs: Sequence[float] = DEFAULT_WSD_BOUNDARIES,
+    curriculum_phase_weights: Sequence[Sequence[float]] | None = DEFAULT_WSD_WEIGHTS,
+    curriculum_fim_ratios: Sequence[Sequence[float]] = DEFAULT_WSD_FIM,
+    curriculum_transition_frac: float = DEFAULT_WSD_TRANSITION_FRAC,
     curriculum_source_sampling: str = "weighted",
     logical_continuation: bool = False,
     logical_chunks: int = 1,
@@ -92,6 +94,7 @@ def open_train_stream(
         curriculum_boundary_fracs=curriculum_boundary_fracs,
         curriculum_phase_weights=curriculum_phase_weights,
         curriculum_fim_ratios=curriculum_fim_ratios,
+        curriculum_transition_frac=curriculum_transition_frac,
         curriculum_source_sampling=curriculum_source_sampling,
         fim_debug_samples=fim_debug_samples,
         logical_continuation=logical_continuation,
@@ -149,6 +152,7 @@ def evaluate_holdout(
     curriculum_fim_ratios,
     curriculum_boundary_fracs: Sequence[float] | None = None,
     curriculum_phase_weights: Sequence[Sequence[float]] | None = None,
+    curriculum_transition_frac: float = DEFAULT_WSD_TRANSITION_FRAC,
     loss_fn=None,
     device: str = "cuda",
 ) -> dict[str, Any]:
@@ -186,6 +190,7 @@ def evaluate_holdout(
         curriculum_boundary_fracs=boundaries,
         curriculum_phase_weights=curriculum_phase_weights,
         curriculum_fim_ratios=curriculum_fim_ratios,
+        curriculum_transition_frac=curriculum_transition_frac,
         curriculum_source_sampling="fixed",
         logical_continuation=logical_geometry.enabled,
     )

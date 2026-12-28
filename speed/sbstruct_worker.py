@@ -150,8 +150,20 @@ class StructuredOnlineTransformer:
             return 2
         return 1
 
-    def _gate(self, record, data_epoch: int, phase: int) -> bool:
+    def _gate(
+        self,
+        record,
+        data_epoch: int,
+        phase: int,
+        fim_ratios: Sequence[float] | None = None,
+    ) -> bool:
         group = self.source_group(record)
+        if fim_ratios is not None:
+            p = float(fim_ratios[group])
+            if p <= 0.0:
+                return False
+            x = _stable_u64(self.seed, data_epoch, int(record["sample_id"]), "fim-gate") / 2**64
+            return x < p
         if not (0 <= int(phase) < len(self.phase_fim_ratios)):
             raise RuntimeError(f"curriculum phase {phase} out of range [0, {len(self.phase_fim_ratios)})")
         p = self.phase_fim_ratios[phase][group]
@@ -160,8 +172,14 @@ class StructuredOnlineTransformer:
         x = _stable_u64(self.seed, data_epoch, int(record["sample_id"]), phase, "fim-gate") / 2**64
         return x < p
 
-    def _choose_code_mode(self, record, data_epoch: int, phase: int) -> str:
-        if not self._gate(record, data_epoch, phase):
+    def _choose_code_mode(
+        self,
+        record,
+        data_epoch: int,
+        phase: int,
+        fim_ratios: Sequence[float] | None = None,
+    ) -> str:
+        if not self._gate(record, data_epoch, phase, fim_ratios=fim_ratios):
             return "causal"
         caps = set(record.get("capabilities") or [])
         weights = []
@@ -171,7 +189,12 @@ class StructuredOnlineTransformer:
         if not weights:
             return "ordinary_fim" if "ordinary_fim" in caps else "causal"
         total = sum(w for _, w in weights)
-        r = (_stable_u64(self.seed, data_epoch, int(record["sample_id"]), phase, "code-mode") / 2**64) * total
+        mode_seed_parts = (
+            (self.seed, data_epoch, int(record["sample_id"]), "code-mode")
+            if fim_ratios is not None
+            else (self.seed, data_epoch, int(record["sample_id"]), phase, "code-mode")
+        )
+        r = (_stable_u64(*mode_seed_parts) / 2**64) * total
         acc = 0.0
         for name, w in weights:
             acc += w
@@ -397,7 +420,14 @@ class StructuredOnlineTransformer:
         seq, lab = self._finish_labels(prompt, mid_ids, fim=True)
         return TransformOutput(seq, lab, mode, 0, ctx_roles)
 
-    def _document(self, record, data_epoch, phase, mode_override):
+    def _document(
+        self,
+        record,
+        data_epoch,
+        phase,
+        mode_override,
+        fim_ratios: Sequence[float] | None = None,
+    ):
         parts = list(record["structured"]["parts"])
         texts = [str(x["text"]) for x in parts]
         source = str(record["source"])
@@ -406,7 +436,7 @@ class StructuredOnlineTransformer:
             mode = (
                 "math_fim"
                 if source.startswith("math_")
-                and self._gate(record, data_epoch, phase)
+                and self._gate(record, data_epoch, phase, fim_ratios=fim_ratios)
                 and "math_fim" in set(record.get("capabilities") or [])
                 else "causal"
             )
@@ -444,13 +474,14 @@ class StructuredOnlineTransformer:
         data_epoch: int,
         phase: int,
         mode_override: str | None = None,
+        fim_ratios: Sequence[float] | None = None,
     ) -> TransformOutput:
         if record.get("schema") != SBSTRUCT_SCHEMA or int(record.get("sample_id", -1)) < 0:
             raise ValueError("invalid SBSTRUCT1 record")
         if str(record.get("source")) != "code":
-            out = self._document(record, data_epoch, phase, mode_override)
+            out = self._document(record, data_epoch, phase, mode_override, fim_ratios=fim_ratios)
         else:
-            mode = mode_override or self._choose_code_mode(record, data_epoch, phase)
+            mode = mode_override or self._choose_code_mode(record, data_epoch, phase, fim_ratios=fim_ratios)
             if mode == "causal":
                 contexts = self._contexts(record, mode)
                 out = self._code_causal_compacted(record, contexts)
@@ -569,6 +600,7 @@ def sbstruct_worker_task(
     off: int,
     n: int,
     phase: int,
+    fim_ratios: Sequence[float] | None = None,
 ) -> tuple[int, int, int, TransformOutput]:
     """Read, unpack, and transform one SBSTRUCT1 record outside the main-process GIL."""
     assert _WORKER_TRANSFORMER is not None, "SBSTRUCT1 worker was not initialized"
@@ -578,7 +610,7 @@ def sbstruct_worker_task(
     row = msgpack.unpackb(payload, raw=False, strict_map_key=False)
     if row.get("schema") != SBSTRUCT_SCHEMA:
         raise RuntimeError(f"bad structured schema at index {idx}")
-    out = _WORKER_TRANSFORMER.transform(row, data_epoch=epoch, phase=phase)
+    out = _WORKER_TRANSFORMER.transform(row, data_epoch=epoch, phase=phase, fim_ratios=fim_ratios)
     return doc_no, epoch, idx, out
 
 
@@ -983,10 +1015,21 @@ def _worker_main() -> int:
             has_task, task = _read_frame(in_stream)
             if not has_task or task is None:
                 break
-            req_id, doc_no, epoch, idx, fi, off, n, phase = task
+            if len(task) == 9:
+                req_id, doc_no, epoch, idx, fi, off, n, phase, fim_ratios = task
+            else:
+                req_id, doc_no, epoch, idx, fi, off, n, phase = task
+                fim_ratios = None
             try:
                 r_doc, r_epoch, r_idx, out = sbstruct_worker_task(
-                    int(doc_no), int(epoch), int(idx), int(fi), int(off), int(n), int(phase)
+                    int(doc_no),
+                    int(epoch),
+                    int(idx),
+                    int(fi),
+                    int(off),
+                    int(n),
+                    int(phase),
+                    fim_ratios=tuple(float(x) for x in fim_ratios) if fim_ratios is not None else None,
                 )
                 _write_frame(
                     out_stream,

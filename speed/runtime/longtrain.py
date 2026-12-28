@@ -320,6 +320,8 @@ class DataSourcesSpec:
     curriculum_boundary_fracs: tuple[float, ...]
     curriculum_phase_weights: list[list[float]]
     curriculum_fim_ratios: list[list[float]]
+    curriculum_transition_frac: float = 0.05
+    curriculum_structural_margin_frac: float = 0.02
 
 
 def resolve_data_and_holdout(config: Any, opts: TrainOptions) -> DataSourcesSpec:
@@ -373,10 +375,12 @@ def resolve_data_and_holdout(config: Any, opts: TrainOptions) -> DataSourcesSpec
     curriculum_source_sampling = str(
         getattr(config, "curriculum_source_sampling", "weighted")
     ).strip().lower()
-    raw_boundaries = str(getattr(config, "curriculum_boundary_fracs", "0.33,0.66,0.85")).strip()
+    raw_boundaries = str(getattr(config, "curriculum_boundary_fracs", "0.75")).strip()
     curriculum_boundary_fracs = tuple(
         float(x.strip()) for x in raw_boundaries.split(",") if x.strip()
     )
+    curriculum_transition_frac = float(getattr(config, "curriculum_transition_frac", 0.05))
+    curriculum_structural_margin_frac = float(getattr(config, "curriculum_structural_margin_frac", 0.02))
     n_phases = len(curriculum_boundary_fracs) + 1
     weight_attrs = (
         ("curriculum_phase0_weights", "CURRICULUM_PHASE0_WEIGHTS"),
@@ -418,6 +422,8 @@ def resolve_data_and_holdout(config: Any, opts: TrainOptions) -> DataSourcesSpec
         curriculum_boundary_fracs=curriculum_boundary_fracs,
         curriculum_phase_weights=curriculum_phase_weights,
         curriculum_fim_ratios=curriculum_fim_ratios,
+        curriculum_transition_frac=curriculum_transition_frac,
+        curriculum_structural_margin_frac=curriculum_structural_margin_frac,
     )
 
 
@@ -458,6 +464,7 @@ def build_full_checkpoint_config(
             ),
             "curriculum_source_sampling": data_spec.curriculum_source_sampling,
             "curriculum_boundary_fracs": list(data_spec.curriculum_boundary_fracs),
+            "curriculum_transition_frac": float(data_spec.curriculum_transition_frac),
             "curriculum_phase_weights": [list(row) for row in data_spec.curriculum_phase_weights],
             "tokenizer_sha256": tok_info.sha256,
             "special_token_ids": {k: int(v) for k, v in tok_info.special_ids.items()},
@@ -521,16 +528,53 @@ def validate_resume_if_needed(
     checkpoint_config: dict[str, Any],
     *,
     repo_root: Path | None = None,
+    start_step: int | None = None,
+    opts: TrainOptions | None = None,
+    data_spec: DataSourcesSpec | None = None,
 ) -> None:
     if resume_ckpt is not None and is_long_train():
         root = Path(repo_root).resolve() if repo_root is not None else REPO_ROOT
+        saved_cfg = resume_ckpt.get("config")
         validate_resume_config(
-            resume_ckpt.get("config"),
+            saved_cfg,
             checkpoint_config,
             long_train=True,
             code_sha256=lambda: compute_longtrain_code_sha256(root),
             repo_root=root,
         )
+        # Fail closed if a resumed structural (U-MoLT) or context-extension switch lands
+        # inside or adjacent to a curriculum data-mix transition ramp window.
+        if isinstance(saved_cfg, dict) and opts is not None and data_spec is not None:
+            ctx_changed = (
+                int(saved_cfg.get("block_size", -1)) != int(checkpoint_config.get("block_size", -1))
+                or int(saved_cfg.get("logical_context_size", -1))
+                != int(checkpoint_config.get("logical_context_size", -1))
+            )
+            umolt_changed = (
+                bool(saved_cfg.get("umolt_enabled", False))
+                != bool(checkpoint_config.get("umolt_enabled", False))
+                or int(saved_cfg.get("umolt_num_loops", 1))
+                != int(checkpoint_config.get("umolt_num_loops", 1))
+            )
+            if ctx_changed or umolt_changed:
+                from speed.data.curriculum import validate_structural_data_switch_separation
+
+                reasons = []
+                if umolt_changed:
+                    reasons.append("umolt_architecture_switch")
+                if ctx_changed:
+                    reasons.append("context_extension")
+                sw_step = int(resume_ckpt.get("step", 0)) if start_step is None else int(start_step)
+                span = int(opts.lr_rewarmup_steps) if int(opts.lr_rewarmup_start_step) == sw_step else 0
+                validate_structural_data_switch_separation(
+                    switch_step=sw_step,
+                    curriculum_total_steps=int(opts.curriculum_total_steps),
+                    boundary_fracs=data_spec.curriculum_boundary_fracs,
+                    transition_frac=float(data_spec.curriculum_transition_frac),
+                    switch_span_steps=span,
+                    margin_frac=float(data_spec.curriculum_structural_margin_frac),
+                    reason="+".join(reasons),
+                )
 
 
 def log_longtrain_run_start(
@@ -576,6 +620,7 @@ def log_longtrain_run_start(
             "logical_chunks": int(logical_geometry.chunks),
             "curriculum_source_sampling": data_spec.curriculum_source_sampling,
             "curriculum_boundary_fracs": list(data_spec.curriculum_boundary_fracs),
+            "curriculum_transition_frac": float(data_spec.curriculum_transition_frac),
             "curriculum_phase_weights": [list(row) for row in data_spec.curriculum_phase_weights],
             "curriculum_fim_ratios": [list(row) for row in data_spec.curriculum_fim_ratios],
             "hisa_enabled": bool(config.hisa_enabled),
@@ -626,6 +671,7 @@ def run_holdout_validation(
         curriculum_fim_ratios=data_spec.curriculum_fim_ratios,
         curriculum_boundary_fracs=data_spec.curriculum_boundary_fracs,
         curriculum_phase_weights=data_spec.curriculum_phase_weights,
+        curriculum_transition_frac=data_spec.curriculum_transition_frac,
         loss_fn=loss_fn,
     )
     append_longtrain_metric({

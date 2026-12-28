@@ -7,6 +7,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -51,48 +52,22 @@ def _infer_file_source_group(rel_path: Path) -> int | None:
     return None
 
 
-def _normalize_phase_weights(
-    weights: Sequence[Sequence[float]],
-    n_phases: int,
-) -> list[tuple[float, float, float]]:
-    rows = [tuple(float(x) for x in r) for r in weights]
-    if len(rows) != n_phases:
-        raise ValueError(
-            f"curriculum_phase_weights has {len(rows)} phases, expected {n_phases}"
-        )
-    normalized: list[tuple[float, float, float]] = []
-    for p, row in enumerate(rows):
-        if len(row) != 3:
-            raise ValueError(
-                f"curriculum phase {p} weights must have 3 entries (code, web/NL, math), got {row!r}"
-            )
-        if any((not np.isfinite(v)) or v < 0.0 for v in row):
-            raise ValueError(
-                f"curriculum phase {p} weights must be finite and >= 0, got {row!r}"
-            )
-        total = float(sum(row))
-        if total <= 0.0:
-            raise ValueError(
-                f"curriculum phase {p} weights must sum to > 0, got {row!r}"
-            )
-        normalized.append((row[0] / total, row[1] / total, row[2] / total))
-    return normalized
-
-
-DEFAULT_4PHASE_BOUNDARIES: tuple[float, float, float] = (0.33, 0.66, 0.85)
-DEFAULT_4PHASE_WEIGHTS: tuple[tuple[float, float, float], ...] = (
-    (15.0, 75.0, 10.0),  # P0: Natural Language dominant
-    (75.0, 15.0, 10.0),  # P1: Code dominant
-    (20.0, 10.0, 70.0),  # P2: Math dominant
-    (35.0, 33.0, 32.0),  # P3: Annealing balanced
+from speed.data.curriculum import (
+    DEFAULT_4PHASE_BOUNDARIES,
+    DEFAULT_4PHASE_FIM,
+    DEFAULT_4PHASE_WEIGHTS,
+    DEFAULT_WSD_BOUNDARIES,
+    DEFAULT_WSD_FIM,
+    DEFAULT_WSD_STRUCTURAL_MARGIN_FRAC,
+    DEFAULT_WSD_TRANSITION_FRAC,
+    DEFAULT_WSD_WEIGHTS,
+    _PHASE_LABELS,
+    _PHASE_LABELS_WSD,
+    _normalize_phase_weights,
+    compute_curriculum_transition_windows,
+    interpolate_curriculum_schedule,
+    validate_structural_data_switch_separation,
 )
-DEFAULT_4PHASE_FIM: tuple[tuple[float, float, float], ...] = (
-    (0.25, 0.00, 0.15),
-    (0.75, 0.00, 0.50),
-    (0.85, 0.00, 0.90),
-    (0.80, 0.00, 0.80),
-)
-_PHASE_LABELS: tuple[str, ...] = ("NL", "CODE", "MATH", "ANNEAL")
 
 
 def _packed_chunk_advance(chunk_tokens: int, *, continuous_history: bool) -> int:
@@ -364,9 +339,10 @@ class StructuredOnlinePacker:
         fim_loss_mode="full",
         fim_score_eos=True,
         curriculum_max_steps=500,
-        curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
+        curriculum_boundary_fracs=DEFAULT_WSD_BOUNDARIES,
         curriculum_phase_weights=None,
-        curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
+        curriculum_fim_ratios=DEFAULT_WSD_FIM,
+        curriculum_transition_frac=DEFAULT_WSD_TRANSITION_FRAC,
         curriculum_source_sampling="weighted",
         fim_debug_samples=0,
         logical_continuation=False,
@@ -415,14 +391,12 @@ class StructuredOnlinePacker:
             self.train_step = int(start_step)
             self.curriculum_max_steps = max(1, int(curriculum_max_steps))
             self._curriculum_phase_floor = 0
+            self._curriculum_progress_floor = 0.0
             self.curriculum_boundary_fracs = tuple(float(x) for x in curriculum_boundary_fracs)
-            prev_b = 0.0
-            for b in self.curriculum_boundary_fracs:
-                if not (np.isfinite(b) and prev_b < b < 1.0):
-                    raise ValueError(
-                        f"curriculum_boundary_fracs must be strictly increasing in (0, 1), got {self.curriculum_boundary_fracs!r}"
-                    )
-                prev_b = b
+            self.curriculum_transition_frac = float(curriculum_transition_frac)
+            self._curriculum_transition_windows = compute_curriculum_transition_windows(
+                self.curriculum_boundary_fracs, self.curriculum_transition_frac
+            )
             n_phases = len(self.curriculum_boundary_fracs) + 1
             self.curriculum_fim_ratios = [
                 tuple(float(x) for x in r) for r in curriculum_fim_ratios
@@ -436,14 +410,20 @@ class StructuredOnlinePacker:
                     f"got {self.curriculum_fim_ratios!r}"
                 )
             if curriculum_phase_weights is None:
-                raw_weights = (
-                    DEFAULT_4PHASE_WEIGHTS
-                    if n_phases == len(DEFAULT_4PHASE_WEIGHTS)
-                    else tuple((20.0, 55.0, 25.0) for _ in range(n_phases))
-                )
+                if n_phases == len(DEFAULT_WSD_WEIGHTS):
+                    raw_weights = DEFAULT_WSD_WEIGHTS
+                elif n_phases == len(DEFAULT_4PHASE_WEIGHTS):
+                    raw_weights = DEFAULT_4PHASE_WEIGHTS
+                else:
+                    raw_weights = tuple((38.0, 40.0, 22.0) for _ in range(n_phases))
             else:
                 raw_weights = curriculum_phase_weights
             self.curriculum_phase_weights = _normalize_phase_weights(raw_weights, n_phases)
+            self._ema_window_tokens = max(
+                4096.0,
+                float(self.block_size) * 4.0,
+                16.0 * max(self.index.group_mean_tokens),
+            )
 
             self.transformer = StructuredOnlineTransformer(
                 tokenizer,
@@ -532,41 +512,81 @@ class StructuredOnlinePacker:
     def current_train_step(self) -> int:
         return int(self.train_step)
 
+    def _raw_curriculum_progress(self) -> float:
+        return min(1.0, max(0.0, float(self.train_step) / float(max(1, self.curriculum_max_steps))))
+
     def _raw_curriculum_phase(self) -> int:
         for p, frac in enumerate(self.curriculum_boundary_fracs):
             if self.train_step < int(self.curriculum_max_steps * frac):
                 return p
         return len(self.curriculum_boundary_fracs)
 
+    def _eval_curriculum(
+        self,
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float], int, bool, float]:
+        t_frac = float(getattr(self, "curriculum_transition_frac", 0.0))
+        if t_frac <= 0.0:
+            phase = max(
+                self._raw_curriculum_phase(),
+                min(len(self.curriculum_boundary_fracs), max(0, int(getattr(self, "_curriculum_phase_floor", 0)))),
+            )
+            w_row = self.curriculum_phase_weights[phase]
+            w_sum = float(sum(w_row))
+            w_norm = (w_row[0] / w_sum, w_row[1] / w_sum, w_row[2] / w_sum)
+            f_row = tuple(float(v) for v in self.curriculum_fim_ratios[phase])
+            return w_norm, (f_row[0], f_row[1], f_row[2]), phase, False, max(
+                self._raw_curriculum_progress(),
+                float(getattr(self, "_curriculum_progress_floor", 0.0)),
+            )
+        return interpolate_curriculum_schedule(
+            self._raw_curriculum_progress(),
+            self.curriculum_boundary_fracs,
+            self.curriculum_phase_weights,
+            self.curriculum_fim_ratios,
+            t_frac,
+            progress_floor=float(getattr(self, "_curriculum_progress_floor", 0.0)),
+            phase_floor=int(getattr(self, "_curriculum_phase_floor", 0)),
+        )
+
     def _curriculum_phase(self) -> int:
-        raw = self._raw_curriculum_phase()
-        max_phase = len(self.curriculum_boundary_fracs)
-        floor = min(max_phase, max(0, int(getattr(self, "_curriculum_phase_floor", 0))))
-        return max(raw, floor)
+        _, _, phase, _, _ = self._eval_curriculum()
+        return phase
 
     def set_train_step(self, step: int) -> None:
-        old = self._curriculum_phase()
+        w_old, f_old, old, _, _ = self._eval_curriculum()
         self.train_step = int(step)
-        new = self._curriculum_phase()
+        w_new, f_new, new, _, eff_u = self._eval_curriculum()
+        self._curriculum_progress_floor = max(
+            float(getattr(self, "_curriculum_progress_floor", 0.0)),
+            eff_u,
+        )
         self._curriculum_phase_floor = max(int(getattr(self, "_curriculum_phase_floor", 0)), new)
-        if new != old:
-            self._reset_prefetch()
+        t_frac = float(getattr(self, "curriculum_transition_frac", 0.0))
+        if t_frac <= 0.0:
+            if new != old:
+                self._reset_prefetch()
+        else:
+            self._committed_sched_phase = new
+            # Refresh unconsumed prefetch only when interpolated weights/FIM actually moved
+            # (inside a ramp window) without wiping EMA token balance -> preserves exact bit-for-bit resume.
+            if w_new != w_old or f_new != f_old:
+                self._reset_prefetch()
 
     def current_weights_and_fim_ratios(self):
-        phase = self._curriculum_phase()
+        w, fim, phase, _, _ = self._eval_curriculum()
         return (
-            np.array(self.curriculum_phase_weights[phase], dtype=np.float64),
-            list(self.curriculum_fim_ratios[phase]),
+            np.array(w, dtype=np.float64),
+            list(fim),
             phase,
         )
 
     def curriculum_status_string(self) -> str:
-        p = self._curriculum_phase()
-        w = self.curriculum_phase_weights[p]
-        r = self.curriculum_fim_ratios[p]
-        label = _PHASE_LABELS[p] if p < len(_PHASE_LABELS) else f"P{p}"
+        w, r, p, in_ramp, _ = self._eval_curriculum()
+        labels = _PHASE_LABELS_WSD if len(self.curriculum_phase_weights) == 2 else _PHASE_LABELS
+        label = labels[p] if p < len(labels) else f"P{p}"
+        tag = f"P{p}({label},RAMP)" if in_ramp else f"P{p}({label})"
         return (
-            f"Curr[{self.curriculum_source_sampling}] P{p}({label}) "
+            f"Curr[{self.curriculum_source_sampling}] {tag} "
             f"W(c/n/m)={w[0]:.2f}/{w[1]:.2f}/{w[2]:.2f} "
             f"FIM={r[0]:.2f}/{r[1]:.2f}/{r[2]:.2f}"
         )
@@ -615,8 +635,11 @@ class StructuredOnlinePacker:
         pos = int(global_cursor % n)
         return epoch, int(self._group_permutation(group, epoch)[pos])
 
-    def _select_next_group(self, phase: int, phase_tokens: Sequence[float]) -> int:
-        weights = self.curriculum_phase_weights[phase]
+    def _select_next_group(
+        self,
+        weights: Sequence[float],
+        phase_tokens: Sequence[float],
+    ) -> int:
         eligible = [
             g for g in (0, 1, 2)
             if len(self.index.group_indices[g]) > 0 and weights[g] > 0.0
@@ -638,9 +661,25 @@ class StructuredOnlinePacker:
             key=lambda g: (w_eff[g] * total - float(phase_tokens[g]), w_eff[g], -g),
         )
 
-    def _task_by_ref(self, doc_no: int, epoch: int, idx: int, phase: int):
+    def _advance_sched_tokens(self, sched_tokens: list[float], group: int, doc_tokens: float) -> None:
+        if float(getattr(self, "curriculum_transition_frac", 0.0)) > 0.0:
+            win = max(1.0, float(getattr(self, "_ema_window_tokens", 4096.0)))
+            decay = math.exp(-float(doc_tokens) / win)
+            sched_tokens[0] *= decay
+            sched_tokens[1] *= decay
+            sched_tokens[2] *= decay
+        sched_tokens[group] += float(doc_tokens)
+
+    def _task_by_ref(
+        self,
+        doc_no: int,
+        epoch: int,
+        idx: int,
+        phase: int,
+        fim_ratios: tuple[float, float, float] | None = None,
+    ):
         row = self.index.read(idx)
-        out = self.transformer.transform(row, data_epoch=epoch, phase=phase)
+        out = self.transformer.transform(row, data_epoch=epoch, phase=phase, fim_ratios=fim_ratios)
         return doc_no, epoch, idx, out
 
     def _reset_prefetch(self) -> None:
@@ -651,33 +690,49 @@ class StructuredOnlinePacker:
         cur_phase = self._curriculum_phase()
         if cur_phase != self._committed_sched_phase:
             self._committed_sched_phase = cur_phase
-            self._committed_sched_phase_tokens = [0.0, 0.0, 0.0]
+            if float(getattr(self, "curriculum_transition_frac", 0.0)) <= 0.0:
+                self._committed_sched_phase_tokens = [0.0, 0.0, 0.0]
         self._pending_phase = cur_phase
         self._submit_group_cursors = list(self._committed_group_cursors)
         self._submit_sched_phase_tokens = list(self._committed_sched_phase_tokens)
 
     def _fill_prefetch(self) -> None:
-        phase = self._curriculum_phase()
-        if phase != self._pending_phase:
+        weights, fim_ratios, phase, _, _ = self._eval_curriculum()
+        t_frac = float(getattr(self, "curriculum_transition_frac", 0.0))
+        if t_frac <= 0.0 and phase != self._pending_phase:
             self._reset_prefetch()
             self._pending_phase = phase
+        elif t_frac > 0.0:
+            self._pending_phase = phase
+        fim_override = tuple(fim_ratios) if t_frac > 0.0 else None
         limit = self.worker_count * self.prefetch_factor
         while len(self._pending) < limit:
             doc = self._submit_doc
             if self.curriculum_source_sampling == "weighted":
-                group = self._select_next_group(phase, self._submit_sched_phase_tokens)
+                group = self._select_next_group(weights, self._submit_sched_phase_tokens)
                 cursor = self._submit_group_cursors[group]
                 self._submit_group_cursors[group] = cursor + 1
-                self._submit_sched_phase_tokens[group] += self.index.group_mean_tokens[group]
+                self._advance_sched_tokens(
+                    self._submit_sched_phase_tokens,
+                    group,
+                    self.index.group_mean_tokens[group],
+                )
                 epoch, idx = self._group_logical_ref(group, cursor)
             else:
                 group = -1
                 epoch, idx = self._logical_ref(doc)
             if self._use_mp:
                 fi, off, n = self.index.ptrs[idx]
-                f = self._executor.submit(sbstruct_worker_task, doc, epoch, idx, fi, off, n, phase)
+                if fim_override is not None:
+                    f = self._executor.submit(
+                        sbstruct_worker_task, doc, epoch, idx, fi, off, n, phase, fim_override
+                    )
+                else:
+                    f = self._executor.submit(
+                        sbstruct_worker_task, doc, epoch, idx, fi, off, n, phase
+                    )
             else:
-                f = self._executor.submit(self._task_by_ref, doc, epoch, idx, phase)
+                f = self._executor.submit(self._task_by_ref, doc, epoch, idx, phase, fim_override)
             self._pending.append((doc, epoch, group, f))
             self._submit_doc += 1
 
@@ -690,7 +745,11 @@ class StructuredOnlinePacker:
         self.documents_consumed += 1
         if self.curriculum_source_sampling == "weighted" and group >= 0:
             self._committed_group_cursors[group] += 1
-            self._committed_sched_phase_tokens[group] += self.index.group_mean_tokens[group]
+            self._advance_sched_tokens(
+                self._committed_sched_phase_tokens,
+                group,
+                self.index.group_mean_tokens[group],
+            )
         self._fill_prefetch()
         return idx, epoch, out
 
@@ -818,6 +877,7 @@ class StructuredOnlinePacker:
             "documents_consumed": self.documents_consumed,
             "curriculum_source_sampling": self.curriculum_source_sampling,
             "curriculum_phase_high_water": int(self._curriculum_phase()),
+            "curriculum_progress_high_water": float(self._eval_curriculum()[4]),
             "committed_group_cursors": list(self._committed_group_cursors),
             "committed_sched_phase": int(self._committed_sched_phase),
             "committed_sched_phase_tokens": [float(x) for x in self._committed_sched_phase_tokens],
@@ -894,12 +954,27 @@ class StructuredOnlinePacker:
             int(state.get("committed_sched_phase", 0)),
         )
         saved_floor = min(max_phase, max(0, saved_floor))
+        if "curriculum_progress_high_water" in state:
+            saved_prog_floor = min(1.0, max(0.0, float(state["curriculum_progress_high_water"])))
+        elif saved_floor > 0 and self.curriculum_boundary_fracs:
+            wins = getattr(self, "_curriculum_transition_windows", None)
+            if not wins:
+                wins = compute_curriculum_transition_windows(
+                    self.curriculum_boundary_fracs,
+                    float(getattr(self, "curriculum_transition_frac", 0.0)),
+                )
+            saved_prog_floor = float(wins[min(saved_floor, len(wins)) - 1][1])
+        else:
+            saved_prog_floor = 0.0
         raw_phase = self._raw_curriculum_phase()
+        raw_prog = self._raw_curriculum_progress()
         self._curriculum_phase_floor = max(saved_floor, raw_phase)
-        if raw_phase < saved_floor and self.rank == 0:
+        self._curriculum_progress_floor = max(saved_prog_floor, raw_prog)
+        if (raw_phase < saved_floor or raw_prog + 1e-9 < saved_prog_floor) and self.rank == 0:
             print(
-                f"🔒 SBSTRUCT1 monotonic curriculum guard: preserved phase P{saved_floor} "
-                f"(prevented rewind to P{raw_phase} at step={self.train_step}/"
+                f"🔒 SBSTRUCT1 monotonic curriculum guard: preserved phase P{self._curriculum_phase()} "
+                f"(progress={self._curriculum_progress_floor:.4f}, prevented rewind to "
+                f"P{raw_phase}/{raw_prog:.4f} at step={self.train_step}/"
                 f"curriculum_max_steps={self.curriculum_max_steps})."
             )
         if self.curriculum_source_sampling == "weighted":

@@ -327,7 +327,14 @@ def main():
     checkpoint_config, data_pipeline_seed, run_data_manifest_sha256 = build_full_checkpoint_config(
         config, opts, tok_info, data_spec, repo_root=REPO_ROOT
     )
-    validate_resume_if_needed(resume_ckpt, checkpoint_config, repo_root=REPO_ROOT)
+    validate_resume_if_needed(
+        resume_ckpt,
+        checkpoint_config,
+        repo_root=REPO_ROOT,
+        start_step=start_step,
+        opts=opts,
+        data_spec=data_spec,
+    )
 
     use_stateless_data_pipeline = True
     data_block_size = int(getattr(config, "training_real_context_size", config.block_size))
@@ -357,6 +364,7 @@ def main():
         curriculum_boundary_fracs=data_spec.curriculum_boundary_fracs,
         curriculum_phase_weights=data_spec.curriculum_phase_weights,
         curriculum_fim_ratios=data_spec.curriculum_fim_ratios,
+        curriculum_transition_frac=data_spec.curriculum_transition_frac,
         curriculum_source_sampling=data_spec.curriculum_source_sampling,
         logical_continuation=opts.logical_context_enabled,
         logical_chunks=opts.logical_geometry.chunks,

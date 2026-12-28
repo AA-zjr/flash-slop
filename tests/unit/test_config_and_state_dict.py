@@ -995,6 +995,8 @@ def test_four_phase_curriculum_conservation_token_quota_resume_and_fail_closed(
     for flag in (
         "CURRICULUM_SOURCE_SAMPLING",
         "CURRICULUM_BOUNDARY_FRACS",
+        "CURRICULUM_TRANSITION_FRAC",
+        "CURRICULUM_STRUCTURAL_MARGIN_FRAC",
         "CURRICULUM_PHASE0_WEIGHTS",
         "CURRICULUM_PHASE1_WEIGHTS",
         "CURRICULUM_PHASE2_WEIGHTS",
@@ -1174,7 +1176,7 @@ def test_four_phase_curriculum_conservation_token_quota_resume_and_fail_closed(
     tok = _FastMockTokenizer()
     monkeypatch.setenv("SBSTRUCT_MP_WORKERS", "0")
 
-    # 4. Verify all 4 phases hit their target TOKEN mix despite 5x doc-length skew
+    # 4. Verify explicit legacy 4-phase hard-step mode (transition_frac=0.0) hits target TOKEN mix
     packer = StructuredOnlinePacker(
         tok,
         block_size=256,
@@ -1188,6 +1190,7 @@ def test_four_phase_curriculum_conservation_token_quota_resume_and_fail_closed(
         curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
         curriculum_phase_weights=DEFAULT_4PHASE_WEIGHTS,
         curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
+        curriculum_transition_frac=0.0,
         curriculum_source_sampling="weighted",
     )
     try:
@@ -1222,6 +1225,7 @@ def test_four_phase_curriculum_conservation_token_quota_resume_and_fail_closed(
         curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
         curriculum_phase_weights=DEFAULT_4PHASE_WEIGHTS,
         curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
+        curriculum_transition_frac=0.0,
         curriculum_source_sampling="weighted",
     )
     p2 = StructuredOnlinePacker(
@@ -1230,6 +1234,7 @@ def test_four_phase_curriculum_conservation_token_quota_resume_and_fail_closed(
         curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
         curriculum_phase_weights=DEFAULT_4PHASE_WEIGHTS,
         curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
+        curriculum_transition_frac=0.0,
         curriculum_source_sampling="weighted",
     )
     try:
@@ -1247,6 +1252,7 @@ def test_four_phase_curriculum_conservation_token_quota_resume_and_fail_closed(
             curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
             curriculum_phase_weights=DEFAULT_4PHASE_WEIGHTS,
             curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
+            curriculum_transition_frac=0.0,
             curriculum_source_sampling="weighted",
         )
         try:
@@ -1274,15 +1280,146 @@ def test_four_phase_curriculum_conservation_token_quota_resume_and_fail_closed(
     finally:
         p_single.close()
 
-    # 7. Fail-closed errors on invalid boundaries, weights, or sampling mode
+    # 7. Fail-closed errors on invalid boundaries, transition windows, weights, or sampling mode
     with pytest.raises(ValueError, match="strictly increasing"):
         StructuredOnlinePacker(tok, 128, ds_root, pin_memory=False, curriculum_boundary_fracs=(0.5, 0.3, 0.8))
+    with pytest.raises(ValueError, match="overlapping curriculum transition windows"):
+        StructuredOnlinePacker(
+            tok, 128, ds_root, pin_memory=False,
+            curriculum_boundary_fracs=(0.48, 0.52),
+            curriculum_phase_weights=((38, 40, 22), (40, 35, 25), (41, 26, 33)),
+            curriculum_fim_ratios=((0.55, 0.0, 0.45), (0.65, 0.0, 0.55), (0.75, 0.0, 0.70)),
+            curriculum_transition_frac=0.10,
+        )
     with pytest.raises(ValueError, match="curriculum_source_sampling"):
         StructuredOnlinePacker(tok, 128, ds_root, pin_memory=False, curriculum_source_sampling="bogus")
     with pytest.raises(ValueError, match="weights must sum to > 0"):
         StructuredOnlinePacker(
             tok, 128, ds_root, pin_memory=False,
+            curriculum_boundary_fracs=DEFAULT_4PHASE_BOUNDARIES,
+            curriculum_fim_ratios=DEFAULT_4PHASE_FIM,
             curriculum_phase_weights=((0.0, 0.0, 0.0), (75, 15, 10), (20, 10, 70), (35, 33, 32)),
+        )
+
+    # 8. Default mainstream WSD curriculum: steady main -> cosine-ramped gentle anneal,
+    #    exact 250B conservation, continuous both-halves ramp, bit-exact mid-ramp resume,
+    #    and fail-closed separation from structural/context switches.
+    from speed.data.sbstruct import (
+        DEFAULT_WSD_BOUNDARIES,
+        DEFAULT_WSD_FIM,
+        DEFAULT_WSD_STRUCTURAL_MARGIN_FRAC,
+        DEFAULT_WSD_TRANSITION_FRAC,
+        DEFAULT_WSD_WEIGHTS,
+        interpolate_curriculum_schedule,
+        validate_structural_data_switch_separation,
+    )
+    from speed.runtime.bootstrap import TRAIN_PRESETS
+
+    # (a) Exact 250B natural token mix conservation (symmetric cosine ramp preserves 0.75*P0 + 0.25*P1)
+    n_grid = 10000
+    avg_w = [0.0, 0.0, 0.0]
+    for i in range(n_grid):
+        u = (i + 0.5) / n_grid
+        w_u, _, _, _, _ = interpolate_curriculum_schedule(
+            u, DEFAULT_WSD_BOUNDARIES, DEFAULT_WSD_WEIGHTS, DEFAULT_WSD_FIM, DEFAULT_WSD_TRANSITION_FRAC
+        )
+        for g in range(3):
+            avg_w[g] += w_u[g] / n_grid
+    assert abs(avg_w[0] - 0.387) < 0.002, f"WSD code conservation drifted: {avg_w[0]}"
+    assert abs(avg_w[1] - 0.366) < 0.002, f"WSD NL conservation drifted: {avg_w[1]}"
+    assert abs(avg_w[2] - 0.247) < 0.002, f"WSD math conservation drifted: {avg_w[2]}"
+
+    # (b) Smooth monotonic interpolation across BOTH halves of [0.725, 0.775] (no midpoint teleport!)
+    p_wsd = StructuredOnlinePacker(
+        tok, block_size=128, data_root=ds_root, num_workers=1, prefetch_factor=1,
+        pin_memory=False, start_step=0, data_seed=999, curriculum_max_steps=1000,
+        curriculum_source_sampling="weighted",
+    )
+    try:
+        # Before ramp: pure P0 steady main mix (38/40/22)
+        p_wsd.set_train_step(700)
+        w0, f0, ph0 = p_wsd.current_weights_and_fim_ratios()
+        assert ph0 == 0 and abs(w0[2] - 0.22) < 1e-6 and abs(f0[0] - 0.55) < 1e-6
+
+        # First half of ramp (73.75% -> t=0.25 -> alpha=(1-cos(pi/4))/2 ~ 0.1464)
+        p_wsd.set_train_step(738)
+        w_q1, f_q1, _ = p_wsd.current_weights_and_fim_ratios()
+        assert 0.22 < w_q1[2] < 0.275 and 0.55 < f_q1[0] < 0.65
+
+        # Exact midpoint (75.0% -> alpha=0.50 -> exact 50/50 blend!)
+        p_wsd.set_train_step(750)
+        w_mid, f_mid, _ = p_wsd.current_weights_and_fim_ratios()
+        assert abs(w_mid[2] - 0.275) < 1e-5 and abs(f_mid[0] - 0.65) < 1e-5
+        assert "RAMP" in p_wsd.curriculum_status_string()
+
+        # Second half of ramp (76.25% -> MUST NOT teleport to 0.33 plateau!)
+        p_wsd.set_train_step(762)
+        w_q3, f_q3, _ = p_wsd.current_weights_and_fim_ratios()
+        assert w_mid[2] < w_q3[2] < 0.33 - 0.005, f"Ramp second half teleported: {w_q3}"
+        assert f_mid[0] < f_q3[0] < 0.75 - 0.005, f"FIM ramp second half teleported: {f_q3}"
+
+        # Exact bit-for-bit checkpoint resume MID-RAMP across different worker counts!
+        _ = next(p_wsd)
+        saved_mid = p_wsd.state_dict()
+        assert abs(saved_mid["curriculum_progress_high_water"] - 0.762) < 1e-6
+        expected_mid_batches = [next(p_wsd) for _ in range(4)]
+
+        p_wsd_res = StructuredOnlinePacker(
+            tok, block_size=128, data_root=ds_root, num_workers=3, prefetch_factor=2,
+            pin_memory=False, start_step=0, data_seed=999, curriculum_max_steps=1000,
+            curriculum_source_sampling="weighted",
+        )
+        try:
+            p_wsd_res.load_state_dict(saved_mid)
+            got_mid_batches = [next(p_wsd_res) for _ in range(4)]
+            for exp_b, got_b in zip(expected_mid_batches, got_mid_batches):
+                assert torch.equal(exp_b[0], got_b[0]) and torch.equal(exp_b[1], got_b[1])
+        finally:
+            p_wsd_res.close()
+
+        # After ramp (>= 77.5%): settled P1 gentle anneal (41/26/33)
+        p_wsd.set_train_step(800)
+        w1, f1, ph1 = p_wsd.current_weights_and_fim_ratios()
+        assert ph1 == 1 and abs(w1[2] - 0.33) < 1e-6 and abs(f1[0] - 0.75) < 1e-6
+        assert "RAMP" not in p_wsd.curriculum_status_string()
+    finally:
+        p_wsd.close()
+
+    # (c) Structural/context switch MUST NEVER overlap curriculum data-transition window (fail-closed)
+    # Inside data ramp [725..775] -> rejected
+    with pytest.raises(RuntimeError, match="overlaps curriculum data-mix transition window"):
+        validate_structural_data_switch_separation(
+            switch_step=750, curriculum_total_steps=1000,
+            boundary_fracs=DEFAULT_WSD_BOUNDARIES, transition_frac=DEFAULT_WSD_TRANSITION_FRAC,
+            margin_frac=DEFAULT_WSD_STRUCTURAL_MARGIN_FRAC, reason="umolt_architecture_switch",
+        )
+    # Within safety margin [705..795] -> rejected
+    with pytest.raises(RuntimeError, match="overlaps curriculum data-mix transition window"):
+        validate_structural_data_switch_separation(
+            switch_step=790, curriculum_total_steps=1000,
+            boundary_fracs=DEFAULT_WSD_BOUNDARIES, transition_frac=DEFAULT_WSD_TRANSITION_FRAC,
+            margin_frac=DEFAULT_WSD_STRUCTURAL_MARGIN_FRAC, reason="context_extension",
+        )
+    # Re-warmup span reaching into the guarded zone -> rejected
+    with pytest.raises(RuntimeError, match="overlaps curriculum data-mix transition window"):
+        validate_structural_data_switch_separation(
+            switch_step=690, switch_span_steps=30, curriculum_total_steps=1000,
+            boundary_fracs=DEFAULT_WSD_BOUNDARIES, transition_frac=DEFAULT_WSD_TRANSITION_FRAC,
+            margin_frac=DEFAULT_WSD_STRUCTURAL_MARGIN_FRAC, reason="configured_stage_rewarmup",
+        )
+    # Cleanly separated production stage presets ALL pass!
+    for preset_name, sw_step, sw_span in (
+        ("2b_s2_4k_umolt", 33000, 300),
+        ("2b_s3_64k_umolt", 37000, 0),
+        ("250b_2m_s2_64k", 102935, 0),
+        ("250b_4m_s2_64k", 51468, 0),
+    ):
+        curr_tot = int(TRAIN_PRESETS[preset_name]["CURRICULUM_TOTAL_STEPS"])
+        validate_structural_data_switch_separation(
+            switch_step=sw_step, switch_span_steps=sw_span,
+            curriculum_total_steps=curr_tot,
+            boundary_fracs=DEFAULT_WSD_BOUNDARIES, transition_frac=DEFAULT_WSD_TRANSITION_FRAC,
+            margin_frac=DEFAULT_WSD_STRUCTURAL_MARGIN_FRAC, reason=preset_name,
         )
 
 
