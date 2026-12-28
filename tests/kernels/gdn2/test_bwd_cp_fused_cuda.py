@@ -41,6 +41,7 @@ from tests.helpers import (
     compute_parity_metrics,
     poison_cuda_allocator,
     require_cuda,
+    require_fla,
     require_triton,
 )
 
@@ -300,6 +301,7 @@ def test_cuda_bwd_cp_fused_eligibility_cpu() -> None:
 def test_chunk_gdn2_bwd_g_is_last_only_shape_mismatch_fail_closed_cpu() -> None:
     """L0 CPU regression: chunk_gdn2_bwd must fail closed on g_is_last_only=False with (B, NT, H, K) g."""
     require_triton()
+    require_fla()
     from fla.ops.gdn2.chunk_bwd import chunk_gdn2_bwd
 
     B, T, NT, H, K, V = 1, 128, 2, 4, 64, 128

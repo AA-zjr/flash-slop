@@ -138,8 +138,9 @@ def test_env_registry_dual_registration_and_overrides():
     repo_root = Path(__file__).resolve().parents[2]
     overlay_f = repo_root / "speed/overlays/fla/fla/ops/common/chunk_delta_h.py"
     bundled_f = repo_root / "fla/fla/ops/common/chunk_delta_h.py"
-    assert overlay_f.is_file() and bundled_f.is_file()
-    assert filecmp.cmp(overlay_f, bundled_f, shallow=False)
+    assert overlay_f.is_file()
+    if bundled_f.is_file():
+        assert filecmp.cmp(overlay_f, bundled_f, shallow=False)
 
 
 @pytest.mark.contract

@@ -41,6 +41,14 @@ def require_triton() -> None:
         pytest.skip(f"Triton required: {exc}")
 
 
+def require_fla() -> None:
+    """Ensure upstream fla-core backends are importable or explicitly skip."""
+    try:
+        import fla.backends  # noqa: F401
+    except ImportError as exc:
+        pytest.skip(f"fla-core required: {exc}")
+
+
 def require_tilelang() -> None:
     """Ensure TileLang is importable or explicitly skip."""
     try:

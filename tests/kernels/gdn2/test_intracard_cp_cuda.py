@@ -557,7 +557,7 @@ def test_replay_entry_cp_cache_lifecycle_and_same_device_cpu() -> None:
         try:
             from fla.ops.kda import replay_cache as rc_mod
         except ModuleNotFoundError as exc:
-            if exc.name != "triton":
+            if exc.name != "triton" and not (exc.name or "").startswith("fla"):
                 raise
             import importlib.util
 
