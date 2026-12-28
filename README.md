@@ -1,5 +1,7 @@
 # Flash Slop
 
+[![CPU CI](https://github.com/AA-zjr/flash-slop/actions/workflows/ci.yml/badge.svg)](https://github.com/AA-zjr/flash-slop/actions/workflows/ci.yml)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 Flash-fast, AI-forged, `sm_120a`-only hybrid LLM pretraining slop — built to squeeze 128K context and 300+ TFLOPS out of consumer RTX 5090s. Ugly code, hot silicon, zero warranties.
@@ -42,6 +44,16 @@ Model: 2B looped model (`2.01B` parameters, 32 stored layers / 64 effective laye
 | Avg power / clock / temp | `564 W` / `2,416 MHz` / `68.9 C` | `571 W` / `2,158 MHz` / `86.9 C` |
 
 > Power limits, boost clocks, and thermals heavily affect real throughput (for example, 4-GPU thermal throttling pulls clocks down noticeably). The 1x and 4x runs above also used different batch configurations and commits; treat these numbers as ballpark reference only.
+
+### Training Convergence (807M-Token Validation Run)
+
+![2B Training Loss and External Validation BPB on 4x RTX 5090](docs/assets/loss_curve_2b_4x5090.png)
+
+Real end-to-end stability and convergence check of the 2B hybrid stack (`GDN-2 + MLA + U-MoLT-CT1`, `BF16 + TE FP8`, `Muon + Lion8bit`) on `4 x RTX 5090` DDP (`391` steps, `807M` tokens, `2.06M tok/step`):
+
+- **Numerical stability**: `0` NaNs and `0` divergence across all 391 steps (`max grad_norm = 4.69`) under full FP8 training and Stage 1 -> Stage 2 transition.
+- **Loss trajectory**: Main CE loss drops from `11.42` to `2.87` at Step 300 (Stage 1 linear P0–P3 curriculum), then transitions into Stage 2 `U-MoLT-CT1` 2-loop adaptation (Steps 301–391) and reaches `2.70` on the same P3 balanced mix (sharp step shifts mark scheduled curriculum mix boundaries).
+- **External holdout (`EXTVAL1`)**: 4-axis Macro BPB drops `2.59 -> 1.00` by Step 300; after the brief Stage 2 adaptation bump at Step 320 (`1.24`), Macro BPB recovers to `1.03` by Step 360 with Math BPB reaching `0.67` (improving over Stage 1's `0.72`). Originally planned for 500 steps (~1B tokens), but stopped at Step 391 because 4x RTX 5090 nodes have been impossible to rent ever since — treat this as a pipeline/stability check rather than a fully trained model.
 
 ---
 

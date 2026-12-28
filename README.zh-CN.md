@@ -1,5 +1,7 @@
 # Flash Slop
 
+[![CPU CI](https://github.com/AA-zjr/flash-slop/actions/workflows/ci.yml/badge.svg)](https://github.com/AA-zjr/flash-slop/actions/workflows/ci.yml)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 面向 NVIDIA RTX 5090（`sm_120a`）的混合架构语言模型暴力训练仓库——AI 拼出来的烂代码，专榨 5090 算力，不包售后。
@@ -42,6 +44,16 @@
 | 实测平均功耗 / 频率 / 温度 | `564 W` / `2,416 MHz` / `68.9 C` | `571 W` / `2,158 MHz` / `86.9 C` |
 
 > GPU 的功耗墙、实际频率和温度都会明显影响最终表现（例如 4 卡满载高温下频率会明显回落），且上述单卡与 4 卡测试的批量与提交版本并不完全一致，成绩仅作大致参考。
+
+### 训练收敛验证（807M Tokens 实测）
+
+![2B 混合架构在 4x RTX 5090 上的训练 Loss 与外部验证集 BPB 收敛曲线](docs/assets/loss_curve_2b_4x5090.png)
+
+基于 2B 混合架构（`GDN-2 + MLA + U-MoLT-CT1`、`BF16 + TE FP8`、`Muon + Lion8bit`）在 `4 x RTX 5090` DDP 上的端到端长训稳定性与收敛验证（`391` 步，累计 `807M` tokens，`2.06M tok/step`）：
+
+- **数值稳定性**：全程 FP8 训练与阶段切换共 391 步，`0` 次 NaN、`0` 次发散（`max grad_norm = 4.69`）。
+- **训练 Loss**：Stage 1 线性阶段（Step 1–300，P0–P3 课程配比）主 Loss 由 `11.42` 降至 `2.87`；Step 301 切入 Stage 2 `U-MoLT-CT1` 双循环阶段后继续收敛，Step 391 在相同 P3 均衡配比下进一步降至 `2.70`（图中阶跃处为预定的课程配比切换点）。
+- **外部验证集（`EXTVAL1`）**：四轴 Macro BPB 在 Step 300 由 `2.59` 降至 `1.00`；切入双循环后 Step 320 出现短暂适配回弹（`1.24`），Step 360 迅速回落至 `1.03`，其中数学（Math）BPB 降至 `0.67`（优于 Stage 1 的 `0.72`）。原本要跑 500 步（约 1B tokens）的，后面根本抢不到卡，一直停在 391 步到现在；本次仅作训练链路与数值稳定性验证，并非完整预训练模型。
 
 ---
 
