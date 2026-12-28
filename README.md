@@ -52,7 +52,7 @@ Model: 2B looped model (`2.01B` parameters, 32 stored layers / 64 effective laye
 Requires Linux + Python 3.10/3.12 + CUDA 12.8/12.9+ (`nvcc` available). Bundled CUDA kernels under `speed/src/` JIT-compile automatically on first run — no separate wheel packaging required.
 
 ```bash
-git clone <your-repo-url> flash-slop
+git clone https://github.com/AA-zjr/flash-slop.git
 cd flash-slop
 
 # Install PyTorch matching your CUDA version, then the remaining Python packages

@@ -52,7 +52,7 @@
 要求 Linux + Python 3.10/3.12 + CUDA 12.8/12.9+（`nvcc` 可用）。仓库内的 CUDA 算子会在首次运行时自动 JIT 编译，无需单独打包安装。
 
 ```bash
-git clone <your-repo-url> flash-slop
+git clone https://github.com/AA-zjr/flash-slop.git
 cd flash-slop
 
 # 安装对应 CUDA 版本的 PyTorch 后安装其余依赖
