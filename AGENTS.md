@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Instructions for AI coding agents contributing to this repository (PRs, bug fixes, kernel optimizations, and tests). Keep changes focused, verified, and free of speculative abstractions or boilerplate.
+Instructions for AI coding agents contributing to **Flash Slop** (PRs, bug fixes, kernel optimizations, and tests). Keep changes focused, verified, and free of speculative abstractions or boilerplate.
 
 ## 1. Project Scope & Hardware Target
 

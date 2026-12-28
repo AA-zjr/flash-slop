@@ -1,82 +1,84 @@
-# train
+# Flash Slop
 
-面向 NVIDIA RTX 5090（`sm_120a`）的混合架构语言模型训练仓库。
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-## 声明
+Flash-fast, AI-forged, `sm_120a`-only hybrid LLM pretraining slop — built to squeeze 128K context and 300+ TFLOPS out of consumer RTX 5090s. Ugly code, hot silicon, zero warranties.
 
-1. **仅针对 SM120 做优化**：核心加速路径围绕 RTX 5090（`sm_120a`）调优，其他显卡与平台不保证性能效果，也不保证全部可用。
-2. **不保证代码简洁、API 简洁或持续更新**：仓库里大量代码由 AI 辅助编写和堆叠出来，偏实用向；介意代码质量与可读性的请直接绕行。
-3. **个人精力有限**：目前只会维护自己实际训练用得上的部分。
-4. **多处思路来自借鉴**：很多架构设计与优化方案借鉴了开源社区和公开论文，介意请嘴下留情。
-5. **欢迎指错**：发现数值问题、Bug 或更好的优化思路，欢迎直接提 Issue / PR。
+## Disclaimer
+
+1. **Tuned strictly for `sm_120a`**: Core CUDA/Triton kernels and memory schedules are built around GeForce / Workstation Blackwell (`RTX 5090`, `RTX PRO 6000 Blackwell`). Other GPUs and platforms get no performance promises and no guarantee everything even runs.
+2. **AI-forged, pragmatism over polish**: Much of this codebase was written and iterated with AI for real training runs. No guarantees on code cleanliness, API stability, or ongoing updates. If messy code bothers you, walk away.
+3. **Limited personal bandwidth**: I only maintain the paths I actually use.
+4. **Borrowed ideas everywhere**: Most architecture choices and optimization tricks come from open-source projects and public papers (see [NOTICE](NOTICE)). Keep feedback constructive.
+5. **Corrections welcome**: Found a numerical bug, silent fallback, or faster kernel? Issues and PRs — human or AI-assisted — are welcome (read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) first).
 
 ---
 
-## 核心配置
+## Core Stack
 
-| 项目 | 配置 |
+| Component | Configuration |
 |---|---|
-| 注意力机制 | `GDN-2 + MLA`（3:1 比例交替混合） |
-| 循环架构 | `U-MoLT-CT1` |
-| 主训练精度 | `BF16 + FP8` |
-| 优化器 | `Muon + Lion` |
-| 算子实现 | `CUDA + Triton` 混合优化 |
+| Attention / Mixer | `GDN-2 + MLA` (3:1 interleaved hybrid) |
+| Loop Architecture | `U-MoLT-CT1` (arXiv:2611.34923) |
+| Training Precision | `BF16 + FP8` |
+| Optimizer | `Muon + Lion` (`bitsandbytes` Lion8bit) |
+| Kernel Stack | `CUDA + Triton` hybrid |
 
 ---
 
-## 实测成绩参考
+## Benchmark Reference
 
-模型：2B 循环模型（`2.01B` 参数，32 物理层 / 64 有效层，`128K` 上下文，`BF16 + FP8`），以下为单张与 4 张 RTX 5090 上的最近实测结果：
+Model: 2B looped model (`2.01B` parameters, 32 stored layers / 64 effective layers, `128K` logical context, `BF16 + FP8`). Recent measurements on 1x and 4x RTX 5090:
 
-| 指标 | 单张 RTX 5090 | 4 x RTX 5090（DDP） |
+| Metric | 1 x RTX 5090 | 4 x RTX 5090 (DDP) |
 |---|---:|---:|
-| 批量配置 | `B=1, GA=1`（`128K tok/step`） | `B=1, GA=4/卡`（`2M tok/step`） |
-| 单步中位耗时 | `13.20 s` | `61.26 s` |
-| 真实吞吐（`real tok/s`） | `9,776` | `33,698`（单卡均 `8,425`） |
-| 有效算力（`Useful TFLOPS`） | `286.4` | `987.1`（单卡 `246.8`） |
-| 含重算算力（`Executed TFLOPS`） | `313.6` | `1,131.6`（单卡 `282.9`） |
-| 驱动峰值显存 / 剩余显存 | `27.51 GiB` / `3.85 GiB` | `29.66 GiB` / `1.70 GiB` |
-| 梯度 AllReduce 耗时 / 占比 | — | `446.9 ms`（`0.73%`） |
-| 实测平均功耗 / 频率 / 温度 | `564 W` / `2,416 MHz` / `68.9 C` | `571 W` / `2,158 MHz` / `86.9 C` |
+| Batch config | `B=1, GA=1` (`128K tok/step`) | `B=1, GA=4/GPU` (`2M tok/step`) |
+| Median step time | `13.20 s` | `61.26 s` |
+| Real throughput (`real tok/s`) | `9,776` | `33,698` (`8,425` / GPU) |
+| Useful TFLOPS | `286.4` | `987.1` (`246.8` / GPU) |
+| Executed TFLOPS (incl. recompute) | `313.6` | `1,131.6` (`282.9` / GPU) |
+| Driver peak VRAM / free VRAM | `27.51 GiB` / `3.85 GiB` | `29.66 GiB` / `1.70 GiB` |
+| Grad AllReduce time / share | — | `446.9 ms` (`0.73%`) |
+| Avg power / clock / temp | `564 W` / `2,416 MHz` / `68.9 C` | `571 W` / `2,158 MHz` / `86.9 C` |
 
-> GPU 的功耗墙、实际频率和温度都会明显影响最终表现（例如 4 卡满载高温下频率会明显回落），且上述单卡与 4 卡测试的批量与提交版本并不完全一致，成绩仅作大致参考。
+> Power limits, boost clocks, and thermals heavily affect real throughput (for example, 4-GPU thermal throttling pulls clocks down noticeably). The 1x and 4x runs above also used different batch configurations and commits; treat these numbers as ballpark reference only.
 
 ---
 
-## 快速开始
+## Quick Start
 
-### 1. 安装依赖
+### 1. Dependencies
 
-要求 Linux + Python 3.10/3.12 + CUDA 12.8/12.9+（`nvcc` 可用）。仓库内的 CUDA 算子会在首次运行时自动 JIT 编译，无需单独打包安装。
+Requires Linux + Python 3.10/3.12 + CUDA 12.8/12.9+ (`nvcc` available). Bundled CUDA kernels under `speed/src/` JIT-compile automatically on first run — no separate wheel packaging required.
 
 ```bash
-git clone <your-repo-url> train
-cd train
+git clone <your-repo-url> flash-slop
+cd flash-slop
 
-# 安装对应 CUDA 版本的 PyTorch 后安装其余依赖
+# Install PyTorch matching your CUDA version, then the remaining Python packages
 python3 -m pip install ninja packaging msgpack numpy pytest bitsandbytes transformers triton
 ```
 
-开启完整 FP8 路径需要支持 `sm_120` 的 NVIDIA Transformer Engine（参考版本 `v2.10`，仓库附有源码编译脚本 [scripts/build_te_v210_openbayes.sh](scripts/build_te_v210_openbayes.sh)）。
+Full FP8 training requires an `sm_120`-capable NVIDIA Transformer Engine build (reference version `v2.10`; see [scripts/build_te_v210_openbayes.sh](scripts/build_te_v210_openbayes.sh) for a source build script).
 
-### 2. 拉取测试样本
+### 2. Fetch Sample Data
 
 ```bash
-# 从 ModelScope 流式拉取一小份样本数据与配套 64K 分词器到 ./data/
+# Stream a small sample slice and matching 64K tokenizer from ModelScope into ./data/
 python3 fetch_modelscope_sbstruct.py
 ```
 
-### 3. 跑端到端基准（`bench.py`）
+### 3. Run End-to-End Benchmarks (`bench.py`)
 
 ```bash
-# 单卡 2B 128K
+# Single-GPU 2B 128K
 UMOLT_ENABLED=1 python3 bench.py \
   --suite e2e --mixer gdn2 --precision fp8 \
   --e2e-layers 32 --d-model 2048 --heads 32 \
   --seq-len 16384 --logical-chunks 8 --batch-size 1 --grad-accum 1 \
   --checkpoint-mode auto --real-data --e2e-warmup 1 --e2e-steps 3
 
-# 单机 4 卡 DDP 2B 128K (2M tokens/step)
+# Single-node 4-GPU DDP 2B 128K (2M tokens/step)
 UMOLT_ENABLED=1 torchrun --standalone --nproc_per_node=4 bench.py \
   --suite e2e --mixer gdn2 --precision fp8 \
   --e2e-layers 32 --d-model 2048 --heads 32 \
@@ -84,51 +86,55 @@ UMOLT_ENABLED=1 torchrun --standalone --nproc_per_node=4 bench.py \
   --checkpoint-mode auto --real-data --e2e-warmup 1 --e2e-steps 3
 ```
 
-无 GPU 环境下也可以跑纯 CPU 自检：
+Zero-GPU CPU self-checks:
 
 ```bash
 python3 bench.py --dry-run-check
 python3 -m pytest -m "cpu or contract" -q
 ```
 
-### 4. 跑训练（`train.py`）
+### 4. Run Training (`train.py`)
 
 ```bash
-# 单卡短测
+# Short single-GPU smoke run
 python3 train.py --steps 10 --log-interval 1
 
-# 使用内置预设进行单机 4 卡长训
+# Single-node 4-GPU long run using a built-in preset
 torchrun --standalone --nproc_per_node=4 train.py \
   --preset 2b_s3_64k_umolt --long-train \
   --checkpoint checkpoints/run.pt --checkpoint-interval 100
 ```
 
-全部命令行选项见 `python3 train.py --help` 与 `python3 bench.py --help`。
+Run `python3 train.py --help` and `python3 bench.py --help` for full CLI flags.
 
 ---
 
-## 目录一览
+## Directory Layout
 
 ```text
-├── train.py                      # 训练入口（单卡 / torchrun 多卡）
-├── bench.py                      # 端到端基准与硬件性能剖析入口
-├── fetch_modelscope_sbstruct.py  # 拉取小体积测试样本与分词器
-├── speed/                        # 模型、优化器、FP8 运行时及 CUDA/Triton 算子
-├── scripts/                      # 基准模块、静态检查与辅助脚本
-└── tests/                        # 单元测试与算子对齐测试
+├── train.py                      # Training entrypoint (single-GPU / torchrun DDP)
+├── bench.py                      # E2E benchmark and hardware profiler entrypoint
+├── fetch_modelscope_sbstruct.py  # Streams small sample data and 64K tokenizer
+├── speed/                        # Model, optimizers, FP8 runtime, CUDA/Triton kernels
+├── scripts/                      # Benchmark helpers, static CI hygiene, tooling
+└── tests/                        # CPU unit/contract tests and GPU kernel parity tests
 ```
 
 ---
 
-## 参考与致谢
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution tiers (L1–L4) and PR workflow. If you are using an AI coding agent to contribute, point it to [AGENTS.md](AGENTS.md) first.
+
+## Acknowledgements
 
 - [flash-linear-attention](https://github.com/fla-org/flash-linear-attention)
 - [NVIDIA Transformer Engine](https://github.com/NVIDIA/TransformerEngine) & [Megatron-Core](https://github.com/NVIDIA/Megatron-LM)
 - DeepSeek MLA / MTP
 - Landmark Attention
-- U-MoLT（arXiv:2611.34923）
-- Muon & Lion8bit（`bitsandbytes`）
+- U-MoLT (arXiv:2611.34923)
+- Muon & Lion8bit (`bitsandbytes`)
 
-## 许可证
+## License
 
-采用 [Apache License 2.0](LICENSE) 开源；第三方覆盖与依赖保留其原始许可声明。
+Released under the [Apache License 2.0](LICENSE). Vendored/adapted third-party components retain their original licenses; see [NOTICE](NOTICE).

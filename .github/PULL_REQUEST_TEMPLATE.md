@@ -1,31 +1,31 @@
-## 变更说明
-<!-- 简述根因、改动内容及涉及的模块 -->
+## Summary
+<!-- Briefly describe the root cause, what changed, and which modules were touched. English or Chinese are both fine. -->
 
-## 贡献分级（见 `CONTRIBUTING.md`）
-- [ ] **L1** 文档、单测、CI / 工具脚本、日志或 CLI 改进
-- [ ] **L2** 训练运行时、数据流、DDP / 续训或非算子 Bug 修复
-- [ ] **L3** CUDA / Triton / FP8 / 优化器等算子或精度路径改动
-- [ ] **L4** 架构、checkpoint schema 或默认配方变更（关联 Issue：`#`）
+## Contribution Tier (see `CONTRIBUTING.md`)
+- [ ] **L1** Docs, tests, CI / tooling scripts, logging, or CLI ergonomics
+- [ ] **L2** Training runtime, data pipeline, DDP / resume, or non-kernel bug fix
+- [ ] **L3** CUDA / Triton / FP8 / optimizer kernel or precision change
+- [ ] **L4** Architecture, checkpoint schema, or default recipe change (linked Issue: `#`)
 
-## 契约与兼容性影响
-<!-- 无影响可填"无" -->
-- 新增/变更环境变量（已在 `speed/runtime/bootstrap.py` `fixed` + `caller_overrides` 双重注册）：
-- CLI / checkpoint schema / `metrics.jsonl` 变更：
+## Contract & Compatibility Impact
+<!-- Write "None" if unaffected -->
+- New/changed env vars (registered in both `fixed` and `caller_overrides` in `speed/runtime/bootstrap.py`):
+- CLI / checkpoint schema / `metrics.jsonl` impact:
 
-## 本地与自动化验证
+## Local & Automated Verification
 - [ ] `python3 scripts/ci_hygiene.py`
 - [ ] `python3 .agents/skills/no-hardcode-kernel-discipline/scripts/audit_hardcode_and_antipatterns.py speed/gdn2 speed/overlays speed/model speed/mla speed/fp8 speed/optim speed/loss speed/rmsnorm speed/runtime`
 - [ ] `PYTHONPATH=.:speed/overlays/fla python3 bench.py --dry-run-check`
 - [ ] `PYTHONPATH=.:speed/overlays/fla python3 -m pytest -m "cpu or contract" -v`
-- [ ] 若新增单测，已完成 1 行 Mutation Self-Check 确认测试可捕获故障
+- [ ] For new tests: 1-line Mutation Self-Check confirmed the test catches the reverted fix
 
-<!-- 贴出关键通过计数；L2/L3 请注明 Mutation Self-Check 注入点 -->
+<!-- Paste pass/fail summary; for L2/L3, note the exact mutation tested -->
 
-### GPU 回归状态（仅选一项）
-- [ ] 不涉及 GPU 热路径（N/A）
-- [ ] 已在 CUDA 实卡完成前/反向数值对齐回归（及 `bench.py` 前后对比，附 GPU 型号、功耗、频率、温度）：
-- [ ] 仅完成 CPU CI（无 `sm_120` 显卡，需维护者实卡验证）
+### GPU Verification Status (check one)
+- [ ] Not a GPU-hot change (N/A)
+- [ ] Verified on CUDA hardware (fwd/bwd parity + before/after `bench.py` with GPU model, power, clock, and temp):
+- [ ] CPU CI only (no `sm_120` GPU available; needs maintainer hardware verification)
 
-## 维护者合入检查
-- [ ] GitHub Actions `CPU CI` 全绿且无静默降级 / 放宽阈值 / 夹带敏感或大文件
-- [ ] 若涉及 GPU 热路径，已在实卡复测数值与性能无回退，确认合入 `main`
+## Maintainer Merge Checklist
+- [ ] GitHub Actions `CPU CI` is green with no silent fallbacks, loosened tolerances, or leaked binaries/secrets
+- [ ] GPU-hot changes verified on real hardware with no numerical or performance regression

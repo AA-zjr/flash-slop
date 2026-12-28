@@ -1,35 +1,35 @@
-name: L4 架构 / 配方变更提案
-description: 提交新架构、checkpoint schema 或核心训练默认配方改动前先在此对齐（见 CONTRIBUTING.md）
+name: L4 Architecture / Recipe Proposal
+description: Align before implementing new architectures, checkpoint schema changes, or core recipe changes (see CONTRIBUTING.md)
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
-      value: 仓库主要面向 `sm_120a`（RTX 5090 / RTX PRO 6000）维护，涉及 L4 级较大改动请先对齐范围与收益，避免无效投入。
+      value: This repo targets `sm_120a` (RTX 5090 / RTX PRO 6000 Blackwell). Align on scope and payoff before investing effort in L4 changes. English or Chinese are both fine.
   - type: textarea
     id: motivation
     attributes:
-      label: 目标与背景
-      description: 要解决什么瓶颈或痛点？如有论文、基准或外部参考请附链接
+      label: Goal & Motivation
+      description: What bottleneck or limitation does this solve? Include papers, benchmarks, or references if applicable
     validations:
       required: true
   - type: textarea
     id: scope
     attributes:
-      label: 拟改动模块与契约影响
-      description: 列出预计修改的模块、新增/变更的环境变量、checkpoint 兼容性及对 sm_120a 显存/吞吐的影响
+      label: Proposed Scope & Contract Impact
+      description: Modules touched, new/changed env vars, checkpoint compatibility, and expected sm_120a VRAM/throughput impact
     validations:
       required: true
   - type: textarea
     id: verification
     attributes:
-      label: 验证计划
-      description: 计划如何验证正确性与收益（CPU 单测、前/反向数值对齐、`bench.py` 口径），以及是否具备 sm_120 实卡验证条件
+      label: Verification Plan
+      description: Planned CPU tests, fwd/bwd parity checks, bench.py metrics, and whether you have access to sm_120 hardware
     validations:
       required: true
   - type: checkboxes
     id: pr_plan
     attributes:
-      label: 后续计划
+      label: Next Steps
       options:
-        - label: 方向确认后我愿意提交 PR（支持按 AGENTS.md 使用 AI 辅助实现）
+        - label: I plan to submit a PR once aligned (human or AI-assisted per AGENTS.md)
           required: false
