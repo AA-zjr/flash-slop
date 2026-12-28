@@ -564,7 +564,8 @@ class HierarchicalFP32GradAccumulator:
 
     def _finalize_cuda(
         self,
-        grad_views: list[torch.Tensor | None],
+        pack_grad_views: list[torch.Tensor | None],
+        unpack_grad_views: list[torch.Tensor | None],
         *,
         add_current_grads: bool,
         inv_denom: float,
@@ -625,22 +626,22 @@ class HierarchicalFP32GradAccumulator:
                 if add_current_grads:
                     assert pack_slab is not None
                     pack_view = pack_slab.narrow(0, 0, length)
-                    self._pack_bucket_to_fp32(bucket, grad_views, pack_view)
+                    self._pack_bucket_to_fp32(bucket, pack_grad_views, pack_view)
                     compute_stream.wait_event(h2d_done[slot])
                     slab_view.add_(pack_view)
                 else:
                     compute_stream.wait_event(h2d_done[slot])
                 if need_scale:
                     slab_view.mul_(inv_denom)
-                self._unpack_fp32_to_grads(bucket, grad_views, slab_view)
+                self._unpack_fp32_to_grads(bucket, unpack_grad_views, slab_view)
                 comp_done[slot].record(compute_stream)
                 comp_in_flight[slot] = True
             elif add_current_grads and need_scale:
                 assert pack_slab is not None
                 pack_view = pack_slab.narrow(0, 0, length)
-                self._pack_bucket_to_fp32(bucket, grad_views, pack_view)
+                self._pack_bucket_to_fp32(bucket, pack_grad_views, pack_view)
                 pack_view.mul_(inv_denom)
-                self._unpack_fp32_to_grads(bucket, grad_views, pack_view)
+                self._unpack_fp32_to_grads(bucket, unpack_grad_views, pack_view)
 
         for s in fp32_slabs:
             s.record_stream(h2d_stream)
@@ -649,7 +650,8 @@ class HierarchicalFP32GradAccumulator:
 
     def _finalize_on_device(
         self,
-        grad_views: list[torch.Tensor | None],
+        pack_grad_views: list[torch.Tensor | None],
+        unpack_grad_views: list[torch.Tensor | None],
         *,
         add_current_grads: bool,
         inv_denom: float,
@@ -663,16 +665,16 @@ class HierarchicalFP32GradAccumulator:
             if self._bucket_written[b_idx]:
                 if add_current_grads:
                     stage_view = stage.narrow(0, 0, bucket.length)
-                    self._pack_bucket_to_fp32(bucket, grad_views, stage_view)
+                    self._pack_bucket_to_fp32(bucket, pack_grad_views, stage_view)
                     buf_view.add_(stage_view)
                 if need_scale:
                     buf_view.mul_(inv_denom)
-                self._unpack_fp32_to_grads(bucket, grad_views, buf_view)
+                self._unpack_fp32_to_grads(bucket, unpack_grad_views, buf_view)
             elif add_current_grads and need_scale:
                 stage_view = stage.narrow(0, 0, bucket.length)
-                self._pack_bucket_to_fp32(bucket, grad_views, stage_view)
+                self._pack_bucket_to_fp32(bucket, pack_grad_views, stage_view)
                 stage_view.mul_(inv_denom)
-                self._unpack_fp32_to_grads(bucket, grad_views, stage_view)
+                self._unpack_fp32_to_grads(bucket, unpack_grad_views, stage_view)
         self.fast_path_hits += 1
 
     @torch.no_grad()
@@ -695,16 +697,23 @@ class HierarchicalFP32GradAccumulator:
             if add_current:
                 self.flush_count += 1
         else:
-            # Ensure every parameter that received a grad in an earlier flush has a destination tensor.
+            # Keep pack_views=None for params without a current-tail grad so _pack_bucket_to_fp32
+            # zeros their slice instead of adding uninitialized empty_like memory into FP32 accum.
+            pack_views = grad_views
+            unpack_views = list(grad_views)
             for idx, p in enumerate(self._params):
-                if self._has_grad[idx] and grad_views[idx] is None:
+                if self._has_grad[idx] and unpack_views[idx] is None:
                     g = torch.empty_like(p)
                     p.grad = g
-                    grad_views[idx] = g.detach().view(-1)
+                    unpack_views[idx] = g.detach().view(-1)
             if self._use_cuda and not self._gpu_resident:
-                self._finalize_cuda(grad_views, add_current_grads=add_current, inv_denom=inv_denom)
+                self._finalize_cuda(
+                    pack_views, unpack_views, add_current_grads=add_current, inv_denom=inv_denom
+                )
             else:
-                self._finalize_on_device(grad_views, add_current_grads=add_current, inv_denom=inv_denom)
+                self._finalize_on_device(
+                    pack_views, unpack_views, add_current_grads=add_current, inv_denom=inv_denom
+                )
             if add_current:
                 self.flush_count += 1
 

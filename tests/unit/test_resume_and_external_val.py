@@ -734,12 +734,32 @@ def test_progressive_context_presets_and_resume_compat(monkeypatch):
     validate_resume_config(s2_4gpu, s3_4gpu, long_train=True)
 
 
-def test_hierarchical_fp32_grad_accumulator_multi_bucket_sparse_ddp_and_reset():
+def test_hierarchical_fp32_grad_accumulator_multi_bucket_sparse_ddp_and_reset(monkeypatch):
     """Verify multi-bucket split, intermittent None grads, DDP grad_denom=1, zero-flush path, and reset()."""
     from speed.runtime.grad_accum import (
         HierarchicalFP32GradAccumulator,
         resolve_fp32_grad_flush_interval,
     )
+
+    # Poison torch.empty / torch.empty_like to simulate dirty Linux malloc / CUDA allocator memory
+    # so any uninitialized-memory read (like adding an uninitialized p.grad) fails deterministically on macOS too.
+    orig_empty = torch.empty
+    orig_empty_like = torch.empty_like
+
+    def _poison_empty(*args, **kwargs):
+        t = orig_empty(*args, **kwargs)
+        if t.is_floating_point():
+            t.fill_(1.25e20)
+        return t
+
+    def _poison_empty_like(tensor, *args, **kwargs):
+        t = orig_empty_like(tensor, *args, **kwargs)
+        if t.is_floating_point():
+            t.fill_(1.25e20)
+        return t
+
+    monkeypatch.setattr(torch, "empty", _poison_empty)
+    monkeypatch.setattr(torch, "empty_like", _poison_empty_like)
 
     # Smart auto interval: bounds BF16 adds <= 32 per flush
     assert resolve_fp32_grad_flush_interval("auto", grad_accum_steps=64, model_dtype_label="bf16", bwd_passes_per_microbatch=1) == 32
