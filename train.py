@@ -18,6 +18,24 @@ def _apply_cli_overrides() -> None:
         description="GDN-2 + MLA Landmark + U-MoLT + TE FP8 SM120 trainer.",
     )
     parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="Path to model+stages JSON config file (e.g. configs/models/1b_1bval_128k.json; sets TRAIN_CONFIG)",
+    )
+    parser.add_argument(
+        "--curriculum-config",
+        type=str,
+        default=None,
+        help="Path to standalone curriculum JSON file (e.g. configs/curriculum/wsd_smooth.json; sets CURRICULUM_CONFIG)",
+    )
+    parser.add_argument(
+        "--stage",
+        type=str,
+        default=None,
+        help="Stage name from --config (or 'auto' for first stage; sets TRAIN_STAGE)",
+    )
+    parser.add_argument(
         "--preset",
         type=str,
         default=None,
@@ -66,6 +84,12 @@ def _apply_cli_overrides() -> None:
     parser.add_argument("--aux-wd", type=float, default=None, help="Aux Lion8bit 2D weight decay")
     args = parser.parse_args()
 
+    if args.config is not None:
+        _os.environ["TRAIN_CONFIG"] = args.config
+    if args.curriculum_config is not None:
+        _os.environ["CURRICULUM_CONFIG"] = args.curriculum_config
+    if args.stage is not None:
+        _os.environ["TRAIN_STAGE"] = args.stage
     if args.preset is not None:
         _os.environ["TRAIN_PRESET"] = args.preset
     if args.n_layer is not None:

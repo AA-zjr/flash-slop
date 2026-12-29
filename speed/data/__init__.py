@@ -1,17 +1,10 @@
-"""Standalone, minimal-API data pipeline package for SBSTRUCT1 online-FIM training."""
+"""Standalone, minimal-API data pipeline package for SBSTRUCT1 online-FIM training.
+
+Kept strictly Python-stdlib-only at import time (lazy exports via ``__getattr__``)
+so ``speed.data.curriculum`` can be imported during pre-torch bootstrap.
+"""
 
 from __future__ import annotations
-
-from .external_val import (
-    DEFAULT_EXTERNAL_VAL_AXES,
-    EXTVAL_SCHEMA,
-    ExternalValAxisPack,
-    ExternalValSuite,
-    evaluate_external_val,
-    load_external_val_pack,
-    save_external_val_axis,
-    write_external_val_manifest,
-)
 
 DATA_SOURCE_FILES = (
     "speed/data/__init__.py",
@@ -23,6 +16,14 @@ DATA_SOURCE_FILES = (
 )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_EXTERNAL_VAL_AXES": ("speed.data.external_val", "DEFAULT_EXTERNAL_VAL_AXES"),
+    "EXTVAL_SCHEMA": ("speed.data.external_val", "EXTVAL_SCHEMA"),
+    "ExternalValAxisPack": ("speed.data.external_val", "ExternalValAxisPack"),
+    "ExternalValSuite": ("speed.data.external_val", "ExternalValSuite"),
+    "evaluate_external_val": ("speed.data.external_val", "evaluate_external_val"),
+    "load_external_val_pack": ("speed.data.external_val", "load_external_val_pack"),
+    "save_external_val_axis": ("speed.data.external_val", "save_external_val_axis"),
+    "write_external_val_manifest": ("speed.data.external_val", "write_external_val_manifest"),
     "evaluate_holdout": ("speed.data.pipeline", "evaluate_holdout"),
     "open_train_stream": ("speed.data.pipeline", "open_train_stream"),
     "StructuredOnlinePacker": ("speed.data.sbstruct", "StructuredOnlinePacker"),

@@ -504,6 +504,21 @@ def apply_production_defaults(root: Path | None = None) -> None:
     resolved_root = Path(root).resolve() if root is not None else REPO_ROOT
     speed = resolved_root / "speed"
 
+    if os.environ.get("TRAIN_CONFIG", "").strip() or os.environ.get("CURRICULUM_CONFIG", "").strip():
+        from .config_loader import apply_config_files_to_env
+
+        applied_cfg = apply_config_files_to_env(os.environ, repo_root=resolved_root)
+        if applied_cfg:
+            cfg_tag = os.environ.get("TRAIN_CONFIG", "").strip() or "(standalone)"
+            cur_tag = os.environ.get("CURRICULUM_CONFIG", "").strip()
+            stage_tag = os.environ.get("TRAIN_STAGE", "").strip()
+            log_rank0(
+                f"🧩 Applied config={cfg_tag}"
+                + (f" stage={stage_tag}" if stage_tag else "")
+                + (f" curriculum={cur_tag}" if cur_tag else "")
+                + f" ({len(applied_cfg)} keys, caller overrides preserved)"
+            )
+
     preset_name = os.environ.get("TRAIN_PRESET", "").strip().lower()
     if preset_name:
         if preset_name not in TRAIN_PRESETS:
@@ -940,6 +955,9 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "LONG_TRAIN_SAVE_ON_STOP": "1",
         "SAVE_ON_STOP": "0",
         "TRAIN_PRESET": "",
+        "TRAIN_CONFIG": "",
+        "TRAIN_STAGE": "",
+        "CURRICULUM_CONFIG": "",
         "FP32_GRAD_FLUSH_INTERVAL": "auto",
         "FP32_GRAD_ACCUM_STORAGE": "auto",
         "EXTERNAL_VAL_DIR": "",
@@ -1006,7 +1024,8 @@ def apply_production_defaults(root: Path | None = None) -> None:
         "SWANLAB_TAGS", "SWANLAB_WORKSPACE", "SWANLAB_LOG_INTERVAL",
         "LONG_TRAIN_SAVE_FINAL_CHECKPOINT", "LONG_TRAIN_SAVE_ON_STOP",
         "SAVE_ON_STOP",
-        "TRAIN_PRESET", "FP32_GRAD_FLUSH_INTERVAL", "FP32_GRAD_ACCUM_STORAGE",
+        "TRAIN_PRESET", "TRAIN_CONFIG", "TRAIN_STAGE", "CURRICULUM_CONFIG",
+        "FP32_GRAD_FLUSH_INTERVAL", "FP32_GRAD_ACCUM_STORAGE",
         "EXTERNAL_VAL_DIR", "EVAL_INTERVAL", "EVAL_MAX_GROUPS",
         "SAVE_BEST_CHECKPOINT", "BEST_CHECKPOINT_PATH",
         "CURRICULUM_TOTAL_STEPS",

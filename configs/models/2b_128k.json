@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "name": "2b_128k",
+  "description": "2B hybrid (32L, d=2048, H=32, ~2.01B params) 3-stage plan up to 128K logical context at 2.06M tok/step (40,000 steps) on 4x RTX 5090 DDP. Separated from the [72.5%, 77.5%] WSD data ramp.",
+  "curriculum_config": "configs/curriculum/wsd_smooth.json",
+  "curriculum_total_steps": 40000,
+  "model": {
+    "n_layer": 32,
+    "n_embd": 2048,
+    "n_head": 32,
+    "loop_steps": 1,
+    "umolt_encoder_layers": 16,
+    "umolt_num_loops": 2,
+    "umolt_loop_loss_weights": "1,2",
+    "umolt_detach_loop_feedback": true,
+    "umolt_qk_norm": true,
+    "umolt_depth_sources": "all",
+    "umolt_decoder_gdn2_mode": "ct1"
+  },
+  "optimizer": {
+    "muon_lr": 0.012,
+    "learning_rate": 0.00012,
+    "min_lr": 1.2e-05,
+    "muon_weight_decay": 0.05,
+    "muon_aux_weight_decay": 0.02,
+    "grad_clip_norm": 1.0,
+    "warmup_steps": 800,
+    "lr_schedule": "wsd",
+    "lr_decay_shape": "cosine"
+  },
+  "runtime": {
+    "fp32_grad_flush_interval": "auto",
+    "fp32_grad_accum_storage": "auto",
+    "ddp_bucket_mb": 64
+  },
+  "stages": [
+    {
+      "name": "s1_4k_linear",
+      "end_step": 33000,
+      "block_size": 4096,
+      "logical_context_size": 4096,
+      "mtp_pad_to_multiple": 4096,
+      "hisa_enabled": false,
+      "umolt_enabled": false,
+      "micro_batch_size": 2,
+      "grad_accum_steps": 256,
+      "lr_decay_frac": 0.0,
+      "lr_decay_steps": 0,
+      "sm120_fp8_recovery_anneal_frac": 0.0,
+      "allow_context_extension": false,
+      "allow_umolt_adaptation": false
+    },
+    {
+      "name": "s2_4k_umolt",
+      "end_step": 37000,
+      "block_size": 4096,
+      "logical_context_size": 4096,
+      "mtp_pad_to_multiple": 4096,
+      "hisa_enabled": false,
+      "umolt_enabled": true,
+      "micro_batch_size": 2,
+      "grad_accum_steps": 256,
+      "lr_rewarmup_start_step": 33000,
+      "lr_rewarmup_steps": 300,
+      "lr_decay_frac": 0.0,
+      "lr_decay_steps": 0,
+      "sm120_fp8_recovery_anneal_frac": 0.0,
+      "allow_context_extension": false,
+      "allow_umolt_adaptation": true
+    },
+    {
+      "name": "s3_128k_umolt",
+      "end_step": 40000,
+      "block_size": 16384,
+      "logical_context_size": 131072,
+      "mtp_pad_to_multiple": 16384,
+      "hisa_enabled": true,
+      "umolt_enabled": true,
+      "micro_batch_size": 1,
+      "grad_accum_steps": 128,
+      "lr_rewarmup_start_step": 37000,
+      "lr_rewarmup_steps": 150,
+      "lr_decay_frac": 0.08,
+      "lr_decay_steps": 2000,
+      "allow_context_extension": true,
+      "allow_umolt_adaptation": true
+    }
+  ]
+}

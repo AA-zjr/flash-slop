@@ -1733,3 +1733,157 @@ def test_autocp_decision_cache_env_snapshot_and_expandable_segments_bootstrap(
                 os.environ.pop(k, None)
         for k, v in snapshot.items():
             os.environ[k] = v
+
+
+@pytest.mark.cpu
+@pytest.mark.contract
+def test_separated_model_and_curriculum_json_configs_and_run_plan(tmp_path: Path) -> None:
+    """Verify separated model/curriculum JSON configs, pure-stdlib loader, fail-closed guards, and run_plan.py."""
+    import copy
+    import json
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    from speed.runtime import RUNTIME_SOURCE_FILES
+    from speed.runtime.bootstrap import apply_production_defaults
+    from speed.runtime.config_loader import (
+        load_curriculum_config,
+        load_model_plan_config,
+        select_stage,
+    )
+
+    repo_root = Path(__file__).resolve().parents[2]
+
+    # 1. Registry + pure-stdlib bootstrap contract
+    assert "speed/runtime/config_loader.py" in RUNTIME_SOURCE_FILES
+    bootstrap_src = (repo_root / "speed" / "runtime" / "bootstrap.py").read_text(encoding="utf-8")
+    for flag in ("TRAIN_CONFIG", "TRAIN_STAGE", "CURRICULUM_CONFIG"):
+        assert bootstrap_src.count(f'"{flag}"') >= 2, f"{flag} must appear in both fixed and caller_overrides"
+
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; sys.modules.update({'torch': None, 'numpy': None, 'msgpack': None}); "
+                "import speed.runtime, speed.runtime.config_loader, speed.data.curriculum; "
+                "assert sys.modules['torch'] is None and sys.modules['numpy'] is None and sys.modules['msgpack'] is None"
+            ),
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"Pure-stdlib config loader check failed:\n{probe.stdout}\n{probe.stderr}"
+
+    # 2. All shipped separated JSON configs validate cleanly (including 128K Stage 3)
+    cur = load_curriculum_config("configs/curriculum/wsd_smooth.json", repo_root=repo_root)
+    assert cur.boundary_fracs == (0.75,) and cur.transition_frac == 0.05
+
+    plan_1b = load_model_plan_config("configs/models/1b_1bval_128k.json", repo_root=repo_root)
+    assert plan_1b.model["n_embd"] == 1280 and plan_1b.curriculum_total_steps == 2000
+    assert [s["name"] for s in plan_1b.stages] == ["s1_4k_linear", "s2_4k_umolt", "s3_128k_umolt"]
+    assert plan_1b.stages[-1]["logical_context_size"] == 131072
+    assert plan_1b.stages[-1]["block_size"] == 16384
+    assert select_stage(plan_1b, "auto", checkpoint_step=None)["name"] == "s1_4k_linear"
+    assert select_stage(plan_1b, "auto", checkpoint_step=1000)["name"] == "s2_4k_umolt"
+    assert select_stage(plan_1b, "auto", checkpoint_step=1650)["name"] == "s3_128k_umolt"
+
+    plan_2b = load_model_plan_config("configs/models/2b_128k.json", repo_root=repo_root)
+    assert plan_2b.model["n_embd"] == 2048 and plan_2b.stages[-1]["logical_context_size"] == 131072
+
+    # 3. apply_production_defaults honors TRAIN_CONFIG + TRAIN_STAGE + separate CURRICULUM_CONFIG + caller override
+    alt_cur = tmp_path / "alt_curriculum.json"
+    alt_cur.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "name": "alt_wsd",
+            "source_sampling": "weighted",
+            "boundary_fracs": [0.60],
+            "transition_frac": 0.04,
+            "structural_margin_frac": 0.02,
+            "phases": [
+                {"name": "p0", "weights": [40, 40, 20], "fim_ratios": [0.5, 0.0, 0.4]},
+                {"name": "p1", "weights": [42, 28, 30], "fim_ratios": [0.7, 0.0, 0.65]},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    saved_env = dict(os.environ)
+    try:
+        for k in (
+            "TRAIN_PRESET", "TRAIN_CONFIG", "TRAIN_STAGE", "CURRICULUM_CONFIG",
+            "N_LAYER", "N_EMBD", "N_HEAD", "BLOCK_SIZE", "LOGICAL_CONTEXT_SIZE",
+            "HISA_ENABLED", "UMOLT_ENABLED", "MAX_STEPS", "LONG_TRAIN_TOTAL_STEPS",
+            "CURRICULUM_TOTAL_STEPS", "CURRICULUM_BOUNDARY_FRACS", "CURRICULUM_TRANSITION_FRAC",
+            "CURRICULUM_PHASE0_WEIGHTS", "CURRICULUM_PHASE1_WEIGHTS", "MUON_LR",
+            "LONG_TRAIN_ALLOW_CONTEXT_EXTENSION", "LONG_TRAIN_ALLOW_UMOLT_ADAPTATION",
+        ):
+            os.environ.pop(k, None)
+        os.environ["TRAIN_CONFIG"] = "configs/models/1b_1bval_128k.json"
+        os.environ["TRAIN_STAGE"] = "s3_128k_umolt"
+        os.environ["CURRICULUM_CONFIG"] = str(alt_cur)
+        os.environ["MUON_LR"] = "0.019"  # Explicit caller override must win over JSON config!
+        apply_production_defaults(repo_root)
+        assert os.environ["N_EMBD"] == "1280"
+        assert os.environ["BLOCK_SIZE"] == "16384"
+        assert os.environ["LOGICAL_CONTEXT_SIZE"] == "131072"
+        assert os.environ["HISA_ENABLED"] == "1"
+        assert os.environ["UMOLT_ENABLED"] == "1"
+        assert os.environ["MAX_STEPS"] == "2000"
+        assert os.environ["CURRICULUM_TOTAL_STEPS"] == "2000"
+        assert os.environ["CURRICULUM_BOUNDARY_FRACS"] == "0.6"
+        assert os.environ["CURRICULUM_TRANSITION_FRAC"] == "0.04"
+        assert os.environ["CURRICULUM_PHASE0_WEIGHTS"] == "40,40,20"
+        assert os.environ["MUON_LR"] == "0.019"
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+
+    # 4. Fail-closed checks: typoed key, missing migration flag, and structural/data switch overlap
+    base_raw = json.loads((repo_root / "configs/models/1b_1bval_128k.json").read_text(encoding="utf-8"))
+
+    bad_typo = copy.deepcopy(base_raw)
+    bad_typo["model"]["n_embd_typo"] = 1280
+    p_typo = tmp_path / "bad_typo.json"
+    p_typo.write_text(json.dumps(bad_typo), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Unknown key"):
+        load_model_plan_config(p_typo, repo_root=repo_root)
+
+    bad_overlap = copy.deepcopy(base_raw)
+    # Move Stage 2 switch to step 1500 (75.0%), colliding dead-center with [1450..1550] WSD ramp!
+    bad_overlap["stages"][0]["end_step"] = 1500
+    bad_overlap["stages"][1]["lr_rewarmup_start_step"] = 1500
+    p_ov = tmp_path / "bad_overlap.json"
+    p_ov.write_text(json.dumps(bad_overlap), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="overlaps curriculum data-mix transition window"):
+        load_model_plan_config(p_ov, repo_root=repo_root)
+
+    bad_flag = copy.deepcopy(base_raw)
+    bad_flag["stages"][2]["allow_context_extension"] = False
+    p_flag = tmp_path / "bad_flag.json"
+    p_flag.write_text(json.dumps(bad_flag), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="allow_context_extension is false"):
+        load_model_plan_config(p_flag, repo_root=repo_root)
+
+    # 5. scripts/run_plan.py dry-run & resume stage-skipping CLI
+    dry = subprocess.run(
+        [
+            sys.executable,
+            "scripts/run_plan.py",
+            "--config", "configs/models/1b_1bval_128k.json",
+            "--nproc", "4",
+            "--checkpoint-step", "1200",
+            "--dry-run",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry.returncode == 0, f"run_plan dry-run failed:\n{dry.stdout}\n{dry.stderr}"
+    assert "s1_4k_linear" not in dry.stdout
+    assert "Stage s2_4k_umolt" in dry.stdout and "Stage s3_128k_umolt" in dry.stdout
+    assert "ctx=128K" in dry.stdout

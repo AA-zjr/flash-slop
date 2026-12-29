@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "name": "wsd_smooth_250b_conserved",
+  "description": "Mainstream WSD steady main mix (0-75%) smoothly cosine-ramped into gentle annealing (75-100%) across [72.5%, 77.5%], conserving 250B natural corpus mix (38.75% code / 36.50% NL / 24.75% math).",
+  "source_sampling": "weighted",
+  "boundary_fracs": [0.75],
+  "transition_frac": 0.05,
+  "structural_margin_frac": 0.02,
+  "phases": [
+    {
+      "name": "main_stable",
+      "weights": [38, 40, 22],
+      "fim_ratios": [0.55, 0.0, 0.45]
+    },
+    {
+      "name": "gentle_anneal",
+      "weights": [41, 26, 33],
+      "fim_ratios": [0.75, 0.0, 0.7]
+    }
+  ]
+}
