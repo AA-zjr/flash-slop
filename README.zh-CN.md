@@ -4,8 +4,6 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-面向 NVIDIA RTX 5090（`sm_120a`）的混合架构语言模型暴力训练仓库——AI 拼出来的烂代码，专榨 5090 算力，不包售后。
-
 ## 声明
 
 1. **仅针对 SM120 做优化**：核心加速路径围绕 RTX 5090 / RTX PRO 6000 Blackwell（`sm_120a`）调优，其他显卡与平台不保证性能效果，也不保证全部可用。
@@ -44,16 +42,19 @@
 | 实测平均功耗 / 频率 / 温度 | `564 W` / `2,416 MHz` / `68.9 C` | `571 W` / `2,158 MHz` / `86.9 C` |
 
 > GPU 的功耗墙、实际频率和温度都会明显影响最终表现（例如 4 卡满载高温下频率会明显回落），且上述单卡与 4 卡测试的批量与提交版本并不完全一致，成绩仅作大致参考。
+>
+> **MFU 分母口径说明**：仓库内 `bench.py`（`compute_mixed_precision_roofline`）计算端到端 MFU 时，**不会**用纯 BF16 峰值去虚高 FP8 算力，而是按实际各精度 FLOPs 桶的时间加权调和平均作为 **FP8 (FP16-acc) / FP8 (FP32-acc) + BF16 混合分母**（`P_mixed = sum(F_p) / sum(F_p / P_p)`，RTX 5090 对应密集峰值分别为 `838.0` / `419.0` / `209.5` TFLOPS）；报告中也会同时列出纯 BF16 / 纯 FP8 参考口径。
 
-### 训练收敛验证（807M Tokens 实测）
+### 训练收敛验证（1.03B Tokens 三阶段 `4K -> 128K` 实测）
 
-![2B 混合架构在 4x RTX 5090 上的训练 Loss 与外部验证集 BPB 收敛曲线](docs/assets/loss_curve_2b_4x5090.png)
+![1B 混合架构在 4x RTX 5090 上的三阶段 Loss 与 PPL 收敛曲线](docs/assets/loss_ppl_1b_128k_4x5090.png)
 
-基于 2B 混合架构（`GDN-2 + MLA + U-MoLT-CT1`、`BF16 + TE FP8`、`Muon + Lion8bit`）在 `4 x RTX 5090` DDP 上的端到端长训稳定性与收敛验证（`391` 步，累计 `807M` tokens，`2.06M tok/step`）：
+基于 1B 混合架构（`0.84B` 参数，`32L: 24 GDN-2 + 8 MLA`，`d=1280, H=20`，`BF16 + TE FP8`，`Muon + Lion8bit`，配置文件见 [1b_1bval_128k.json](configs/models/1b_1bval_128k.json) 与 [wsd_smooth.json](configs/curriculum/wsd_smooth.json)）在 `4 x RTX 5090` DDP 上的端到端三阶段实测（`2,000` 步，累计 `1.03B` tokens，`516K tok/step`，总耗时 `3.14 小时`）：
 
-- **数值稳定性**：全程 FP8 训练与阶段切换共 391 步，`0` 次 NaN、`0` 次发散（`max grad_norm = 4.69`）。
-- **训练 Loss**：Stage 1 线性阶段（Step 1–300，P0–P3 课程配比）主 Loss 由 `11.42` 降至 `2.87`；Step 301 切入 Stage 2 `U-MoLT-CT1` 双循环阶段后继续收敛，Step 391 在相同 P3 均衡配比下进一步降至 `2.70`（图中阶跃处为预定的课程配比切换点）。
-- **外部验证集（`EXTVAL1`）**：四轴 Macro BPB 在 Step 300 由 `2.59` 降至 `1.00`；切入双循环后 Step 320 出现短暂适配回弹（`1.24`），Step 360 迅速回落至 `1.03`，其中数学（Math）BPB 降至 `0.67`（优于 Stage 1 的 `0.72`）。原本要跑 500 步（约 1B tokens）的，后面根本抢不到卡，一直停在 391 步到现在；本次仅作训练链路与数值稳定性验证，并非完整预训练模型。
+- **数值稳定性**：全程 FP8 训练并依次完成 Stage 1 -> Stage 2（`U-MoLT-CT1` 双循环）与 Stage 2 -> Stage 3（`4K -> 128K` 上下文扩展）共 2,000 步，`0` 次 NaN、`0` 次发散。
+- **Stage 1（`Step 1–1000`，`4K` 32L 线性）**：中位吞吐 `143.5K tok/s`（`3.60 s/step`，Peak `24.4 GiB`）；主 CE Loss 从 `11.36` 降至 `2.47`（15 步均线），固定 4K `EXTVAL1` 从 Step 100 的 `Macro BPB 2.293 (PPL 339.5)` 降至 Step 1000 的 `0.805 (PPL 8.73)`。
+- **Stage 2（`Step 1001–1650`，`4K` `U-MoLT-CT1` 64 有效层）**：中位吞吐 `79.7K tok/s`（`6.47 s/step`，Peak `25.2 GiB`）；`[1450–1550]` WSD 余弦平滑数据过渡窗与结构切换隔离，全程无阶跃抖动，4K `EXTVAL1` 进一步降至 `Macro Loss 2.04` / `BPB 0.757` / `PPL 7.72`（`Code CLM 5.34`、`Code FIM 4.33`、`Math 4.58`、`NL 33.6`）。
+- **Stage 3（`Step 1651–2000`，`128K` `16K x 8` HISA + Landmark + `U-MoLT-CT1` + 末 200 步余弦退火）**：中位吞吐 `62.6K tok/s`（`8.24 s/step`，Peak `25.6 GiB`）；末 20 步训练主 Loss 均值 `1.71`（`PPL 5.53`，Step 2000 落点 `1.56` / `PPL 4.74`）；128K `EXTVAL1`（5 轴，Step 1650 切换）从 Step 1700 的 `Macro Loss 2.02` / `BPB 0.676` / `PPL 7.52` 降至 Step 2000 的 `1.87` / `0.620` / `PPL 6.49`（`Code CLM 1.80`、`Code FIM 2.06`、`Math 3.79`、`LongCtx 23.5`、`NL 34.9`）。本轮 1.03B tokens 仍用于验证多阶段训练链路、平滑课程与数值稳定性，并非完整预训练基座模型。
 
 ---
 

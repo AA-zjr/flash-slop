@@ -4,8 +4,6 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-Flash-fast, AI-forged, `sm_120a`-only hybrid LLM pretraining slop — built to squeeze 128K context and 300+ TFLOPS out of consumer RTX 5090s. Ugly code, hot silicon, zero warranties.
-
 ## Disclaimer
 
 1. **Tuned strictly for `sm_120a`**: Core CUDA/Triton kernels and memory schedules are built around GeForce / Workstation Blackwell (`RTX 5090`, `RTX PRO 6000 Blackwell`). Other GPUs and platforms get no performance promises and no guarantee everything even runs.
@@ -44,16 +42,19 @@ Model: 2B looped model (`2.01B` parameters, 32 stored layers / 64 effective laye
 | Avg power / clock / temp | `564 W` / `2,416 MHz` / `68.9 C` | `571 W` / `2,158 MHz` / `86.9 C` |
 
 > Power limits, boost clocks, and thermals heavily affect real throughput (for example, 4-GPU thermal throttling pulls clocks down noticeably). The 1x and 4x runs above also used different batch configurations and commits; treat these numbers as ballpark reference only.
+>
+> **MFU denominator note**: In `bench.py` (`compute_mixed_precision_roofline`), MFU does **not** divide FP8 TFLOPS by the pure-BF16 peak. Instead, it uses a **time-weighted harmonic mixed-precision denominator** across the actual **FP8 (FP16-acc) / FP8 (FP32-acc) + BF16** FLOPs buckets (`P_mixed = sum(F_p) / sum(F_p / P_p)`, where RTX 5090 dense ceilings are `838.0` / `419.0` / `209.5` TFLOPS respectively). Pure-BF16 and pure-FP8 reference denominators are also reported separately in the benchmark output.
 
-### Training Convergence (807M-Token Validation Run)
+### Training Convergence (1.03B-Token 3-Stage `4K -> 128K` Validation Run)
 
-![2B Training Loss and External Validation BPB on 4x RTX 5090](docs/assets/loss_curve_2b_4x5090.png)
+![1B Hybrid Training Loss and Perplexity on 4x RTX 5090](docs/assets/loss_ppl_1b_128k_4x5090.png)
 
-Real end-to-end stability and convergence check of the 2B hybrid stack (`GDN-2 + MLA + U-MoLT-CT1`, `BF16 + TE FP8`, `Muon + Lion8bit`) on `4 x RTX 5090` DDP (`391` steps, `807M` tokens, `2.06M tok/step`):
+Real end-to-end 3-stage stability and convergence check of the 1B hybrid stack (`0.84B` params, `32L: 24 GDN-2 + 8 MLA`, `d=1280, H=20`, `BF16 + TE FP8`, `Muon + Lion8bit`, [1b_1bval_128k.json](configs/models/1b_1bval_128k.json) + [wsd_smooth.json](configs/curriculum/wsd_smooth.json)) on `4 x RTX 5090` DDP (`2,000` steps, `1.03B` tokens, `516K tok/step`, `3.14 h` total):
 
-- **Numerical stability**: `0` NaNs and `0` divergence across all 391 steps (`max grad_norm = 4.69`) under full FP8 training and Stage 1 -> Stage 2 transition.
-- **Loss trajectory**: Main CE loss drops from `11.42` to `2.87` at Step 300 (Stage 1 linear P0–P3 curriculum), then transitions into Stage 2 `U-MoLT-CT1` 2-loop adaptation (Steps 301–391) and reaches `2.70` on the same P3 balanced mix (sharp step shifts mark scheduled curriculum mix boundaries).
-- **External holdout (`EXTVAL1`)**: 4-axis Macro BPB drops `2.59 -> 1.00` by Step 300; after the brief Stage 2 adaptation bump at Step 320 (`1.24`), Macro BPB recovers to `1.03` by Step 360 with Math BPB reaching `0.67` (improving over Stage 1's `0.72`). Originally planned for 500 steps (~1B tokens), but stopped at Step 391 because 4x RTX 5090 nodes have been impossible to rent ever since — treat this as a pipeline/stability check rather than a fully trained model.
+- **Numerical stability**: `0` NaNs and `0` divergence across all 2,000 steps, including Stage 1 -> Stage 2 (`U-MoLT-CT1` 2-loop) and Stage 2 -> Stage 3 (`4K -> 128K` context extension) transitions under full FP8 training.
+- **Stage 1 (`Steps 1–1000`, `4K` linear 32L)**: Median `143.5K tok/s` (`3.60 s/step`, Peak `24.4 GiB`). Main CE loss drops from `11.36` to `2.47` (15-step MA); fixed 4K `EXTVAL1` drops from `Macro BPB 2.293 (PPL 339.5)` at Step 100 to `0.805 (PPL 8.73)` at Step 1000.
+- **Stage 2 (`Steps 1001–1650`, `4K` `U-MoLT-CT1` 2-Loop / 64 eff. layers)**: Median `79.7K tok/s` (`6.47 s/step`, Peak `25.2 GiB`). The smooth cosine WSD curriculum ramp (`[1450–1550]`) is isolated from structural switches with zero mix-switch loss spikes; 4K `EXTVAL1` improves to `Macro Loss 2.04` / `BPB 0.757` / `PPL 7.72` (`Code CLM 5.34`, `Code FIM 4.33`, `Math 4.58`, `NL 33.6`).
+- **Stage 3 (`Steps 1651–2000`, `128K` `16K x 8` HISA + Landmark + `U-MoLT-CT1` + WSD cosine decay `1800–2000`)**: Median `62.6K tok/s` (`8.24 s/step`, Peak `25.6 GiB`). Final 20-step mean Main loss reaches `1.71` (`PPL 5.53`; Step 2000 `1.56` / `PPL 4.74`); fixed 128K `EXTVAL1` (5 axes, switched at Step 1650) drops from `Macro Loss 2.02` / `BPB 0.676` / `PPL 7.52` (Step 1700) to `1.87` / `0.620` / `PPL 6.49` at Step 2000 (`Code CLM 1.80`, `Code FIM 2.06`, `Math 3.79`, `LongCtx 23.5`, `NL 34.9`). Treat this 1.03B-token run as a pipeline, multi-stage handoff, and numerical stability check rather than a fully converged model.
 
 ---
 
