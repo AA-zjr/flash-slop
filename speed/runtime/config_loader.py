@@ -109,6 +109,7 @@ _STAGE_ALLOWED_KEYS: frozenset[str] = frozenset(
         "sm120_fp8_recovery_anneal_frac",
         "allow_context_extension",
         "allow_umolt_adaptation",
+        "eval_dir",
     }
 )
 
@@ -515,6 +516,8 @@ def stage_to_env_overrides(
     for key, (env_k, conv) in rt_map.items():
         if key in plan.runtime:
             env[env_k] = conv(plan.runtime[key])
+            if key == "checkpoint_interval":
+                env["LONG_TRAIN_CHECKPOINT_INTERVAL"] = conv(plan.runtime[key])
 
     end_step_s = str(int(stage["end_step"]))
     env["MAX_STEPS"] = end_step_s
@@ -541,6 +544,8 @@ def stage_to_env_overrides(
         env["LR_DECAY_STEPS"] = str(int(stage["lr_decay_steps"]))
     if "sm120_fp8_recovery_anneal_frac" in stage:
         env["SM120_FP8_RECOVERY_ANNEAL_FRAC"] = str(stage["sm120_fp8_recovery_anneal_frac"])
+    if "eval_dir" in stage and stage["eval_dir"]:
+        env["EXTERNAL_VAL_DIR"] = str(stage["eval_dir"])
     return env
 
 

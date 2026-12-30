@@ -1319,7 +1319,11 @@ def main():
                     )
 
                 checkpointed_this_step = False
-                if step > 0 and step % opts.checkpoint_interval == 0:
+                should_save_ckpt = step > 0 and (
+                    step % opts.checkpoint_interval == 0
+                    or (long_train and opts.save_final_checkpoint and step == opts.max_steps)
+                )
+                if should_save_ckpt:
                     save_checkpoint(
                         model, optimizer, step, opts.checkpoint_path,
                         dataset=dataset, checkpoint_config=checkpoint_config,
@@ -1412,7 +1416,6 @@ def main():
             )
         elif dist_ctx.is_main:
             print("Final checkpoint skipped by SAVE_FINAL_CHECKPOINT=0 (benchmark-only mode).")
-        _close_dataset_once()
 
         if dist_ctx.is_main:
             val_result = run_holdout_validation(
@@ -1443,6 +1446,8 @@ def main():
                     tracker.log_validation(step=step, result=ext_val_final, prefix="val_ext")
             dist_barrier(dist_ctx)
             _maybe_save_best_external_val(ext_val_final, step)
+
+        _close_dataset_once()
 
         if dist_ctx.is_main:
             append_longtrain_metric({

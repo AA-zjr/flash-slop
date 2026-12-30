@@ -286,6 +286,11 @@ def _normalize_resume_config(cfg: dict[str, Any]) -> dict[str, Any]:
         out.setdefault("sm120_fp8_gemm", "0")
         out.setdefault("sm120_fp8_gemm_mode", "p8_k256")
         out.setdefault("sm120_fp8_split_k", "1")
+    rs_blk = out.get("runtime_signature")
+    if isinstance(rs_blk, dict):
+        # Match top-level code_sha256 policy: retain train_sha256 on disk for provenance
+        # without blocking resume after a non-recipe bugfix in train.py.
+        rs_blk.pop("train_sha256", None)
     return out
 
 

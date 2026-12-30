@@ -121,6 +121,29 @@ def filter_plan_stages(
     return selected
 
 
+def parse_stage_eval_dirs(
+    raw_items: Sequence[str] | None,
+    plan: LoadedRunPlan,
+) -> dict[str, str]:
+    """Parse repeatable ``STAGE=PATH`` overrides and fail closed on unknown stages."""
+    valid_stages = {st["name"] for st in plan.stages}
+    overrides: dict[str, str] = {}
+    for item in raw_items or ():
+        if "=" not in item:
+            raise RuntimeError(f"--stage-eval-dir must use STAGE=PATH format, got {item!r}")
+        sname, path = item.split("=", 1)
+        sname = sname.strip()
+        path = path.strip()
+        if sname not in valid_stages:
+            raise RuntimeError(
+                f"--stage-eval-dir stage {sname!r} not in plan stages {sorted(valid_stages)}"
+            )
+        if not path:
+            raise RuntimeError(f"--stage-eval-dir path for stage {sname!r} cannot be empty")
+        overrides[sname] = path
+    return overrides
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="run_plan.py",
@@ -138,6 +161,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--checkpoint-interval", type=int, default=None, help="Checkpoint interval (steps)")
     parser.add_argument("--log-interval", type=int, default=None, help="Log interval (steps)")
     parser.add_argument("--eval-dir", type=str, default=None, help="External EXTVAL1 directory")
+    parser.add_argument(
+        "--stage-eval-dir",
+        action="append",
+        default=None,
+        metavar="STAGE=PATH",
+        help="Optional per-stage EXTVAL1 override (repeatable, e.g. s3_128k_umolt=data/extval_128k)",
+    )
     parser.add_argument("--eval-interval", type=int, default=None, help="External eval interval (steps)")
     parser.add_argument("--eval-max-groups", type=int, default=None, help="Cap eval groups per axis")
     parser.add_argument("--workers", type=int, default=None, help="SBSTRUCT1 worker processes")
@@ -165,6 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         curriculum_override_path=args.curriculum_config,
         repo_root=REPO_ROOT,
     )
+    stage_eval_dirs = parse_stage_eval_dirs(args.stage_eval_dir, plan)
     ckpt_step = (
         int(args.checkpoint_step)
         if args.checkpoint_step is not None
@@ -220,6 +251,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         prev_end = int(st["end_step"])
 
     for st in stages:
+        eff_eval_dir = stage_eval_dirs.get(st["name"], st.get("eval_dir") or args.eval_dir)
         cmd = build_stage_command(
             plan,
             st["name"],
@@ -227,7 +259,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             checkpoint=args.checkpoint,
             checkpoint_interval=args.checkpoint_interval,
             log_interval=args.log_interval,
-            eval_dir=args.eval_dir,
+            eval_dir=eff_eval_dir,
             eval_interval=args.eval_interval,
             eval_max_groups=args.eval_max_groups,
             workers=args.workers,
@@ -236,10 +268,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             curriculum_override=args.curriculum_config,
         )
         mode_tag = "U-MoLT-2L" if st["umolt_enabled"] else "Linear-1L"
+        eval_tag = f" | eval={eff_eval_dir}" if eff_eval_dir else ""
         print(
             f"  Stage {st['name']}: steps {prev_end}->{st['end_step']} | "
             f"ctx={st['logical_context_size'] // 1024}K (chunk={st['block_size'] // 1024}K) | "
-            f"{mode_tag} | B={st['micro_batch_size']} GA={st['grad_accum_steps']}"
+            f"{mode_tag} | B={st['micro_batch_size']} GA={st['grad_accum_steps']}{eval_tag}"
         )
         print("    CMD:", " ".join(shlex.quote(x) for x in cmd))
         prev_end = int(st["end_step"])
